@@ -60,6 +60,8 @@ Capabilities are limited to the declaring handler invocation and the intersectio
 
 Prepared lifecycle callbacks share one SDK registry: factory/builtin Rust callbacks run first, settings commands next, then individual Lua callbacks in extension load/registration order. `PreToolUse` handlers run in that order. A returned `updated_input` becomes the input seen by the next handler and the final registered tool. Bash permission evaluates both the model's original command and the final rewritten command, taking the strictest result across their AST operations; an RTK rewrite therefore cannot hide a configured Git or destructive-command rule. Ordinary hooks cannot auto-approve execution. Return `block = true` with a reason to deny a call.
 
+Handler contexts expose `ctx.hooks.enabled`, the generation's effective Hook policy. Commands remain callable when Hooks are disabled. `command-integration.lua` queries RTK statistics independently and separately notifies whether automatic rewriting is disabled, uninitialized, or failed startup detection. Statistics queries never initialize automatic rewriting.
+
 ## User prompt dispatch
 
 `UserPromptSubmit` runs before input admission, including internal reports and Agent messages. Its payload includes `original_prompt`, the latest transformed `prompt`, `source` and resolved `dispatch` (`immediate`, `steer`, or `follow_up`). `original_prompt` remains unchanged across transforms; Internal/Extension text is not human approval. Hooks may transform or handle input and add structured context, but cannot change dispatch or control queues. Each transform sees the preceding result. `injected_context` is a list of `{ source, content }` values, not a string.

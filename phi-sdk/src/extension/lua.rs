@@ -724,6 +724,9 @@ impl LuaRuntime {
         notifications: Arc<Mutex<Vec<String>>>,
     ) -> mlua::Result<(Table, CapabilityLease)> {
         let ctx = create_context(&self.lua, notifications)?;
+        let hooks = self.lua.create_table()?;
+        hooks.set("enabled", self.services.hooks_enabled())?;
+        ctx.set("hooks", hooks)?;
         let capability_lease = CapabilityLease::new();
         if !registration.process_programs.is_empty() {
             let process = create_process_context(
@@ -1832,6 +1835,85 @@ register_command("reuse", { handler = function() send("late message") end })
         assert!(submissions[0].0.contains("Review the current code changes"));
         assert!(submissions[0].0.contains("focus on permissions"));
         assert_eq!(processes.lock().unwrap()[0].context, "Command");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rtk_stats_remains_available_with_disabled_hooks() -> mlua::Result<()> {
+        let (services, _) = fake_process_services("rtk statistics\n");
+        let runtime = runtime_from_source(
+            include_str!("../../../examples/extensions/command-integration.lua"),
+            services.hook_policy(super::super::ExtensionHookPolicy::Disabled),
+        )?;
+        let outcome = runtime
+            .run_command("rtk-stats", "", tokio::sync::watch::channel(true).1, None)
+            .await?;
+        let Some(super::super::ExtensionCommandOutcome::Completed(Some(message))) = outcome else {
+            panic!("expected RTK statistics notification");
+        };
+        assert!(message.contains("Global Statistics"), "{message}");
+        assert!(message.contains("Hooks are disabled"), "{message}");
+        assert!(
+            !message.contains("Unable to query RTK statistics"),
+            "{message}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rtk_stats_uses_initialized_hook_state() -> mlua::Result<()> {
+        let (services, _) = fake_process_services("rtk statistics\n");
+        let runtime = runtime_from_source(
+            include_str!("../../../examples/extensions/command-integration.lua"),
+            services,
+        )?;
+        runtime
+            .emit(&LifecycleEvent::new(
+                crate::core::lifecycle::LifecycleEventKind::SessionStart,
+            ))
+            .await?;
+        let outcome = runtime
+            .run_command("rtk-stats", "", tokio::sync::watch::channel(true).1, None)
+            .await?;
+        let Some(super::super::ExtensionCommandOutcome::Completed(Some(message))) = outcome else {
+            panic!("expected RTK statistics notification");
+        };
+        assert!(message.contains("Global Statistics"), "{message}");
+        assert!(!message.contains("automatic RTK"), "{message}");
+        assert!(
+            !message.contains("Unable to query RTK statistics"),
+            "{message}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rtk_stats_reports_startup_detection_failure() -> mlua::Result<()> {
+        let services = ExtensionRuntimeServices::new()
+            .process_runner(Arc::new(FailingProcessRunner))
+            .process_policy(test_process_policy())
+            .permission(allowing_permission());
+        let runtime = runtime_from_source(
+            include_str!("../../../examples/extensions/command-integration.lua"),
+            services,
+        )?;
+        runtime
+            .emit(&LifecycleEvent::new(
+                crate::core::lifecycle::LifecycleEventKind::SessionStart,
+            ))
+            .await?;
+        let outcome = runtime
+            .run_command("rtk-stats", "", tokio::sync::watch::channel(true).1, None)
+            .await?;
+        let Some(super::super::ExtensionCommandOutcome::Completed(Some(message))) = outcome else {
+            panic!("expected RTK failure notification");
+        };
+        assert!(message.contains("startup detection failed"), "{message}");
+        assert!(
+            message.contains("Unable to query RTK statistics"),
+            "{message}"
+        );
+        assert!(message.contains("program unavailable"), "{message}");
         Ok(())
     }
 

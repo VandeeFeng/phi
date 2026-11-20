@@ -28,7 +28,7 @@ const MEMORY_COMMANDS: &[(&str, &str, Option<(&str, &[&str])>)] = &[
     (
         "memory-check",
         "check memory repository status and folder structure",
-        Some(("[--global] [max-lines]", &["--global"])),
+        Some(("[--global max-lines]", &["--global", "25"])),
     ),
     (
         "memory-inject",

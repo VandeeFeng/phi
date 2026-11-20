@@ -21,6 +21,8 @@ register_extension({
 local stats = {}
 local rtk_available = false
 local uv_available = false
+local startup_completed = false
+local rtk_startup_error = nil
 
 local pip_message = "Error: pip is disabled. Use uv instead:\n\n" ..
   "  To install a package for a script: uv run --with PACKAGE python script.py\n" ..
@@ -30,7 +32,7 @@ local venv_message = "Error: 'python -m venv' is disabled. Use uv instead:\n\n" 
   "  To create a virtual environment: uv venv\n"
 
 local function trim(value)
-  return (value or ""):gsub("^%s+", ""):gsub("%s+$", "")
+  return ((value or ""):gsub("^%s+", ""):gsub("%s+$", ""))
 end
 
 local function shell_quote(value)
@@ -39,15 +41,22 @@ end
 
 local function command_output(ctx, program, args)
   local ok, result = pcall(ctx.process.run, program, args)
-  if not ok or not result.success then
-    return nil
+  if not ok then
+    return nil, tostring(result)
+  end
+  if not result.success then
+    local reason = trim(result.stderr)
+    if reason == "" then
+      reason = "exit code: " .. tostring(result.exit_code)
+    end
+    return nil, reason
   end
   return trim(result.stdout)
 end
 
 local function tool_available(ctx, tool)
-  local ok, result = pcall(ctx.process.run, tool, { "--version" })
-  return ok and result.success
+  local output, reason = command_output(ctx, tool, { "--version" })
+  return output ~= nil, reason
 end
 
 local function uv_shell_prefix()
@@ -197,8 +206,9 @@ local function rewrite_command(ctx, command)
 end
 
 on("SessionStart", function(_event, ctx)
-  rtk_available = tool_available(ctx, "rtk")
+  rtk_available, rtk_startup_error = tool_available(ctx, "rtk")
   uv_available = tool_available(ctx, "uv")
+  startup_completed = true
 end)
 
 on("PreToolUse", function(event, ctx)
@@ -251,14 +261,6 @@ register_command("rtk-stats", {
       "──────────────────────────────────────────────────",
     }
 
-    if not rtk_available then
-      table.insert(lines, "RTK is not installed or not available in PATH")
-      table.insert(lines, "")
-      table.insert(lines, "Install RTK: https://github.com/rtk-ai/rtk")
-      ctx.ui.notify(table.concat(lines, "\n"))
-      return
-    end
-
     local total = 0
     for _, count in pairs(stats) do
       total = total + count
@@ -275,7 +277,7 @@ register_command("rtk-stats", {
       end
     end
 
-    local global = command_output(ctx, "rtk", { "gain" })
+    local global, query_error = command_output(ctx, "rtk", { "gain" })
     if global ~= nil and global ~= "" then
       table.insert(lines, "")
       table.insert(lines, "📈 Global Statistics")
@@ -284,5 +286,16 @@ register_command("rtk-stats", {
     end
 
     ctx.ui.notify(table.concat(lines, "\n"))
+    if query_error ~= nil then
+      ctx.ui.notify("Unable to query RTK statistics:\n" .. query_error)
+    end
+
+    if ctx.hooks ~= nil and not ctx.hooks.enabled then
+      ctx.ui.notify("Hooks are disabled; automatic RTK command rewriting is inactive.")
+    elseif not startup_completed then
+      ctx.ui.notify("SessionStart has not completed; automatic RTK command rewriting is not initialized.")
+    elseif not rtk_available then
+      ctx.ui.notify("Automatic RTK command rewriting is inactive: startup detection failed.\n" .. rtk_startup_error)
+    end
   end,
 })
