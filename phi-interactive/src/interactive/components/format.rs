@@ -167,7 +167,7 @@ pub(in crate::interactive) fn text_from_blocks(blocks: &[ContentBlock]) -> Optio
     let text = blocks
         .iter()
         .filter_map(|block| match block {
-            ContentBlock::Text { text } => Some(text.as_str()),
+            ContentBlock::Text { text, .. } => Some(text.as_str()),
             _ => None,
         })
         .collect::<Vec<_>>()

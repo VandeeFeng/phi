@@ -49,10 +49,12 @@ async fn reported_zero_output_is_not_replaced_with_a_text_estimate() {
             .unwrap();
         let expected =
             reported_output.unwrap_or_else(|| Transcript::estimate_tokens("child-result"));
+        assert_eq!(usage.input, 11);
         assert_eq!(
             usage.output, expected,
             "reported output: {reported_output:?}"
         );
+        assert_eq!(usage.total_tokens, 11 + expected);
         base.manager.shutdown().await.unwrap();
         server.abort();
         std::fs::remove_dir_all(root).unwrap();
@@ -192,29 +194,6 @@ async fn turn_end_context_edits_change_only_the_next_request_and_commit_atomical
     }
 }
 
-#[derive(Clone)]
-struct DeferredProbe(Arc<AtomicUsize>);
-
-impl rig::tool::PortableTool for DeferredProbe {
-    const NAME: &'static str = "deferred_probe";
-    type Args = serde_json::Value;
-    type Output = String;
-    type Error = std::convert::Infallible;
-
-    fn description(&self) -> String {
-        "Retrieve the deferred catalog probe".into()
-    }
-
-    fn parameters(&self) -> serde_json::Value {
-        json!({"type":"object","properties":{"needle":{"type":"string","description":"schemaonlykeyword"}}})
-    }
-
-    async fn call(&self, _input: Self::Args) -> Result<String, Self::Error> {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        Ok("probe-result".into())
-    }
-}
-
 fn search_flow_response(
     request: &serde_json::Value,
     name: &str,
@@ -285,7 +264,7 @@ fn declares(request: &serde_json::Value, name: &str) -> bool {
 
 #[tokio::test]
 async fn tool_search_loads_without_codemode_and_restores_only_the_selected_branch() {
-    use crate::tools::{ToolDeclaration, ToolExposure};
+    use crate::tools::{PortableDynamicTool, ToolDeclaration, ToolExposure, ToolOutput};
     let root =
         std::path::Path::new("/tmp").join(format!("phi-tool-search-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&root).unwrap();
@@ -293,13 +272,36 @@ async fn tool_search_loads_without_codemode_and_restores_only_the_selected_branc
     let base = instance_for_provider(&root, listener.local_addr().unwrap(), false).await;
     let (sender, mut requests) = tokio::sync::mpsc::unbounded_channel();
     let server = tokio::spawn(mock_provider(listener, sender, |request| {
-        search_flow_response(request, "deferred_probe", None)
+        // Rig merges the rewound user prompt with the new inspection prompt.
+        let inspecting = request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rfind(|message| message["role"] == "user")
+            .is_some_and(|message| message["content"].to_string().contains("inspect-only"));
+        if inspecting {
+            completion(request)
+        } else {
+            search_flow_response(request, "deferred_probe", None)
+        }
     }));
     let effects = Arc::new(AtomicUsize::new(0));
     let mut phi = base.phi.clone();
     phi.cfg.extensions.codemode.enabled = false;
+    let probe_effects = effects.clone();
     phi.tool_declarations.push(
-        ToolDeclaration::new(DeferredProbe(effects.clone()))
+        ToolDeclaration::dynamic(PortableDynamicTool::new(
+            "deferred_probe",
+            "Retrieve the deferred catalog probe",
+            json!({"type":"object","properties":{"needle":{"type":"string","description":"schemaonlykeyword"}}}),
+            move |_| {
+                let effects = probe_effects.clone();
+                Box::pin(async move {
+                    effects.fetch_add(1, Ordering::SeqCst);
+                    Ok(ToolOutput::text("probe-result"))
+                })
+            },
+        ))
             .prompt_snippet("loaded-probe-snippet")
             .prompt_guidelines(["loaded-probe-guideline"])
             .exposure(ToolExposure::Deferred),
@@ -364,6 +366,7 @@ async fn tool_search_loads_without_codemode_and_restores_only_the_selected_branc
         let mut candidate_phi = phi.clone();
         if scenario == "rewind" {
             history.select_branch(Some(&first_user)).unwrap();
+            assert!(super::search::read_loaded_tools(&history).is_empty());
         }
         if scenario == "hidden" {
             candidate_phi.tool_declarations[0] = candidate_phi.tool_declarations[0]
@@ -706,9 +709,10 @@ async fn canonical_compaction_and_request_retries_never_replay_tools() {
         let mut transcript = Transcript::new();
         transcript.append_user_message(&"old-prefix".repeat(10_000));
         transcript.append_assistant_message(
-            None,
+            Default::default(),
             None,
             vec![crate::transcript::ContentBlock::Text {
+                metadata: None,
                 text: "old answer".into(),
             }],
             "local".into(),
@@ -919,27 +923,31 @@ async fn stream_retry_requests_committed_partial_content() {
         ("stop", "completed continuation"),
     ]) {
         let AgentMessage::Assistant {
-            id,
+            execution,
             provider,
             api,
             model,
             content,
             stop_reason,
+            usage,
             ..
         } = message
         else {
             unreachable!()
         };
-        assert!(
-            id.is_none(),
-            "chat streaming provides no provider message ID"
+        assert_eq!(
+            execution.response_id.as_deref(),
+            (expected_stop == "stop").then_some("response")
         );
         assert_eq!(provider, "local");
         assert_eq!(*api, Some(crate::provider::ProviderApi::OpenAiCompletions));
         assert_eq!(model, "test");
         assert_eq!(stop_reason, expected_stop);
+        if expected_stop == "stop" {
+            assert_eq!(usage.output, Transcript::estimate_tokens(expected_text));
+        }
         assert!(
-            matches!(content.as_slice(), [crate::transcript::ContentBlock::Text { text }] if text == &expected_text)
+            matches!(content.as_slice(), [crate::transcript::ContentBlock::Text { text, ..  }] if text == &expected_text)
         );
     }
     let mut started = Vec::new();
@@ -1642,7 +1650,7 @@ async fn bash_spills_output_before_canonical_commit_and_provider_request() {
             _ => None,
         })
         .unwrap();
-    let [crate::transcript::ContentBlock::Text { text }] = content.as_slice() else {
+    let [crate::transcript::ContentBlock::Text { text, .. }] = content.as_slice() else {
         panic!("expected text tool result");
     };
     assert_eq!(text.as_str(), preview);
@@ -1794,7 +1802,7 @@ async fn codemode_images_allow_continuation_and_replay() {
             } = &entry.kind
             {
                 for block in content {
-                    if let crate::transcript::ContentBlock::Text { text } = block {
+                    if let crate::transcript::ContentBlock::Text { text, .. } = block {
                         for line in text.lines() {
                             if let Some(path) = line
                                 .strip_prefix("[Image saved to ")
@@ -2177,7 +2185,8 @@ fn codemode_result(transcript: &Transcript) -> (&str, bool) {
                         ..
                     },
             } if tool_name == "Codemode" => {
-                let [crate::transcript::ContentBlock::Text { text }] = content.as_slice() else {
+                let [crate::transcript::ContentBlock::Text { text, .. }] = content.as_slice()
+                else {
                     panic!("expected script text");
                 };
                 Some((text.as_str(), *is_error))

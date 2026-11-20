@@ -48,9 +48,10 @@ async fn anchor_jump_preserves_two_commit_boundary() {
         target.transcript.append_user_message("anchor source");
         let anchor = target.leaf_id.clone().unwrap();
         target.transcript.append_assistant_message(
-            None,
+            Default::default(),
             None,
             vec![crate::session::ContentBlock::Text {
+                metadata: None,
                 text: "anchor destination".into(),
             }],
             "local".into(),
@@ -150,9 +151,10 @@ async fn anchor_jump_handles_current_live_and_rejected_saved_targets() {
         crate::session::new("local", "test", 128_000, &std::env::current_dir().unwrap());
     target.working_dir = root.to_string_lossy().into();
     target.transcript.append_assistant_message(
-        None,
+        Default::default(),
         None,
         vec![crate::session::ContentBlock::Text {
+            metadata: None,
             text: "live target".into(),
         }],
         "local".into(),
@@ -338,7 +340,7 @@ async fn branch_navigation_stays_transient_through_checkpoint_and_stop() {
     session.transcript.append_user_message("root draft");
     let root_user = session.leaf_id.clone().unwrap();
     session.transcript.append_assistant_message(
-        None,
+        Default::default(),
         None,
         Vec::new(),
         "local".into(),
@@ -351,7 +353,7 @@ async fn branch_navigation_stays_transient_through_checkpoint_and_stop() {
     session.transcript.append_user_message("restore this draft");
     let user = session.leaf_id.clone().unwrap();
     session.transcript.append_assistant_message(
-        None,
+        Default::default(),
         None,
         Vec::new(),
         "local".into(),

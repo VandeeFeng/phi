@@ -143,8 +143,11 @@ fn project_entry<'a>(
         return Some(Cow::Borrowed(entry));
     };
     let replacement = replacement.as_ref()?;
-    let blocks = match &replacement.content {
-        ContextContent::Text(text) => vec![ContentBlock::Text { text: text.clone() }],
+    let mut blocks = match &replacement.content {
+        ContextContent::Text(text) => vec![ContentBlock::Text {
+            metadata: None,
+            text: text.clone(),
+        }],
         ContextContent::Blocks(blocks) => blocks.clone(),
     };
     let mut projected = entry.clone();
@@ -156,19 +159,86 @@ fn project_entry<'a>(
             *content = blocks
                 .into_iter()
                 .filter_map(|block| match block {
-                    ContentBlock::Text { text } => Some(UserContentBlock::Text { text }),
+                    ContentBlock::Text { text, .. } => Some(UserContentBlock::Text { text }),
                     ContentBlock::Image { source } => Some(UserContentBlock::Image { source }),
                     _ => None,
                 })
                 .collect();
         }
-        AgentMessage::Assistant { content, .. }
-        | AgentMessage::ToolResult { content, .. }
+        AgentMessage::Assistant { content, .. } => {
+            for (index, block) in blocks.iter_mut().enumerate() {
+                project_protocol_metadata(block, content.get(index));
+            }
+            *content = blocks;
+        }
+        AgentMessage::ToolResult { content, .. }
         | AgentMessage::Agent { content }
         | AgentMessage::Context { content, .. } => *content = blocks,
         AgentMessage::System { .. } => unreachable!("context edits cannot target system messages"),
     }
     Some(Cow::Owned(projected))
+}
+
+fn project_protocol_metadata(block: &mut ContentBlock, source: Option<&ContentBlock>) {
+    match (block, source) {
+        (
+            ContentBlock::Text { text, metadata },
+            Some(ContentBlock::Text {
+                text: original,
+                metadata: original_metadata,
+            }),
+        ) => {
+            *metadata = original_metadata.clone();
+            if text != original
+                && let Some(metadata) = metadata
+            {
+                metadata.signature = None;
+            }
+        }
+        (
+            ContentBlock::Thinking { text, metadata },
+            Some(ContentBlock::Thinking {
+                text: original,
+                metadata: original_metadata,
+            }),
+        ) => {
+            *metadata = original_metadata.clone().filter(|_| text == original);
+        }
+        (
+            ContentBlock::ToolCall {
+                id,
+                provider_call_id,
+                provider_item_id,
+                name,
+                args,
+                invalid_arguments,
+                metadata,
+            },
+            Some(ContentBlock::ToolCall {
+                id: original_id,
+                provider_call_id: original_call_id,
+                provider_item_id: original_item_id,
+                name: original_name,
+                args: original_args,
+                invalid_arguments: original_invalid_arguments,
+                metadata: original_metadata,
+            }),
+        ) => {
+            *metadata = original_metadata.clone().filter(|_| {
+                id == original_id
+                    && provider_call_id == original_call_id
+                    && provider_item_id == original_item_id
+                    && name == original_name
+                    && args == original_args
+                    && invalid_arguments == original_invalid_arguments
+            });
+        }
+        (ContentBlock::Text { metadata, .. } | ContentBlock::ToolCall { metadata, .. }, _) => {
+            *metadata = None;
+        }
+        (ContentBlock::Thinking { metadata, .. }, _) => *metadata = None,
+        (ContentBlock::Image { .. }, _) => {}
+    }
 }
 
 impl Transcript {
@@ -279,8 +349,10 @@ impl Transcript {
         ) && let Some(replacement) = &mut replacement
             && let ContextContent::Text(text) = &replacement.content
         {
-            replacement.content =
-                ContextContent::Blocks(vec![ContentBlock::Text { text: text.clone() }]);
+            replacement.content = ContextContent::Blocks(vec![ContentBlock::Text {
+                metadata: None,
+                text: text.clone(),
+            }]);
         }
         self.effective_context()?;
         Ok(self.append_entry(TranscriptEntryKind::ContextEdit {
@@ -359,7 +431,9 @@ impl TranscriptEntry {
 impl ContentBlock {
     fn estimated_tokens(&self) -> u64 {
         match self {
-            Self::Text { text } | Self::Thinking { text, .. } => Transcript::estimate_tokens(text),
+            Self::Text { text, .. } | Self::Thinking { text, .. } => {
+                Transcript::estimate_tokens(text)
+            }
             Self::Image { .. } => ESTIMATED_IMAGE_TOKENS,
             Self::ToolCall { name, args, .. } => Transcript::estimate_tokens(name)
                 .saturating_add(Transcript::estimate_tokens(&args.to_string())),
@@ -384,9 +458,13 @@ mod tests {
         transcript.append_user_message("original question");
         let user = transcript.leaf_id.clone().unwrap();
         transcript.append_assistant_message(
-            Some("provider-message".into()),
+            crate::transcript::AssistantExecution {
+                response_id: Some("provider-message".into()),
+                ..Default::default()
+            },
             Some("turn".into()),
             vec![ContentBlock::Text {
+                metadata: None,
                 text: "original answer".into(),
             }],
             "provider".into(),
@@ -430,7 +508,7 @@ mod tests {
             panic!("expected assistant");
         };
         assert!(
-            matches!(&content[..], [ContentBlock::Text { text }] if text.as_str() == "revised answer")
+            matches!(&content[..], [ContentBlock::Text { text, ..  }] if text.as_str() == "revised answer")
         );
         let mut projected = serde_json::to_value(&projection[1]).unwrap();
         let original = serde_json::to_value(&source).unwrap();
@@ -592,7 +670,7 @@ mod tests {
 
     fn assistant(transcript: &mut Transcript, content: Vec<ContentBlock>) {
         transcript.append_assistant_message(
-            None,
+            Default::default(),
             None,
             content,
             "test".into(),
@@ -796,6 +874,8 @@ mod tests {
             &mut transcript,
             vec![
                 ContentBlock::ToolCall {
+                    metadata: None,
+                    invalid_arguments: None,
                     id: "call".into(),
                     provider_call_id: None,
                     provider_item_id: None,
@@ -803,6 +883,8 @@ mod tests {
                     args: serde_json::json!({"path":"src"}),
                 },
                 ContentBlock::ToolCall {
+                    metadata: None,
+                    invalid_arguments: None,
                     id: "second-call".into(),
                     provider_call_id: None,
                     provider_item_id: None,
@@ -831,6 +913,8 @@ mod tests {
         assistant(
             &mut transcript,
             vec![ContentBlock::ToolCall {
+                metadata: None,
+                invalid_arguments: None,
                 id: "call".into(),
                 provider_call_id: None,
                 provider_item_id: None,

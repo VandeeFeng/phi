@@ -483,7 +483,6 @@ mod tests {
                 name: "Test".into(),
                 api: crate::providers::ProviderApi::OpenAiCodexResponses,
                 reasoning: false,
-                thinking_level_map: None,
                 input: vec![crate::models::ModelInput::Text],
                 context_window: 128_000,
                 max_output_tokens: 16_384,

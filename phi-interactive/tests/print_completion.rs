@@ -230,7 +230,7 @@ async fn restored_session_reads_target_directory_settings() {
         format!(
             "{}\n",
             json!({
-                "type":"metadata", "id":session_id, "name":"", "created_at":"2026-01-01T00:00:00Z",
+                "type":"metadata", "version":1, "id":session_id, "name":"", "created_at":"2026-01-01T00:00:00Z",
                 "updated_at":"2026-01-01T00:00:00Z", "total_tokens":0, "total_cost":0.0,
                 "context_window":128000, "model":"test", "provider":"local",
                 "working_dir":target, "agent_kind":{"kind":"master"}

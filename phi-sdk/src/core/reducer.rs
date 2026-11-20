@@ -8,6 +8,7 @@ use crate::transcript::{ContentBlock, SwitchSnapshot, Transcript, Usage};
 pub struct CoreRunState {
     switch: Option<SwitchSnapshot>,
     assistant_id: Option<CompactString>,
+    execution: crate::transcript::AssistantExecution,
     assistant_original: String,
     assistant_display: String,
     reasoning: String,
@@ -39,6 +40,7 @@ impl CoreRunState {
 
     pub fn reset(&mut self) {
         self.assistant_id = None;
+        self.execution = Default::default();
         self.assistant_original.clear();
         self.assistant_display.clear();
         self.reasoning.clear();
@@ -67,7 +69,7 @@ impl CoreRunState {
         }
         Some(AgentEvent::AssistantFinished {
             id,
-            provider_message_id: None,
+            execution: self.execution.clone(),
             turn_id,
             provider: provider.into(),
             api,
@@ -102,11 +104,13 @@ pub fn reduce_agent_event(
             events.push(CoreEvent::ProviderRecovery { recovery })
         }
         AgentEvent::AssistantInterrupted {
+            execution,
             turn_id,
             provider,
             api,
             model,
         } => {
+            state.execution = execution;
             if let Some(partial) =
                 state.unfinished_assistant_event(turn_id, &provider, api, &model, "error")
             {
@@ -140,8 +144,9 @@ pub fn reduce_agent_event(
                 source,
             });
         }
-        AgentEvent::AssistantStarted { id } => {
+        AgentEvent::AssistantStarted { id, execution } => {
             state.assistant_id = Some(id.clone());
+            state.execution = execution;
             state.assistant_original.clear();
             state.assistant_display.clear();
             state.reasoning.clear();
@@ -174,6 +179,8 @@ pub fn reduce_agent_event(
             provider_item_id,
             name,
             args,
+            metadata,
+            invalid_arguments,
         } => {
             finalize_reasoning(state, &mut events);
             record_assistant_text(state, None);
@@ -183,6 +190,8 @@ pub fn reduce_agent_event(
                 provider_item_id: provider_item_id.clone(),
                 name: name.clone(),
                 args: args.clone(),
+                metadata,
+                invalid_arguments,
             });
             events.push(CoreEvent::ToolCallStarted {
                 id,
@@ -220,7 +229,7 @@ pub fn reduce_agent_event(
         }
         AgentEvent::AssistantFinished {
             id,
-            provider_message_id,
+            execution,
             turn_id,
             provider,
             api,
@@ -250,7 +259,7 @@ pub fn reduce_agent_event(
                 snapshot
             });
             session.append_assistant_with_switch(
-                provider_message_id,
+                execution,
                 Some(turn_id),
                 content.clone(),
                 provider,
@@ -351,6 +360,7 @@ fn record_assistant_text(state: &mut CoreRunState, response: Option<&CompactStri
     let unrecorded = &text[state.recorded_text_len..];
     if !unrecorded.trim().is_empty() {
         state.assistant_blocks.push(ContentBlock::Text {
+            metadata: None,
             text: CompactString::new(unrecorded).into(),
         });
     }
@@ -383,7 +393,7 @@ mod tests {
     fn assistant_finished(response: &str, content: Vec<ContentBlock>) -> AgentEvent {
         AgentEvent::AssistantFinished {
             id: CompactString::new("assistant-1"),
-            provider_message_id: None,
+            execution: Default::default(),
             turn_id: CompactString::new("turn-1"),
             provider: CompactString::new("test"),
             api: None,
@@ -399,6 +409,58 @@ mod tests {
 
     fn new_transcript() -> Transcript {
         Transcript::new()
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config { failure_persistence: None, ..Default::default() })]
+
+        #[test]
+        fn completion_persists_phi_content_only(
+            answer in "[a-z ]{1,40}",
+            local_id in proptest::bool::ANY,
+        ) {
+            use rig::message::{AssistantContent, CallId, LocalCallId, ToolCall, ToolFunction, ToolName};
+            let mut call = ToolCall::from_wire("call_source", ToolFunction::new(
+                ToolName::new("Read").unwrap(), serde_json::json!({"path": "file"}),
+            ));
+            if local_id {
+                call.id = CallId::from(LocalCallId::new());
+            }
+            let text = AssistantContent::text(answer.clone()).with_native(serde_json::json!({
+                "type": "message", "id": "msg_source", "secret": "native-secret",
+            }));
+            let content = vec![
+                crate::provider::generation::content_block(&text).unwrap(),
+                crate::provider::generation::tool_call_content(&call),
+            ];
+            let call_id = crate::provider::generation::tool_item_id(&call);
+            let mut transcript = Transcript::new();
+            let mut state = CoreRunState::default();
+            let events = reduce_agent_event(&mut transcript, &mut state, AgentEvent::AssistantFinished {
+                id: "display-id".into(), execution: crate::transcript::AssistantExecution { response_id: Some("response_source".into()), ..Default::default() },
+                turn_id: "turn".into(),
+                provider: "openai".into(), api: Some(crate::provider::ProviderApi::OpenAiResponses),
+                model: "model".into(), content, response: answer.clone().into(), display: "".into(),
+                usage: Usage::default(), stop_reason: "tool_use".into(), has_tool_calls: true,
+            });
+            for event in events {
+                let public = crate::core::event::PhiEventEnvelope::from(
+                    crate::core::event::CoreEventEnvelope {
+                        id: "event".into(), emitted_at: chrono::Utc::now(),
+                        scope: crate::core::event::CoreEventScope::default(), event,
+                    },
+                );
+                let value = serde_json::to_string(&public).unwrap();
+                proptest::prop_assert!(!value.contains("native-secret"));
+                proptest::prop_assert!(!value.contains("\"native\""));
+            }
+            transcript.append_tool_result(&call_id, "output", false, None);
+            let before = serde_json::to_value(&transcript).unwrap();
+            proptest::prop_assert!(!before.to_string().contains("\"native\""));
+            proptest::prop_assert!(!before.to_string().contains("native-secret"));
+            let restored: Transcript = serde_json::from_value(before.clone()).unwrap();
+            proptest::prop_assert_eq!(serde_json::to_value(&restored).unwrap(), before);
+        }
     }
 
     proptest::proptest! {
@@ -420,19 +482,20 @@ mod tests {
                 state.reset();
                 let mut published = Vec::new();
                 for event in [
-                    AgentEvent::AssistantStarted { id: "assistant-1".into() },
+                    AgentEvent::AssistantStarted { id: "assistant-1".into(), execution: Default::default() },
                     AgentEvent::AssistantDelta {
                         original: "response".into(), display: "response".into(),
                     },
                     if interrupted {
                         AgentEvent::AssistantInterrupted {
+                            execution: Default::default(),
                             turn_id: "turn-1".into(), provider: "test".into(),
                             api: Some(crate::provider::ProviderApi::OpenAiResponses), model: "test".into(),
                         }
                     } else {
                         AgentEvent::AssistantFinished {
                             id: "assistant-1".into(),
-                            provider_message_id: provider_message_id.as_deref().map(Into::into),
+                            execution: crate::transcript::AssistantExecution { response_id: provider_message_id.as_deref().map(Into::into), ..Default::default() },
                             turn_id: "turn-1".into(),
                             provider: "test".into(),
                             api: Some(crate::provider::ProviderApi::OpenAiResponses),
@@ -457,7 +520,7 @@ mod tests {
                 let value = serde_json::to_value(message).unwrap();
                 let expected_id = switch.as_ref().map(|name| format!("{name}-1"));
                 proptest::prop_assert_eq!(value["switch"].as_str(), expected_id.as_deref());
-                proptest::prop_assert_eq!(value["id"].as_str(), provider_message_id.as_deref().filter(|_| !interrupted));
+                proptest::prop_assert_eq!(value["execution"]["response_id"].as_str(), provider_message_id.as_deref().filter(|_| !interrupted));
                 proptest::prop_assert_eq!(value["api"].as_str(), Some("openai-responses"));
                 let history = serde_json::to_value(&transcript).unwrap();
                 let snapshots = history["switch_snapshots"].as_array().unwrap();
@@ -569,6 +632,7 @@ mod tests {
             &mut transcript,
             &mut state,
             AgentEvent::AssistantStarted {
+                execution: Default::default(),
                 id: CompactString::new("assistant-1"),
             },
         );
@@ -641,6 +705,8 @@ mod tests {
             &mut transcript,
             &mut state,
             AgentEvent::ToolCall {
+                metadata: None,
+                invalid_arguments: None,
                 id: CompactString::new("tool-1"),
                 provider_call_id: Some(CompactString::new("call-1")),
                 provider_item_id: Some(CompactString::new("tool-1")),
@@ -673,6 +739,8 @@ mod tests {
             &mut transcript,
             &mut state,
             AgentEvent::ToolCall {
+                metadata: None,
+                invalid_arguments: None,
                 id: CompactString::new("tool-1"),
                 provider_call_id: Some(CompactString::new("call-1")),
                 provider_item_id: Some(CompactString::new("tool-1")),

@@ -466,7 +466,7 @@ impl From<Message> for AgentMessage {
                 model,
                 usage,
             } => Self::Assistant {
-                id: None,
+                execution: Default::default(),
                 turn_id: None,
                 switch: None,
                 stop_reason: "".into(),
@@ -499,7 +499,7 @@ impl From<Message> for AgentMessage {
 impl From<ContentBlock> for Content {
     fn from(content: ContentBlock) -> Self {
         match content {
-            ContentBlock::Text { text } => Self::Text { text },
+            ContentBlock::Text { text, .. } => Self::Text { text },
             ContentBlock::Image { source } => Self::Image { source },
             ContentBlock::Thinking { text, .. } => Self::Thinking { text },
             ContentBlock::ToolCall { id, name, args, .. } => Self::ToolCall {
@@ -514,13 +514,18 @@ impl From<ContentBlock> for Content {
 impl From<Content> for ContentBlock {
     fn from(content: Content) -> Self {
         match content {
-            Content::Text { text } => Self::Text { text },
+            Content::Text { text } => Self::Text {
+                metadata: None,
+                text,
+            },
             Content::Image { source } => Self::Image { source },
             Content::Thinking { text } => Self::Thinking {
                 text,
                 metadata: None,
             },
             Content::ToolCall { id, name, args } => Self::ToolCall {
+                metadata: None,
+                invalid_arguments: None,
                 id: id.into(),
                 name: name.into(),
                 args,
@@ -686,10 +691,14 @@ mod tests {
         let mut transcript = Transcript::new();
         transcript.append_user_message("inspect");
         transcript.append_assistant_message(
-            Some("private-response-id".into()),
+            phi_sdk::transcript::AssistantExecution {
+                response_id: Some("private-response-id".into()),
+                ..Default::default()
+            },
             Some("private-turn-id".into()),
             vec![
                 ContentBlock::Text {
+                    metadata: None,
                     text: "checking".into(),
                 },
                 ContentBlock::Thinking {
@@ -702,6 +711,8 @@ mod tests {
                     }),
                 },
                 ContentBlock::ToolCall {
+                    metadata: None,
+                    invalid_arguments: None,
                     id: "call".into(),
                     name: "bash".into(),
                     args: json!({"command":"cargo test"}),

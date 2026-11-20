@@ -184,6 +184,7 @@ pub enum AgentEvent {
         recovery: ProviderRecovery,
     },
     AssistantInterrupted {
+        execution: crate::transcript::AssistantExecution,
         turn_id: CompactString,
         provider: CompactString,
         api: Option<crate::provider::ProviderApi>,
@@ -201,6 +202,7 @@ pub enum AgentEvent {
     },
     AssistantStarted {
         id: CompactString,
+        execution: crate::transcript::AssistantExecution,
     },
     AssistantDelta {
         original: CompactString,
@@ -217,6 +219,8 @@ pub enum AgentEvent {
         provider_item_id: Option<CompactString>,
         name: CompactString,
         args: serde_json::Value,
+        metadata: Option<crate::transcript::ReplayMetadata>,
+        invalid_arguments: Option<crate::transcript::SharedText>,
     },
     ToolResult {
         id: CompactString,
@@ -227,7 +231,7 @@ pub enum AgentEvent {
     },
     AssistantFinished {
         id: CompactString,
-        provider_message_id: Option<CompactString>,
+        execution: crate::transcript::AssistantExecution,
         turn_id: CompactString,
         provider: CompactString,
         api: Option<crate::provider::ProviderApi>,

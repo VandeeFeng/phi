@@ -24,7 +24,8 @@ Direct CLI and stdio RPC adapters share one application business model. Neither 
 ## Ownership model
 
 - **Harness** — Manager manages relationships and inter-Agent communication; Instance owns Agent lifetime; loop drives one execution through completion. See [responsibility boundaries](design-harnes.md#harness-responsibility-boundaries).
-- **Transcript** defines conversation history, entry identity, branches and compaction semantics.
+- **Transcript** defines conversation history, entry identity, branches and compaction semantics. Content, execution facts and replay metadata use Phi's durable schema, not Rig messages or fingerprints.
+- **Rig provider adapters/wires** encode model requests and decode responses/streams behind SDK provider integration. They do not own Phi execution, history or Session persistence. See [Rig boundary](design-sdk.md#rig-integration-boundary).
 - **Application runtime modules** own preparation, Session associations/boundaries, Session locks and persistence; `main` owns composition/finalization.
 - **phi-remote** owns Gateway transport, device authorization and protected deployment storage. The application selects the Gateway directory and composes its lifecycle; persistence belongs to its domain owner, not automatically to the application. See [Gateway ownership](design-remote.md#ownership-and-crate-boundaries).
 - **SettingsManager** owns application settings reads and explicit refresh. Application/resource consumers share its in-memory global/project/merged settings; loaders never reread settings. See [settings ownership](design-interactive.md#settings-ownership).

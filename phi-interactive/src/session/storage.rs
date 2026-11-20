@@ -259,7 +259,7 @@ fn restore_workflow_children(session: &mut Session) {
             if tool_name != "Workflow" {
                 return None;
             }
-            let [super::ContentBlock::Text { text }] = content.as_slice() else {
+            let [super::ContentBlock::Text { text, .. }] = content.as_slice() else {
                 return None;
             };
             let receipt: WorkflowReceipt = serde_json::from_str(text).ok()?;

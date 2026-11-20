@@ -11,7 +11,7 @@ Tool design separates four questions:
 
 Execution follows admission and authorization. These are responsibility layers, not a sequence of persistent tool states. Exposure projects capabilities for model access; final dispatch independently checks availability, entry-point eligibility and invocation authority.
 
-This document defines the shared tool model. Ordinary and MCP tools use `Direct`, `Deferred` and `Hidden` exposure. MCP configuration uses `exposure` and `toolExposure`; the former `directTools` and `disabledTools` fields are removed, without compatibility aliases. See [SDK tool registry](design-sdk.md#tool-registry), [permission and sandbox](design-sdk.md#permission-and-sandbox-model), and [Prompt and Agent tool settings](design-interactive.md#prompt-and-agent-tool-settings).
+This document defines the shared tool model. Ordinary and MCP tools use `Direct`, `Deferred` and `Hidden` exposure. MCP configuration uses `exposure` and `toolExposure`. See [SDK tool registry](design-sdk.md#tool-registry), [permission and sandbox](design-sdk.md#permission-and-sandbox-model), and [Prompt and Agent tool settings](design-interactive.md#prompt-and-agent-tool-settings).
 
 ## Design principles
 
@@ -61,7 +61,9 @@ Tool-to-tool invocation belongs within SDK-owned execution. Codemode receives a 
 
 Registration establishes the runtime's tool contracts: name, schema, implementation, source, owner, governance, prompt and scheduling metadata, authorization adapter, and durable-finalization metadata. A declared `terminate_on_success` hint affects only the agent loop after successful execution; it neither authorizes a call nor suppresses its ToolResult.
 
-`ToolCatalogBuilder` validates declarations and resolves collisions into one `ToolRegistry`. Explicit overrides replace the whole contract; cross-extension collisions fail. The registry owns the Rig ToolSet and is the source for definitions, guidance, availability and dispatch, not one of several parallel catalogs.
+`ToolCatalogBuilder` validates declarations and resolves collisions into one `ToolRegistry`. Explicit overrides replace the whole contract; cross-extension collisions fail. The registry owns Phi's private ToolSet in `tools/catalog.rs`, backed by Rig dynamic tools, and is the source for definitions, guidance, availability and dispatch, not one of several parallel catalogs.
+
+Rust callers author context-free JSON callbacks through `PortableDynamicTool` and register them with `ToolDeclaration::dynamic`. Rig's mutable `ToolContext` and Phi runtime collaborators remain private.
 
 - **Registered** means a contract exists in the resolved catalog.
 - **Registration lookup** answers only whether that contract exists.
@@ -157,8 +159,6 @@ Resolution precedence is server `toolExposure[name]`, server `exposure`, global 
 
 Resolve once for each captured tool contract. There are no separate direct/disabled lists, catalog modes, or Codemode-dependent exposure policies. Configuration changes prepare a replacement contract rather than mutating a second runtime switch.
 
-Migration preserves effects: former `directTools: true` becomes `exposure: "direct"`; `false` becomes `"deferred"`; a direct-name list becomes direct per-tool overrides on a deferred default; disabled targets become hidden overrides. Where old global/server lists overlapped, materialize the previously effective policy under the new precedence. Old fields are rejected rather than silently ignored.
-
 Required effects:
 
 - A direct MCP tool is declared like any other available direct tool. It also remains reachable through eligible indirect entry points.
@@ -169,7 +169,7 @@ Required effects:
 - Codemode enablement does not change MCP exposure, ToolSearch loading or permission. Never silently promote deferred tools or auto-enable Codemode.
 - Agent selection governs Phi-owned tools, including ToolSearch; MCP target policy remains owner-governed. Removing ToolSearch does not disable MCP, withdraw loaded declarations or grant target authority.
 
-There is no `MCP` model tool. Agent and Prompt tool settings reject the retired `MCP`/`mcp` names and individual MCP tool identities. Registry dispatch rechecks current owner availability; a captured or loaded declaration is not permanent authority.
+There is no `MCP` model tool. Agent and Prompt tool settings reject `MCP`/`mcp` names and individual MCP tool identities. Registry dispatch rechecks current owner availability; a captured or loaded declaration is not permanent authority.
 
 Exposure or metadata changes follow validated runtime-generation replacement, including deferred-only changes. A failed candidate preserves the active generation. Do not mutate accepted declarations in place or create separate direct-only and deferred-inclusive policy stores. Connection status, metadata freshness and exposure remain distinct.
 
@@ -181,8 +181,6 @@ Exposure or metadata changes follow validated runtime-generation replacement, in
 - ToolSearch, Codemode and restored loading prepare deferred metadata on demand; fresh usable cache avoids a discovery connection, while an actual call still connects as needed. Cold discovery may inspect multiple deferred servers concurrently.
 - `eager` and `keep-alive` remain explicit lifecycle overrides and may connect without a tool call, regardless of exposure.
 - Cold deferred contracts are validated through `ToolCatalogBuilder` into a scoped registry. It inherits the existing availability/permission policy and outer-turn ToolSet identity. Each resolved entry retains its dispatch set. Codemode discovery leaves provider declarations and prompt guidance unchanged; ToolSearch loading projects them on the next request. Ordinary generation replacement observes metadata changes separately.
-
-This preserves the on-demand behavior previously provided by `directTools: false` without assigning a second meaning to ordinary `Deferred` tools.
 
 ### Reference: pi
 
@@ -228,7 +226,7 @@ In particular, Prompt `allowed-tools` remains the established external field for
 
 Implementation naming distinguishes availability from permission and preapproval from confirmed grants. Registry and owner-authority predicates use `is_available`; the owner's dispatch-time capability check uses `ensure_available`, not invocation authorization. Provider declarations use `provider_declarations`; ToolSearch and Codemode use `discovery_registry`, while shared capability filtering uses availability names. Permission checker adapters use `check_*_with_preapprovals` and match both Session grants and turn preapprovals through `has_matching_approval`.
 
-`TurnToolPolicy.allowances` and `ToolRules::into_allowances()` retain their established SDK names for preapproval intent. These compatibility names do not define a separate authorization concept. Terminology changes must not silently alter serialized fields, public SDK contracts or behavior.
+`TurnToolPolicy.allowances` and `ToolRules::into_allowances()` retain their established SDK names for preapproval intent. These names express preapproval, not a separate authorization concept. Terminology changes must not silently alter serialized fields, public SDK contracts or behavior.
 
 ## Tool composition
 
@@ -266,7 +264,7 @@ The core invariants are:
 
 Verify the business boundary across ToolSearch loading, direct model calls and Codemode:
 
-- Exposure retains global inheritance and server default/per-tool overrides; removed configuration fields fail validation.
+- Exposure retains global inheritance and server default/per-tool overrides; unsupported configuration fields fail validation.
 - Disabled targets never appear in Agent-facing projections or execute, including when also selected as direct.
 - Deferred targets remain indirectly discoverable and callable; ToolSearch loading declares them on the next request. Cold deferred-only servers do not preconnect under `lazy`; discovery and calls connect as needed.
 - `no_tools`, owner availability, transport restrictions and invocation permissions hold on every path.

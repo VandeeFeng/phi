@@ -177,10 +177,8 @@ pub enum AgentMessage {
         content: Vec<ContentBlock>,
     },
     Assistant {
-        #[serde(default)]
-        id: Option<CompactString>,
-        #[serde(default)]
         turn_id: Option<CompactString>,
+        execution: AssistantExecution,
         content: Vec<ContentBlock>,
         provider: CompactString,
         api: Option<crate::provider::ProviderApi>,
@@ -261,6 +259,36 @@ pub enum ContextScope {
     Turn,
 }
 
+/// Facts about one provider attempt, independent of configuration recovery.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AssistantExecution {
+    pub response_id: Option<CompactString>,
+    pub request_id: Option<CompactString>,
+    pub response_model: Option<CompactString>,
+    pub thinking_level: Option<CompactString>,
+    pub provider_thinking_level: Option<CompactString>,
+    pub observed_usage: UsageObservation,
+    pub estimated_output_tokens: Option<u64>,
+}
+
+/// Counters observed before Phi applies defaults, estimates and cost policy.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UsageObservation {
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub total_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
+    pub cache_write_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReplayMetadata {
+    pub item_id: Option<CompactString>,
+    pub phase: Option<CompactString>,
+    pub signature: Option<CompactString>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReasoningMetadata {
     #[serde(default)]
@@ -313,6 +341,8 @@ pub enum ImageSource {
 pub enum ContentBlock {
     Text {
         text: SharedText,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        metadata: Option<ReplayMetadata>,
     },
     Image {
         source: ImageSource,
@@ -329,6 +359,10 @@ pub enum ContentBlock {
         provider_item_id: Option<CompactString>,
         name: CompactString,
         args: serde_json::Value,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        metadata: Option<ReplayMetadata>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        invalid_arguments: Option<SharedText>,
     },
 }
 
@@ -402,16 +436,18 @@ mod tests {
     }
 
     #[test]
-    fn legacy_thinking_block_deserializes_without_metadata() {
-        let block: ContentBlock = serde_json::from_value(serde_json::json!({
-            "type": "thinking",
-            "text": "summary"
-        }))
-        .unwrap();
-
-        assert!(matches!(
-            block,
-            ContentBlock::Thinking { metadata: None, .. }
-        ));
+    fn assistant_protocol_metadata_round_trips_without_rig_payloads() {
+        let stored = serde_json::json!({
+            "role": "assistant", "execution": AssistantExecution::default(), "turn_id": null,
+            "content": [
+                {"type": "text", "text": "answer"},
+                {"type": "thinking", "text": "reasoning", "metadata": {"id": null, "content": [{"type": "text", "text": "reasoning", "signature": "signed-data"}]}}
+            ],
+            "provider": "anthropic", "api": "anthropic-messages", "model": "claude",
+            "usage": Usage::default(), "stop_reason": "stop",
+        });
+        let restored: AgentMessage = serde_json::from_value(stored.clone()).unwrap();
+        assert_eq!(serde_json::to_value(restored).unwrap(), stored);
+        assert!(!stored.to_string().contains("\"native\""));
     }
 }

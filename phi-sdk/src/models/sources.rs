@@ -2,10 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::Deserialize;
 
-use super::schema::{
-    ModelCost, ModelCostTier, ModelDescriptor, ModelInput, ProviderModels, ThinkingLevel,
-    ThinkingLevelMap,
-};
+use super::schema::{ModelCost, ModelCostTier, ModelDescriptor, ModelInput, ProviderModels};
 use crate::provider::ProviderApi;
 
 pub const MODELS_DEV_URL: &str = "https://models.dev/api.json";
@@ -30,19 +27,9 @@ struct ModelsDevModel {
     tool_call: bool,
     #[serde(default)]
     reasoning: bool,
-    #[serde(default)]
-    reasoning_options: Vec<ReasoningOption>,
     modalities: Option<Modalities>,
     limit: Option<ModelLimits>,
     cost: Option<ModelsDevCost>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ReasoningOption {
-    #[serde(rename = "type")]
-    kind: String,
-    #[serde(default)]
-    values: Vec<Option<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -98,12 +85,7 @@ struct CodexModel {
     #[serde(default)]
     input_modalities: Vec<String>,
     #[serde(default)]
-    supported_reasoning_levels: Vec<CodexReasoningLevel>,
-}
-
-#[derive(Debug, Deserialize)]
-struct CodexReasoningLevel {
-    effort: String,
+    supported_reasoning_levels: Vec<serde::de::IgnoredAny>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -183,7 +165,6 @@ fn normalize_models_dev(
                 name: model.name.clone().unwrap_or_else(|| id.clone()),
                 api,
                 reasoning: model.reasoning,
-                thinking_level_map: thinking_level_map(model),
                 input: model_inputs(
                     model
                         .modalities
@@ -238,7 +219,6 @@ fn normalize_openrouter(response: OpenRouterResponse) -> anyhow::Result<Provider
             name: model.name.unwrap_or_else(|| model.id.clone()),
             api: ProviderApi::OpenAiCompletions,
             reasoning,
-            thinking_level_map: None,
             input: model_inputs(
                 model
                     .architecture
@@ -274,7 +254,6 @@ fn normalize_codex(
             name: model.display_name,
             api: ProviderApi::OpenAiCodexResponses,
             reasoning: !model.supported_reasoning_levels.is_empty(),
-            thinking_level_map: codex_thinking_level_map(&model.supported_reasoning_levels),
             input: model_inputs(
                 model
                     .input_modalities
@@ -300,16 +279,6 @@ fn is_supported_codex_version(id: &str) -> bool {
     };
     let minor = parts.next().and_then(|part| part.parse().ok()).unwrap_or(0);
     (major, minor) >= MIN_CODEX_VERSION
-}
-
-fn codex_thinking_level_map(levels: &[CodexReasoningLevel]) -> Option<ThinkingLevelMap> {
-    let levels = levels
-        .iter()
-        .filter_map(|level| {
-            parse_thinking_level(&level.effort).map(|parsed| (parsed, Some(level.effort.clone())))
-        })
-        .collect::<ThinkingLevelMap>();
-    (!levels.is_empty()).then_some(levels)
 }
 
 fn model_inputs(has_image: bool) -> Vec<ModelInput> {
@@ -368,49 +337,6 @@ fn valid_rates(cost: &ModelCost) -> bool {
     [cost.input, cost.output, cost.cache_read, cost.cache_write]
         .into_iter()
         .all(|value| value.is_finite() && value >= 0.0)
-}
-
-fn thinking_level_map(model: &ModelsDevModel) -> Option<ThinkingLevelMap> {
-    if !model.reasoning {
-        return None;
-    }
-    let values = model
-        .reasoning_options
-        .iter()
-        .find(|option| option.kind == "effort")?
-        .values
-        .as_slice();
-    let mut levels = ThinkingLevelMap::new();
-    for level in [
-        ThinkingLevel::Off,
-        ThinkingLevel::Minimal,
-        ThinkingLevel::Low,
-        ThinkingLevel::Medium,
-        ThinkingLevel::High,
-        ThinkingLevel::Xhigh,
-        ThinkingLevel::Max,
-    ] {
-        levels.insert(level, None);
-    }
-    for value in values.iter().flatten() {
-        if let Some(level) = parse_thinking_level(value) {
-            levels.insert(level, Some(value.clone()));
-        }
-    }
-    Some(levels)
-}
-
-fn parse_thinking_level(value: &str) -> Option<ThinkingLevel> {
-    match value.to_ascii_lowercase().as_str() {
-        "none" | "off" => Some(ThinkingLevel::Off),
-        "minimal" => Some(ThinkingLevel::Minimal),
-        "low" => Some(ThinkingLevel::Low),
-        "medium" => Some(ThinkingLevel::Medium),
-        "high" => Some(ThinkingLevel::High),
-        "xhigh" => Some(ThinkingLevel::Xhigh),
-        "max" => Some(ThinkingLevel::Max),
-        _ => None,
-    }
 }
 
 fn has_parameter(model: &OpenRouterModel, parameter: &str) -> bool {
@@ -500,10 +426,7 @@ mod tests {
         assert_eq!(sol.context_window, 272_000);
         assert_eq!(sol.max_output_tokens, 128_000);
         assert_eq!(sol.cost.input, 4.0);
-        assert_eq!(
-            sol.thinking_level_map.as_ref().unwrap()[&ThinkingLevel::Max],
-            Some("max".to_string())
-        );
+        assert!(sol.reasoning);
         assert!(is_supported_codex_version("gpt-6-astra"));
         assert!(!is_supported_codex_version("gpt-5.4-mini"));
     }

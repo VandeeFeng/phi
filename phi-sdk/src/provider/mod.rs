@@ -260,13 +260,6 @@ fn resolve_config_value(value: &str) -> anyhow::Result<String> {
     Ok(resolved)
 }
 
-// Rig stores a flat auth record and overwrites the whole file on login/refresh.
-// Separate auth/<provider>.json files prevent providers from overwriting each other;
-// Rig's auth_file API cannot manage a shared, provider-keyed auth.json.
-// Rig 0.42.0 AuthRecord (L29-36):
-// https://docs.rs/rig-core/0.42.0/src/rig_core/providers/chatgpt/auth/native.rs.html#29-36
-// Whole-file writes (L64-74):
-// https://docs.rs/rig-core/0.42.0/src/rig_core/providers/internal/device_auth.rs.html#64-74
 fn provider_auth_file(provider_name: &str) -> anyhow::Result<std::path::PathBuf> {
     anyhow::ensure!(
         !matches!(provider_name, "" | "." | "..") && !provider_name.contains(['/', '\\']),
@@ -282,14 +275,6 @@ fn provider_auth_file(provider_name: &str) -> anyhow::Result<std::path::PathBuf>
     Ok(auth_file)
 }
 
-// Rig's ChatGPT client uses fixed-client Codex device OAuth, refreshes cached tokens,
-// and sends subscription requests to https://chatgpt.com/backend-api/codex.
-// This is not the newer unified OpenAI/ChatGPT OAuth flow targeting api.openai.com.
-// Rig 0.42.0 device OAuth endpoints/client ID (L12-17) and token refresh (L220-237):
-// https://docs.rs/rig-core/0.42.0/src/rig_core/providers/chatgpt/auth/native.rs.html#12-17
-// https://docs.rs/rig-core/0.42.0/src/rig_core/providers/chatgpt/auth/native.rs.html#220-237
-// Codex backend URL (L33):
-// https://docs.rs/rig-core/0.42.0/src/rig_core/providers/chatgpt/mod.rs.html#33
 fn create_chatgpt_client(provider_name: &str) -> anyhow::Result<auth::ChatGPTClient> {
     Ok(auth::ChatGPTClient::new(provider_auth_file(provider_name)?))
 }
@@ -299,7 +284,35 @@ where
     F: Fn(String, String) + Send + Sync + 'static,
 {
     auth::AuthStore::new(provider_auth_file(provider_name)?)
-        .login(on_device_code)
+        .login(
+            rig::providers::chatgpt::auth::SignInMethod::DeviceCode,
+            move |prompt| {
+                if let LoginPrompt::DeviceCode { url, code } = prompt {
+                    on_device_code(url, code);
+                }
+            },
+        )
+        .await
+}
+
+/// Local authorization instructions; no credential is exposed to the application.
+#[derive(Debug, Clone)]
+pub enum LoginPrompt {
+    Browser { url: String, launched: bool },
+    BrowserUnavailable { reason: String },
+    DeviceCode { url: String, code: String },
+}
+
+/// Sign in in the browser, falling back to a device code when callback ports are occupied.
+pub async fn login_chatgpt_browser<F>(provider_name: &str, on_prompt: F) -> anyhow::Result<()>
+where
+    F: Fn(LoginPrompt) + Send + Sync + 'static,
+{
+    auth::AuthStore::new(provider_auth_file(provider_name)?)
+        .login(
+            rig::providers::chatgpt::auth::SignInMethod::Browser,
+            on_prompt,
+        )
         .await
 }
 

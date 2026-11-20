@@ -830,7 +830,7 @@ fn summarize_blocks(blocks: &[ContentBlock]) -> String {
     let summary = blocks
         .iter()
         .filter_map(|block| match block {
-            ContentBlock::Text { text } => Some(text.as_str()),
+            ContentBlock::Text { text, .. } => Some(text.as_str()),
             ContentBlock::Image { .. }
             | ContentBlock::Thinking { .. }
             | ContentBlock::ToolCall { .. } => None,

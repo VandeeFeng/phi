@@ -21,12 +21,12 @@ pub(in crate::harness) use runtime::dispatch_runtime;
 pub(crate) use search::registration as search_registration;
 
 use crate::hooks::HookRegistry;
-use rig::completion::CompletionModel;
+use crate::provider::generation::GenerationModel;
 
 #[derive(Clone)]
 pub struct AgenticLoop<M>
 where
-    M: CompletionModel,
+    M: GenerationModel,
 {
     runtime: AgentRuntime<M>,
     hooks: HookRegistry,

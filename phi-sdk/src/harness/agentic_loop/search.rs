@@ -26,8 +26,8 @@ struct SearchInput {
 }
 
 pub(crate) fn registration() -> ToolRegistration {
-    let tool = DynamicTool::new(
-        "ToolSearch",
+    let tool = DynamicTool::new_with_context(
+        rig::message::ToolName::new("ToolSearch").expect("valid tool name"),
         "Search deferred tool metadata with BM25 and load matching tools for the next model request. Use this to discover MCP tools. Loaded tools remain declared on this history branch; loading grants no invocation permission.",
         json!({
             "type":"object",
@@ -39,9 +39,11 @@ pub(crate) fn registration() -> ToolRegistration {
             "required":["query"],
             "additionalProperties":false
         }),
-        |context, input| {
+        |context: &mut rig::tool::ToolContext, input| {
             Box::pin(async move {
-                let host = context.require::<ToolSearchHost>()?.clone();
+                let host = context
+                    .scope::<ToolSearchHost>()
+                    .ok_or_else(|| ToolExecutionError::other("tool search host is unavailable"))?;
                 let input: SearchInput = serde_json::from_value(input)
                     .map_err(|error| ToolExecutionError::other(error.to_string()))?;
                 if input.query.trim().is_empty() {
@@ -133,19 +135,19 @@ mod tests {
             json!({"query":"probe","namespace":1}),
             json!({"query":"probe","unknown":true}),
         ] {
-            let mut context = rig::tool::ToolContext::new();
-            context.insert(ToolSearchHost {
-                tools: tools.clone(),
-                control: control.clone(),
-            });
+            let context =
+                rig::tool::ToolContext::new().with_scope(std::sync::Arc::new(ToolSearchHost {
+                    tools: tools.clone(),
+                    control: control.clone(),
+                }));
             let result = tools.call("ToolSearch", &input.to_string(), context).await;
             assert!(result.is_ok_and(|output| !output.result.is_success()));
         }
-        let mut context = rig::tool::ToolContext::new();
-        context.insert(ToolSearchHost {
-            tools: tools.clone(),
-            control,
-        });
+        let context =
+            rig::tool::ToolContext::new().with_scope(std::sync::Arc::new(ToolSearchHost {
+                tools: tools.clone(),
+                control,
+            }));
         let result = tools
             .call("ToolSearch", r#"{"query":"missing"}"#, context)
             .await

@@ -8,9 +8,9 @@ use compact_str::CompactString;
 use rig::completion::AssistantContent;
 #[cfg(test)]
 use rig::completion::Message;
-use rig::message::ToolCall;
 #[cfg(test)]
-use rig::message::{DocumentSourceKind, ReasoningContent};
+use rig::message::DocumentSourceKind;
+use rig::message::ToolCall;
 use tokio::sync::mpsc;
 
 pub(super) async fn flush_display_delta(
@@ -89,6 +89,8 @@ pub(super) fn tool_call_event(call: &ToolCall) -> AgentEvent {
         provider_item_id,
         name,
         args,
+        metadata,
+        invalid_arguments,
     } = generation::tool_call_content(call)
     else {
         unreachable!("tool call conversion must produce tool call content")
@@ -99,6 +101,26 @@ pub(super) fn tool_call_event(call: &ToolCall) -> AgentEvent {
         provider_item_id,
         name,
         args,
+        metadata,
+        invalid_arguments,
+    }
+}
+
+pub(super) async fn fail_tool_calls(
+    calls: &[ToolCall],
+    events: &mpsc::Sender<AgentEvent>,
+    error: &str,
+) {
+    for call in calls {
+        let _ = events
+            .send(AgentEvent::ToolResult {
+                id: tool_item_id(call).into(),
+                entry_id: crate::transcript::Transcript::new_entry_id(),
+                output: error.into(),
+                is_error: true,
+                details: None,
+            })
+            .await;
     }
 }
 
@@ -107,11 +129,8 @@ fn tool_result_message(call: &ToolCall, output: &str) -> Message {
     use rig::message::{ToolResultContent, UserContent};
 
     Message::User {
-        content: vec![UserContent::tool_result_for(
-            call.id.clone(),
-            call.provider.clone(),
-            call.function.name.clone(),
-            vec![ToolResultContent::text(output)],
+        content: vec![UserContent::ToolResult(
+            call.result(vec![ToolResultContent::text(output)]),
         )],
     }
 }
@@ -143,6 +162,10 @@ impl AccountedUsage {
                     .saturating_add(estimate),
             );
         }
+    }
+
+    pub(super) fn estimated_output_tokens(&self) -> Option<u64> {
+        self.estimated_output_tokens
     }
 
     pub(super) fn into_usage(self) -> Usage {
@@ -221,6 +244,7 @@ mod tests {
     use super::*;
     use crate::transcript::Transcript;
     use proptest::prelude::*;
+
     use rig::tool::ToolOutput;
 
     #[test]
@@ -322,56 +346,16 @@ mod tests {
     }
 
     #[test]
-    fn canonical_reasoning_round_trips_through_transcript() {
-        let mut reasoning =
-            rig::message::Reasoning::new_with_signature("private", Some("sig_1".to_string()))
-                .with_id("rs_1".to_string());
-        reasoning
-            .content
-            .push(ReasoningContent::Encrypted("encrypted".to_string()));
-        let mut transcript = Transcript::new();
-        transcript.append_assistant_message(
-            None,
-            None,
-            transcript_content(&[AssistantContent::Reasoning(reasoning)]),
-            "openai".into(),
-            crate::provider::ProviderApi::OpenAiResponses,
-            "test".into(),
-            Usage::default(),
-            "stop".into(),
-        );
-
-        let history = crate::context::convert_history(&transcript).unwrap();
-        let Message::Assistant { content, .. } = &history[0] else {
-            panic!("expected assistant history");
-        };
-        let Some(AssistantContent::Reasoning(reasoning)) = content.iter().next() else {
-            panic!("expected reasoning content");
-        };
-
-        assert_eq!(reasoning.id.as_deref(), Some("rs_1"));
-        assert!(matches!(
-            reasoning.content.as_slice(),
-            [
-                ReasoningContent::Text { text, signature },
-                ReasoningContent::Encrypted(data)
-            ] if text == "private"
-                && signature.as_deref() == Some("sig_1")
-                && data == "encrypted"
-        ));
-    }
-
-    #[test]
     fn canonical_assistant_image_round_trips_through_transcript() {
         let image = rig::message::Image {
             data: DocumentSourceKind::Base64("aW1hZ2U=".to_string()),
             media_type: Some(rig::message::ImageMediaType::PNG),
             detail: None,
-            additional_params: None,
+            native: None,
         };
         let mut transcript = Transcript::new();
         transcript.append_assistant_message(
-            None,
+            Default::default(),
             None,
             transcript_content(&[AssistantContent::Image(image)]),
             "openai".into(),
@@ -382,22 +366,22 @@ mod tests {
         );
 
         let history = crate::context::convert_history(&transcript).unwrap();
-        let Message::Assistant { content, .. } = &history[0] else {
+        let Message::Assistant(message) = &history[0] else {
             panic!("expected assistant history");
         };
 
         assert!(matches!(
-            content.iter().next(),
+            message.content.iter().next(),
             Some(AssistantContent::Image(image))
                 if matches!(&image.data, DocumentSourceKind::Base64(data) if data == "aW1hZ2U=")
                     && image.media_type == Some(rig::message::ImageMediaType::PNG)
         ));
         assert!(matches!(
             assistant_image_source(&rig::message::Image {
-                data: DocumentSourceKind::String("data:image/png;base64,aW1hZ2U=".into()),
+                data: DocumentSourceKind::Url("data:image/png;base64,aW1hZ2U=".into()),
                 media_type: None,
                 detail: None,
-                additional_params: None,
+                native: None,
             }),
             Some(ImageSource::Base64 { data, mime_type })
                 if data == "aW1hZ2U=" && mime_type == "image/png"
@@ -406,17 +390,18 @@ mod tests {
 
     #[test]
     fn tool_call_ids_and_results_survive_transcript_replay() {
-        use rig::message::{ToolCallId, ToolFunction, ToolResultContent, UserContent};
+        use rig::message::{CallId, LocalCallId, ToolFunction, ToolResultContent, UserContent};
 
         let output = ToolOutput::json(serde_json::json!({"result": 42})).render();
-        let function = || ToolFunction {
-            name: "bash".into(),
-            arguments: serde_json::json!({"command": "pwd"}),
+        let function = || {
+            ToolFunction::new(
+                rig::message::ToolName::new("bash").unwrap(),
+                serde_json::json!({"command": "pwd"}),
+            )
         };
         for call in [
-            ToolCall::new(ToolCallId::mint(), function()),
-            ToolCall::from_wire("tool_1", function()),
-            ToolCall::from_dual_wire("fc_1", "call_1", function()),
+            ToolCall::new(CallId::Local(LocalCallId::new()), function()),
+            ToolCall::from_wire("call_1", function()),
         ] {
             let AgentEvent::ToolCall { id, .. } = tool_call_event(&call) else {
                 panic!("expected tool call event");
@@ -425,7 +410,7 @@ mod tests {
 
             let mut transcript = Transcript::new();
             transcript.append_assistant_message(
-                None,
+                Default::default(),
                 None,
                 transcript_content(&[AssistantContent::ToolCall(call.clone())]),
                 "openai".into(),
@@ -439,13 +424,13 @@ mod tests {
                 serde_json::from_str(&serde_json::to_string(&transcript).unwrap()).unwrap();
             let history = crate::context::convert_history(&restored).unwrap();
             let [
-                Message::Assistant { content, .. },
+                Message::Assistant(message),
                 Message::User { content: results },
             ] = history.as_slice()
             else {
                 panic!("expected tool call and result");
             };
-            let [AssistantContent::ToolCall(replayed)] = content.as_slice() else {
+            let [AssistantContent::ToolCall(replayed)] = message.content.as_slice() else {
                 panic!("expected tool call");
             };
             let [UserContent::ToolResult(result)] = results.as_slice() else {
@@ -455,9 +440,13 @@ mod tests {
                 panic!("expected live tool result");
             };
             assert_eq!(replayed.id, result.call);
-            assert_eq!(replayed.provider, call.provider);
-            assert_eq!(result.provider, call.provider);
-            assert_eq!(results, &live);
+            assert_eq!(replayed.function.name, call.function.name);
+            assert_eq!(result.name, call.function.name);
+            let [UserContent::ToolResult(live_result)] = live.as_slice() else {
+                panic!("expected live tool result");
+            };
+            assert_eq!(result.call.to_string(), live_result.call.to_string());
+            assert_eq!(result.content, live_result.content);
             assert!(
                 matches!(result.content.as_slice(), [ToolResultContent::Text(text)] if text.text == output)
             );

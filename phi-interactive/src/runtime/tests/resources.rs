@@ -447,7 +447,7 @@ async fn saved_session_operations_share_process_policy_without_starting_agents()
         crate::session::new("unused", "unused", 1_000, &std::env::current_dir().unwrap());
     session.transcript.append_user_message("saved history");
     session.transcript.append_assistant_message(
-        None,
+        Default::default(),
         None,
         Vec::new(),
         "unused".into(),

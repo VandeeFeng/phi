@@ -167,7 +167,7 @@ fn project_conversation(view: &AgentInstanceView) -> Conversation {
                     content
                         .iter()
                         .filter_map(|block| match block {
-                            ContentBlock::Text { text } => Some(text.as_str()),
+                            ContentBlock::Text { text, .. } => Some(text.as_str()),
                             _ => None,
                         })
                         .collect::<Vec<_>>()
@@ -223,7 +223,7 @@ fn project(view: AgentInstanceView, name: String, model: Option<&str>) -> Office
                 _ => None,
             }),
             AgentMessage::Agent { content } => content.iter().find_map(|block| match block {
-                ContentBlock::Text { text } => Some(format!("Agent: {}", clipped(text))),
+                ContentBlock::Text { text, .. } => Some(format!("Agent: {}", clipped(text))),
                 _ => None,
             }),
             AgentMessage::Assistant {
@@ -236,7 +236,7 @@ fn project(view: AgentInstanceView, name: String, model: Option<&str>) -> Office
                     recorded_model = Some(format!("{provider} / {model}"));
                 }
                 content.iter().find_map(|block| match block {
-                    ContentBlock::Text { text } => Some(clipped(text)),
+                    ContentBlock::Text { text, .. } => Some(clipped(text)),
                     _ => None,
                 })
             }
@@ -608,9 +608,11 @@ mod tests {
             transcript.append_user_message("Build the office");
             for (id, is_error) in [("completed", false), ("failed", true)] {
                 transcript.append_assistant_message(
-                    None,
+                    Default::default(),
                     None,
                     vec![ContentBlock::ToolCall {
+                        metadata: None,
+                        invalid_arguments: None,
                         id: id.into(),
                         name: "Read".into(),
                         args: json!({"path":"private tool argument"}),

@@ -277,7 +277,7 @@ async fn directed_memory_keeps_scope_without_retrying_automatic_injection() {
                 phi_sdk::transcript::TranscriptEntryKind::Message {
                     message: phi_sdk::transcript::AgentMessage::Context { content, .. },
                 } => content.last().and_then(|block| match block {
-                    phi_sdk::transcript::ContentBlock::Text { text } => Some(text),
+                    phi_sdk::transcript::ContentBlock::Text { text, .. } => Some(text),
                     _ => None,
                 }),
                 _ => None,

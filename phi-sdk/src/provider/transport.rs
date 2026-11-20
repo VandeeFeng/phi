@@ -67,7 +67,9 @@ impl HttpClientExt for ProviderTransport {
         let request = request.map(Into::into);
         async move {
             let Some(scope) = scope else {
-                return transport.0.send(request).await;
+                return http_client::ReqwestClient::from(transport.0)
+                    .send(request)
+                    .await;
             };
             let response = transport.bounded_response(request, scope).await?;
             let (parts, mut stream) = response.into_parts();
@@ -90,12 +92,12 @@ impl HttpClientExt for ProviderTransport {
         U: From<Bytes> + Send + 'static,
     {
         let scoped = RESPONSE_SCOPE.try_with(|_| ()).is_ok();
-        let response = self.0.send_multipart(request);
+        let transport = http_client::ReqwestClient::from(self.0.clone());
         async move {
             if scoped {
                 return Err(http_client::Error::StreamEnded);
             }
-            response.await
+            transport.send_multipart(request).await
         }
     }
 
@@ -111,7 +113,11 @@ impl HttpClientExt for ProviderTransport {
         async move {
             match scope {
                 Some(scope) => self.bounded_response(request, scope).await,
-                None => self.0.send_streaming(request).await,
+                None => {
+                    http_client::ReqwestClient::from(self.0.clone())
+                        .send_streaming(request)
+                        .await
+                }
             }
         }
     }
@@ -154,9 +160,9 @@ impl ProviderTransport {
                     None => Ok(None),
                 }
             });
-        let mut stream: http_client::sse::BoxedStream = Box::pin(stream);
+        let mut stream: http_client::BoxedStream = Box::pin(stream);
         if !status.is_success() {
-            let headers = Box::new(builder.headers_ref().unwrap().clone());
+            let headers = builder.headers_ref().unwrap().clone();
             // Never ask reqwest or Rig to buffer an unbounded diagnostic body.
             while let Some(chunk) = stream.next().await {
                 chunk?;

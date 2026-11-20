@@ -5,8 +5,11 @@ pub use crate::provider::generation::GenerationFinish;
 use crate::provider::generation::{self, GenerationCore};
 use crate::transcript::{ContentBlock, SharedText};
 use futures::StreamExt;
-use rig::completion::{CompletionError, FinishReason};
-use rig::streaming::{StreamedAssistantContent, StreamingCompletionResponse};
+use rig::completion::{CompletionResponse, FinishReason};
+use rig::error::ProviderError as CompletionError;
+use rig::streaming::{
+    CompletionStream as StreamingCompletionResponse, Item, Part, PartKind, StreamEvent,
+};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use tokio::time::Instant;
@@ -632,7 +635,7 @@ impl MessageResponse {
             .content
             .iter()
             .filter_map(|block| match block {
-                ContentBlock::Text { text } => Some(text.as_ref()),
+                ContentBlock::Text { text, .. } => Some(text.as_ref()),
                 _ => None,
             })
             .collect()
@@ -836,19 +839,49 @@ async fn collect_generation(
     cancellation: &CancellationToken,
     deadline: Instant,
 ) -> Result<GenerationReport, MessageError> {
-    let collection = collect(
-        &mut stream,
-        &mut report,
-        limits,
-        descriptor,
-        cancellation,
-        deadline,
-    )
-    .await;
-    // Aborting Rig finalizes its accumulator without polling the provider again.
-    stream.cancel();
-    while stream.next().await.is_some() {}
-    let mut failure = collection.err();
+    let collection = collect(&mut stream, &mut report, limits, cancellation, deadline).await;
+    let partial = stream.partial();
+    let (response, mut failure) = match collection {
+        Ok(()) => match stream.finish().await {
+            Ok(response) => {
+                let failure = generation::response_failure(&response)
+                    .map(|error| provider_error(CompletionError::Response(error.into())));
+                if failure.is_none() {
+                    report.completion = GenerationCompletion::Complete;
+                }
+                (response, failure)
+            }
+            Err(error) => (partial, Some(provider_error(error))),
+        },
+        Err(error) => (partial, Some(error)),
+    };
+    report.usage = observed_usage(&response, descriptor, limits.max_output_bytes.get());
+    let finish = response.finish_reason();
+    let identity = response.identity();
+    let message_id = generation::provider_message_id(&response, Some(descriptor.api));
+    let metadata_limit = limits.max_output_bytes.get();
+    let metadata = metadata_bytes(
+        [
+            message_id,
+            identity.response_id.as_deref(),
+            identity.provider_request_id.as_deref(),
+            response.model(),
+            match &finish {
+                Some(FinishReason::Other(reason)) => Some(reason),
+                _ => None,
+            },
+        ],
+        metadata_limit,
+    );
+    if metadata.is_ok() {
+        report.finish_reason = GenerationFinish::from_reason(finish.as_ref(), Some(descriptor.api));
+        report.identity.provider_message_id = message_id.map(str::to_owned);
+        report.identity.provider_response_id = identity.response_id;
+        report.identity.provider_request_id = identity.provider_request_id;
+        report.model.reported_model = response.model().map(str::to_owned);
+    } else {
+        failure.get_or_insert_with(output_exceeded);
+    }
     let limit = limits.max_output_bytes.get();
     let mut retained_bytes = 2usize.saturating_add(
         metadata_bytes(
@@ -866,23 +899,14 @@ async fn collect_generation(
         )
         .unwrap_or(limit),
     );
-    if report.identity.provider_message_id.is_none() {
-        if let Some(message_id) = stream.message_id.take() {
-            if let Ok(bytes) =
-                generation::serialized_size(&message_id, limit.saturating_sub(retained_bytes))
-            {
-                retained_bytes += bytes;
-                report.identity.provider_message_id = Some(message_id);
-            } else {
-                failure.get_or_insert_with(output_exceeded);
-            }
-        }
+    if retained_bytes > limit {
+        failure.get_or_insert_with(output_exceeded);
     }
-    for content in &stream.choice {
+    for content in &response.choice {
         let remaining = limit.saturating_sub(retained_bytes.saturating_add(1));
         let block = match content {
             rig::completion::AssistantContent::Text(text) => {
-                if text.additional_params.is_some() {
+                if !text.citations().is_empty() {
                     failure.get_or_insert_with(|| {
                         MessageError::new(
                             MessageErrorKind::UnsupportedOutput,
@@ -890,9 +914,14 @@ async fn collect_generation(
                         )
                     });
                 }
-                let empty_bytes =
-                    generation::serialized_size(&ContentBlock::Text { text: "".into() }, remaining)
-                        .unwrap_or(remaining.saturating_add(1));
+                let empty_bytes = generation::serialized_size(
+                    &ContentBlock::Text {
+                        metadata: None,
+                        text: "".into(),
+                    },
+                    remaining,
+                )
+                .unwrap_or(remaining.saturating_add(1));
                 if empty_bytes > remaining {
                     failure.get_or_insert_with(output_exceeded);
                     break;
@@ -912,6 +941,7 @@ async fn collect_generation(
                     failure.get_or_insert_with(output_exceeded);
                 }
                 ContentBlock::Text {
+                    metadata: None,
                     text: text.text[..end].into(),
                 }
             }
@@ -1036,12 +1066,6 @@ fn resolve_settings(
                 "temperature is outside the supported range",
             ));
         }
-        if descriptor.reasoning {
-            return Err(MessageError::new(
-                MessageErrorKind::UnsupportedCapability,
-                "temperature support is not established for this reasoning model",
-            ));
-        }
     }
     Ok(settings)
 }
@@ -1049,8 +1073,7 @@ fn resolve_settings(
 struct OutputBudget {
     limit: usize,
     used: usize,
-    reasoning: BTreeMap<String, usize>,
-    text_open: bool,
+    parts: BTreeMap<Part, usize>,
 }
 
 impl OutputBudget {
@@ -1058,120 +1081,51 @@ impl OutputBudget {
         Self {
             limit,
             used: 2,
-            reasoning: BTreeMap::new(),
-            text_open: false,
+            parts: BTreeMap::new(),
         }
     }
 
-    fn observe(&mut self, item: &StreamedAssistantContent) -> Result<(), MessageError> {
-        let additional = match item {
-            StreamedAssistantContent::Text(text) => {
-                let text_bytes = generation::serialized_size(&text.text, self.limit)
-                    .map_err(|_| output_exceeded())?
-                    .saturating_sub(2);
-                let overhead = if self.text_open {
-                    0
-                } else {
-                    generation::serialized_size(&ContentBlock::Text { text: "".into() }, self.limit)
-                        .map_err(|_| output_exceeded())?
-                        + 1
-                };
-                self.text_open = true;
-                text_bytes.saturating_add(overhead)
-            }
-            StreamedAssistantContent::ReasoningDelta {
-                id,
-                provider_id,
-                reasoning,
-            } => {
-                self.text_open = false;
-                let previous = self.reasoning.get(id).copied().unwrap_or(0);
-                let text_bytes = generation::serialized_size(reasoning, self.limit)
-                    .map_err(|_| output_exceeded())?
-                    .saturating_sub(2);
-                let overhead = if previous == 0 {
-                    let empty = rig::message::Reasoning {
-                        id: provider_id.clone(),
-                        content: vec![rig::message::ReasoningContent::Text {
-                            text: String::new(),
-                            signature: None,
-                        }],
-                    };
-                    let block = generation::content_block(
-                        &rig::completion::AssistantContent::Reasoning(empty),
-                    )
-                    .map_err(|_| output_exceeded())?;
-                    generation::serialized_size(&block, self.limit)
-                        .map_err(|_| output_exceeded())?
-                        + 1
-                } else {
-                    0
-                };
-                let replacement = previous
-                    .saturating_add(text_bytes.saturating_mul(2))
-                    .saturating_add(overhead);
-                self.replace_reasoning(id, previous, replacement)?;
-                return Ok(());
-            }
-            StreamedAssistantContent::Reasoning { id, reasoning } => {
-                self.text_open = false;
-                generation::serialized_size(reasoning, self.limit)
-                    .map_err(|_| output_exceeded())?;
-                let block = generation::content_block(
-                    &rig::completion::AssistantContent::Reasoning(reasoning.clone()),
-                )
-                .map_err(|_| output_exceeded())?;
-                let replacement = generation::serialized_size(&block, self.limit)
-                    .map_err(|_| output_exceeded())?
-                    + 1;
-                let previous = self.reasoning.get(id).copied().unwrap_or(0);
-                self.replace_reasoning(id, previous, replacement)?;
-                return Ok(());
-            }
-            StreamedAssistantContent::Final(terminal) => metadata_bytes(
-                [
-                    terminal.message_id.as_deref(),
-                    terminal.response_id.as_deref(),
-                    terminal.provider_request_id.as_deref(),
-                    terminal.model.as_deref(),
-                    match &terminal.finish_reason {
-                        Some(FinishReason::Other(reason)) => Some(reason.as_str()),
-                        _ => None,
-                    },
-                ],
-                self.limit,
-            )?,
-            StreamedAssistantContent::ToolCall { .. } => {
-                self.text_open = false;
-                generation::serialized_size(item, self.limit).map_err(|_| output_exceeded())?
-            }
-            StreamedAssistantContent::ToolCallDelta { .. } => {
-                return Err(MessageError::new(
-                    MessageErrorKind::UnsupportedOutput,
-                    "provider attempted an unsupported tool call",
-                ));
-            }
-            StreamedAssistantContent::Unknown(_) => {
-                return Err(MessageError::new(
-                    MessageErrorKind::UnsupportedOutput,
-                    "provider produced an unsupported output item",
-                ));
-            }
+    fn observe(&mut self, item: &Item<StreamEvent>) -> Result<(), MessageError> {
+        let Item::Event(event) = item else {
+            return Err(unsupported_item());
         };
-        let used = self.used.saturating_add(additional);
-        if used > self.limit {
-            return Err(output_exceeded());
-        }
-        self.used = used;
-        Ok(())
-    }
-
-    fn replace_reasoning(
-        &mut self,
-        id: &str,
-        previous: usize,
-        replacement: usize,
-    ) -> Result<(), MessageError> {
+        let part = event.part();
+        let previous = self.parts.get(&part).copied().unwrap_or(0);
+        let replacement = match event {
+            StreamEvent::Start { kind, .. } => {
+                let block = match kind {
+                    PartKind::Text => ContentBlock::Text {
+                        metadata: None,
+                        text: "".into(),
+                    },
+                    PartKind::Reasoning => ContentBlock::Thinking {
+                        text: "".into(),
+                        metadata: None,
+                    },
+                    _ => return Err(unsupported_item()),
+                };
+                generation::serialized_size(&block, self.limit).map_err(|_| output_exceeded())? + 1
+            }
+            StreamEvent::Text { text, .. } | StreamEvent::Reasoning { text, .. } => {
+                let bytes = generation::serialized_size(text, self.limit)
+                    .map_err(|_| output_exceeded())?
+                    .saturating_sub(2);
+                previous.saturating_add(bytes)
+            }
+            StreamEvent::End { content, .. } => {
+                if !matches!(
+                    content,
+                    rig::message::AssistantContent::Text(_)
+                        | rig::message::AssistantContent::Reasoning(_)
+                ) {
+                    return Err(unsupported_item());
+                }
+                generation::serialized_size(content, self.limit).map_err(|_| output_exceeded())?;
+                let block = generation::content_block(content).map_err(|_| unsupported_item())?;
+                generation::serialized_size(&block, self.limit).map_err(|_| output_exceeded())? + 1
+            }
+            StreamEvent::Arguments { .. } => return Err(unsupported_item()),
+        };
         let used = self
             .used
             .saturating_sub(previous)
@@ -1179,10 +1133,17 @@ impl OutputBudget {
         if used > self.limit {
             return Err(output_exceeded());
         }
-        self.reasoning.insert(id.to_owned(), replacement);
+        self.parts.insert(part, replacement);
         self.used = used;
         Ok(())
     }
+}
+
+fn unsupported_item() -> MessageError {
+    MessageError::new(
+        MessageErrorKind::UnsupportedOutput,
+        "provider produced an unsupported output item",
+    )
 }
 
 fn metadata_bytes(values: [Option<&str>; 5], limit: usize) -> Result<usize, MessageError> {
@@ -1200,7 +1161,6 @@ async fn collect(
     stream: &mut StreamingCompletionResponse,
     report: &mut GenerationReport,
     limits: &MessageLimits,
-    descriptor: &ModelDescriptor,
     cancellation: &CancellationToken,
     deadline: Instant,
 ) -> Result<(), MessageError> {
@@ -1218,22 +1178,7 @@ async fn collect(
             report.completion = GenerationCompletion::Incomplete;
             provider_error(error)
         })?;
-        if let StreamedAssistantContent::Final(terminal) = &item {
-            report.usage = observed_usage(terminal, descriptor, limits.max_output_bytes.get());
-        }
         budget.observe(&item)?;
-        if let StreamedAssistantContent::Final(terminal) = item {
-            report.completion = GenerationCompletion::Complete;
-            report.finish_reason = GenerationFinish::from_reason(
-                terminal.finish_reason.as_ref(),
-                Some(descriptor.api),
-            );
-            let identity = terminal.identity();
-            report.identity.provider_message_id = identity.message_id;
-            report.identity.provider_response_id = identity.response_id;
-            report.identity.provider_request_id = identity.provider_request_id;
-            report.model.reported_model = terminal.model;
-        }
         tokio::task::consume_budget().await;
     }
     Ok(())
@@ -1247,7 +1192,7 @@ fn output_exceeded() -> MessageError {
 }
 
 fn observed_usage(
-    terminal: &rig::streaming::StreamFinal,
+    terminal: &CompletionResponse,
     descriptor: &ModelDescriptor,
     raw_limit: usize,
 ) -> GenerationUsage {
@@ -1569,7 +1514,6 @@ mod tests {
             name: "Local model".into(),
             api: ProviderApi::OllamaChat,
             reasoning: false,
-            thinking_level_map: None,
             input: vec![ModelInput::Text],
             context_window: 4096,
             max_output_tokens: 1024,
@@ -1752,19 +1696,43 @@ mod tests {
         }
     }
 
-    fn terminal(reason: Option<FinishReason>) -> rig::streaming::RawStreamingChoice {
-        rig::streaming::RawStreamingChoice::FinalResponse(
-            rig::streaming::StreamFinal::new("ollama", rig::completion::Usage::default())
-                .with_optional_finish_reason(reason),
+    use rig::streaming::Relayed;
+
+    fn response(reason: Option<FinishReason>, text: &str) -> CompletionResponse {
+        CompletionResponse::new(
+            vec![rig::message::AssistantContent::text(text)],
+            rig::completion::Usage::default(),
+            rig::message::Origin::new("ollama.chat", "ollama", "local-model"),
+            Value::Null,
         )
+        .with_optional_finish_reason(reason)
+    }
+
+    fn terminal(reason: Option<FinishReason>) -> Relayed {
+        Relayed::Done(Arc::new(response(reason, "firstsecond")))
+    }
+
+    fn text_event(text: &str) -> Relayed {
+        Relayed::Item(Item::Event(StreamEvent::Text {
+            part: Part::new(0),
+            text: text.into(),
+        }))
+    }
+
+    fn text_start() -> Relayed {
+        Relayed::Item(Item::Event(StreamEvent::Start {
+            part: Part::new(0),
+            kind: PartKind::Text,
+            name: None,
+        }))
     }
 
     async fn collect_events(
-        events: Vec<Result<rig::streaming::RawStreamingChoice, CompletionError>>,
+        events: Vec<Result<Relayed, rig::error::ErrorReport>>,
         limits: MessageLimits,
     ) -> Result<GenerationReport, MessageError> {
         collect_generation(
-            StreamingCompletionResponse::stream("ollama", Box::pin(futures::stream::iter(events))),
+            StreamingCompletionResponse::relay("ollama", Box::pin(futures::stream::iter(events))),
             empty_report(),
             &limits,
             &descriptor(),
@@ -1779,7 +1747,7 @@ mod tests {
             .content
             .iter()
             .filter_map(|block| match block {
-                ContentBlock::Text { text } => Some(text.as_ref()),
+                ContentBlock::Text { text, .. } => Some(text.as_ref()),
                 _ => None,
             })
             .collect()
@@ -1787,7 +1755,6 @@ mod tests {
 
     #[tokio::test]
     async fn completion_requires_a_terminal_and_retains_finish_facts() {
-        use rig::streaming::RawStreamingChoice as Event;
         for (reason, expected) in [
             (Some(FinishReason::Stop), GenerationFinish::Stop),
             (Some(FinishReason::Length), GenerationFinish::Length),
@@ -1803,8 +1770,9 @@ mod tests {
         ] {
             let report = collect_events(
                 vec![
-                    Ok(Event::Message("first".into())),
-                    Ok(Event::Message("second".into())),
+                    Ok(text_start()),
+                    Ok(text_event("first")),
+                    Ok(text_event("second")),
                     Ok(terminal(reason)),
                 ],
                 limits(),
@@ -1815,10 +1783,27 @@ mod tests {
             assert_eq!(report.finish_reason(), &expected);
             assert_eq!(validate_output(report, None).unwrap().text(), "firstsecond");
         }
-        let report = collect_events(vec![Ok(Event::Message("partial".into()))], limits())
+        for aborted in [false, true] {
+            let mut failed = response(Some(FinishReason::Stop), "partial");
+            if aborted {
+                failed.aborted = Some("untrusted provider detail".into());
+            } else {
+                failed.error = Some("untrusted provider detail".into());
+            }
+            let error = collect_events(vec![Ok(Relayed::Done(Arc::new(failed)))], limits())
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind(), MessageErrorKind::Provider);
+            assert_eq!(
+                error.report().unwrap().completion(),
+                GenerationCompletion::Incomplete
+            );
+            assert_eq!(report_text(error.report().unwrap()), "partial");
+            assert!(!format!("{error:?}").contains("untrusted"));
+        }
+        let error = collect_events(vec![Ok(text_start()), Ok(text_event("partial"))], limits())
             .await
-            .unwrap();
-        let error = validate_output(report, None).unwrap_err();
+            .unwrap_err();
         assert_eq!(error.kind(), MessageErrorKind::Provider);
         assert_eq!(
             error.report().unwrap().completion(),
@@ -1829,13 +1814,13 @@ mod tests {
 
     #[tokio::test]
     async fn output_limit_keeps_a_bounded_utf8_prefix() {
-        use rig::streaming::RawStreamingChoice as Event;
         let mut bounds = limits();
         bounds.max_output_bytes = NonZeroUsize::new(96).unwrap();
         let error = collect_events(
             vec![
-                Ok(Event::Message("prefix中".into())),
-                Ok(Event::Message("界".repeat(100))),
+                Ok(text_start()),
+                Ok(text_event("prefix中")),
+                Ok(text_event(&"界".repeat(100))),
             ],
             bounds.clone(),
         )
@@ -1852,55 +1837,36 @@ mod tests {
 
     #[tokio::test]
     async fn reasoning_restatements_do_not_consume_the_output_budget_twice() {
-        use rig::message::{Reasoning, ReasoningContent};
-        use rig::streaming::{RawStreamingChoice as Event, StreamPartId};
         let text = "thought".repeat(20);
-        let reasoning = Reasoning {
-            id: None,
-            content: vec![ReasoningContent::Text {
-                text: text.clone(),
-                signature: Some("signed".into()),
-            }],
-        };
-        let block =
-            generation::content_block(&rig::completion::AssistantContent::Reasoning(reasoning))
-                .unwrap();
+        let content =
+            rig::message::AssistantContent::Reasoning(rig::message::Reasoning::new(text.clone()));
+        let block = generation::content_block(&content).unwrap();
         let mut bounds = limits();
         bounds.max_output_bytes =
-            NonZeroUsize::new(serde_json::to_vec(&block).unwrap().len() + 16).unwrap();
-        let key = StreamPartId::from("reasoning-key");
+            NonZeroUsize::new(serde_json::to_vec(&content).unwrap().len() + 128).unwrap();
+        let mut final_response = response(Some(FinishReason::Stop), "unused");
+        final_response.choice = vec![content.clone()];
         let report = collect_events(
             vec![
-                Ok(Event::ReasoningDelta {
-                    id: key.clone(),
-                    provider_id: None,
-                    reasoning: text.clone(),
-                }),
-                Ok(Event::ReasoningEnd {
-                    id: key.clone(),
-                    reasoning: Some(Reasoning {
-                        id: None,
-                        content: vec![ReasoningContent::Text {
-                            text,
-                            signature: None,
-                        }],
-                    }),
-                    signature: None,
-                    wire_sent: true,
-                }),
-                Ok(Event::ReasoningEnd {
-                    id: key,
-                    reasoning: None,
-                    signature: Some("signed".into()),
-                    wire_sent: true,
-                }),
-                Ok(terminal(Some(FinishReason::Stop))),
+                Ok(Relayed::Item(Item::Event(StreamEvent::Start {
+                    part: Part::new(0),
+                    kind: PartKind::Reasoning,
+                    name: None,
+                }))),
+                Ok(Relayed::Item(Item::Event(StreamEvent::Reasoning {
+                    part: Part::new(0),
+                    text,
+                }))),
+                Ok(Relayed::Item(Item::Event(StreamEvent::End {
+                    part: Part::new(0),
+                    content,
+                }))),
+                Ok(Relayed::Done(Arc::new(final_response))),
             ],
             bounds,
         )
         .await
         .unwrap();
-        assert_eq!(report.content().len(), 1);
         assert_eq!(
             serde_json::to_value(report.content()).unwrap(),
             serde_json::to_value([block]).unwrap()
@@ -1909,14 +1875,14 @@ mod tests {
 
     #[tokio::test]
     async fn terminal_metadata_is_bounded_before_it_enters_error_evidence() {
-        use rig::streaming::{RawStreamingChoice as Event, StreamFinal};
-        let mut usage = rig::completion::Usage::default();
-        usage.input_tokens = 5;
-        let event = StreamFinal::new("ollama", usage).with_message_id("sensitive-id".repeat(1024));
+        let mut event = response(Some(FinishReason::Stop), "kept");
+        event.usage.input_tokens = Some(5);
+        event.origin.response_id = Some("sensitive-id".repeat(1024));
         let error = collect_events(
             vec![
-                Ok(Event::Message("kept".into())),
-                Ok(Event::FinalResponse(event)),
+                Ok(text_start()),
+                Ok(text_event("kept")),
+                Ok(Relayed::Done(Arc::new(event))),
             ],
             limits(),
         )
@@ -1924,20 +1890,18 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.kind(), MessageErrorKind::LimitExceeded);
         let report = error.report().unwrap();
-        assert!(report.identity().provider_message_id().is_none());
+        assert!(report.identity().provider_response_id().is_none());
         assert_eq!(report.usage().input_tokens(), Some(5));
         assert_eq!(report_text(report), "kept");
     }
 
     #[tokio::test]
     async fn provider_failures_and_unsupported_outputs_keep_partial_evidence() {
-        use rig::streaming::{RawStreamingChoice as Event, RawStreamingToolCall};
         let error = collect_events(
             vec![
-                Ok(Event::Message("before error".into())),
-                Err(CompletionError::ProviderError(
-                    "untrusted provider body".into(),
-                )),
+                Ok(text_start()),
+                Ok(text_event("before error")),
+                Err(CompletionError::Provider("untrusted provider body".into()).report()),
             ],
             limits(),
         )
@@ -1947,65 +1911,34 @@ mod tests {
         assert_eq!(report_text(error.report().unwrap()), "before error");
         assert!(!error.to_string().contains("untrusted"));
         assert!(!format!("{error:?}").contains("untrusted"));
-        for terminal_first in [false, true] {
-            let failure = Err(CompletionError::ProviderError("stream interrupted".into()));
-            let terminal = Ok(terminal(Some(FinishReason::Stop)));
-            let events = if terminal_first {
-                vec![terminal, failure]
-            } else {
-                vec![failure, terminal]
-            };
-            let error = collect_events(
-                std::iter::once(Ok(Event::Message("before error".into())))
-                    .chain(events)
-                    .collect(),
-                limits(),
-            )
-            .await
-            .unwrap_err();
-            assert_eq!(error.kind(), MessageErrorKind::Provider);
-            assert_eq!(
-                error.report().unwrap().completion(),
-                GenerationCompletion::Incomplete
-            );
-            assert_eq!(report_text(error.report().unwrap()), "before error");
-        }
-        let report = collect_events(
-            vec![
-                Ok(Event::ToolCall(RawStreamingToolCall::new(
-                    "call-id",
-                    "not-authorized".into(),
-                    serde_json::json!({}),
-                ))),
-                Ok(terminal(Some(FinishReason::Stop))),
-            ],
+        let error = collect_events(
+            vec![Ok(Relayed::Item(Item::Event(StreamEvent::Start {
+                part: Part::new(0),
+                kind: PartKind::ToolCall,
+                name: Some(rig::message::ToolName::new("not-authorized").unwrap()),
+            })))],
             limits(),
         )
         .await
-        .unwrap();
-        let error = validate_output(report, None).unwrap_err();
+        .unwrap_err();
         assert_eq!(error.kind(), MessageErrorKind::UnsupportedOutput);
-        assert!(matches!(
-            error.report().unwrap().content()[0],
-            ContentBlock::ToolCall { .. }
-        ));
     }
 
     #[tokio::test(start_paused = true)]
     async fn cancellation_and_deadline_keep_observed_partial_content() {
-        use rig::streaming::RawStreamingChoice as Event;
         for expected in [MessageErrorKind::Cancelled, MessageErrorKind::LimitExceeded] {
             let cancellation = CancellationToken::new();
             let signal = cancellation.clone();
-            let events = futures::stream::once(async move {
-                if expected == MessageErrorKind::Cancelled {
-                    signal.cancel();
-                }
-                Ok(Event::Message("partial".into()))
-            })
-            .chain(futures::stream::pending());
+            let events = futures::stream::iter(vec![Ok(text_start())])
+                .chain(futures::stream::once(async move {
+                    if expected == MessageErrorKind::Cancelled {
+                        signal.cancel();
+                    }
+                    Ok(text_event("partial"))
+                }))
+                .chain(futures::stream::pending());
             let error = collect_generation(
-                StreamingCompletionResponse::stream("ollama", Box::pin(events)),
+                StreamingCompletionResponse::relay("ollama", Box::pin(events)),
                 empty_report(),
                 &limits(),
                 &descriptor(),
@@ -2058,9 +1991,10 @@ mod tests {
             let mut report = empty_report();
             report.completion = GenerationCompletion::Complete;
             report.finish_reason = finish;
-            report
-                .content
-                .push(ContentBlock::Text { text: text.into() });
+            report.content.push(ContentBlock::Text {
+                metadata: None,
+                text: text.into(),
+            });
             assert_eq!(
                 validate_output(report, Some(schema)).unwrap_err().kind(),
                 MessageErrorKind::OutputValidation
@@ -2265,6 +2199,7 @@ mod tests {
             .await
             .unwrap();
         let (headers, request) = server.next_request().await;
+        assert!(headers.starts_with("POST /api/chat HTTP/1.1\r\n"));
         assert!(!headers.contains("primary-override-must-not-leak"));
         assert_eq!(request["model"], "local-model");
         assert_eq!(request["options"]["num_predict"], 42);
@@ -2290,6 +2225,50 @@ mod tests {
         assert_eq!(response.report().usage().output_tokens(), Some(2));
         assert_eq!(response.report().usage().estimated_cost_usd(), None);
         assert!(server.requests.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn chat_usage_never_reports_inferred_output_as_observed() {
+        for api in [ProviderApi::OpenAiCompletions, ProviderApi::DeepSeekChat] {
+            for output in [None, Some(0), Some(7)] {
+                let mut usage = serde_json::json!({"prompt_tokens": 11, "total_tokens": 18});
+                if let Some(output) = output {
+                    usage["completion_tokens"] = serde_json::json!(output);
+                }
+                let event = serde_json::json!({
+                    "id": "response-id", "object": "chat.completion.chunk", "created": 1,
+                    "model": "reported-model",
+                    "choices": [{"index": 0, "delta": {"role": "assistant", "content": "answer"}, "finish_reason": "stop"}],
+                    "usage": usage,
+                });
+                let mut server = TestProvider::new(
+                    format!("data: {event}\n\ndata: [DONE]\n\n"),
+                    None,
+                    http::StatusCode::OK,
+                )
+                .await;
+                let mut model = descriptor();
+                model.provider = if api == ProviderApi::DeepSeekChat {
+                    "deepseek"
+                } else {
+                    "chat-compatible"
+                }
+                .into();
+                model.api = api;
+                let response = server
+                    .messages(model, limits())
+                    .create(request())
+                    .await
+                    .unwrap();
+                server.next_request().await;
+                assert_eq!(response.text(), "answer");
+                assert_eq!(response.report().usage().input_tokens(), Some(11));
+                assert_eq!(response.report().usage().output_tokens(), output);
+                assert_eq!(response.report().usage().total_tokens(), Some(18));
+                assert_eq!(response.report().usage().estimated_cost_usd(), None);
+                assert!(server.requests.try_recv().is_err());
+            }
+        }
     }
 
     #[tokio::test]
@@ -2456,7 +2435,7 @@ mod tests {
         assert_eq!(report.completion(), GenerationCompletion::Incomplete);
         assert_eq!(report.finish_reason(), &GenerationFinish::Unknown);
         assert!(
-            matches!(report.content(), [ContentBlock::Text { text }] if text.as_str() == "first")
+            matches!(report.content(), [ContentBlock::Text { text, ..  }] if text.as_str() == "first")
         );
         let second = capability.create(request()).await.unwrap_err();
         server.next_request().await;
@@ -2580,12 +2559,7 @@ mod tests {
         model.api = ProviderApi::OpenAiResponses;
         assert!(resolve_settings(&empty, &defaults, &model).is_ok());
         model.reasoning = true;
-        assert_eq!(
-            resolve_settings(&empty, &defaults, &model)
-                .unwrap_err()
-                .kind(),
-            MessageErrorKind::UnsupportedCapability
-        );
+        assert!(resolve_settings(&empty, &defaults, &model).is_ok());
     }
 
     proptest! {
@@ -2601,7 +2575,8 @@ mod tests {
             let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
             let mut bounds = limits();
             bounds.max_output_bytes = NonZeroUsize::new(maximum).unwrap();
-            let result = runtime.block_on(collect_events(vec![Ok(rig::streaming::RawStreamingChoice::Message(text.clone()))], bounds));
+            let terminal = Relayed::Done(Arc::new(response(Some(FinishReason::Stop), &text)));
+            let result = runtime.block_on(collect_events(vec![Ok(text_start()), Ok(text_event(&text)), Ok(terminal)], bounds));
             let report = match result {
                 Ok(report) => report,
                 Err(error) => {

@@ -10,7 +10,7 @@ tokio::task_local! {
 #[derive(Clone)]
 pub(crate) struct OuterTurnPolicy {
     checker: Option<PermCheck>,
-    tools: Option<Arc<rig::tool::ToolSet>>,
+    tools: Option<Arc<crate::tools::ToolSet>>,
     state: Arc<Mutex<Option<TurnToolPolicy>>>,
 }
 
@@ -25,12 +25,12 @@ impl OuterTurnPolicy {
         }
     }
 
-    pub(crate) fn with_tools(mut self, tools: Arc<rig::tool::ToolSet>) -> Self {
+    pub(crate) fn with_tools(mut self, tools: Arc<crate::tools::ToolSet>) -> Self {
         self.tools = Some(tools);
         self
     }
 
-    pub(crate) fn is_removed(tools: &Arc<rig::tool::ToolSet>, name: &str) -> bool {
+    pub(crate) fn is_removed(tools: &Arc<crate::tools::ToolSet>, name: &str) -> bool {
         ACTIVE_POLICY
             .try_with(|scope| {
                 scope
@@ -181,8 +181,8 @@ mod tests {
             &PermissionConfig::default(),
             None,
         )));
-        let tools = Arc::new(rig::tool::ToolSet::default());
-        let other_tools = Arc::new(rig::tool::ToolSet::default());
+        let tools = Arc::new(crate::tools::ToolSet::default());
+        let other_tools = Arc::new(crate::tools::ToolSet::default());
         let intent = TurnToolPolicy {
             allowances: vec![("Read".into(), "**".into())],
             removals: vec!["Read".into()],

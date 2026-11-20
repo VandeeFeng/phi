@@ -10,6 +10,8 @@ use phi_sdk::transcript::{SwitchSnapshotRecord, Transcript};
 
 use super::{ChildSessionLink, PermissionAllowEntry, Session, TranscriptEntry};
 
+const SESSION_VERSION: u32 = 1;
+
 #[derive(Clone, Default)]
 struct JournalCursor {
     entry_count: usize,
@@ -379,6 +381,8 @@ fn session_from_jsonl(reader: impl BufRead) -> anyhow::Result<Session> {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct SessionMetadata {
+    #[serde(deserialize_with = "deserialize_session_version")]
+    version: u32,
     pub(super) id: CompactString,
     pub(super) name: CompactString,
     pub(super) created_at: CompactString,
@@ -412,9 +416,23 @@ pub(super) struct SessionMetadata {
     pub(super) workflow_run_ids: Vec<phi_sdk::workflow::WorkflowRunId>,
 }
 
+fn deserialize_session_version<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let version = u32::deserialize(deserializer)?;
+    if version != SESSION_VERSION {
+        return Err(serde::de::Error::custom(format!(
+            "unsupported session version {version}"
+        )));
+    }
+    Ok(version)
+}
+
 impl SessionMetadata {
     fn from_session(session: &Session, transcript: &Transcript) -> Self {
         Self {
+            version: SESSION_VERSION,
             id: transcript.id.clone(),
             name: session.name.clone(),
             created_at: transcript.created_at.clone(),
@@ -483,6 +501,107 @@ mod tests {
     use super::*;
     use phi_sdk::transcript::SharedText;
     use std::io::Cursor;
+
+    #[test]
+    fn execution_facts_survive_append_checkpoint_and_reopen() {
+        use phi_sdk::transcript::{
+            AssistantExecution, ContentBlock, ReplayMetadata, Usage, UsageObservation,
+        };
+
+        let directory =
+            PathBuf::from("/tmp").join(format!("phi-execution-history-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("session.jsonl");
+        let mut session = super::super::new("openai", "requested-model", 128_000, &directory);
+        session.append_user_message("prompt");
+        append_or_checkpoint_session(&path, &session, &session.transcript).unwrap();
+        let execution = AssistantExecution {
+            response_id: Some("response-id".into()),
+            request_id: Some("transport-id".into()),
+            response_model: Some("reported-model".into()),
+            thinking_level: Some("high".into()),
+            provider_thinking_level: Some("medium".into()),
+            observed_usage: UsageObservation {
+                input_tokens: Some(0),
+                cache_read_tokens: Some(0),
+                reasoning_tokens: Some(2),
+                ..Default::default()
+            },
+            estimated_output_tokens: Some(3),
+        };
+        session.transcript.append_assistant_message(
+            execution,
+            Some("turn-id".into()),
+            vec![ContentBlock::Text {
+                text: "answer".into(),
+                metadata: Some(ReplayMetadata {
+                    item_id: Some("message-item-id".into()),
+                    phase: Some("final_answer".into()),
+                    signature: None,
+                }),
+            }],
+            "openai".into(),
+            phi_sdk::providers::ProviderApi::OpenAiResponses,
+            "requested-model".into(),
+            Usage {
+                output: 3,
+                total_tokens: 3,
+                cost: 0.25,
+                ..Default::default()
+            },
+            "stop".into(),
+        );
+        let expected = serde_json::to_value(&session.transcript).unwrap();
+        append_or_checkpoint_session(&path, &session, &session.transcript).unwrap();
+        append_or_checkpoint_session(&path, &session, &session.transcript).unwrap();
+        let reopened = load_session_file(&path).unwrap();
+        assert_eq!(
+            serde_json::to_value(&reopened.transcript).unwrap(),
+            expected
+        );
+        assert_eq!(reopened.total_tokens, 3);
+        assert_eq!(reopened.total_cost, 0.25);
+        let message = &expected["entries"][1]["message"];
+        assert_eq!(message["execution"]["observed_usage"]["input_tokens"], 0);
+        assert!(message["execution"]["observed_usage"]["output_tokens"].is_null());
+        assert_eq!(message["model"], "requested-model");
+        assert_eq!(message["execution"]["response_model"], "reported-model");
+        assert_eq!(
+            message["content"][0]["metadata"]["item_id"],
+            "message-item-id"
+        );
+        for field in ["native", "origin", "fingerprint"] {
+            assert!(!expected.to_string().contains(&format!("\"{field}\"")));
+        }
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn journal_and_discovery_reject_invalid_versions() {
+        let session = super::super::new("local", "model", 128_000, std::path::Path::new("/tmp"));
+        let mut metadata =
+            serde_json::to_value(SessionMetadata::from_session(&session, &session.transcript))
+                .unwrap();
+        metadata["type"] = serde_json::json!("metadata");
+        for (version, expected) in [
+            (Some(SESSION_VERSION + 1), "unsupported session version"),
+            (None, "missing field `version`"),
+        ] {
+            match version {
+                Some(version) => metadata["version"] = serde_json::json!(version),
+                None => {
+                    metadata.as_object_mut().unwrap().remove("version");
+                }
+            }
+            let input = format!("{metadata}\n");
+            let error = session_from_jsonl(Cursor::new(&input)).unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+            assert!(
+                super::super::discovery::session_summary_from_jsonl(Cursor::new(&input)).is_err()
+            );
+            assert!(visit_jsonl_entries(Cursor::new(&input), |_| {}).is_err());
+        }
+    }
 
     #[tokio::test]
     async fn cross_process_appends_keep_every_branch() {
@@ -614,7 +733,7 @@ mod tests {
                 .transcript
                 .append_entry(TranscriptEntryKind::Message {
                     message: AgentMessage::Assistant {
-                        id: None,
+                        execution: Default::default(),
                         turn_id: None,
                         content: Vec::new(),
                         provider: "local".into(),
@@ -1068,9 +1187,11 @@ mod tests {
             pattern: String::from("src/**"),
         });
         session.transcript.append_assistant_message(
-            None,
+            Default::default(),
             None,
             vec![phi_sdk::transcript::ContentBlock::ToolCall {
+                metadata: None,
+                invalid_arguments: None,
                 id: "phi-call".into(),
                 provider_call_id: None,
                 provider_item_id: None,
@@ -1213,9 +1334,10 @@ mod tests {
         let mut active = session.transcript.clone();
         active.append_user_message("hello");
         active.append_assistant_message(
-            None,
+            Default::default(),
             None,
             vec![phi_sdk::transcript::ContentBlock::Text {
+                metadata: None,
                 text: SharedText::new("world"),
             }],
             CompactString::new("provider"),

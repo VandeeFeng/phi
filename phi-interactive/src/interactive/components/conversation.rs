@@ -679,7 +679,7 @@ impl ConversationView {
 }
 
 fn single_text_payload(content: &[ContentBlock]) -> Option<&phi_sdk::transcript::SharedText> {
-    let [ContentBlock::Text { text }] = content else {
+    let [ContentBlock::Text { text, .. }] = content else {
         return None;
     };
     Some(text)
@@ -886,7 +886,7 @@ impl ConversationView {
         calls: &mut HashMap<String, BlockId>,
     ) -> Option<BlockId> {
         match part {
-            ContentBlock::Text { text } => Some(self.commit_child_text(text)),
+            ContentBlock::Text { text, .. } => Some(self.commit_child_text(text)),
             ContentBlock::Image { source } => {
                 Some(self.push_image_block(BlockRole::Assistant, image_block(source)))
             }
@@ -1266,7 +1266,7 @@ mod tests {
 
     fn append_child_response(session: &mut Session, content: Vec<ContentBlock>) {
         session.append_assistant_message(
-            None,
+            Default::default(),
             None,
             content,
             "local".into(),
@@ -1289,6 +1289,8 @@ mod tests {
         append_child_response(
             &mut session,
             vec![ContentBlock::ToolCall {
+                metadata: None,
+                invalid_arguments: None,
                 id: "script".into(),
                 name: "Codemode".into(),
                 args: serde_json::json!({"code": "return await tools.Read({path: 'README.md'});"}),
@@ -1385,7 +1387,10 @@ mod tests {
             let expected_storage = shared.shared();
             view.project_event(PhiEvent::AssistantFinished {
                 id: "reply".into(),
-                content: vec![ContentBlock::Text { text: shared }],
+                content: vec![ContentBlock::Text {
+                    metadata: None,
+                    text: shared,
+                }],
                 response: committed.into(),
                 display: display.into(),
                 usage: Default::default(),
@@ -1491,6 +1496,7 @@ mod tests {
                     metadata: None,
                 },
                 ContentBlock::Text {
+                    metadata: None,
                     text: "before continued".into(),
                 },
                 ContentBlock::Image {
@@ -1500,9 +1506,12 @@ mod tests {
                     },
                 },
                 ContentBlock::Text {
+                    metadata: None,
                     text: "after".into(),
                 },
                 ContentBlock::ToolCall {
+                    metadata: None,
+                    invalid_arguments: None,
                     id: "call".into(),
                     name: "Bash".into(),
                     args: serde_json::json!({}),
@@ -1561,6 +1570,7 @@ mod tests {
         append_child_response(
             &mut session,
             vec![ContentBlock::Text {
+                metadata: None,
                 text: "followup".into(),
             }],
         );
@@ -1786,7 +1796,7 @@ pub(in crate::interactive) fn project_transcript_message(
             let mut group_id = None;
             for block in content {
                 match block {
-                    ContentBlock::Text { text } => {
+                    ContentBlock::Text { text, .. } => {
                         let block_id = state.push_shared_text_block(BlockRole::Assistant, text);
                         join_display_group(state, block_id, &mut group_id);
                     }

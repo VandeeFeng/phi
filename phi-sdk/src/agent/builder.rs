@@ -6,12 +6,12 @@ use crate::extension::mcp::McpClientManager;
 use crate::harness::agentic_loop::AgentRuntime;
 use crate::permission::runtime::PermissionRuntime;
 use crate::provider::ProviderApi;
+use crate::provider::generation::GenerationModel;
 use crate::sandbox::Sandbox;
 use crate::tools::{
     ToolAuthorization, ToolCatalogBuilder, ToolMetadata, ToolOwner, ToolPromptMetadata,
     ToolRegistration, ToolRegistry, canonical_tool_name,
 };
-use rig::completion::CompletionModel;
 use rig::tool::Tool;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -41,7 +41,7 @@ struct ToolBuildContext<'a> {
     mcp_manager: Option<&'a McpClientManager>,
 }
 
-pub(crate) async fn build_runtime_inner<M: CompletionModel + Clone + 'static>(
+pub(crate) async fn build_runtime_inner<M: GenerationModel + Clone + 'static>(
     model: M,
     provider_api: ProviderApi,
     build: RuntimeBuildContext<'_>,
@@ -60,7 +60,11 @@ pub(crate) async fn build_runtime_inner<M: CompletionModel + Clone + 'static>(
     } = build;
     let max_tokens = resolve_max_tokens(options.max_tokens, descriptor.max_output_tokens);
     let temperature = options.temperature;
-    let additional_params = model_thinking_params(provider_api, &descriptor, options, cfg);
+    anyhow::ensure!(
+        provider_api == descriptor.api,
+        "model protocol does not match runtime"
+    );
+    let reasoning = model_reasoning(&descriptor, options, cfg)?;
     let tools = build_tool_registry(ToolBuildContext {
         working_dir,
         options,
@@ -92,7 +96,13 @@ pub(crate) async fn build_runtime_inner<M: CompletionModel + Clone + 'static>(
         .max_tokens(max_tokens)
         .temperature(temperature)
         .static_context(Vec::new())
-        .additional_params(additional_params)
+        .thinking_level(
+            options
+                .thinking_level
+                .as_deref()
+                .or_else(|| cfg.default_thinking_level()),
+        )
+        .reasoning(reasoning)
         .tool_choice(None))
 }
 
@@ -100,14 +110,12 @@ fn resolve_max_tokens(explicit: Option<u64>, descriptor: u64) -> Option<u64> {
     explicit.or(Some(descriptor))
 }
 
-pub(crate) fn model_thinking_params(
-    api: ProviderApi,
+pub(crate) fn model_reasoning(
     descriptor: &crate::models::ModelDescriptor,
     options: &AgentOptions,
     cfg: &RuntimeConfig,
-) -> Option<serde_json::Value> {
-    crate::provider::generation::model_thinking_params(
-        api,
+) -> Result<crate::provider::generation::ReasoningSettings, rig::error::ProviderError> {
+    crate::provider::generation::ReasoningSettings::new(
         descriptor,
         options
             .thinking_level
@@ -341,7 +349,6 @@ mod tests {
             name: "Reasoning model".into(),
             api: ProviderApi::OpenAiResponses,
             reasoning: true,
-            thinking_level_map: None,
             input: vec![crate::models::ModelInput::Text],
             context_window: 128_000,
             max_output_tokens: 16_384,
@@ -352,18 +359,27 @@ mod tests {
             ..Default::default()
         };
         let mut options = AgentOptions::default();
+        let request = |options: &AgentOptions| {
+            model_reasoning(&descriptor, options, &config)
+                .unwrap()
+                .apply(rig::completion::CompletionRequest::new("Inspect."))
+        };
         assert_eq!(
-            model_thinking_params(descriptor.api, &descriptor, &options, &config),
-            Some(serde_json::json!({ "reasoning": { "effort": "high" } }))
+            request(&options).options.reasoning,
+            Some(rig::completion::Effort::High.into())
         );
         for level in crate::models::ThinkingLevel::ALL {
             options.thinking_level = Some(level.as_str().into());
-            let resolved = descriptor.resolve_thinking_level(level.as_str());
-            let effort = if resolved == "off" { "none" } else { &resolved };
-            assert_eq!(
-                model_thinking_params(descriptor.api, &descriptor, &options, &config),
-                Some(serde_json::json!({ "reasoning": { "effort": effort } }))
-            );
+            let expected = if level == crate::models::ThinkingLevel::Off {
+                rig::completion::Reasoning::Off
+            } else {
+                serde_json::from_value::<rig::completion::Effort>(serde_json::json!(level.as_str()))
+                    .unwrap()
+                    .into()
+            };
+            let request = request(&options);
+            assert_eq!(request.options.reasoning, Some(expected));
+            assert!(request.additional_params.is_none());
         }
     }
 }

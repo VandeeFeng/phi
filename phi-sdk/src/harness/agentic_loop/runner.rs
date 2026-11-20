@@ -1,6 +1,6 @@
 use super::response::{
-    AccountedUsage, assistant_image_source, collect_tool_calls, flush_display_delta,
-    tool_call_event, tool_item_id, transcript_content, transcript_usage,
+    AccountedUsage, assistant_image_source, collect_tool_calls, fail_tool_calls,
+    flush_display_delta, tool_call_event, transcript_content, transcript_usage,
 };
 use super::tools::ToolBatchItem;
 use super::{AgentRuntime, AgenticLoop};
@@ -15,15 +15,24 @@ use crate::hooks::{
     emit_agent_turn_start, emit_before_provider_request, emit_context, emit_post_tool_batch,
     emit_stop_failure, notify_completion,
 };
-use crate::provider::generation::{self, GenerationFinish, PreparedGeneration};
+use crate::provider::generation::{self, GenerationFinish, GenerationModel, PreparedGeneration};
 use crate::transcript::{Transcript, Usage};
 use compact_str::CompactString;
 use futures::StreamExt;
-use rig::completion::{AssistantContent, CompletionError, CompletionModel, Message, PromptError};
-use rig::streaming::StreamedAssistantContent;
+use rig::completion::{AssistantContent, Message};
+use rig::error::ProviderError;
+use rig::streaming::{Item, StreamEvent};
 use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, oneshot};
+
+#[derive(Debug, thiserror::Error)]
+enum LoopError {
+    #[error(transparent)]
+    Provider(#[from] ProviderError),
+    #[error("maximum turns exceeded ({0})")]
+    MaxTurns(usize),
+}
 
 pub(crate) struct RequestContext {
     pub(crate) messages: Vec<Message>,
@@ -131,7 +140,7 @@ impl RoundControl {
     async fn end_turn(
         &self,
         turn: crate::core::lifecycle::AgentTurnEvent,
-    ) -> Result<(), PromptError> {
+    ) -> Result<(), LoopError> {
         let (reply, result) = oneshot::channel();
         self.0
             .send(RoundRequest::EndTurn(turn, reply))
@@ -367,7 +376,7 @@ impl AgentTurn {
 
 impl<M> AgenticLoop<M>
 where
-    M: CompletionModel + Clone + 'static,
+    M: GenerationModel + Clone + 'static,
 {
     pub fn new(runtime: AgentRuntime<M>, hooks: &HookRegistry) -> Self {
         Self {
@@ -401,7 +410,7 @@ where
         control: &RoundControl,
         turn: &AgentTurn,
         trigger: CompactionTrigger,
-    ) -> Result<PreparedGeneration<M>, PromptError> {
+    ) -> Result<PreparedGeneration<M>, LoopError> {
         let target = crate::context::HistoryTarget {
             provider: self.runtime.provider_id().to_owned(),
             api: self.runtime.provider_api(),
@@ -427,7 +436,7 @@ where
             let history = crate::context::append_dynamic_context(messages, dynamic_context.clone());
             self.runtime
                 .request(prompt, history)
-                .map_err(PromptError::from)
+                .map_err(LoopError::from)
         };
         let mut request = build_request(context.messages)?;
         if let Some(budget) = context.budget
@@ -451,7 +460,7 @@ where
         }
         self.runtime
             .prepare_generation(request)
-            .map_err(PromptError::from)
+            .map_err(LoopError::from)
     }
 
     fn lifecycle_run_event(&self) -> AgentRunEvent {
@@ -548,7 +557,7 @@ where
         event_tx: mpsc::Sender<AgentEvent>,
         steering: Arc<AgentSteerMailbox>,
         control: RoundControl,
-    ) -> Result<(String, Usage), PromptError> {
+    ) -> Result<(String, Usage), LoopError> {
         emit_agent_start(&self.hooks, self.lifecycle_run_event()).await;
         let mut total_usage = AccountedUsage::default();
 
@@ -558,7 +567,7 @@ where
             emit_agent_turn_start(&self.hooks, self.lifecycle_turn_event(&turn)).await;
             let mut recovery = ProviderRecoveryState::default();
             let mut context_trigger = CompactionTrigger::Threshold;
-            let (stream, text, tool_calls, display_message_id) = 'attempts: loop {
+            let (response, text, tool_calls, display_message_id) = 'attempts: loop {
                 let request = self
                     .prepare_request(&control, &turn, context_trigger)
                     .await?;
@@ -580,6 +589,7 @@ where
                 let mut response_text = String::new();
                 let mut reasoning_text = String::new();
                 let mut reasoning_active = false;
+                let mut reasoning_parts = HashSet::new();
                 let mut emitted_tool_call_ids = HashSet::new();
                 let mut emitted_tool_calls = Vec::new();
                 let mut pending_display = String::new();
@@ -588,66 +598,31 @@ where
                 let _ = event_tx
                     .send(AgentEvent::AssistantStarted {
                         id: CompactString::from(display_message_id.clone()),
+                        execution: self.runtime.execution_facts(&stream.partial()),
                     })
                     .await;
 
-                while let Some(item) = stream.next().await {
+                let stream_error = loop {
+                    let Some(item) = stream.next().await else {
+                        break None;
+                    };
                     let item = match item {
                         Ok(item) => item,
-                        Err(error) => {
-                            flush_display_delta(
-                                &self.hooks,
-                                &event_tx,
-                                &turn.id,
-                                &display_message_id,
-                                &mut display_index,
-                                &mut pending_display,
-                                "",
-                                true,
-                            )
-                            .await;
-                            let _ = event_tx
-                                .send(AgentEvent::AssistantInterrupted {
-                                    turn_id: turn.id.clone().into(),
-                                    provider: self.runtime.provider_id().into(),
-                                    api: self.runtime.provider_api(),
-                                    model: self.runtime.model_id().into(),
-                                })
-                                .await;
-                            for call in &emitted_tool_calls {
-                                let _ = event_tx
-                                    .send(AgentEvent::ToolResult {
-                                        id: tool_item_id(call).into(),
-                                        entry_id: Transcript::new_entry_id(),
-                                        output:
-                                            "provider response interrupted before tool execution"
-                                                .into(),
-                                        is_error: true,
-                                        details: None,
-                                    })
-                                    .await;
-                            }
-                            if let Some(trigger) = self
-                                .recover_provider(&error, &mut recovery, &event_tx)
-                                .await
-                            {
-                                context_trigger = trigger;
-                                continue 'attempts;
-                            }
-                            control.end_turn(self.lifecycle_turn_event(&turn)).await?;
-                            return Err(error.into());
-                        }
+                        Err(error) => break Some(error),
+                    };
+                    let Item::Event(item) = item else {
+                        continue;
                     };
                     match item {
-                        StreamedAssistantContent::Text(text) => {
+                        StreamEvent::Text { text, .. } => {
                             if reasoning_active {
                                 let _ = event_tx.send(AgentEvent::ReasoningDone).await;
                                 reasoning_active = false;
                             }
-                            response_text.push_str(&text.text);
+                            response_text.push_str(&text);
                             let _ = event_tx
                                 .send(AgentEvent::AssistantDelta {
-                                    original: text.text.clone().into(),
+                                    original: text.clone().into(),
                                     display: "".into(),
                                 })
                                 .await;
@@ -658,13 +633,16 @@ where
                                 &display_message_id,
                                 &mut display_index,
                                 &mut pending_display,
-                                &text.text,
+                                &text,
                                 false,
                             )
                             .await;
                         }
-                        StreamedAssistantContent::Reasoning { reasoning, .. } => {
-                            let text = reasoning.display_text();
+                        StreamEvent::End {
+                            part,
+                            content: AssistantContent::Reasoning(reasoning),
+                        } if !reasoning_parts.contains(&part) => {
+                            let text = reasoning.text;
                             if !text.is_empty() {
                                 if !reasoning_text.is_empty() {
                                     reasoning_text.push('\n');
@@ -678,8 +656,9 @@ where
                                     .await;
                             }
                         }
-                        StreamedAssistantContent::ReasoningDelta { reasoning, .. } => {
-                            reasoning_text.push_str(&reasoning);
+                        StreamEvent::Reasoning { part, text } => {
+                            reasoning_parts.insert(part);
+                            reasoning_text.push_str(&text);
                             reasoning_active = true;
                             let _ = event_tx
                                 .send(AgentEvent::Reasoning(CompactString::from(
@@ -687,7 +666,10 @@ where
                                 )))
                                 .await;
                         }
-                        StreamedAssistantContent::ToolCall { tool_call, .. } => {
+                        StreamEvent::End {
+                            content: AssistantContent::ToolCall(tool_call),
+                            ..
+                        } => {
                             if reasoning_active {
                                 let _ = event_tx.send(AgentEvent::ReasoningDone).await;
                                 reasoning_active = false;
@@ -696,12 +678,55 @@ where
                             emitted_tool_calls.push(tool_call.clone());
                             let _ = event_tx.send(tool_call_event(&tool_call)).await;
                         }
-                        StreamedAssistantContent::Final(_) => {}
-                        StreamedAssistantContent::ToolCallDelta { .. } => {}
-                        StreamedAssistantContent::Unknown(_) => {}
+                        _ => {}
                     }
-                }
+                };
 
+                let partial_execution = self.runtime.execution_facts(&stream.partial());
+                let response = match stream_error {
+                    Some(error) => Err(error),
+                    None => stream.finish().await,
+                };
+                let response = match response {
+                    Ok(response) => response,
+                    Err(error) => {
+                        flush_display_delta(
+                            &self.hooks,
+                            &event_tx,
+                            &turn.id,
+                            &display_message_id,
+                            &mut display_index,
+                            &mut pending_display,
+                            "",
+                            true,
+                        )
+                        .await;
+                        let _ = event_tx
+                            .send(AgentEvent::AssistantInterrupted {
+                                execution: partial_execution,
+                                turn_id: turn.id.clone().into(),
+                                provider: self.runtime.provider_id().into(),
+                                api: self.runtime.provider_api(),
+                                model: self.runtime.model_id().into(),
+                            })
+                            .await;
+                        fail_tool_calls(
+                            &emitted_tool_calls,
+                            &event_tx,
+                            "provider response interrupted before tool execution",
+                        )
+                        .await;
+                        if let Some(trigger) = self
+                            .recover_provider(&error, &mut recovery, &event_tx)
+                            .await
+                        {
+                            context_trigger = trigger;
+                            continue 'attempts;
+                        }
+                        control.end_turn(self.lifecycle_turn_event(&turn)).await?;
+                        return Err(error.into());
+                    }
+                };
                 if reasoning_active {
                     let _ = event_tx.send(AgentEvent::ReasoningDone).await;
                 }
@@ -718,7 +743,7 @@ where
                 .await;
                 emit_after_provider_response(&self.hooks, &turn.id).await;
 
-                let choice = stream.choice.clone();
+                let choice = response.choice.clone();
                 let text = if response_text.is_empty() {
                     let text = generation::text_blocks(&choice)
                         .collect::<Vec<_>>()
@@ -765,36 +790,32 @@ where
                         _ => {}
                     }
                 }
-                break (stream, text, tool_calls, display_message_id);
+                break (response, text, tool_calls, display_message_id);
             };
-            let canonical_content = transcript_content(&stream.choice);
-            let assistant_message_id = stream.identity().message_id;
-            let response_usage = match (stream.response.as_ref(), self.runtime.provider_api()) {
-                (Some(terminal), Some(api)) => {
-                    crate::provider::usage::observe_usage(terminal, api, usize::MAX)
-                }
-                _ => crate::provider::usage::ObservedUsage::from(stream.usage()),
-            };
+            let canonical_content = transcript_content(&response.choice);
+            let mut execution = self.runtime.execution_facts(&response);
             let usage = transcript_usage(
                 self.runtime.provider_id(),
                 self.runtime.provider_api(),
                 self.runtime.cost(),
-                &response_usage,
+                &execution.observed_usage,
                 &text,
             );
-            let finish_reason = GenerationFinish::from_reason(
-                stream
-                    .response
-                    .as_ref()
-                    .and_then(|response| response.finish_reason.as_ref()),
-                self.runtime.provider_api(),
-            );
+            execution.estimated_output_tokens = usage.estimated_output_tokens();
+            let finish_reason = if generation::response_failure(&response).is_some() {
+                GenerationFinish::Unknown
+            } else {
+                GenerationFinish::from_reason(
+                    response.finish_reason().as_ref(),
+                    self.runtime.provider_api(),
+                )
+            };
             let stop_reason = CompactString::new(finish_reason.as_str());
             total_usage.record(&usage);
             let _ = event_tx
                 .send(AgentEvent::AssistantFinished {
                     id: CompactString::from(display_message_id),
-                    provider_message_id: assistant_message_id.map(CompactString::from),
+                    execution,
                     turn_id: CompactString::from(turn.id.clone()),
                     provider: CompactString::from(self.runtime.provider_id()),
                     api: self.runtime.provider_api(),
@@ -817,17 +838,7 @@ where
                     GenerationFinish::ContentFilter => "provider response was filtered",
                     _ => "provider response has an unknown finish reason",
                 };
-                for call in &tool_calls {
-                    let _ = event_tx
-                        .send(AgentEvent::ToolResult {
-                            id: tool_item_id(call).into(),
-                            entry_id: Transcript::new_entry_id(),
-                            output: error.into(),
-                            is_error: true,
-                            details: None,
-                        })
-                        .await;
-                }
+                fail_tool_calls(&tool_calls, &event_tx, error).await;
                 control.end_turn(self.lifecycle_turn_event(&turn)).await?;
                 if can_continue
                     && matches!(finish_reason, GenerationFinish::Length)
@@ -838,7 +849,7 @@ where
                         .await?;
                     continue;
                 }
-                return Err(CompletionError::ResponseError(error.into()).into());
+                return Err(ProviderError::Response(error.into()).into());
             }
 
             if tool_calls.is_empty() {
@@ -956,11 +967,7 @@ where
             }
         }
 
-        Err(PromptError::MaxTurnsError {
-            max_turns: self.max_turns,
-            chat_history: Box::new(Vec::new()),
-            prompt: Box::new(Message::user("maximum turns exceeded")),
-        })
+        Err(LoopError::MaxTurns(self.max_turns))
     }
 
     fn recovery_event(
@@ -986,7 +993,7 @@ where
 
     async fn recover_provider(
         &self,
-        error: &CompletionError,
+        error: &ProviderError,
         recovery: &mut ProviderRecoveryState,
         events: &mpsc::Sender<AgentEvent>,
     ) -> Option<CompactionTrigger> {
@@ -1030,7 +1037,7 @@ async fn dispatch_steering(
     steering: Vec<AgentSteerSubmission>,
     event_tx: &mpsc::Sender<AgentEvent>,
     control: &RoundControl,
-) -> Result<bool, PromptError> {
+) -> Result<bool, LoopError> {
     let mut dispatched = false;
     for steer in steering {
         dispatched |= dispatch_steer(steer, event_tx, control).await?;
@@ -1042,7 +1049,7 @@ async fn dispatch_steer(
     steer: AgentSteerSubmission,
     event_tx: &mpsc::Sender<AgentEvent>,
     control: &RoundControl,
-) -> Result<bool, PromptError> {
+) -> Result<bool, LoopError> {
     if let Err(error) = (steer.before_dispatch)() {
         if let Some(submission_id) = steer.prompt.submission_id {
             let _ = event_tx
@@ -1078,22 +1085,22 @@ async fn dispatch_steer(
     Ok(true)
 }
 
-fn prompt_error(error: anyhow::Error) -> PromptError {
-    PromptError::CompletionError(CompletionError::RequestError(error.into()))
+fn prompt_error(error: anyhow::Error) -> LoopError {
+    ProviderError::request(error).into()
 }
 
-fn phi_failure(error: PromptError) -> PhiFailure {
-    let provider_status = error
-        .provider_response_status()
-        .map(|status| status.as_u16());
+fn phi_failure(error: LoopError) -> PhiFailure {
+    let provider_status = match &error {
+        LoopError::Provider(error) => error
+            .provider_response_status()
+            .map(|status| status.as_u16()),
+        LoopError::MaxTurns(_) => None,
+    };
     let kind = match &error {
-        PromptError::CompletionError(error) => {
+        LoopError::Provider(error) => {
             completion_failure_kind(crate::provider::error_facts(error).kind)
         }
-        PromptError::MaxTurnsError { .. } => PhiFailureKind::MaxTurns,
-        PromptError::PromptCancelled { .. } => PhiFailureKind::Cancelled,
-        PromptError::UnknownToolCall { .. } => PhiFailureKind::InvalidToolCall,
-        PromptError::MemoryError(_) => PhiFailureKind::Internal,
+        LoopError::MaxTurns(_) => PhiFailureKind::MaxTurns,
     };
     if kind == PhiFailureKind::Cancelled {
         PhiFailure::cancelled(crate::CancellationReason::Interrupted, error.to_string())
@@ -1129,19 +1136,337 @@ mod tests {
     use crate::core::lifecycle::UserPromptSubmitSource;
     use crate::core::turn::PreparedTurnPrompt;
     use crate::transcript::UserContentBlock;
+    #[derive(Clone, Copy)]
+    enum ReplyEnd {
+        Stop,
+        Length,
+        Truncated,
+        Pending,
+        Failed,
+        Aborted,
+        Unknown,
+    }
+
+    #[derive(Clone)]
+    struct RelayModel {
+        end: ReplyEnd,
+        usage: rig::completion::Usage,
+        raw: serde_json::Value,
+        requests: Arc<Mutex<Vec<rig::completion::CompletionRequest>>>,
+    }
+
+    impl GenerationModel for RelayModel {
+        async fn completion(
+            &self,
+            request: rig::completion::CompletionRequest,
+        ) -> Result<rig::completion::CompletionResponse, ProviderError> {
+            self.stream(request).await?.finish().await
+        }
+
+        async fn stream(
+            &self,
+            request: rig::completion::CompletionRequest,
+        ) -> Result<rig::streaming::CompletionStream, ProviderError> {
+            use rig::completion::{CompletionResponse, FinishReason};
+            use rig::message::{Origin, Reasoning};
+            use rig::streaming::{CompletionStream, Part, PartKind, Relayed};
+
+            self.requests.lock().unwrap().push(request);
+            let reasoning = AssistantContent::Reasoning(Reasoning::new("thinking"));
+            let text = AssistantContent::text("answer");
+            let mut origin = Origin::new("openai.chat", "test", "test");
+            origin.response_id = Some("provider-response".into());
+            let mut events = vec![Ok(Relayed::Origin(origin.clone()))];
+            for event in [
+                StreamEvent::Start {
+                    part: Part::new(0),
+                    kind: PartKind::Reasoning,
+                    name: None,
+                },
+                StreamEvent::Reasoning {
+                    part: Part::new(0),
+                    text: "thinking".into(),
+                },
+                StreamEvent::End {
+                    part: Part::new(0),
+                    content: reasoning.clone(),
+                },
+                StreamEvent::Start {
+                    part: Part::new(1),
+                    kind: PartKind::Text,
+                    name: None,
+                },
+                StreamEvent::Text {
+                    part: Part::new(1),
+                    text: "answer".into(),
+                },
+                StreamEvent::End {
+                    part: Part::new(1),
+                    content: text.clone(),
+                },
+            ] {
+                events.push(Ok(Relayed::Item(Item::Event(event))));
+            }
+            if !matches!(self.end, ReplyEnd::Truncated | ReplyEnd::Pending) {
+                let mut response = CompletionResponse::new(
+                    vec![reasoning, text],
+                    self.usage,
+                    origin,
+                    self.raw.clone(),
+                )
+                .with_finish_reason(match self.end {
+                    ReplyEnd::Length => FinishReason::Length,
+                    ReplyEnd::Unknown => FinishReason::Other("unknown".into()),
+                    _ => FinishReason::Stop,
+                });
+                if matches!(self.end, ReplyEnd::Failed) {
+                    response.error = Some("provider failure".into());
+                }
+                if matches!(self.end, ReplyEnd::Aborted) {
+                    response.aborted = Some("provider aborted".into());
+                }
+                events.push(Ok(Relayed::Done(Arc::new(response))));
+            }
+            let events = futures::stream::iter(events);
+            if matches!(self.end, ReplyEnd::Pending) {
+                Ok(CompletionStream::relay(
+                    "test",
+                    Box::pin(events.chain(futures::stream::pending())),
+                ))
+            } else {
+                Ok(CompletionStream::relay("test", Box::pin(events)))
+            }
+        }
+    }
+
+    async fn relay_events(
+        end: ReplyEnd,
+        api: crate::provider::ProviderApi,
+        output_tokens: Option<u64>,
+    ) -> (Vec<AgentEvent>, usize, usize) {
+        use crate::provider::ProviderApi;
+
+        let mut raw = serde_json::Value::Null;
+        let normalized_output = match api {
+            ProviderApi::GeminiGenerateContent => output_tokens.map(|output| output + 3),
+            ProviderApi::OpenAiCompletions | ProviderApi::DeepSeekChat => {
+                raw = serde_json::json!({"usage": {"prompt_tokens": 11, "total_tokens": 18}});
+                if let Some(output) = output_tokens {
+                    raw["usage"]["completion_tokens"] = serde_json::json!(output);
+                }
+                Some(output_tokens.unwrap_or(7))
+            }
+            _ => output_tokens,
+        };
+        let usage = rig::completion::Usage::new()
+            .input_tokens(if api == ProviderApi::AnthropicMessages {
+                16
+            } else {
+                11
+            })
+            .output_tokens(normalized_output)
+            .cached_input_tokens(3)
+            .cache_creation_input_tokens(2)
+            .reasoning_tokens(3);
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let runtime = AgentRuntime::new(
+            RelayModel {
+                end,
+                usage,
+                raw,
+                requests: requests.clone(),
+            },
+            None,
+            crate::tools::ToolCatalogBuilder::new(false)
+                .build()
+                .unwrap(),
+        )
+        .usage_model("test", "test")
+        .history_policy(api, crate::provider::ProviderHistoryPolicy::Native);
+        let mut runner = AgenticLoop::new(runtime, &HookRegistry::default()).spawn_events();
+        let mut rounds = runner.round_requests.take().unwrap();
+        let completed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let completion_count = completed.clone();
+        let host = tokio::spawn(async move {
+            while let Some(request) = rounds.recv().await {
+                match request {
+                    RoundRequest::Context(_, _, reply) => {
+                        let _ = reply.send(Ok(RequestContext {
+                            messages: vec![Message::user("test")],
+                            loaded_tools: Default::default(),
+                            budget: None,
+                            compaction: None,
+                        }));
+                    }
+                    RoundRequest::EndTurn(_, reply) => {
+                        let _ = reply.send(());
+                    }
+                    RoundRequest::Complete(_, _, reply) => {
+                        completion_count.fetch_add(1, Ordering::SeqCst);
+                        let _ = reply.send(Ok(CompletionDecision::Finish));
+                    }
+                    _ => panic!("unexpected round request"),
+                }
+            }
+        });
+        let mut events = Vec::new();
+        while let Some(event) = runner.event_rx.recv().await {
+            if matches!(end, ReplyEnd::Pending)
+                && matches!(&event, AgentEvent::AssistantDelta { original, .. } if original == "answer")
+            {
+                runner.abort();
+            }
+            events.push(event);
+        }
+        host.await.unwrap();
+        let attempts = requests.lock().unwrap().len();
+        (events, attempts, completed.load(Ordering::SeqCst))
+    }
+
+    #[tokio::test]
+    async fn completion_preserves_observation_and_accounting() {
+        use crate::core::reducer::{CoreRunState, reduce_agent_event};
+        use crate::provider::ProviderApi;
+        use crate::transcript::{AgentMessage, TranscriptEntryKind};
+
+        for (api, output_tokens) in [
+            ProviderApi::OpenAiResponses,
+            ProviderApi::OpenAiCompletions,
+            ProviderApi::DeepSeekChat,
+            ProviderApi::AnthropicMessages,
+            ProviderApi::GeminiGenerateContent,
+        ]
+        .into_iter()
+        .flat_map(|api| [Some(0), Some(7), None].map(|output| (api, output)))
+        {
+            let (events, attempts, completed) =
+                relay_events(ReplyEnd::Stop, api, output_tokens).await;
+            assert_eq!((attempts, completed), (1, 1));
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| matches!(event, AgentEvent::Reasoning(_)))
+                    .count(),
+                1
+            );
+            assert!(events.iter().any(|event| matches!(event,
+                AgentEvent::AssistantDelta { original, .. } if original == "answer"
+            )));
+            assert!(events.iter().any(|event| matches!(event,
+            AgentEvent::AssistantFinished { execution, usage, response, .. }
+                if execution.response_id.as_deref() == Some("provider-response")
+                    && execution.observed_usage.output_tokens == output_tokens
+                    && execution.estimated_output_tokens == output_tokens.is_none().then(|| Transcript::estimate_tokens("answer"))
+                    && usage.input == 11
+                    && usage.output == output_tokens.unwrap_or_else(|| Transcript::estimate_tokens("answer"))
+                    && response == "answer"
+        )));
+            assert!(matches!(
+                events.last(),
+                Some(AgentEvent::RunFinished { .. })
+            ));
+            let mut transcript = Transcript::new();
+            let mut state = CoreRunState::default();
+            for event in events {
+                reduce_agent_event(&mut transcript, &mut state, event);
+            }
+            let restored: Transcript =
+                serde_json::from_value(serde_json::to_value(&transcript).unwrap()).unwrap();
+            let TranscriptEntryKind::Message {
+                message:
+                    AgentMessage::Assistant {
+                        execution, usage, ..
+                    },
+            } = &restored.entries.last().unwrap().kind
+            else {
+                panic!("missing assistant history")
+            };
+            assert_eq!(execution.observed_usage.input_tokens, Some(11), "{api:?}");
+            assert_eq!(
+                execution.observed_usage.output_tokens, output_tokens,
+                "{api:?}"
+            );
+            assert_eq!(execution.observed_usage.cache_read_tokens, Some(3));
+            assert_eq!(execution.observed_usage.cache_write_tokens, Some(2));
+            assert_eq!(execution.observed_usage.reasoning_tokens, Some(3));
+            let output = output_tokens.unwrap_or_else(|| Transcript::estimate_tokens("answer"));
+            let input = if api == ProviderApi::AnthropicMessages {
+                16
+            } else {
+                11
+            };
+            let reasoning = if api == ProviderApi::GeminiGenerateContent {
+                3
+            } else {
+                0
+            };
+            assert_eq!(usage.total_tokens, input + output + reasoning);
+            assert_eq!(restored.total_tokens, usage.output);
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_native_relay_never_completes() {
+        let (events, attempts, completed) = relay_events(
+            ReplyEnd::Pending,
+            crate::provider::ProviderApi::OpenAiResponses,
+            Some(0),
+        )
+        .await;
+        assert_eq!((attempts, completed), (1, 0));
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::AssistantDelta { .. }))
+        );
+        assert!(!events.iter().any(|event| matches!(
+            event,
+            AgentEvent::AssistantFinished { .. } | AgentEvent::RunFinished { .. }
+        )));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn native_relay_rejects_incomplete_and_truncated_completions() {
+        for (end, expected_attempts) in [
+            (ReplyEnd::Length, 1),
+            (ReplyEnd::Failed, 1),
+            (ReplyEnd::Aborted, 1),
+            (ReplyEnd::Unknown, 1),
+            (ReplyEnd::Truncated, MAX_PROVIDER_RETRIES + 1),
+        ] {
+            let (events, attempts, completed) =
+                relay_events(end, crate::provider::ProviderApi::OpenAiResponses, Some(0)).await;
+            assert_eq!((attempts, completed), (expected_attempts, 0));
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| matches!(event, AgentEvent::RunFinished { .. }))
+            );
+            assert!(matches!(events.last(), Some(AgentEvent::Error(_))));
+            if matches!(end, ReplyEnd::Truncated) {
+                assert!(
+                    !events
+                        .iter()
+                        .any(|event| matches!(event, AgentEvent::AssistantFinished { .. }))
+                );
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|event| matches!(event, AgentEvent::AssistantInterrupted { .. }))
+                        .count(),
+                    expected_attempts
+                );
+            }
+        }
+    }
+
     #[test]
     fn classifies_prompt_failures_and_retryability() {
-        let max_turns = phi_failure(PromptError::MaxTurnsError {
-            max_turns: 1,
-            chat_history: Box::new(Vec::new()),
-            prompt: Box::new(Message::user("test")),
-        });
-        let internal = phi_failure(PromptError::CompletionError(CompletionError::RequestError(
-            anyhow::anyhow!("steering unavailable").into(),
+        let max_turns = phi_failure(LoopError::MaxTurns(1));
+        let internal = phi_failure(prompt_error(anyhow::anyhow!("steering unavailable")));
+        let ambiguous_provider = phi_failure(LoopError::Provider(ProviderError::Provider(
+            "provider error".to_string(),
         )));
-        let ambiguous_provider = phi_failure(PromptError::CompletionError(
-            CompletionError::ProviderError("provider error".to_string()),
-        ));
         let unavailable = PhiFailure::new(
             PhiFailureKind::ProviderUnavailable,
             "provider unavailable",
@@ -1177,19 +1502,18 @@ mod tests {
                 PhiFailureKind::ProviderRejected,
             ),
         ] {
-            let failure = phi_failure(PromptError::CompletionError(
-                CompletionError::from_http_response(status, "context_length_exceeded"),
-            ));
+            let failure = phi_failure(LoopError::Provider(ProviderError::from_http_response(
+                status,
+                "context_length_exceeded",
+            )));
             assert_eq!(failure.kind, expected);
             assert_eq!(failure.provider_status, Some(status.as_u16()));
         }
-        for message in [
-            "Http client error: error decoding response body",
-            "Stream ended",
+        for error in [
+            ProviderError::Truncated,
+            ProviderError::Stalled(std::time::Duration::from_secs(1)),
         ] {
-            let failure = phi_failure(PromptError::CompletionError(
-                CompletionError::ProviderError(message.into()),
-            ));
+            let failure = phi_failure(LoopError::Provider(error));
             assert_eq!(failure.kind, PhiFailureKind::ProviderUnavailable);
             assert!(failure.is_retryable());
         }

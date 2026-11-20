@@ -1,3 +1,4 @@
+use super::generation::GenerationModel as CompletionModel;
 use super::transport::ProviderTransport;
 use super::{
     ProviderAdapter, ProviderApi, auth, create_chatgpt_client, generation, resolve_api_key,
@@ -13,70 +14,14 @@ use crate::messages::{GenerationSettings, MessageError, MessageErrorKind, Messag
 use crate::models::{ModelDescriptor, ModelInput};
 use crate::permission::runtime::PermissionRuntime;
 use crate::sandbox::Sandbox;
-use rig::client::{CompletionClient, ModelListingClient};
-use rig::completion::{
-    CompletionError, CompletionModel, CompletionRequest, CompletionResponse, Message,
-    ProviderCapabilities,
-};
+use rig::completion::Message;
+use rig::driver::DynModel;
+use rig::error::ProviderError as CompletionError;
 use rig::message::{ToolResultContent, UserContent};
-use rig::providers::openai::responses_api::{ResponsesCompletionModel, ResponsesToolDefinition};
-use rig::providers::{anthropic, deepseek, gemini, ollama, openai, openrouter};
-use rig::streaming::StreamingCompletionResponse;
+use rig::operation::Completion;
+use rig::providers::{anthropic, gemini, ollama, openai};
+use rig::streaming::CompletionStream as StreamingCompletionResponse;
 use std::collections::HashMap;
-
-#[derive(Clone)]
-pub(crate) struct ResponsesModel(ResponsesCompletionModel<ProviderTransport>);
-
-impl From<ResponsesCompletionModel<ProviderTransport>> for ResponsesModel {
-    fn from(model: ResponsesCompletionModel<ProviderTransport>) -> Self {
-        Self(model)
-    }
-}
-
-impl CompletionModel for ResponsesModel {
-    async fn completion(
-        &self,
-        mut request: CompletionRequest,
-    ) -> Result<CompletionResponse, CompletionError> {
-        self.0
-            .clone()
-            .with_tools(take_responses_tools(&mut request))
-            .completion(request)
-            .await
-    }
-
-    async fn stream(
-        &self,
-        mut request: CompletionRequest,
-    ) -> Result<StreamingCompletionResponse, CompletionError> {
-        self.0
-            .clone()
-            .with_tools(take_responses_tools(&mut request))
-            .stream(request)
-            .await
-    }
-
-    fn capabilities(&self) -> ProviderCapabilities {
-        self.0.capabilities()
-    }
-}
-
-pub(super) fn take_responses_tools(
-    request: &mut CompletionRequest,
-) -> Vec<ResponsesToolDefinition> {
-    std::mem::take(&mut request.tools)
-        .into_iter()
-        .map(|tool| {
-            let tool = ResponsesToolDefinition::from(tool);
-            if tool.name == "Agent" {
-                // Rig skips its false strict field; flattened config preserves explicit opt-out.
-                tool.with_config("strict", false.into())
-            } else {
-                tool
-            }
-        })
-        .collect()
-}
 
 #[derive(Clone, Copy, Default)]
 pub(crate) enum ProviderHistoryPolicy {
@@ -167,14 +112,28 @@ pub(crate) struct AnyClient {
 
 #[derive(Clone)]
 enum ClientBackend {
-    OpenRouter(openrouter::Client<ProviderTransport>),
-    OpenAI(openai::Client<ProviderTransport>),
-    OpenAICompletions(openai::CompletionsClient<ProviderTransport>),
+    OpenRouter(openai::OpenAI),
+    OpenAI(openai::OpenAI),
+    OpenAICompletions(openai::OpenAI),
     ChatGPT(auth::ChatGPTClient),
-    Anthropic(anthropic::Client<ProviderTransport>),
-    Gemini(gemini::Client<ProviderTransport>),
-    DeepSeek(deepseek::Client<ProviderTransport>),
-    Ollama(ollama::Client<ProviderTransport>),
+    Anthropic(anthropic::Anthropic),
+    Gemini(gemini::Gemini),
+    DeepSeek(openai::OpenAI),
+    Ollama(ollama::Ollama),
+}
+
+impl ClientBackend {
+    fn api(&self) -> ProviderApi {
+        match self {
+            Self::OpenRouter(_) | Self::OpenAICompletions(_) => ProviderApi::OpenAiCompletions,
+            Self::OpenAI(_) => ProviderApi::OpenAiResponses,
+            Self::ChatGPT(_) => ProviderApi::OpenAiCodexResponses,
+            Self::Anthropic(_) => ProviderApi::AnthropicMessages,
+            Self::Gemini(_) => ProviderApi::GeminiGenerateContent,
+            Self::DeepSeek(_) => ProviderApi::DeepSeekChat,
+            Self::Ollama(_) => ProviderApi::OllamaChat,
+        }
+    }
 }
 
 impl AnyClient {
@@ -211,19 +170,22 @@ impl AnyClient {
 
     fn completion_model(&self, name: impl Into<String>) -> AnyModel {
         let name = name.into();
-        match &self.backend {
-            ClientBackend::OpenRouter(client) => {
-                AnyModel::OpenRouter(client.completion_model(name))
+        let model = match &self.backend {
+            ClientBackend::OpenRouter(client) | ClientBackend::OpenAICompletions(client) => {
+                client.chat(name).erase()
             }
-            ClientBackend::OpenAI(client) => AnyModel::OpenAI(client.completion_model(name).into()),
-            ClientBackend::OpenAICompletions(client) => {
-                AnyModel::OpenAICompletions(client.completion_model(name))
+            ClientBackend::OpenAI(client) => client.responses(name).erase(),
+            ClientBackend::ChatGPT(client) => {
+                return AnyModel::ChatGPT(client.completion_model(name));
             }
-            ClientBackend::ChatGPT(client) => AnyModel::ChatGPT(client.completion_model(name)),
-            ClientBackend::Anthropic(client) => AnyModel::Anthropic(client.completion_model(name)),
-            ClientBackend::Gemini(client) => AnyModel::Gemini(client.completion_model(name)),
-            ClientBackend::DeepSeek(client) => AnyModel::DeepSeek(client.completion_model(name)),
-            ClientBackend::Ollama(client) => AnyModel::Ollama(client.completion_model(name)),
+            ClientBackend::Anthropic(client) => client.completion(name).erase(),
+            ClientBackend::Gemini(client) => client.completion(name).erase(),
+            ClientBackend::DeepSeek(client) => client.chat(name).erase(),
+            ClientBackend::Ollama(client) => client.native_completion(name).erase(),
+        };
+        AnyModel::Native {
+            model,
+            api: self.backend.api(),
         }
     }
 
@@ -245,7 +207,7 @@ impl AnyClient {
                 client.list_models().await?
             }
             ClientBackend::OpenAICompletions(client) if self.provider_id != "openai" => {
-                client.clone().responses_api().list_models().await?
+                client.list_models().await?
             }
             _ => anyhow::bail!("model discovery is not supported for {}", self.provider_id),
         };
@@ -274,17 +236,16 @@ async fn run_summarizer<M>(model: M, prompt: String) -> anyhow::Result<String>
 where
     M: CompletionModel + Clone + 'static,
 {
-    let request = generation::request_builder(
-        &model,
-        vec![Message::user(prompt)],
-        ProviderHistoryPolicy::Native,
-    )?
-    .preamble("You are a conversation summarizer.".to_string())
-    .build();
+    let request =
+        generation::request_builder(vec![Message::user(prompt)], ProviderHistoryPolicy::Native)?
+            .preamble("You are a conversation summarizer.".to_string());
     let response = generation::PreparedGeneration::new(model, request)?
         .complete()
         .await
         .map_err(|error| anyhow::anyhow!("Compression failed: {error}"))?;
+    if let Some(error) = generation::response_failure(&response) {
+        anyhow::bail!("Compression failed: {error}");
+    }
     anyhow::ensure!(
         !response
             .finish_reason()
@@ -318,16 +279,8 @@ impl ResolvedModel {
     > {
         let descriptor = &self.descriptor;
         match self.backend {
-            AnyModel::OpenRouter(model) => prepare_message(model, descriptor, request, settings),
-            AnyModel::OpenAI(model) => prepare_message(model, descriptor, request, settings),
-            AnyModel::OpenAICompletions(model) => {
-                prepare_message(model, descriptor, request, settings)
-            }
+            AnyModel::Native { model, .. } => prepare_message(model, descriptor, request, settings),
             AnyModel::ChatGPT(model) => prepare_message(model, descriptor, request, settings),
-            AnyModel::Anthropic(model) => prepare_message(model, descriptor, request, settings),
-            AnyModel::Gemini(model) => prepare_message(model, descriptor, request, settings),
-            AnyModel::DeepSeek(model) => prepare_message(model, descriptor, request, settings),
-            AnyModel::Ollama(model) => prepare_message(model, descriptor, request, settings),
         }
     }
 }
@@ -351,7 +304,6 @@ fn prepare_message<M: CompletionModel + Clone + Send + 'static>(
         })
         .collect();
     let mut builder = generation::request_builder(
-        &model,
         messages,
         ProviderHistoryPolicy::for_model(descriptor.api, &descriptor.input),
     )
@@ -374,116 +326,72 @@ fn prepare_message<M: CompletionModel + Clone + Send + 'static>(
     if let Some(temperature) = settings.temperature() {
         builder = builder.temperature(temperature);
     }
-    if let Some(parameters) = generation::model_thinking_params(
-        descriptor.api,
+    builder = generation::ReasoningSettings::new(
         descriptor,
         settings.thinking_level().map(|level| level.as_str()),
         None,
-    ) {
-        builder = builder.additional_params(parameters);
-    }
+    )
+    .map_err(|error| {
+        MessageError::new(
+            MessageErrorKind::InvalidRequest,
+            "unsupported thinking level",
+        )
+        .with_source(error.into())
+    })?
+    .apply(builder);
     if let MessageOutput::JsonSchema { schema } = request.output() {
-        let schema = serde_json::from_value(schema.clone()).map_err(|error| {
-            MessageError::new(
-                MessageErrorKind::InvalidRequest,
-                "invalid output schema document",
-            )
-            .with_source(error.into())
-        })?;
+        let schema =
+            serde_json::from_value::<rig::schemars::Schema>(schema.clone()).map_err(|error| {
+                MessageError::new(
+                    MessageErrorKind::InvalidRequest,
+                    "invalid output schema document",
+                )
+                .with_source(error.into())
+            })?;
         builder = builder.output_schema(schema);
     }
-    let prepared =
-        generation::PreparedGeneration::new(model, builder.build()).map_err(|error| {
-            MessageError::new(
-                MessageErrorKind::InvalidRequest,
-                "generation request could not be prepared",
-            )
-            .with_source(error.into())
-        })?;
+    let prepared = generation::PreparedGeneration::new(model, builder).map_err(|error| {
+        MessageError::new(
+            MessageErrorKind::InvalidRequest,
+            "generation request could not be prepared",
+        )
+        .with_source(error.into())
+    })?;
     Ok(Box::pin(prepared.start_attempt()))
 }
 
 enum AnyModel {
-    OpenRouter(openrouter::completion::CompletionModel<ProviderTransport>),
-    OpenAI(ResponsesModel),
-    OpenAICompletions(openai::completion::CompletionModel<ProviderTransport>),
+    Native {
+        model: DynModel<Completion>,
+        api: ProviderApi,
+    },
     ChatGPT(auth::ChatGPTModel),
-    Anthropic(anthropic::completion::CompletionModel<ProviderTransport>),
-    Gemini(gemini::completion::CompletionModel<ProviderTransport>),
-    DeepSeek(deepseek::CompletionModel<ProviderTransport>),
-    Ollama(ollama::CompletionModel<ProviderTransport>),
 }
 
 impl AnyModel {
     fn api(&self) -> ProviderApi {
         match self {
-            Self::OpenRouter(_) | Self::OpenAICompletions(_) => ProviderApi::OpenAiCompletions,
-            Self::OpenAI(_) => ProviderApi::OpenAiResponses,
+            Self::Native { api, .. } => *api,
             Self::ChatGPT(_) => ProviderApi::OpenAiCodexResponses,
-            Self::Anthropic(_) => ProviderApi::AnthropicMessages,
-            Self::Gemini(_) => ProviderApi::GeminiGenerateContent,
-            Self::DeepSeek(_) => ProviderApi::DeepSeekChat,
-            Self::Ollama(_) => ProviderApi::OllamaChat,
         }
     }
 
     async fn summarize(self, prompt: String) -> anyhow::Result<String> {
+        // Keep native provider futures out of the execution host's inline compaction state.
         match self {
-            Self::OpenRouter(model) => run_summarizer(model, prompt).await,
-            Self::OpenAI(model) => run_summarizer(model, prompt).await,
-            Self::OpenAICompletions(model) => run_summarizer(model, prompt).await,
-            Self::ChatGPT(model) => run_summarizer(model, prompt).await,
-            Self::Anthropic(model) => run_summarizer(model, prompt).await,
-            Self::Gemini(model) => run_summarizer(model, prompt).await,
-            Self::DeepSeek(model) => run_summarizer(model, prompt).await,
-            Self::Ollama(model) => run_summarizer(model, prompt).await,
+            Self::Native { model, .. } => Box::pin(run_summarizer(model, prompt)).await,
+            Self::ChatGPT(model) => Box::pin(run_summarizer(model, prompt)).await,
         }
     }
 }
 
 #[derive(Clone)]
 pub(crate) enum AnyRuntime {
-    OpenRouter(AgentRuntime<openrouter::completion::CompletionModel<ProviderTransport>>),
-    OpenAI(AgentRuntime<ResponsesModel>),
-    OpenAICompletions(AgentRuntime<openai::completion::CompletionModel<ProviderTransport>>),
+    Native {
+        api: ProviderApi,
+        runtime: AgentRuntime<DynModel<Completion>>,
+    },
     ChatGPT(AgentRuntime<auth::ChatGPTModel>),
-    Anthropic(AgentRuntime<anthropic::completion::CompletionModel<ProviderTransport>>),
-    Gemini(AgentRuntime<gemini::completion::CompletionModel<ProviderTransport>>),
-    DeepSeek(AgentRuntime<deepseek::CompletionModel<ProviderTransport>>),
-    Ollama(AgentRuntime<ollama::CompletionModel<ProviderTransport>>),
-}
-
-macro_rules! map_runtime_client {
-    ($runtime:expr, $client:expr, |$inner:ident, $provider:ident| $body:expr) => {
-        match ($runtime, &$client.backend) {
-            (AnyRuntime::OpenRouter($inner), ClientBackend::OpenRouter($provider)) => {
-                $body.map(AnyRuntime::OpenRouter)
-            }
-            (AnyRuntime::OpenAI($inner), ClientBackend::OpenAI($provider)) => {
-                $body.map(AnyRuntime::OpenAI)
-            }
-            (
-                AnyRuntime::OpenAICompletions($inner),
-                ClientBackend::OpenAICompletions($provider),
-            ) => $body.map(AnyRuntime::OpenAICompletions),
-            (AnyRuntime::ChatGPT($inner), ClientBackend::ChatGPT($provider)) => {
-                $body.map(AnyRuntime::ChatGPT)
-            }
-            (AnyRuntime::Anthropic($inner), ClientBackend::Anthropic($provider)) => {
-                $body.map(AnyRuntime::Anthropic)
-            }
-            (AnyRuntime::Gemini($inner), ClientBackend::Gemini($provider)) => {
-                $body.map(AnyRuntime::Gemini)
-            }
-            (AnyRuntime::DeepSeek($inner), ClientBackend::DeepSeek($provider)) => {
-                $body.map(AnyRuntime::DeepSeek)
-            }
-            (AnyRuntime::Ollama($inner), ClientBackend::Ollama($provider)) => {
-                $body.map(AnyRuntime::Ollama)
-            }
-            _ => anyhow::bail!("agent runtime requires the active provider client"),
-        }
-    };
 }
 
 impl AnyRuntime {
@@ -494,13 +402,22 @@ impl AnyRuntime {
         options: &AgentOptions,
         cfg: &RuntimeConfig,
     ) -> anyhow::Result<Self> {
-        if let Some(descriptor) = descriptor {
-            client.resolve_model(descriptor)?;
-        }
-        map_runtime_client!(self, client, |runtime, provider| {
-            let runtime = if let Some(descriptor) = descriptor {
-                runtime
-                    .model(provider.completion_model(descriptor.id.clone()).into())
+        let api = match &self {
+            Self::Native { api, .. } => *api,
+            Self::ChatGPT(_) => ProviderApi::OpenAiCodexResponses,
+        };
+        anyhow::ensure!(
+            api == client.backend.api(),
+            "agent runtime requires the active provider client"
+        );
+        let Some(descriptor) = descriptor else {
+            return Ok(self);
+        };
+        let candidate = client.resolve_model(descriptor)?.backend;
+        macro_rules! configure_runtime {
+            ($runtime:ident, $model:ident) => {
+                $runtime
+                    .model($model)
                     .usage_model(&descriptor.provider, &descriptor.id)
                     .model_cost(descriptor.cost.clone())
                     .history_policy(
@@ -508,16 +425,24 @@ impl AnyRuntime {
                         ProviderHistoryPolicy::for_model(descriptor.api, &descriptor.input),
                     )
                     .max_tokens(options.max_tokens.or(Some(descriptor.max_output_tokens)))
-                    .additional_params(builder::model_thinking_params(
-                        descriptor.api,
-                        descriptor,
-                        options,
-                        cfg,
-                    ))
-            } else {
-                runtime
+                    .thinking_level(
+                        options
+                            .thinking_level
+                            .as_deref()
+                            .or_else(|| cfg.default_thinking_level()),
+                    )
+                    .reasoning(builder::model_reasoning(descriptor, options, cfg)?)
             };
-            Ok(runtime)
+        }
+        Ok(match (self, candidate) {
+            (Self::Native { api, runtime }, AnyModel::Native { model, .. }) => Self::Native {
+                api,
+                runtime: configure_runtime!(runtime, model),
+            },
+            (Self::ChatGPT(runtime), AnyModel::ChatGPT(model)) => {
+                Self::ChatGPT(configure_runtime!(runtime, model))
+            }
+            _ => anyhow::bail!("agent runtime requires the active provider client"),
         })
     }
 }
@@ -540,73 +465,52 @@ pub(crate) fn create_client(
         resolve_api_key(provider.adapter, provider.api_key.as_deref(), api_key)?
     };
 
+    let openai_client = |dialect: &openai::wire::Dialect| {
+        let mut config = openai::OpenAIConfig::with_key(dialect, key.clone());
+        if let Some(base_url) = &provider.base_url {
+            config = config.with_base_url(base_url.clone());
+        }
+        config.connect(ProviderTransport::default())
+    };
     let backend = match (provider.adapter, provider.api) {
         (ProviderAdapter::OpenAI, ProviderApi::OpenAiResponses) => {
-            let mut builder = openai::Client::builder()
-                .api_key(&key)
-                .http_client(ProviderTransport::default());
-            if let Some(base_url) = &provider.base_url {
-                builder = builder.base_url(base_url);
-            }
-            ClientBackend::OpenAI(builder.build()?)
+            ClientBackend::OpenAI(openai_client(&openai::wire::OPENAI))
         }
         (ProviderAdapter::OpenAI, ProviderApi::OpenAiCompletions) => {
-            let mut builder = openai::CompletionsClient::builder()
-                .api_key(&key)
-                .http_client(ProviderTransport::default());
-            if let Some(base_url) = &provider.base_url {
-                builder = builder.base_url(base_url);
-            }
-            ClientBackend::OpenAICompletions(builder.build()?)
+            ClientBackend::OpenAICompletions(openai_client(&openai::wire::OPENAI))
         }
         (ProviderAdapter::ChatGPT, ProviderApi::OpenAiCodexResponses) => {
             ClientBackend::ChatGPT(create_chatgpt_client(provider.id())?)
         }
         (ProviderAdapter::Anthropic, ProviderApi::AnthropicMessages) => {
-            let mut builder = anthropic::Client::builder()
-                .api_key(&key)
-                .http_client(ProviderTransport::default());
+            let mut config = anthropic::AnthropicConfig::new(key.clone());
             if let Some(base_url) = &provider.base_url {
-                builder = builder.base_url(base_url);
+                config = config.with_base_url(base_url);
             }
-            ClientBackend::Anthropic(builder.build()?)
+            ClientBackend::Anthropic(config.connect(ProviderTransport::default()))
         }
         (ProviderAdapter::Gemini, ProviderApi::GeminiGenerateContent) => {
-            let mut builder = gemini::Client::builder()
-                .api_key(&key)
-                .http_client(ProviderTransport::default());
+            let mut config = gemini::GeminiConfig::new(key.clone());
             if let Some(base_url) = &provider.base_url {
-                builder = builder.base_url(base_url);
+                config = config.with_base_url(base_url.clone());
             }
-            ClientBackend::Gemini(builder.build()?)
+            ClientBackend::Gemini(config.connect(ProviderTransport::default()))
         }
         (ProviderAdapter::DeepSeek, ProviderApi::DeepSeekChat) => {
-            let mut builder = deepseek::Client::builder()
-                .api_key(&key)
-                .http_client(ProviderTransport::default());
-            if let Some(base_url) = &provider.base_url {
-                builder = builder.base_url(base_url);
-            }
-            ClientBackend::DeepSeek(builder.build()?)
+            ClientBackend::DeepSeek(openai_client(&openai::wire::DEEPSEEK))
         }
         (ProviderAdapter::Ollama, ProviderApi::OllamaChat) => {
-            let key: ollama::OllamaApiKey = key.as_str().into();
-            let mut builder = ollama::Client::builder()
-                .api_key(key)
-                .http_client(ProviderTransport::default());
-            if let Some(base_url) = &provider.base_url {
-                builder = builder.base_url(base_url);
+            let mut config = ollama::OllamaConfig::new();
+            if !key.is_empty() {
+                config = config.with_api_key(key.clone());
             }
-            ClientBackend::Ollama(builder.build()?)
+            if let Some(base_url) = &provider.base_url {
+                config = config.with_base_url(base_url);
+            }
+            ClientBackend::Ollama(config.connect(ProviderTransport::default()))
         }
         (ProviderAdapter::OpenRouter, ProviderApi::OpenAiCompletions) => {
-            let mut builder = openrouter::Client::builder()
-                .api_key(&key)
-                .http_client(ProviderTransport::default());
-            if let Some(base_url) = &provider.base_url {
-                builder = builder.base_url(base_url);
-            }
-            ClientBackend::OpenRouter(builder.build()?)
+            ClientBackend::OpenRouter(openai_client(&openai::wire::OPENROUTER))
         }
         _ => anyhow::bail!("provider adapter and API protocol are incompatible"),
     };
@@ -645,31 +549,15 @@ pub(crate) async fn build_runtime(
         tool_declarations,
         mcp_manager,
     };
+    // Bound preparation frames across heterogeneous runtime construction branches.
     Ok(match backend {
-        AnyModel::OpenRouter(model) => {
-            AnyRuntime::OpenRouter(builder::build_runtime_inner(model, provider_api, build).await?)
-        }
-        AnyModel::OpenAI(model) => {
-            AnyRuntime::OpenAI(builder::build_runtime_inner(model, provider_api, build).await?)
-        }
-        AnyModel::OpenAICompletions(model) => AnyRuntime::OpenAICompletions(
-            builder::build_runtime_inner(model, provider_api, build).await?,
+        AnyModel::Native { model, .. } => AnyRuntime::Native {
+            api: provider_api,
+            runtime: Box::pin(builder::build_runtime_inner(model, provider_api, build)).await?,
+        },
+        AnyModel::ChatGPT(model) => AnyRuntime::ChatGPT(
+            Box::pin(builder::build_runtime_inner(model, provider_api, build)).await?,
         ),
-        AnyModel::ChatGPT(model) => {
-            AnyRuntime::ChatGPT(builder::build_runtime_inner(model, provider_api, build).await?)
-        }
-        AnyModel::Anthropic(model) => {
-            AnyRuntime::Anthropic(builder::build_runtime_inner(model, provider_api, build).await?)
-        }
-        AnyModel::Gemini(model) => {
-            AnyRuntime::Gemini(builder::build_runtime_inner(model, provider_api, build).await?)
-        }
-        AnyModel::DeepSeek(model) => {
-            AnyRuntime::DeepSeek(builder::build_runtime_inner(model, provider_api, build).await?)
-        }
-        AnyModel::Ollama(model) => {
-            AnyRuntime::Ollama(builder::build_runtime_inner(model, provider_api, build).await?)
-        }
     })
 }
 
@@ -683,15 +571,14 @@ mod tests {
             data: rig::message::DocumentSourceKind::Base64("iVBORw0KGgo=".into()),
             media_type: Some(rig::message::ImageMediaType::PNG),
             detail: None,
-            additional_params: None,
+            native: None,
         };
         let messages = ["first", "second"]
             .into_iter()
             .map(|id| Message::User {
-                content: vec![UserContent::tool_result_for(
-                    rig::message::ToolCallId::new_or_mint(id),
-                    None,
-                    "Codemode",
+                content: vec![UserContent::tool_result(
+                    rig::message::CallId::from_wire(id),
+                    rig::message::ToolName::new("Codemode").unwrap(),
                     vec![ToolResultContent::Image(image.clone())],
                 )],
             })
@@ -742,8 +629,57 @@ mod tests {
                         2
                     );
                 }
-                assert!(matches!(prepared.last(), Some(Message::Assistant { .. })));
+                assert!(matches!(prepared.last(), Some(Message::Assistant(_))));
             }
+        }
+    }
+
+    #[derive(Clone)]
+    struct SummaryModel(rig::completion::CompletionResponse);
+
+    impl CompletionModel for SummaryModel {
+        async fn completion(
+            &self,
+            _request: rig::completion::CompletionRequest,
+        ) -> Result<rig::completion::CompletionResponse, CompletionError> {
+            Ok(self.0.clone())
+        }
+
+        async fn stream(
+            &self,
+            _request: rig::completion::CompletionRequest,
+        ) -> Result<StreamingCompletionResponse, CompletionError> {
+            unreachable!("compaction uses one-shot completion")
+        }
+    }
+
+    #[tokio::test]
+    async fn compaction_rejects_failed_and_aborted_responses() {
+        let response = rig::completion::CompletionResponse::new(
+            vec![rig::completion::AssistantContent::text("summary")],
+            Default::default(),
+            rig::message::Origin::new("openai.responses", "openai", "model"),
+            serde_json::Value::Null,
+        )
+        .with_finish_reason(rig::completion::FinishReason::Stop);
+        assert_eq!(
+            run_summarizer(SummaryModel(response.clone()), "history".into())
+                .await
+                .unwrap(),
+            "summary"
+        );
+        for aborted in [false, true] {
+            let mut failed = response.clone();
+            if aborted {
+                failed.aborted = Some("provider aborted".into());
+            } else {
+                failed.error = Some("provider failed".into());
+            }
+            assert!(
+                run_summarizer(SummaryModel(failed), "history".into())
+                    .await
+                    .is_err()
+            );
         }
     }
 
@@ -754,7 +690,6 @@ mod tests {
             name: "Test Model".to_string(),
             api,
             reasoning: false,
-            thinking_level_map: None,
             input: vec![crate::models::ModelInput::Text],
             context_window: 128_000,
             max_output_tokens: 16_384,
@@ -764,7 +699,7 @@ mod tests {
 
     #[tokio::test]
     async fn responses_sends_explicit_agent_strict_false() {
-        use rig::completion::{CompletionModel, ToolDefinition};
+        use rig::completion::ToolDefinition;
         use serde_json::{Value, json};
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
@@ -781,7 +716,7 @@ mod tests {
         let ClientBackend::OpenAI(client) = client.backend else {
             panic!("expected Responses client");
         };
-        let model = ResponsesModel::from(client.completion_model("test-model"));
+        let model = client.responses("test-model").erase();
         use rig::tool::Tool;
         let agent = crate::agent::tools::AgentTool::new(
             tokio::sync::mpsc::unbounded_channel().0,
@@ -789,21 +724,18 @@ mod tests {
             None,
         );
         let parameters = agent.parameters();
-        let request = model
-            .completion_request("Inspect.")
-            .tools(vec![
-                ToolDefinition {
-                    name: "Agent".into(),
-                    description: agent.description(),
-                    parameters: parameters.clone(),
-                },
-                ToolDefinition {
-                    name: "Task".into(),
-                    description: "Track work".into(),
-                    parameters: json!({"type":"object", "properties":{}}),
-                },
-            ])
-            .build();
+        let request = rig::completion::CompletionRequest::new("Inspect.").tools(vec![
+            ToolDefinition::new(
+                rig::message::ToolName::new("Agent").unwrap(),
+                agent.description(),
+                parameters.clone(),
+            ),
+            ToolDefinition::new(
+                rig::message::ToolName::new("Task").unwrap(),
+                "Track work",
+                json!({"type":"object", "properties":{}}),
+            ),
+        ]);
 
         for streaming in [false, true] {
             let capture = async {
@@ -835,7 +767,7 @@ mod tests {
                 let run = async {
                     use futures::StreamExt;
                     if streaming {
-                        model.stream(request.clone()).await.unwrap().next().await;
+                        model.stream(request.clone()).unwrap().next().await;
                     } else {
                         let _ = model.completion(request.clone()).await;
                     }
@@ -857,7 +789,91 @@ mod tests {
             );
             assert_eq!(schema["required"], json!(["action"]));
             assert!(schema["properties"].get("role").is_some());
-            assert!(tool("Task").get("strict").is_none());
+            assert_eq!(tool("Task").get("strict"), Some(&json!(false)));
+        }
+    }
+
+    #[test]
+    fn erased_models_preserve_provider_protocol_and_identity() {
+        for (provider, api) in [
+            ("openrouter", ProviderApi::OpenAiCompletions),
+            ("openai", ProviderApi::OpenAiResponses),
+            ("anthropic", ProviderApi::AnthropicMessages),
+            ("google", ProviderApi::GeminiGenerateContent),
+            ("deepseek", ProviderApi::DeepSeekChat),
+            ("ollama", ProviderApi::OllamaChat),
+        ] {
+            let client = create_client(provider, Some("test-key"), &HashMap::new()).unwrap();
+            let resolved = client
+                .resolve_model(&test_descriptor(provider, api))
+                .unwrap();
+            assert_eq!(resolved.backend.api(), api);
+            let model = match resolved.backend {
+                AnyModel::Native { model, .. } => model,
+                AnyModel::ChatGPT(_) => unreachable!(),
+            };
+            assert_eq!(model.id(), Some("test-model"));
+            assert_eq!(model.clone().id(), model.id());
+        }
+    }
+
+    #[test]
+    fn erased_runtime_replacement_preserves_protocol_validation() {
+        let client = create_client("openai", Some("test-key"), &HashMap::new()).unwrap();
+        let descriptor = test_descriptor("openai", ProviderApi::OpenAiResponses);
+        let AnyModel::Native { model, api } = client.resolve_model(&descriptor).unwrap().backend
+        else {
+            panic!("expected native model");
+        };
+        let runtime = AnyRuntime::Native {
+            api,
+            runtime: AgentRuntime::new(
+                model,
+                None,
+                crate::tools::ToolCatalogBuilder::new(false)
+                    .build()
+                    .unwrap(),
+            )
+            .usage_model(&descriptor.provider, &descriptor.id)
+            .history_policy(api, ProviderHistoryPolicy::Native),
+        };
+        let options = AgentOptions::default();
+        let config = RuntimeConfig::default();
+        let mut replacement = descriptor.clone();
+        replacement.id = "replacement-model".into();
+        assert!(
+            runtime
+                .clone()
+                .with_model(&client, Some(&replacement), &options, &config)
+                .is_ok()
+        );
+        assert!(
+            runtime
+                .clone()
+                .with_model(&client, None, &options, &config)
+                .is_ok()
+        );
+        replacement.api = ProviderApi::OpenAiCompletions;
+        assert!(
+            runtime
+                .clone()
+                .with_model(&client, Some(&replacement), &options, &config)
+                .is_err()
+        );
+        let anthropic = create_client("anthropic", Some("test-key"), &HashMap::new()).unwrap();
+        for descriptor in [
+            None,
+            Some(&test_descriptor(
+                "anthropic",
+                ProviderApi::AnthropicMessages,
+            )),
+        ] {
+            assert!(
+                runtime
+                    .clone()
+                    .with_model(&anthropic, descriptor, &options, &config)
+                    .is_err()
+            );
         }
     }
 

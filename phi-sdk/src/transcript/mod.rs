@@ -9,10 +9,11 @@ mod types;
 
 pub use context::TranscriptContext;
 pub use types::{
-    AgentMessage, ContentBlock, ContextContent, ContextKey, ContextReplacement, ContextScope,
-    ContextSource, ImageSource, ReasoningMetadata, ReasoningMetadataContent, SharedText,
-    SwitchSnapshot, SwitchSnapshotRecord, TranscriptEntry, TranscriptEntryKind, TranscriptToolCall,
-    TranscriptToolExchange, TranscriptToolResult, Usage, UserContentBlock,
+    AgentMessage, AssistantExecution, ContentBlock, ContextContent, ContextKey, ContextReplacement,
+    ContextScope, ContextSource, ImageSource, ReasoningMetadata, ReasoningMetadataContent,
+    ReplayMetadata, SharedText, SwitchSnapshot, SwitchSnapshotRecord, TranscriptEntry,
+    TranscriptEntryKind, TranscriptToolCall, TranscriptToolExchange, TranscriptToolResult, Usage,
+    UsageObservation, UserContentBlock,
 };
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Transcript {
@@ -65,6 +66,7 @@ impl Transcript {
         self.append_entry(TranscriptEntryKind::Message {
             message: AgentMessage::Agent {
                 content: vec![ContentBlock::Text {
+                    metadata: None,
                     text: SharedText::new(content),
                 }],
             },
@@ -93,6 +95,7 @@ impl Transcript {
                 source,
                 scope,
                 content: vec![ContentBlock::Text {
+                    metadata: None,
                     text: SharedText::new(content),
                 }],
             },
@@ -109,7 +112,7 @@ impl Transcript {
 
     pub fn append_assistant_message(
         &mut self,
-        id: Option<CompactString>,
+        execution: AssistantExecution,
         turn_id: Option<CompactString>,
         content: Vec<ContentBlock>,
         provider: CompactString,
@@ -119,7 +122,7 @@ impl Transcript {
         stop_reason: CompactString,
     ) {
         self.append_assistant_with_switch(
-            id,
+            execution,
             turn_id,
             content,
             provider,
@@ -133,7 +136,7 @@ impl Transcript {
 
     pub(crate) fn append_assistant_with_switch(
         &mut self,
-        id: Option<CompactString>,
+        execution: AssistantExecution,
         turn_id: Option<CompactString>,
         content: Vec<ContentBlock>,
         provider: CompactString,
@@ -150,7 +153,7 @@ impl Transcript {
         let switch = switch.map(|snapshot| self.register_switch_snapshot(snapshot));
         self.append_entry(TranscriptEntryKind::Message {
             message: AgentMessage::Assistant {
-                id,
+                execution,
                 turn_id,
                 content,
                 provider,
@@ -312,6 +315,7 @@ impl Transcript {
                 };
                 if offset > cursor {
                     content.push(ContentBlock::Text {
+                        metadata: None,
                         text: SharedText::new(&output[cursor..offset]),
                     });
                 }
@@ -323,6 +327,7 @@ impl Transcript {
         }
         if cursor < output.len() || content.is_empty() {
             content.push(ContentBlock::Text {
+                metadata: None,
                 text: SharedText::new(&output[cursor..]),
             });
         }
@@ -551,7 +556,7 @@ mod tests {
                 };
                 transcript.select_branch(Some(&root)).unwrap();
                 transcript.append_assistant_with_switch(
-                    None, None, Vec::new(), snapshot.provider.clone(), Some(crate::provider::ProviderApi::OpenAiCompletions), snapshot.model.clone(),
+                    Default::default(), None, Vec::new(), snapshot.provider.clone(), Some(crate::provider::ProviderApi::OpenAiCompletions), snapshot.model.clone(),
                     Some(snapshot), Usage::default(), "stop".into(),
                 );
                 let TranscriptEntryKind::Message { message: AgentMessage::Assistant { switch, .. } } =
@@ -567,7 +572,7 @@ mod tests {
             let first_id = format!("{}-1", first.name);
             transcript.select_branch(Some(&root)).unwrap();
             transcript.append_assistant_with_switch(
-                None, None, Vec::new(), first.provider.clone(), Some(crate::provider::ProviderApi::OpenAiCompletions), first.model.clone(),
+                Default::default(), None, Vec::new(), first.provider.clone(), Some(crate::provider::ProviderApi::OpenAiCompletions), first.model.clone(),
                 Some(first), Usage::default(), "stop".into(),
             );
             proptest::prop_assert_eq!(transcript.switch_snapshots.len(), expected.len());
@@ -592,7 +597,7 @@ mod tests {
             prompt: None,
         };
         transcript.append_assistant_with_switch(
-            None,
+            Default::default(),
             None,
             Vec::new(),
             "provider".into(),
@@ -623,9 +628,12 @@ mod tests {
         let mut transcript = Transcript::new();
         let text = SharedText::new("committed response");
         transcript.append_assistant_message(
+            Default::default(),
             None,
-            None,
-            vec![ContentBlock::Text { text: text.clone() }],
+            vec![ContentBlock::Text {
+                metadata: None,
+                text: text.clone(),
+            }],
             CompactString::new("provider"),
             crate::provider::ProviderApi::OpenAiCompletions,
             CompactString::new("model"),
@@ -639,7 +647,10 @@ mod tests {
         else {
             panic!("assistant entry missing");
         };
-        let ContentBlock::Text { text: committed } = &content[0] else {
+        let ContentBlock::Text {
+            text: committed, ..
+        } = &content[0]
+        else {
             panic!("assistant text missing");
         };
         assert!(Arc::ptr_eq(&committed.shared(), &text.shared()));
@@ -747,6 +758,7 @@ mod tests {
                     "kind": "message",
                     "message": {
                         "role": "assistant",
+                        "execution": AssistantExecution::default(),
                         "content": [{
                             "type": "tool_call",
                             "id": "call",
@@ -785,6 +797,7 @@ mod tests {
                     "kind": "message",
                     "message": {
                         "role": "assistant",
+                        "execution": AssistantExecution::default(),
                         "content": [{
                             "type": "tool_call",
                             "id": "call",

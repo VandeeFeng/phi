@@ -1191,7 +1191,7 @@ mod tests {
 
     fn append_child_activity(child: &mut Session) {
         child.append_assistant_message(
-            None,
+            Default::default(),
             None,
             vec![
                 ContentBlock::Thinking {
@@ -1199,9 +1199,12 @@ mod tests {
                     metadata: None,
                 },
                 ContentBlock::Text {
+                    metadata: None,
                     text: SharedText::new("private assistant body"),
                 },
                 ContentBlock::ToolCall {
+                    metadata: None,
+                    invalid_arguments: None,
                     id: "call".into(),
                     name: "Bash".into(),
                     args: serde_json::json!({"command": "ls -la"}),
@@ -1222,6 +1225,7 @@ mod tests {
                 provider_call_id: None,
                 provider_item_id: None,
                 content: vec![ContentBlock::Text {
+                    metadata: None,
                     text: SharedText::new("private tool body"),
                 }],
                 is_error: false,
@@ -1254,6 +1258,7 @@ mod tests {
                 provider_call_id: None,
                 provider_item_id: None,
                 content: vec![ContentBlock::Text {
+                    metadata: None,
                     text: serde_json::json!({"run_id": run_id, "status": "accepted"})
                         .to_string()
                         .into(),
@@ -1327,9 +1332,11 @@ mod tests {
         let mut parent =
             crate::session::new("local", "test", 1_000, &std::env::current_dir().unwrap());
         parent.append_assistant_message(
-            None,
+            Default::default(),
             None,
             vec![ContentBlock::ToolCall {
+                metadata: None,
+                invalid_arguments: None,
                 id: "workflow-call".into(),
                 name: "Workflow".into(),
                 args: serde_json::json!({}),
@@ -1343,9 +1350,10 @@ mod tests {
             "tool_use".into(),
         );
         parent.append_assistant_message(
-            None,
+            Default::default(),
             None,
             vec![ContentBlock::Text {
+                metadata: None,
                 text: "parent continuation".into(),
             }],
             "local".into(),
@@ -1581,6 +1589,7 @@ mod tests {
                 provider_call_id: None,
                 provider_item_id: None,
                 content: vec![ContentBlock::Text {
+                    metadata: None,
                     text: SharedText::new(
                         r#"{"agentId":"unrelated","agent":"misleading-receipt"}"#,
                     ),
@@ -1670,9 +1679,11 @@ mod tests {
         let mut parent =
             crate::session::new("local", "test", 1_000, &std::env::current_dir().unwrap());
         parent.append_assistant_message(
-            None,
+            Default::default(),
             None,
             vec![ContentBlock::ToolCall {
+                metadata: None,
+                invalid_arguments: None,
                 id: "agent-call".into(),
                 name: "Agent".into(),
                 args: serde_json::json!({"role": "probe"}),
@@ -1714,6 +1725,7 @@ mod tests {
                 provider_call_id: None,
                 provider_item_id: None,
                 content: vec![ContentBlock::Text {
+                    metadata: None,
                     text: SharedText::new(r#"{"agentId":"child"}"#),
                 }],
                 is_error: false,
@@ -1783,9 +1795,10 @@ mod tests {
         first.switch_to_main();
         assert!(first.runs[0].detail.is_none());
         parent.append_assistant_message(
-            None,
+            Default::default(),
             None,
             vec![ContentBlock::Text {
+                metadata: None,
                 text: "parent continuation".into(),
             }],
             "local".into(),

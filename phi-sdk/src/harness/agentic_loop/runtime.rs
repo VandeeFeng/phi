@@ -2,17 +2,18 @@ use super::{AgentRunner, AgenticLoop};
 use crate::harness::manager::preparation::DelegationMode;
 use crate::hooks::{HookRegistry, SystemPromptPreparation};
 use crate::provider::AnyRuntime;
-use crate::provider::generation::{PreparedGeneration, request_builder};
+use crate::provider::generation::{PreparedGeneration, ReasoningSettings, request_builder};
 
+use crate::provider::generation::GenerationModel;
 use crate::tools::ToolRegistry;
-use rig::completion::{CompletionModel, Document, Message};
+use rig::completion::{Document, Message};
 use rig::message::ToolChoice;
 use std::sync::{Arc, OnceLock};
 
 #[derive(Clone)]
 pub struct AgentRuntime<M>
 where
-    M: CompletionModel,
+    M: GenerationModel,
 {
     model: M,
     provider_id: String,
@@ -27,14 +28,15 @@ where
     static_context: Vec<Document>,
     temperature: Option<f64>,
     max_tokens: Option<u64>,
-    additional_params: Option<serde_json::Value>,
+    reasoning: ReasoningSettings,
+    thinking_level: Option<String>,
     tool_choice: Option<ToolChoice>,
     directed_delegation: Option<Arc<OnceLock<DelegationMode>>>,
 }
 
 impl<M> AgentRuntime<M>
 where
-    M: CompletionModel + Clone,
+    M: GenerationModel + Clone,
 {
     pub fn new(model: M, system_prompt: Option<String>, tools: ToolRegistry) -> Self {
         Self {
@@ -51,7 +53,8 @@ where
             static_context: Vec::new(),
             temperature: None,
             max_tokens: None,
-            additional_params: None,
+            reasoning: ReasoningSettings::default(),
+            thinking_level: None,
             tool_choice: None,
             directed_delegation: None,
         }
@@ -122,8 +125,22 @@ where
         self
     }
 
-    pub fn additional_params(mut self, params: Option<serde_json::Value>) -> Self {
-        self.additional_params = params;
+    pub(crate) fn thinking_level(mut self, level: Option<&str>) -> Self {
+        self.thinking_level = level.map(str::to_owned);
+        self
+    }
+
+    pub(super) fn execution_facts(
+        &self,
+        response: &rig::completion::CompletionResponse,
+    ) -> crate::transcript::AssistantExecution {
+        let mut execution = crate::provider::generation::response_execution(response, self.api);
+        execution.thinking_level = self.thinking_level.as_deref().map(Into::into);
+        execution
+    }
+
+    pub(crate) fn reasoning(mut self, settings: ReasoningSettings) -> Self {
+        self.reasoning = settings;
         self
     }
 
@@ -195,7 +212,7 @@ where
         &self,
         prompt: Message,
         history: Vec<Message>,
-    ) -> Result<rig::completion::CompletionRequest, rig::completion::CompletionError> {
+    ) -> Result<rig::completion::CompletionRequest, rig::error::ProviderError> {
         let mut messages = history;
         messages.push(prompt);
         let tools =
@@ -203,10 +220,9 @@ where
         let declarations = tools
             .map(ToolRegistry::provider_declarations)
             .unwrap_or_default();
-        let mut request = request_builder(&self.model, messages, self.history_policy)?
-            .temperature_opt(self.temperature)
-            .max_tokens_opt(self.max_tokens)
-            .additional_params_opt(self.additional_params.clone())
+        let mut request = request_builder(messages, self.history_policy)?
+            .temperature(self.temperature)
+            .max_tokens(self.max_tokens)
             .documents(self.static_context.clone())
             .tools(declarations);
 
@@ -219,18 +235,18 @@ where
             request = request.tool_choice(tool_choice.clone());
         }
 
-        Ok(request.build())
+        Ok(self.reasoning.apply(request))
     }
 
     pub(super) fn prepare_generation(
         &self,
         request: rig::completion::CompletionRequest,
-    ) -> Result<PreparedGeneration<M>, rig::completion::CompletionError> {
+    ) -> Result<PreparedGeneration<M>, rig::error::ProviderError> {
         PreparedGeneration::new(self.model.clone(), request)
     }
 }
 
-impl<M: CompletionModel> AgentRuntime<M> {
+impl<M: GenerationModel> AgentRuntime<M> {
     pub(super) fn provider_id(&self) -> &str {
         &self.provider_id
     }
@@ -271,14 +287,14 @@ impl<M: CompletionModel> AgentRuntime<M> {
 macro_rules! map_runtime {
     ($runtime:expr, |$inner:ident| $body:expr) => {
         match $runtime {
-            AnyRuntime::OpenRouter($inner) => AnyRuntime::OpenRouter($body),
-            AnyRuntime::OpenAI($inner) => AnyRuntime::OpenAI($body),
-            AnyRuntime::OpenAICompletions($inner) => AnyRuntime::OpenAICompletions($body),
+            AnyRuntime::Native {
+                api,
+                runtime: $inner,
+            } => AnyRuntime::Native {
+                api,
+                runtime: $body,
+            },
             AnyRuntime::ChatGPT($inner) => AnyRuntime::ChatGPT($body),
-            AnyRuntime::Anthropic($inner) => AnyRuntime::Anthropic($body),
-            AnyRuntime::Gemini($inner) => AnyRuntime::Gemini($body),
-            AnyRuntime::DeepSeek($inner) => AnyRuntime::DeepSeek($body),
-            AnyRuntime::Ollama($inner) => AnyRuntime::Ollama($body),
         }
     };
 }
@@ -286,14 +302,10 @@ macro_rules! map_runtime {
 macro_rules! dispatch_runtime {
     ($runtime:expr, |$inner:ident| $body:expr) => {
         match $runtime {
-            AnyRuntime::OpenRouter($inner) => $body,
-            AnyRuntime::OpenAI($inner) => $body,
-            AnyRuntime::OpenAICompletions($inner) => $body,
+            AnyRuntime::Native {
+                runtime: $inner, ..
+            } => $body,
             AnyRuntime::ChatGPT($inner) => $body,
-            AnyRuntime::Anthropic($inner) => $body,
-            AnyRuntime::Gemini($inner) => $body,
-            AnyRuntime::DeepSeek($inner) => $body,
-            AnyRuntime::Ollama($inner) => $body,
         }
     };
 }

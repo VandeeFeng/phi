@@ -77,7 +77,7 @@ fn agent_messages(state: &AgentInstanceState) -> Vec<String> {
                 content
                     .iter()
                     .filter_map(|block| match block {
-                        ContentBlock::Text { text } => Some(text.as_str()),
+                        ContentBlock::Text { text, .. } => Some(text.as_str()),
                         _ => None,
                     })
                     .collect::<Vec<_>>()
@@ -240,9 +240,11 @@ async fn pending_admission_abort_preserves_termination_source() {
     ] {
         let mut state = test_client().await;
         state.transcript.append_assistant_message(
-            None,
+            Default::default(),
             None,
             vec![ContentBlock::ToolCall {
+                metadata: None,
+                invalid_arguments: None,
                 id: "pending-call".into(),
                 provider_call_id: None,
                 provider_item_id: None,
@@ -562,9 +564,11 @@ async fn abort_distinguishes_foreground_wait_from_child_outcome() {
         ] {
             let mut state = test_client().await;
             state.transcript.append_assistant_message(
-                None,
+                Default::default(),
                 None,
                 vec![ContentBlock::ToolCall {
+                    metadata: None,
+                    invalid_arguments: None,
                     id: "agent-call".into(),
                     provider_call_id: None,
                     provider_item_id: None,
@@ -615,7 +619,7 @@ async fn abort_distinguishes_foreground_wait_from_child_outcome() {
                 })
                 .collect::<Vec<_>>();
             assert_eq!(results.len(), 1);
-            let ContentBlock::Text { text } = &results[0].0[0] else {
+            let ContentBlock::Text { text, .. } = &results[0].0[0] else {
                 panic!("expected tool result text");
             };
             if mode == DelegationMode::Background {
@@ -698,7 +702,6 @@ fn test_model_catalog() -> Arc<crate::models::ModelCatalog> {
         name: "GPT-5.6-Sol".to_string(),
         api: crate::provider::ProviderApi::OpenAiCodexResponses,
         reasoning: true,
-        thinking_level_map: None,
         input: vec![crate::models::ModelInput::Text],
         context_window: 272_000,
         max_output_tokens: 128_000,
@@ -1724,6 +1727,7 @@ async fn terminal_failure_history_is_committed_once_during_drain_or_abort() {
             if let Some(text) = partial_reply {
                 events
                     .try_send(AgentEvent::AssistantStarted {
+                        execution: Default::default(),
                         id: "partial".into(),
                     })
                     .unwrap();
@@ -1779,6 +1783,7 @@ async fn abort_preserves_generated_assistant_content_once() {
     };
     for event in [
         AgentEvent::AssistantStarted {
+            execution: Default::default(),
             id: "assistant-partial".into(),
         },
         AgentEvent::Reasoning("partial reasoning".into()),
@@ -1810,7 +1815,7 @@ async fn abort_preserves_generated_assistant_content_once() {
     let TranscriptEntryKind::Message {
         message:
             AgentMessage::Assistant {
-                id,
+                execution,
                 turn_id,
                 content,
                 stop_reason,
@@ -1820,14 +1825,14 @@ async fn abort_preserves_generated_assistant_content_once() {
     else {
         panic!("expected an aborted Assistant message");
     };
-    assert_eq!(id.as_deref(), None);
+    assert_eq!(execution.response_id.as_deref(), None);
     assert_eq!(turn_id.as_deref(), Some("turn-partial"));
     assert_eq!(stop_reason, "aborted");
     assert!(matches!(content.as_slice(), [
         ContentBlock::Thinking { text: reasoning, .. },
-        ContentBlock::Text { text: before },
+        ContentBlock::Text { text: before, ..  },
         ContentBlock::Image { source: ImageSource::Url { url, .. } },
-        ContentBlock::Text { text: after },
+        ContentBlock::Text { text: after, ..  },
     ] if reasoning.as_str() == "partial reasoning" && before.as_str() == "before image" && url == "https://example.com/generated.png" && after.as_str() == "after image"));
 }
 
@@ -1841,6 +1846,7 @@ async fn abort_handles_empty_and_reasoning_only_messages() {
         let events = client.install_test_main_run("turn");
         events
             .try_send(AgentEvent::AssistantStarted {
+                execution: Default::default(),
                 id: "assistant".into(),
             })
             .unwrap();
@@ -1873,9 +1879,12 @@ async fn abort_commits_queued_tool_call_before_stopping_run() {
     let event_tx = client.install_test_main_run("turn-1");
     for event in [
         crate::core::event::AgentEvent::AssistantStarted {
+            execution: Default::default(),
             id: "assistant-1".into(),
         },
         crate::core::event::AgentEvent::ToolCall {
+            metadata: None,
+            invalid_arguments: None,
             id: "tool-1".into(),
             provider_call_id: Some("tool-1".into()),
             provider_item_id: None,
@@ -1884,7 +1893,7 @@ async fn abort_commits_queued_tool_call_before_stopping_run() {
         },
         crate::core::event::AgentEvent::AssistantFinished {
             id: "assistant-1".into(),
-            provider_message_id: None,
+            execution: Default::default(),
             turn_id: "turn-1".into(),
             provider: "provider".into(),
             api: None,

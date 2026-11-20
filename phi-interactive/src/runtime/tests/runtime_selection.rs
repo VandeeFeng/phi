@@ -340,24 +340,24 @@ async fn temporary_thinking_and_model_selection_record_actual_switch_snapshots()
         );
     }
     provider.await.unwrap();
-    let clamped = attachment
+    let selected = attachment
         .configure_runtime(RuntimeSelection::ThinkingLevel {
             level: ThinkingLevel::Max,
         })
         .await
         .unwrap();
     assert_eq!(
-        clamped.declarations.capabilities.thinking_level.as_deref(),
-        Some("high")
+        selected.declarations.capabilities.thinking_level.as_deref(),
+        Some("max")
     );
-    let generation = clamped.snapshot.runtime_generation_id;
+    let generation = selected.snapshot.runtime_generation_id;
     attachment
         .configure_runtime(RuntimeSelection::ThinkingLevel {
             level: ThinkingLevel::Xhigh,
         })
         .await
         .unwrap();
-    assert_eq!(agent.snapshot().await.runtime_generation_id, generation);
+    assert_ne!(agent.snapshot().await.runtime_generation_id, generation);
     assert_eq!(agent.session().await.switch_snapshots.len(), 2);
     let path = crate::session::storage::session_path(&agent.session().await);
     test_runtime
@@ -424,7 +424,7 @@ async fn semantic_runtime_selection_preserves_identity_grants_and_branch_setting
     session.working_dir = root.to_string_lossy().into();
     session.transcript.append_user_message("preserved history");
     session.transcript.append_assistant_message(
-        None,
+        Default::default(),
         None,
         Vec::new(),
         "test".into(),

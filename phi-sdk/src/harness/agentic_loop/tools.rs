@@ -6,13 +6,13 @@ use crate::core::event::{NestedCallStatus, NestedToolCall};
 use crate::core::lifecycle::{PermissionDecision, ToolFailureEvent, ToolResultEvent, ToolUseEvent};
 use crate::extension::codemode::{CodemodeHost, NestedCallObserver};
 use crate::hooks::{emit_post_tool_use, emit_post_tool_use_failure, emit_pre_tool_use};
+use crate::provider::generation::GenerationModel;
 use crate::tools::{
     ToolExecutionMode, ToolRegistry, ToolResultFinalizeContext, canonical_tool_name,
 };
 use crate::transcript::Transcript;
 use compact_str::CompactString;
 use futures::StreamExt;
-use rig::completion::CompletionModel;
 use rig::message::ToolCall;
 use rig::tool::ToolOutput;
 use std::sync::Arc;
@@ -46,8 +46,8 @@ impl ToolBatchItem {
         serde_json::json!({
             "id": tool_item_id(&self.call),
             "entry_id": self.entry_id,
-            "provider_call_id": self.call.provider.as_ref().map(|provider| provider.call_id.as_str()),
-            "provider_item_id": self.call.provider.as_ref().and_then(|provider| provider.item_id.as_deref()),
+            "provider_call_id": self.call.id.provider().map(|provider| provider.as_str()),
+            "provider_item_id": self.call.native.as_ref().and_then(|native| native.item.get("id")).and_then(serde_json::Value::as_str),
             "tool_name": self.call.function.name,
             "input": self.input,
             "output": self.output.render(),
@@ -77,7 +77,7 @@ impl ToolBatchItem {
 
 impl<M> AgenticLoop<M>
 where
-    M: CompletionModel + Clone + 'static,
+    M: GenerationModel + Clone + 'static,
 {
     pub(super) async fn execute_tool_batch(
         &self,
@@ -96,7 +96,7 @@ where
                     tool_batch_item(
                         call,
                         Transcript::new_entry_id(),
-                        &call.function.arguments,
+                        &call.function.arguments_value(),
                         ToolOutput::text(error),
                         true,
                         None,
@@ -171,8 +171,12 @@ impl ToolExecutor {
                             futures::future::Either::Right(self.nested_gate.read().await)
                         };
                         let tool_call = ToolCall::new(
-                            rig::message::ToolCallId::new_or_mint(guard.call.id.clone()),
-                            rig::message::ToolFunction::new(guard.call.name.clone(), arguments),
+                            rig::message::CallId::from_wire(guard.call.id.clone()),
+                            rig::message::ToolFunction::new(
+                                rig::message::ToolName::new(guard.call.name.clone())
+                                    .expect("registered tool name"),
+                                arguments,
+                            ),
                         );
                         self.execute_prepared(
                             self.prepare_tool_call(&tool_call).await,
@@ -276,9 +280,19 @@ impl ToolExecutor {
     }
 
     async fn prepare_tool_call(&self, call: &ToolCall) -> PreparedToolCall {
-        let tool_name = call.function.name.clone();
+        if call.function.invalid_arguments.is_some() {
+            return PreparedToolCall::Immediate(tool_batch_item(
+                call,
+                Transcript::new_entry_id(),
+                &call.function.arguments_value(),
+                ToolOutput::text("Invalid tool arguments: expected a complete JSON object"),
+                true,
+                None,
+            ));
+        }
+        let tool_name = call.function.name.to_string();
         let tool_use_id = tool_item_id(call).to_string();
-        let mut tool_input = call.function.arguments.clone();
+        let mut tool_input = call.function.arguments_value();
         let original_bash_command = if tool_name.eq_ignore_ascii_case("bash") {
             tool_input
                 .get("command")
@@ -337,17 +351,17 @@ impl ToolExecutor {
         let mut context = rig::tool::ToolContext::new();
         match canonical_tool_name(&tool_name).as_str() {
             "ToolSearch" => {
-                context.insert(super::search::ToolSearchHost {
+                context = context.with_scope(Arc::new(super::search::ToolSearchHost {
                     tools: self.tools.clone(),
                     control: self.control.clone(),
-                });
+                }));
             }
             "Codemode" => {
                 let executor = self.clone();
                 let policy = crate::permission::execution_scope::OuterTurnPolicy::capture();
                 let read_control = self.control.clone();
                 let commit_control = self.control.clone();
-                context.insert(CodemodeHost::new(
+                context = context.with_scope(Arc::new(CodemodeHost::new(
                     self.tools.clone(),
                     tool_item_id(&call).to_string(),
                     Arc::new(move |tools, call, arguments, observer| {
@@ -363,7 +377,7 @@ impl ToolExecutor {
                         let control = commit_control.clone();
                         Box::pin(async move { control.commit_codemode_store(writes).await })
                     }),
-                ));
+                )));
             }
             _ => {}
         }
@@ -412,7 +426,7 @@ impl ToolExecutor {
                         item
                     }
                     Err(error) => {
-                        tracing::warn!(tool = tool_name, "{error}");
+                        tracing::warn!(tool = %tool_name, "{error}");
                         tool_batch_item(
                             &call,
                             entry_id,
@@ -440,7 +454,7 @@ impl ToolExecutor {
         item.output = if item.is_error {
             self.emit_tool_failure(
                 &tool_name,
-                tool_item_id(&call),
+                &tool_item_id(&call),
                 &tool_input,
                 item.output,
                 started,
@@ -449,7 +463,7 @@ impl ToolExecutor {
         } else {
             self.emit_tool_success(
                 &tool_name,
-                tool_item_id(&call),
+                &tool_item_id(&call),
                 &tool_input,
                 item.output,
                 started,
@@ -677,12 +691,12 @@ mod tests {
         catalog.register(crate::extension::codemode::registration());
         catalog.register(ToolRegistration::phi_dynamic(
             rig::tool::DynamicTool::new(
-                "effect",
+                rig::message::ToolName::new("effect").unwrap(),
                 "Record an external effect",
                 json!({"type":"object"}),
                 {
                     let effects = effects.clone();
-                    move |_context, args| {
+                    move |args| {
                         effects.fetch_add(1, Ordering::SeqCst);
                         Box::pin(async move { Ok(ToolOutput::json(args)) })
                     }
@@ -695,6 +709,84 @@ mod tests {
                 .with_authorization(ToolAuthorization::Invocation),
         ));
         (catalog.build().unwrap(), effects)
+    }
+
+    #[tokio::test]
+    async fn malformed_calls_never_execute_in_mixed_batches() {
+        for execution_mode in [ToolExecutionMode::Parallel, ToolExecutionMode::Sequential] {
+            let effects = Arc::new(AtomicUsize::new(0));
+            let mut catalog = ToolCatalogBuilder::new(false);
+            let mut metadata =
+                ToolMetadata::default().with_authorization(ToolAuthorization::Invocation);
+            metadata.runtime.execution_mode = execution_mode;
+            catalog.register(ToolRegistration::phi_dynamic(
+                rig::tool::DynamicTool::new(
+                    rig::message::ToolName::new("effect").unwrap(),
+                    "Record an external effect",
+                    json!({"type":"object"}),
+                    {
+                        let effects = effects.clone();
+                        move |arguments| {
+                            effects.fetch_add(1, Ordering::SeqCst);
+                            Box::pin(async move { Ok(ToolOutput::json(arguments)) })
+                        }
+                    },
+                ),
+                "test",
+                ToolOwner::Phi,
+                metadata,
+            ));
+            let (events, _event_rx) = mpsc::channel(16);
+            let executor = ToolExecutor {
+                tools: catalog.build().unwrap(),
+                hooks: HookRegistry::new(),
+                events,
+                control: RoundControl::channel().0,
+                interaction_scope: CoreEventScope::default(),
+                nested_gate: Arc::new(RwLock::new(())),
+            };
+            let arguments = [
+                (r#"{"unfinished": "#, true),
+                ("[]", true),
+                ("42", true),
+                ("null", false),
+                ("", false),
+                (r#"{"accepted":true}"#, false),
+            ];
+            let calls = arguments
+                .iter()
+                .enumerate()
+                .map(|(index, (arguments, _))| {
+                    ToolCall::from_wire(
+                        format!("call-{index}"),
+                        rig::message::ToolFunction::parse(
+                            rig::message::ToolName::new("effect").unwrap(),
+                            arguments,
+                        ),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let results = executor.execute_batch(&calls).await;
+            assert_eq!(results.len(), calls.len());
+            for (index, result) in results.iter().enumerate() {
+                assert_eq!(result.call.id, calls[index].id);
+                assert_eq!(
+                    result.is_error, arguments[index].1,
+                    "{}",
+                    arguments[index].0
+                );
+                if result.is_error {
+                    assert!(result.output.render().contains("Invalid tool arguments"));
+                }
+            }
+            let accepted = arguments.iter().filter(|(_, is_error)| !is_error).count();
+            assert_eq!(
+                effects.load(Ordering::SeqCst),
+                accepted,
+                "{execution_mode:?}"
+            );
+            assert!(results.last().unwrap().output.render().contains("accepted"));
+        }
     }
 
     fn script_pipeline(
@@ -716,8 +808,11 @@ mod tests {
             nested_gate: Arc::new(RwLock::new(())),
         };
         let call = ToolCall::new(
-            rig::message::ToolCallId::new_or_mint("script"),
-            rig::message::ToolFunction::new("Codemode".into(), json!({"code":code})),
+            rig::message::CallId::from_wire("script"),
+            rig::message::ToolFunction::new(
+                rig::message::ToolName::new("Codemode").unwrap(),
+                json!({"code":code}),
+            ),
         );
         let (reply, result) = oneshot::channel();
         let task = tokio::spawn(async move {
@@ -767,19 +862,22 @@ mod tests {
     async fn terminating_tool_only_skips_follow_up_for_successful_batches() {
         let mut catalog = ToolCatalogBuilder::new(false);
         for name in ["launch", "ordinary"] {
-            let tool = crate::tools::ToolDeclaration::dynamic(rig::tool::PortableDynamicTool::new(
-                name,
-                "Test result",
-                json!({"type": "object"}),
-                |args| {
-                    Box::pin(async move {
-                        if args["fail"] == true {
-                            return Err(rig::tool::ToolExecutionError::provider("launch failed"));
-                        }
-                        Ok(ToolOutput::text("accepted"))
-                    })
-                },
-            ));
+            let tool =
+                crate::tools::ToolDeclaration::dynamic(crate::tools::PortableDynamicTool::new(
+                    rig::message::ToolName::new(name).unwrap(),
+                    "Test result",
+                    json!({"type": "object"}),
+                    |args| {
+                        Box::pin(async move {
+                            if args["fail"] == true {
+                                return Err(rig::tool::ToolExecutionError::provider(
+                                    "launch failed",
+                                ));
+                            }
+                            Ok(ToolOutput::text("accepted"))
+                        })
+                    },
+                ));
             catalog.register(if name == "launch" {
                 tool.terminate_on_success().registration()
             } else {
@@ -787,14 +885,14 @@ mod tests {
             });
         }
         catalog.register(ToolRegistration::phi_dynamic(
-            rig::tool::DynamicTool::new(
-                "conditional",
+            rig::tool::DynamicTool::new_with_context(
+                rig::message::ToolName::new("conditional").unwrap(),
                 "Conditional turn end",
                 json!({"type":"object"}),
-                |context, arguments| {
+                |context: &mut rig::tool::ToolContext, arguments| {
                     Box::pin(async move {
                         if arguments["terminate"] == true {
-                            context.insert_result(crate::tools::ToolTurnEnd);
+                            context.insert_result(crate::tools::ToolTurnEnd)?;
                         }
                         if arguments["fail"] == true {
                             return Err(rig::tool::ToolExecutionError::provider("launch failed"));
@@ -818,8 +916,11 @@ mod tests {
         };
         let call = |name: &str, arguments| {
             ToolCall::new(
-                rig::message::ToolCallId::new_or_mint(uuid::Uuid::new_v4().to_string()),
-                rig::message::ToolFunction::new(name.into(), arguments),
+                rig::message::CallId::from_wire(uuid::Uuid::new_v4().to_string()),
+                rig::message::ToolFunction::new(
+                    rig::message::ToolName::new(name).unwrap(),
+                    arguments,
+                ),
             )
         };
         for name in ["launch", "conditional"] {
@@ -871,8 +972,11 @@ mod tests {
             nested_gate: Arc::new(RwLock::new(())),
         };
         let direct = ToolCall::new(
-            rig::message::ToolCallId::new_or_mint("direct"),
-            rig::message::ToolFunction::new("effect".into(), json!({})),
+            rig::message::CallId::from_wire("direct"),
+            rig::message::ToolFunction::new(
+                rig::message::ToolName::new("effect").unwrap(),
+                json!({}),
+            ),
         );
         let denied = executor.execute_batch(&[direct]).await.remove(0);
         assert!(denied.is_error);
@@ -994,10 +1098,10 @@ for line in sys.stdin:
             };
             catalog.register(ToolRegistration::phi_dynamic(
                 rig::tool::DynamicTool::new(
-                    name,
+                    rig::message::ToolName::new(name).unwrap(),
                     "Check execution admission",
                     json!({"type":"object","properties":{"pair":{"type":"boolean"}}}),
-                    move |_context, args| {
+                    move |args| {
                         let active = active.clone();
                         let peak = peak.clone();
                         let barrier = barrier.clone();
@@ -1079,13 +1183,13 @@ for line in sys.stdin:
         catalog.register(crate::extension::codemode::registration());
         catalog.register(ToolRegistration::phi_dynamic(
             rig::tool::DynamicTool::new(
-                "wait",
+                rig::message::ToolName::new("wait").unwrap(),
                 "Wait until cancelled",
                 json!({"type":"object"}),
                 {
                     let active = active.clone();
                     let entered = entered.clone();
-                    move |_context, _args| {
+                    move |_args| {
                         let active = active.clone();
                         let entered = entered.clone();
                         Box::pin(async move {
@@ -1103,10 +1207,10 @@ for line in sys.stdin:
         ));
         catalog.register(ToolRegistration::phi_dynamic(
             rig::tool::DynamicTool::new(
-                "started",
+                rig::message::ToolName::new("started").unwrap(),
                 "Wait for tool admission",
                 json!({"type":"object"}),
-                move |_context, _args| {
+                move |_args| {
                     let entered = entered.clone();
                     Box::pin(async move {
                         entered.notified().await;
@@ -1191,10 +1295,10 @@ for line in sys.stdin:
             let effects = effects.clone();
             let mut registration = ToolRegistration::phi_dynamic(
                 rig::tool::DynamicTool::new(
-                    name,
+                    rig::message::ToolName::new(name).unwrap(),
                     "Probe script eligibility",
                     json!({"type":"object"}),
-                    move |_context, _args| {
+                    move |_args| {
                         let effects = effects.clone();
                         Box::pin(async move {
                             effects.fetch_add(1, Ordering::SeqCst);
@@ -1275,8 +1379,11 @@ for line in sys.stdin:
             .into_iter()
             .map(|name| {
                 ToolCall::new(
-                    rig::message::ToolCallId::new_or_mint(name),
-                    rig::message::ToolFunction::new(name.into(), json!({})),
+                    rig::message::CallId::from_wire(name),
+                    rig::message::ToolFunction::new(
+                        rig::message::ToolName::new(name).unwrap(),
+                        json!({}),
+                    ),
                 )
             })
             .collect();
@@ -1316,8 +1423,11 @@ for line in sys.stdin:
             },
         };
         let call = ToolCall::new(
-            rig::message::ToolCallId::new_or_mint("parent/1"),
-            rig::message::ToolFunction::new("Write".into(), json!({})),
+            rig::message::CallId::from_wire("parent/1"),
+            rig::message::ToolFunction::new(
+                rig::message::ToolName::new("Write").unwrap(),
+                json!({}),
+            ),
         );
         let item = tool_batch_item(
             &call,
@@ -1357,31 +1467,36 @@ for line in sys.stdin:
         catalog.register(crate::extension::codemode::registration());
         for name in ["Bash", "protocol", "plain"] {
             catalog.register(ToolRegistration::phi_dynamic(
-                rig::tool::DynamicTool::new(name, "Raw result", json!({"type":"object"}), {
-                    let paths = paths.clone();
-                    move |context, arguments| {
-                        let path = paths[usize::from(arguments["large"] == true)].clone();
-                        Box::pin(async move {
-                            if name == "Bash" {
-                                context.insert_result(ToolResultDetails {
-                                    output: Some(crate::core::event::ToolOutputDetails {
-                                        total_bytes: std::fs::metadata(&path).unwrap().len(),
-                                        total_lines: 1,
-                                        truncated: arguments["large"] == true,
-                                        full_output_path: Some(path),
-                                        exit_code: 0,
-                                    }),
-                                    ..Default::default()
-                                });
-                            } else if name == "protocol" {
-                                context.insert_result(crate::tools::ScriptToolResult(
-                                    json!({"structuredContent":"PRIVATE"}),
-                                ));
-                            }
-                            Ok(ToolOutput::text("PRIVATE"))
-                        })
-                    }
-                }),
+                rig::tool::DynamicTool::new_with_context(
+                    rig::message::ToolName::new(name).unwrap(),
+                    "Raw result",
+                    json!({"type":"object"}),
+                    {
+                        let paths = paths.clone();
+                        move |context: &mut rig::tool::ToolContext, arguments| {
+                            let path = paths[usize::from(arguments["large"] == true)].clone();
+                            Box::pin(async move {
+                                if name == "Bash" {
+                                    context.insert_result(ToolResultDetails {
+                                        output: Some(crate::core::event::ToolOutputDetails {
+                                            total_bytes: std::fs::metadata(&path).unwrap().len(),
+                                            total_lines: 1,
+                                            truncated: arguments["large"] == true,
+                                            full_output_path: Some(path),
+                                            exit_code: 0,
+                                        }),
+                                        ..Default::default()
+                                    })?;
+                                } else if name == "protocol" {
+                                    context.insert_result(crate::tools::ScriptToolResult(
+                                        json!({"structuredContent":"PRIVATE"}),
+                                    ))?;
+                                }
+                                Ok(ToolOutput::text("PRIVATE"))
+                            })
+                        }
+                    },
+                ),
                 "test",
                 ToolOwner::Phi,
                 ToolMetadata::default().with_authorization(ToolAuthorization::Invocation),
@@ -1521,12 +1636,12 @@ return 'safe';
                     let first_image = image_positions[0];
                     let second_image = image_positions[1];
                     assert!(content[..first_image].iter().any(|block| matches!(block,
-                    crate::transcript::ContentBlock::Text { text } if text.contains("before界"))));
+                    crate::transcript::ContentBlock::Text { text, ..  } if text.contains("before界"))));
                     assert!(
                         content[first_image + 1..second_image]
                             .iter()
                             .any(|block| matches!(block,
-                    crate::transcript::ContentBlock::Text { text } if text.contains("after")))
+                    crate::transcript::ContentBlock::Text { text, ..  } if text.contains("after")))
                     );
                 }
                 let history =
@@ -1548,14 +1663,14 @@ return 'safe';
         let mut catalog = ToolCatalogBuilder::new(false);
         catalog.register(crate::extension::codemode::registration());
         catalog.register(ToolRegistration::phi_dynamic(
-            rig::tool::DynamicTool::new(
-                "structured",
+            rig::tool::DynamicTool::new_with_context(
+                rig::message::ToolName::new("structured").unwrap(),
                 "Return a protocol-level structured error",
                 json!({"type":"object"}),
-                |context, _args| Box::pin(async move {
+                |context: &mut rig::tool::ToolContext, _args| Box::pin(async move {
                     context.insert_result(crate::tools::ScriptToolResult(json!({
                         "isError":true,"structuredContent":{"kind":"conflict","private":"raw-protocol-data"}
-                    })));
+                    })))?;
                     Err(rig::tool::ToolExecutionError::other("conflict"))
                 }),
             ),

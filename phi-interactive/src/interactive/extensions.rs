@@ -422,9 +422,11 @@ mod tests {
         let mut session =
             crate::session::new("local", "test", 1_000, &std::env::current_dir().unwrap());
         session.transcript.append_assistant_message(
-            None,
+            Default::default(),
             None,
             vec![crate::session::ContentBlock::ToolCall {
+                metadata: None,
+                invalid_arguments: None,
                 id: "call".into(),
                 provider_call_id: None,
                 provider_item_id: None,

@@ -43,7 +43,7 @@ impl AgentInstanceState {
                 && details
                     .as_ref()
                     .is_none_or(|details| details.output.is_none())
-                && let [ContentBlock::Text { text }] = content.as_slice()
+                && let [ContentBlock::Text { text, .. }] = content.as_slice()
                 && let Ok(BashReceipt::BackgroundStarted {
                     execution_id,
                     output_path,

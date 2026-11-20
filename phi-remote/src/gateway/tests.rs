@@ -958,7 +958,7 @@ async fn gateway_isolates_sessions_and_observers_do_not_own_agents() {
         &entry.kind,
         TranscriptEntryKind::Message { message: AgentMessage::Context { source, content, .. } }
             if *source == phi_sdk::transcript::ContextSource::FileMention
-                && matches!(content.as_slice(), [ContentBlock::Text { text }] if text.as_str() == "reference contents")
+                && matches!(content.as_slice(), [ContentBlock::Text { text, ..  }] if text.as_str() == "reference contents")
     )));
     assert!(client.view("foreign").await.is_err());
     for invalid in [
@@ -1521,7 +1521,7 @@ proptest::proptest! {
         proptest::prop_assert!(started["event"].get("provider_call_id").is_none());
         proptest::prop_assert!(started["event"].get("provider_item_id").is_none());
         let finished = projected_event(phi_sdk::PhiEvent::AssistantFinished {
-            id: "sdk-message".into(), content: vec![ContentBlock::ToolCall {
+            id: "sdk-message".into(), content: vec![ContentBlock::ToolCall { metadata: None, invalid_arguments: None,
                 id: "sdk-call".into(), provider_call_id: Some(provider_id.clone().into()), provider_item_id: Some(provider_id.into()),
                 name: "read".into(), args: json!({"path":"/tmp/example"}),
             }], response: "unselected-original".into(), display: "selected display".into(),

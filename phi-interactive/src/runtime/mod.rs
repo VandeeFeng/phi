@@ -102,9 +102,7 @@ impl RuntimePreparation {
             .read()
             .map_err(|_| anyhow::anyhow!("runtime factory is unavailable"))?
             .clone();
-        factory
-            .prepare_initial(self.with_child_preparation(options))
-            .await
+        Box::pin(factory.prepare_initial(self.with_child_preparation(options))).await
     }
 
     async fn prepare(
@@ -116,7 +114,7 @@ impl RuntimePreparation {
             .read()
             .map_err(|_| anyhow::anyhow!("runtime factory is unavailable"))?
             .clone();
-        factory.prepare(self.with_child_preparation(options)).await
+        Box::pin(factory.prepare(self.with_child_preparation(options))).await
     }
 
     async fn reload(

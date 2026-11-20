@@ -1277,9 +1277,11 @@ mod tests {
         session.transcript.append_user_message("rewind draft");
         let user_entry = session.leaf_id.clone().unwrap();
         session.transcript.append_assistant_message(
-            None,
+            Default::default(),
             None,
             vec![crate::session::ContentBlock::ToolCall {
+                metadata: None,
+                invalid_arguments: None,
                 id: "host-anchor-call".into(),
                 provider_call_id: None,
                 provider_item_id: None,

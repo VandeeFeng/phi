@@ -178,6 +178,8 @@ Reload prepares/accepts one selected instance and publishes a new default genera
 
 AgentSession creates checkpoint representations from canonical SDK history. Each association writes only its own file. Automatic checkpoints retry once; explicit accepted checkpoints survive waiter loss. Permission and finalization retry obligations remain distinct.
 
+The JSONL metadata requires `version`, validated against the journal's `SESSION_VERSION` during metadata deserialization, including discovery and append-cursor scanning. Unversioned and unsupported formats are rejected without implicit migration. Entries persist Phi-owned content, execution facts and supported replay metadata, not complete Rig assistant messages, Origin or fingerprints. Session format authority remains with the application journal; Rig wire adaptation is transient.
+
 Save observations describe association, attempt, pending operation and completed result without loading history. Unknown/missing observations never mean success. UI polls these read-only observations; RPC reports operation warnings and final cleanup status, not a generic save-observation wire service.
 
 ### Save boundaries

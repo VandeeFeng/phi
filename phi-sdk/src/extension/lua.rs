@@ -1893,7 +1893,8 @@ register_tool("counter", {
     #[tokio::test]
     async fn model_lua_tools_receive_only_their_captured_outer_turn_scope() -> mlua::Result<()> {
         use crate::core::turn::TurnToolPolicy;
-        use rig::tool::{ToolContext, ToolSet};
+        use crate::tools::ToolSet;
+        use rig::tool::ToolContext;
 
         let permission = PermissionRuntime::new(Arc::new(Mutex::new(PermissionChecker::new(
             &PermissionConfig::default(),

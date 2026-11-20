@@ -128,7 +128,7 @@ async fn new_session_transitions_preserve_process_policy_and_lifecycle() {
         });
     seed.transcript.append_user_message("old history");
     seed.transcript.append_assistant_message(
-        None,
+        Default::default(),
         None,
         Vec::new(),
         "test".into(),
@@ -319,7 +319,7 @@ async fn session_transition_waiters_do_not_own_committed_lifecycle() {
     target.working_dir = root.to_string_lossy().into();
     target.transcript.append_user_message("resume target");
     target.transcript.append_assistant_message(
-        None,
+        Default::default(),
         None,
         Vec::new(),
         "local".into(),
@@ -461,7 +461,7 @@ async fn session_workflows_outlive_fixture_and_finalize_canonical_history() {
     session.working_dir = root.to_string_lossy().into();
     session.transcript.append_user_message("preserved history");
     session.transcript.append_assistant_message(
-        None,
+        Default::default(),
         None,
         Vec::new(),
         "local".into(),
@@ -559,7 +559,7 @@ async fn scoped_workflows_outlive_fixture_and_revoke_after_finalization() {
     session.transcript.append_user_message("preserved history");
     let target = session.transcript.leaf_id.clone().unwrap();
     session.transcript.append_assistant_message(
-        None,
+        Default::default(),
         None,
         Vec::new(),
         "test".into(),
@@ -784,7 +784,7 @@ async fn resume_uses_current_selection_not_historical_switch() {
         .transcript
         .append_entry(crate::session::TranscriptEntryKind::Message {
             message: crate::session::AgentMessage::Assistant {
-                id: None,
+                execution: Default::default(),
                 turn_id: None,
                 content: Vec::new(),
                 provider: "missing-provider".into(),
@@ -842,7 +842,7 @@ async fn resume_preserves_preparation_and_local_locators() {
         .transcript
         .append_user_message("resume saved history");
     target.transcript.append_assistant_message(
-        None,
+        Default::default(),
         None,
         Vec::new(),
         "local".into(),
@@ -866,6 +866,7 @@ async fn resume_preserves_preparation_and_local_locators() {
     invalid_storage.agent_kind = phi_sdk::agents::AgentKind::Master;
     let mut metadata = serde_json::to_value(&invalid_storage).unwrap();
     metadata["type"] = serde_json::json!("metadata");
+    metadata["version"] = serde_json::json!(1);
     let invalid_path = root.join("invalid-storage.jsonl");
     let mut invalid_journal = std::fs::read(&path).unwrap();
     invalid_journal.extend_from_slice(format!("{metadata}\n").as_bytes());

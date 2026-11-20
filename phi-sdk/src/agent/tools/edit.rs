@@ -153,10 +153,12 @@ async fn apply_edit(
         result.push_str(&format!(" ({} replacements)", match_positions.len()));
     }
 
-    context.insert_result(ToolResultDetails {
-        diff: Some(diff),
-        ..Default::default()
-    });
+    context
+        .insert_result(ToolResultDetails {
+            diff: Some(diff),
+            ..Default::default()
+        })
+        .map_err(|error| ToolError::Msg(error.to_string()))?;
 
     Ok(result)
 }

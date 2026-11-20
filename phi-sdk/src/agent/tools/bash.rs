@@ -114,10 +114,12 @@ impl Tool for BashTool {
             }
             run_command(command, args.timeout).await?
         };
-        context.insert_result(ToolResultDetails {
-            output: Some(output),
-            ..Default::default()
-        });
+        context
+            .insert_result(ToolResultDetails {
+                output: Some(output),
+                ..Default::default()
+            })
+            .map_err(|error| ToolError::Msg(error.to_string()))?;
         Ok(text)
     }
 }

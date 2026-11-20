@@ -659,7 +659,7 @@ async fn runtime_changes_respect_refresh_boundaries() {
     session.transcript.append_user_message("rewind target");
     let user_id = session.leaf_id.clone().unwrap();
     session.transcript.append_assistant_message(
-        None,
+        Default::default(),
         None,
         Vec::new(),
         "local".into(),

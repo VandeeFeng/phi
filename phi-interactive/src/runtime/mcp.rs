@@ -276,7 +276,7 @@ for line in sys.stdin:
             if persist {
                 session.transcript.append_user_message("saved history");
                 session.transcript.append_assistant_message(
-                    None,
+                    Default::default(),
                     None,
                     Vec::new(),
                     "test".into(),

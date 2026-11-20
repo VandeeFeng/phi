@@ -1098,7 +1098,7 @@ mod tests {
         seed.working_dir = directory.to_string_lossy().as_ref().into();
         seed.append_user_message("retained history");
         seed.append_assistant_message(
-            None,
+            Default::default(),
             None,
             Vec::new(),
             "test".into(),
@@ -1174,7 +1174,7 @@ mod tests {
             if operation == "resume" {
                 seed.append_user_message("saved history");
                 seed.append_assistant_message(
-                    None,
+                    Default::default(),
                     None,
                     Vec::new(),
                     "test".into(),
@@ -1280,7 +1280,7 @@ mod tests {
         seed.working_dir = root.to_string_lossy().as_ref().into();
         seed.append_user_message("retained history");
         seed.transcript.append_assistant_message(
-            None,
+            Default::default(),
             None,
             Vec::new(),
             "local".into(),
@@ -1513,7 +1513,7 @@ mod tests {
         saved.working_dir = std::env::current_dir().unwrap().to_string_lossy().into();
         saved.append_user_message("saved prompt preview");
         saved.transcript.append_assistant_message(
-            None,
+            Default::default(),
             None,
             Vec::new(),
             "local".into(),
@@ -1834,7 +1834,7 @@ mod tests {
         let mut saved = crate::session::new("local", "test", 128_000, &target);
         saved.append_user_message("retained history");
         saved.append_assistant_message(
-            None,
+            Default::default(),
             None,
             Vec::new(),
             "test".into(),

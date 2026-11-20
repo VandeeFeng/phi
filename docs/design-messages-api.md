@@ -139,7 +139,7 @@ The public facade is `phi_sdk::messages`. It curates typed Rust Messages contrac
 | `GenerationId` | Local identity of one admitted logical generation | Not Claude message ID, Agent ID, Session ID or WorkflowRunId |
 | `GenerationAttemptId` | Local identity of one actual provider attempt | Allows Agent retries without merging responses or accounting |
 | `MessageError` | Failure with bounded diagnostic and available generation evidence | Distinguishes API failure, interrupted output and local validation |
-| `GenerationCore` | Private shared model mechanism | Reuses Rig CompletionModel; no claim about Claude Code internal classes |
+| `GenerationCore` | Private shared model mechanism | Reuses Rig completion requests, streams and erased native models through private provider integration; no claim about Claude Code internal classes |
 
 Claude Code's `SDKAssistantMessage.message` is documented as an Anthropic `BetaMessage` containing content, model, stop reason and usage. Its outer envelope adds Agent/Session provenance. `SDKResultMessage` instead describes the end of an Agent loop and aggregate usage/cost. Phi preserves this separation: a generation result does not acquire Agent lifecycle fields merely because an Agent consumed it. See [Assistant message](https://code.claude.com/docs/en/agent-sdk/typescript#sdkassistantmessage) and [Agent result](https://code.claude.com/docs/en/agent-sdk/typescript#sdkresultmessage).
 
@@ -222,7 +222,7 @@ Reuse existing `transcript::SharedText` and `models::ThinkingLevel`. `InputMessa
 | `settings` | Per-request overrides; resolve each missing field from policy defaults, then validated model defaults |
 | `max_output_tokens` | Positive generation output ceiling, not a total-token/spend budget; zero-token cache warming is outside this contract |
 | `temperature` | Finite value accepted by the selected provider/model; omission does not force an artificial universal value |
-| `thinking_level` | Existing typed intent resolved through the same model-level mapping/clamping as Agent execution; no duplicate reasoning vocabulary |
+| `thinking_level` | Existing typed intent resolved through the same Rig reasoning choices/options as Agent execution; no Phi remapping, clamping or duplicate reasoning vocabulary |
 | `output` | Explicit text or native JSON-schema expectation; Text does not forbid separate reasoning blocks |
 | `JsonSchema.schema` | A bounded validated JSON Schema document accepted by that backend; not arbitrary provider parameters or instructions masquerading as a schema |
 
@@ -317,9 +317,9 @@ Reuse `transcript::ContentBlock` and its reasoning/image/tool identity types as 
 | `GenerationModel.requested` | Explicit request selection; None records default selection, not an unknown resolved model |
 | `selected` | Actual validated provider/model pair; model policy, usage attribution and catalog rates use this identity |
 | `reported_model` | Provider-reported model string, absent when not reported; do not rewrite `selected` from an unvalidated response |
-| `completion` | Whether collection reached verified normal termination; independent of finish reason and business success |
+| `completion` | Whether collection reached verified normal termination without provider `error`/`aborted`; independent of finish reason and business success |
 | `content` | Ordered observed content, including bounded partial content on failure; never silently reduced to text |
-| `finish_reason` | Normalized provider fact; Unknown when unavailable, including incomplete responses; never infer Stop from EOF |
+| `finish_reason` | Normalized provider fact; Unknown when unavailable; an incomplete report may retain an observed reason, but never infers Stop from EOF |
 | `usage` | Available attempt usage and cost estimate, not a session aggregate |
 | `MessageResponse.report` | Always Complete; unsupported output and requested-schema failures return MessageError with the report instead |
 | `parsed_json` | Some only after native-schema output is complete, parseable and validated; JSON null is Some(Value::Null), not absence |
@@ -354,7 +354,7 @@ struct GenerationUsage {
 
 This is not another Transcript `Usage` or PhiEvent aggregate: those existing contracts cannot represent missing metrics and do not define generation completion. Reuse their cost calculation functions, not their zero-default assumptions. Conversion into Agent observations belongs at the Agent boundary and preserves their accounting semantics.
 
-Rig's Usage contains zero-default fields and an all-zero missing-data sentinel; it cannot by itself prove per-field presence or a reported zero. Adapter normalization must retain modeled presence where available. Until a field's presence is knowable, report None conservatively. No separate second network request is made to recover usage. A cost value of zero in a default descriptor alone does not prove a known free price.
+Rig's Usage exposes optional counters; preserve None versus Some(0), rather than treating zero as missing. Phi normalizes those counters to its provider accounting conventions and uses bounded native response fields where needed. Adapter-inferred counts are not provider observations; retain None when reported presence is unknown. No separate second network request is made to recover usage. A cost value of zero in a default descriptor alone does not prove a known free price.
 
 ### Errors and evidence
 
@@ -396,38 +396,19 @@ struct MessageError {
 | `Provider` | Provider/transport failure, preserving available status and partial facts |
 | `Coordination` | Lost owner, invalid settlement or other internal supervision failure |
 
-A report is evidence, not a success receipt. Usage remains reportable on errors. A cancelled operation never turns into MessageResponse when a late provider response arrives. Errors before dispatch have no attempt ID; do not fabricate an attempt to fill the report. Source extraction and public serialization are separate boundaries.
+A report is evidence, not a success receipt. A terminal response carrying `error` or `aborted` returns `Provider` error with an `Incomplete` report, preserving bounded content and observed usage even if its finish reason says Stop. Usage remains reportable on errors. A cancelled operation never turns into MessageResponse when a late provider response arrives. Errors before dispatch have no attempt ID; do not fabricate an attempt to fill the report. Source extraction and public serialization are separate boundaries.
 
 ### Private generation core
 
 ```rust
 struct GenerationCore {
-    catalog: CatalogSnapshot,
+    catalog: Arc<CatalogSnapshot>,
     clients: BTreeMap<String, AnyClient>,
 }
 
-struct GenerationInput {
-    requested: Option<ModelSelection>,
-    selected: ModelSelection,
-    messages: Vec<rig::completion::Message>,
-    settings: GenerationSettings,
-    tools: Vec<rig::completion::ToolDefinition>,
-    tool_choice: Option<rig::message::ToolChoice>,
-    output_schema: Option<serde_json::Value>,
-}
-
-struct PreparedGeneration {
-    generation_id: GenerationId,
-    model: ResolvedModel,
-    requested: Option<ModelSelection>,
-    selected: ModelSelection,
+struct PreparedGeneration<M: GenerationModel> {
+    model: M,
     request: rig::completion::CompletionRequest,
-}
-
-struct GenerationStream {
-    identity: GenerationIdentity,
-    model: GenerationModel,
-    stream: rig::streaming::StreamingCompletionResponse,
 }
 ```
 
@@ -435,19 +416,10 @@ struct GenerationStream {
 | --- | --- |
 | `catalog` | Captured validated model/rate facts for this prepared core; updates require new preparation, not mid-call reinterpretation |
 | `clients` | Trusted configured provider clients, including guarded authentication wrappers; private, no caller-supplied raw backend |
-| `GenerationInput.requested` | Explicit caller selection, or None for default resolution; preserved through preparation into GenerationModel |
-| `GenerationInput.selected` | Selection already admitted by the caller's policy, then revalidated against this core's catalog and clients |
-| `GenerationInput.messages` | Explicit provider-neutral Rig content, including top-level system instructions and prepared context; no implicit history reads |
-| `GenerationInput.settings` | Resolved generation intent; shared mapping builds provider-specific settings without exposing arbitrary parameters |
-| `GenerationInput.tools`, `tool_choice` | Model-visible declarations and selection policy, never executable tools; empty/None for standalone Messages |
-| `GenerationInput.output_schema` | Locally validated schema; None for text mode; no implicit schema repair |
-| `PreparedGeneration.generation_id` | Identity preserved from admission through validation and dispatch |
-| `model` | Validated private model binding; never an AgentRuntime with a hidden ToolRegistry |
-| `PreparedGeneration.requested` | Original selection intent retained independently of the resolved binding |
-| `selected` | Resolved model identity used for response attribution and request policy |
-| `request` | Private Rig request after shared settings/history adaptation; Agent declarations are derived from its resolved ToolRegistry before entry |
-| `GenerationStream.identity`, `model` | Captured local correlation and selected/requested model facts; provider IDs and reported model are filled only from observed evidence |
-| `GenerationStream.stream` | Private single-owner Rig stream, drained by Agent execution or standalone collection, never both |
+| `model` | Private `GenerationModel` binding: erased native Rig model or request-authorized Codex wrapper |
+| `request` | Validated private Rig request after shared settings/history adaptation; Agent declarations come from its resolved ToolRegistry |
+
+`GenerationCore` captures catalog/clients for Messages. Agent execution and compaction reuse the provider preparation, dispatch and conversion mechanisms, not this capability's policy state. Callers retain local generation/attempt IDs and requested/selected model attribution in `GenerationReport`. Streams use Rig's `CompletionStream` directly under one private drain owner. The internal `GenerationModel` trait is distinct from the public Messages attribution value of the same name.
 
 PreparedGeneration contains no Session, Transcript, tools executor, permission runtime or lifecycle bus. It performs no effects until dispatch. The core accepts prepared Agent messages as well as standalone text, but it cannot prepare Agent context or authorize tool effects.
 
@@ -465,14 +437,12 @@ impl Messages {
 }
 
 impl GenerationCore {
-    fn prepare(&self, input: GenerationInput, generation_id: GenerationId)
-        -> Result<PreparedGeneration, MessageError>;
-
-    async fn start_attempt(
+    fn prepare_message(
         &self,
-        prepared: PreparedGeneration,
-        attempt_id: GenerationAttemptId,
-    ) -> Result<GenerationStream, MessageError>;
+        selection: &ModelSelection,
+        request: &MessageRequest,
+        settings: &GenerationSettings,
+    ) -> Result<BoxFuture<'static, Result<CompletionStream, ProviderError>>, MessageError>;
 }
 ```
 
@@ -482,8 +452,8 @@ These signatures fix semantic ownership and return types, not Rust visibility. P
 | --- | --- | --- |
 | `Phi::messages(options)` | Trusted MessagesOptions -> `Result<Messages, MessageError>` | Validate capability defaults, selections and limits; capture catalog/clients without preparing an Instance or loading Agent runtime resources |
 | `Messages::create(request)` | MessageRequest -> async `Result<MessageResponse, MessageError>` | Own admission, deadline, concurrency permit, collection and standalone acceptance; no hidden Agent loop |
-| `GenerationCore::prepare(input, generation_id)` | GenerationInput + ID -> PreparedGeneration | Reuse model validation, history adaptation, settings mapping and request building; caller enforces capability policy; no network request |
-| `GenerationCore::start_attempt(prepared, attempt_id)` | PreparedGeneration + fresh attempt ID -> GenerationStream | Dispatch through the guarded Rig model; expose no public raw stream or automatic retry |
+| `GenerationCore::prepare_message(...)` | Selection + MessageRequest + resolved settings -> deferred attempt future | Resolve model, configure and validate the request without provider IO; dispatch begins only when the caller polls the future |
+| `PreparedGeneration::start_attempt(self)` / `complete(self)` | Prepared model/request -> Rig stream / response | Dispatch through the guarded model; callers own attempt IDs, terminal acceptance and retry policy |
 | `collect_generation(...)` | Private stream + limits + cancellation -> GenerationReport or error evidence | One drain owner; bound all retained content/metadata, distinguish terminal/incomplete states, release transport resources |
 | `validate_output(...)` | Complete GenerationReport + MessageOutput -> MessageResponse or MessageError | Reject unsupported content; parse and validate schema only under acceptable finish conditions |
 | `MessageResponse::text()` | Response -> derived String | Concatenate only text blocks in order with no injected separators; never substitute for content or strip reasoning metadata |
@@ -576,7 +546,7 @@ Separate invalid input, unsupported capability, authorization failure, provider 
 
 The standalone contract has one explicit provider attempt and no Phi-managed automatic retries. Do not claim network exactly-once execution: transport/provider behavior may be uncertain. Caller-managed retries must be explicit, bounded and separately counted.
 
-Agent execution retains its existing transient retry and context-overflow recovery policy above the shared generation core. Compaction retains its nonempty/nontruncated summary acceptance policy. Do not move Transcript mutation or automatic compaction into a generic retry helper. Never invisibly restart a partially consumed stream and splice attempts into one answer.
+Agent execution retains its existing transient retry and context-overflow recovery policy above the shared generation core. Compaction accepts only nonempty, nontruncated summaries without provider `error`/`aborted`. Do not move Transcript mutation or automatic compaction into a generic retry helper. Never invisibly restart a partially consumed stream and splice attempts into one answer.
 
 ### Accounting and persistence
 

@@ -117,7 +117,8 @@ impl<'a> AgentInstanceBuilder<'a> {
     {
         let validation = self.options.validate();
         self.apply_instance_policy();
-        self.prepare(validation)
+        // Keep isolated resource assembly out of callers' preparation state.
+        Box::pin(self.prepare(validation))
     }
 }
 

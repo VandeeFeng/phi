@@ -26,15 +26,17 @@ const CHARS_PER_TOKEN: usize = 4;
 const DESCRIPTION: &str = "Run JavaScript as an async function body in an isolated QuickJS sandbox. Use top-level await and return. No filesystem, network, timers or Node APIs. Call tools.Name(args); calls retain normal permissions and tool restrictions. Tools return text or structured JSON; failures reject. Use Promise.allSettled for independent calls. Reads, including the same file, and edits/writes to different files can overlap; edits/writes to the same file use a mutation queue. Explicitly await an edit/write before reading its result. Codemode scripts run serially to preserve store updates. Only text(), image(), console output and return reach the model. Failed scripts retain partial output; tool effects are not rolled back. Unfinished calls are cancelled. Codemode cannot call itself, mutate Tape anchors or threads, or call tools requiring durable finalization. Optional first line: // @options: {\"max_output_tokens\":10000,\"timeout_ms\":60000}. No default deadline. store(key,value)/load(key) keep small JSON values on the current history branch; only successful scripts commit writes. Discover tools with ALL_TOOLS, searchTools(query,{limit?,namespace?}), describeTool(name), describeNamespace(name).";
 
 pub(crate) fn registration() -> ToolRegistration {
-    let tool = DynamicTool::new(
-        "Codemode",
+    let tool = DynamicTool::new_with_context(
+        rig::message::ToolName::new("Codemode").expect("nonempty builtin tool name"),
         description(&[], 0),
         json!({
             "type":"object", "properties":{"code":{"type":"string","description":"JavaScript async function body"}}, "required":["code"], "additionalProperties":false
         }),
-        |context, input| {
+        |context: &mut rig::tool::ToolContext, input| {
             Box::pin(async move {
-                let host = context.require::<CodemodeHost>()?.clone();
+                let host = context
+                    .scope::<CodemodeHost>()
+                    .ok_or_else(|| ToolExecutionError::other("missing Codemode host"))?;
                 #[derive(serde::Deserialize)]
                 #[serde(deny_unknown_fields)]
                 struct Input {
@@ -46,7 +48,7 @@ pub(crate) fn registration() -> ToolRegistration {
                     .execute(&input.code)
                     .await
                     .map_err(ToolExecutionError::other)?;
-                context.insert_result(details);
+                context.insert_result(details)?;
                 if success {
                     Ok(ToolOutput::text(text))
                 } else {
@@ -750,10 +752,10 @@ mod tests {
             catalog.register(
                 ToolRegistration::phi_dynamic(
                     DynamicTool::new(
-                        name,
+                        rig::message::ToolName::new(name).unwrap(),
                         "Search fixture documents",
                         json!({"type":"object"}),
-                        |_context, _args| Box::pin(async { Ok(ToolOutput::text("result")) }),
+                        |_args| Box::pin(async { Ok(ToolOutput::text("result")) }),
                     ),
                     "test",
                     ToolOwner::Phi,
@@ -765,10 +767,10 @@ mod tests {
         catalog.register(
             ToolRegistration::phi_dynamic(
                 DynamicTool::new(
-                    "renamed_probe",
+                    rig::message::ToolName::new("renamed_probe").unwrap(),
                     "Search fixture documents",
                     json!({"type":"object","properties":{"query":{"type":"string"}}}),
-                    |_context, _args| Box::pin(async { Ok(ToolOutput::text("result")) }),
+                    |_args| Box::pin(async { Ok(ToolOutput::text("result")) }),
                 ),
                 "test",
                 ToolOwner::Phi,

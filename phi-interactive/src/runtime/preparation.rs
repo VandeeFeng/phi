@@ -702,20 +702,16 @@ impl RuntimePreparation {
         &self,
         agent: Arc<AgentSession>,
         seed: crate::runtime::session::RuntimeConfigurationSeed,
-        mut selection: Option<RuntimeSelection>,
+        selection: Option<RuntimeSelection>,
     ) -> anyhow::Result<RuntimeView> {
         let catalog = match &selection {
             Some(RuntimeSelection::Model { .. }) => self.configuration()?.snapshot().model_catalog,
             _ => seed.runtime.model_catalog(),
         };
-        if let Some(RuntimeSelection::ThinkingLevel { level }) = &mut selection {
-            let descriptor = catalog
-                .get(&seed.session.provider, &seed.session.model)
-                .ok_or_else(|| anyhow::anyhow!("current model descriptor is missing"))?;
-            *level = descriptor.clamp_thinking_level(*level);
-            if seed.runtime.thinking_level.as_deref() == Some(level.as_str()) {
-                return Ok(agent.current_runtime_view().await);
-            }
+        if let Some(RuntimeSelection::ThinkingLevel { level }) = &selection
+            && seed.runtime.thinking_level.as_deref() == Some(level.as_str())
+        {
+            return Ok(agent.current_runtime_view().await);
         }
         let mut session = seed.session;
         let mut runtime_config = seed.runtime.runtime_config();
@@ -1363,7 +1359,7 @@ fn is_openable_assistant_entry(entry: &crate::session::TranscriptEntry) -> bool 
         return false;
     };
     content.iter().any(|block| {
-        matches!(block, crate::session::ContentBlock::Text { text } if !text.trim().is_empty())
+        matches!(block, crate::session::ContentBlock::Text { text, ..  } if !text.trim().is_empty())
     }) || stop_reason == "aborted"
 }
 
@@ -1812,7 +1808,7 @@ pub(crate) mod tests {
             .transcript
             .append_entry(crate::session::TranscriptEntryKind::Message {
                 message: crate::session::AgentMessage::Assistant {
-                    id: None,
+                    execution: Default::default(),
                     turn_id: None,
                     content: Vec::new(),
                     provider: "retired-provider".into(),
@@ -1855,7 +1851,7 @@ pub(crate) mod tests {
         session.transcript.append_user_message("anchor");
         let user = session.leaf_id.clone().unwrap();
         session.transcript.append_assistant_message(
-            None,
+            Default::default(),
             None,
             Vec::new(),
             "test".into(),
@@ -1866,7 +1862,7 @@ pub(crate) mod tests {
         );
         let empty = session.leaf_id.clone().unwrap();
         session.transcript.append_assistant_message(
-            None,
+            Default::default(),
             None,
             Vec::new(),
             "test".into(),
@@ -1878,9 +1874,10 @@ pub(crate) mod tests {
         let aborted = session.leaf_id.clone().unwrap();
         session.select_branch(Some(user.as_str())).unwrap();
         session.transcript.append_assistant_message(
-            None,
+            Default::default(),
             None,
             vec![crate::session::ContentBlock::Text {
+                metadata: None,
                 text: "usable".into(),
             }],
             "test".into(),

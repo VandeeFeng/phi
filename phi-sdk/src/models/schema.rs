@@ -16,15 +16,12 @@ pub struct ModelDescriptor {
     pub name: String,
     pub api: ProviderApi,
     pub reasoning: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thinking_level_map: Option<ThinkingLevelMap>,
     pub input: Vec<ModelInput>,
     pub context_window: u64,
     pub max_output_tokens: u64,
     pub cost: ModelCost,
 }
 
-pub type ThinkingLevelMap = BTreeMap<ThinkingLevel, Option<String>>;
 pub type ProviderModels = BTreeMap<String, ModelDescriptor>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -69,44 +66,18 @@ impl ThinkingLevel {
 
 impl ModelDescriptor {
     pub fn supported_thinking_levels(&self) -> Vec<ThinkingLevel> {
+        let Some(support) = crate::provider::generation::reasoning_support(self)
+            .filter(|support| support.levels().is_some())
+        else {
+            return ThinkingLevel::ALL.to_vec();
+        };
         ThinkingLevel::ALL
             .into_iter()
-            .filter(|level| self.supports_thinking_level(*level))
+            .filter(|level| match level {
+                ThinkingLevel::Off => support.refusal(&rig::completion::Reasoning::Off).is_none(),
+                _ => support.named(level.as_str()).is_ok(),
+            })
             .collect()
-    }
-
-    pub fn clamp_thinking_level(&self, requested: ThinkingLevel) -> ThinkingLevel {
-        let supported = self.supported_thinking_levels();
-        supported
-            .iter()
-            .copied()
-            .find(|level| *level >= requested)
-            .or_else(|| supported.last().copied())
-            .unwrap_or(ThinkingLevel::Off)
-    }
-
-    pub fn resolve_thinking_level(&self, requested: &str) -> String {
-        let selected = self
-            .clamp_thinking_level(ThinkingLevel::parse(requested).unwrap_or(ThinkingLevel::Off));
-        self.thinking_level_map
-            .as_ref()
-            .and_then(|levels| levels.get(&selected))
-            .and_then(Clone::clone)
-            .unwrap_or_else(|| selected.as_str().to_string())
-    }
-
-    fn supports_thinking_level(&self, level: ThinkingLevel) -> bool {
-        if !self.reasoning {
-            return level == ThinkingLevel::Off;
-        }
-        let mapped = self
-            .thinking_level_map
-            .as_ref()
-            .and_then(|levels| levels.get(&level));
-        if mapped == Some(&None) {
-            return false;
-        }
-        !matches!(level, ThinkingLevel::Xhigh | ThinkingLevel::Max) || mapped.is_some()
     }
 }
 
@@ -175,7 +146,6 @@ pub struct UserProviderConfig {
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct ModelOverride {
     pub reasoning: Option<bool>,
-    pub thinking_level_map: Option<ThinkingLevelMap>,
     pub input: Option<Vec<ModelInput>>,
     pub context_window: Option<u64>,
     #[serde(rename = "maxTokens")]
@@ -244,14 +214,13 @@ impl CatalogSource {
 mod tests {
     use super::*;
 
-    fn reasoning_descriptor(levels: ThinkingLevelMap) -> ModelDescriptor {
+    fn reasoning_descriptor() -> ModelDescriptor {
         ModelDescriptor {
             provider: "openai".to_string(),
             id: "reasoning-model".to_string(),
             name: "Reasoning Model".to_string(),
             api: ProviderApi::OpenAiResponses,
             reasoning: true,
-            thinking_level_map: Some(levels),
             input: vec![ModelInput::Text],
             context_window: 128_000,
             max_output_tokens: 16_384,
@@ -260,77 +229,45 @@ mod tests {
     }
 
     #[test]
-    fn thinking_levels_clamp_and_non_reasoning_models_turn_off() {
-        let descriptor = reasoning_descriptor(BTreeMap::from([
-            (ThinkingLevel::Low, None),
-            (ThinkingLevel::Medium, None),
-            (ThinkingLevel::High, Some("provider-high".to_string())),
-            (ThinkingLevel::Xhigh, None),
-            (ThinkingLevel::Max, Some("provider-max".to_string())),
-        ]));
+    fn thinking_choices_follow_rig() {
+        let descriptor = reasoning_descriptor();
+        assert_eq!(descriptor.supported_thinking_levels(), ThinkingLevel::ALL);
 
+        let mut listed = descriptor.clone();
+        listed.id = "gpt-4o".into();
+        assert_eq!(listed.supported_thinking_levels(), [ThinkingLevel::Off]);
+        listed.provider = "google".into();
+        listed.api = ProviderApi::GeminiGenerateContent;
+        listed.id = "gemini-2.5-flash".into();
         assert_eq!(
-            descriptor.supported_thinking_levels(),
+            listed.supported_thinking_levels(),
             [
                 ThinkingLevel::Off,
-                ThinkingLevel::Minimal,
+                ThinkingLevel::Low,
+                ThinkingLevel::Medium,
                 ThinkingLevel::High,
-                ThinkingLevel::Max
             ]
-        );
-        assert_eq!(
-            descriptor.clamp_thinking_level(ThinkingLevel::Low),
-            ThinkingLevel::High
-        );
-        assert_eq!(descriptor.resolve_thinking_level("low"), "provider-high");
-        assert_eq!(descriptor.resolve_thinking_level("xhigh"), "provider-max");
-        assert_eq!(descriptor.resolve_thinking_level("unknown"), "off");
-
-        let mut without_off = descriptor.clone();
-        let levels = without_off.thinking_level_map.as_mut().unwrap();
-        levels.insert(ThinkingLevel::Off, None);
-        levels.insert(ThinkingLevel::Minimal, None);
-        assert_eq!(
-            without_off.resolve_thinking_level("unknown"),
-            "provider-high"
-        );
-
-        let mut non_reasoning = reasoning_descriptor(BTreeMap::new());
-        non_reasoning.reasoning = false;
-        assert_eq!(non_reasoning.resolve_thinking_level("high"), "off");
-        assert_eq!(
-            non_reasoning.supported_thinking_levels(),
-            [ThinkingLevel::Off]
         );
     }
 
     proptest::proptest! {
         #[test]
-        fn clamped_thinking_is_supported_and_preserves_supported_requests(
-            enabled in proptest::collection::vec(proptest::bool::ANY, ThinkingLevel::ALL.len()),
-            reasoning in proptest::bool::ANY,
+        fn offered_thinking_levels_prepare_without_fallback(
+            api in proptest::sample::select(vec![
+                ProviderApi::OpenAiResponses, ProviderApi::OpenAiCodexResponses,
+                ProviderApi::GeminiGenerateContent, ProviderApi::AnthropicMessages,
+            ]),
+            model in proptest::sample::select(vec![
+                "gpt-4o", "gpt-5.6-sol", "gemini-2.5-flash", "claude-sonnet-4-5", "unlisted-model",
+            ]),
         ) {
-            let levels = ThinkingLevel::ALL.into_iter().zip(enabled)
-                .map(|(level, enabled)| (level, enabled.then(|| level.as_str().to_string())))
-                .collect();
-            let mut descriptor = reasoning_descriptor(levels);
-            descriptor.reasoning = reasoning;
-            let supported = descriptor.supported_thinking_levels();
-            for requested in ThinkingLevel::ALL {
-                let selected = descriptor.clamp_thinking_level(requested);
-                if supported.is_empty() {
-                    proptest::prop_assert_eq!(selected, ThinkingLevel::Off);
-                } else {
-                    proptest::prop_assert!(supported.contains(&selected));
-                }
-                if supported.contains(&requested) {
-                    proptest::prop_assert_eq!(selected, requested);
-                }
-                let expected = supported.iter().copied().filter(|level| *level >= requested)
-                    .min().or_else(|| supported.iter().copied().max())
-                    .unwrap_or(ThinkingLevel::Off);
-                proptest::prop_assert_eq!(selected, expected);
-                proptest::prop_assert_eq!(descriptor.resolve_thinking_level(requested.as_str()), selected.as_str());
+            let mut descriptor = reasoning_descriptor();
+            descriptor.api = api;
+            descriptor.id = model.into();
+            for level in descriptor.supported_thinking_levels() {
+                proptest::prop_assert!(crate::provider::generation::ReasoningSettings::new(
+                    &descriptor, Some(level.as_str()), None,
+                ).is_ok());
             }
         }
     }

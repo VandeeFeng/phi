@@ -6,10 +6,7 @@ use std::sync::Arc;
 use compact_str::CompactString;
 use futures::future::BoxFuture;
 use rig::completion::{AssistantContent, CompletionRequest, Message};
-use rig::message::{
-    DocumentSourceKind, Image, ImageMediaType, MimeType, Reasoning, ReasoningContent, ToolCall,
-    ToolCallId, ToolFunction, ToolResultContent, UserContent,
-};
+use rig::message::{CallId, ToolCall, ToolName, ToolResult, ToolResultContent, UserContent};
 use smallvec::SmallVec;
 
 use crate::agent::custom::AgentDefinition;
@@ -29,9 +26,10 @@ use crate::hooks::{
     emit_prompt_expansion, emit_user_prompt_submit,
 };
 use crate::provider::AnyClient;
+use crate::provider::generation::{self, ProtocolReplay, image_from_source};
 use crate::transcript::{
-    AgentMessage, ContentBlock, ContextSource, ImageSource, ReasoningMetadata,
-    ReasoningMetadataContent, Transcript, TranscriptEntry, TranscriptEntryKind, UserContentBlock,
+    AgentMessage, ContentBlock, ContextSource, ImageSource, Transcript, TranscriptEntry,
+    TranscriptEntryKind, UserContentBlock,
 };
 
 #[derive(Clone)]
@@ -457,12 +455,6 @@ pub(crate) struct HistoryTarget {
     pub model: String,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ProtocolReplay {
-    Preserve,
-    Strip,
-}
-
 pub fn convert_history(session: &Transcript) -> anyhow::Result<Vec<Message>> {
     convert_history_for_target(session, None)
 }
@@ -492,7 +484,7 @@ pub(crate) fn convert_history_for_target(
         .map(|entry| (entry.id.as_str(), entry.as_ref()))
         .collect::<std::collections::HashMap<_, _>>();
     let branch = context.entries;
-    let mut call_replay = std::collections::HashMap::new();
+    let mut call_ids = std::collections::HashMap::new();
     for (index, source) in branch.iter().enumerate() {
         let Some(entry) = projected.get(source.id.as_str()) else {
             continue;
@@ -525,35 +517,47 @@ pub(crate) fn convert_history_for_target(
                     stop_reason,
                     ..
                 } => {
-                    let same_model = target.is_none_or(|target| {
-                        target.provider == provider.as_str()
-                            && target.api.is_some()
-                            && target.api == *api
-                            && target.model == model.as_str()
-                            // Interrupted content has no complete protocol replay state.
-                            && !matches!(stop_reason.as_str(), "error" | "aborted")
-                    });
+                    let same_model =
+                        !matches!(stop_reason.as_str(), "error" | "aborted" | "unknown")
+                            && target.is_none_or(|target| {
+                                target.provider == provider.as_str()
+                                    && target.api.is_some()
+                                    && target.api == *api
+                                    && target.model == model.as_str()
+                            });
                     let replay = if same_model {
                         ProtocolReplay::Preserve
                     } else {
                         ProtocolReplay::Strip
                     };
-                    call_replay.extend(content.iter().filter_map(|block| match block {
-                        ContentBlock::ToolCall { id, .. } => Some((id.to_string(), replay)),
-                        _ => None,
-                    }));
                     if let Some(message) = convert_agent_message(message, replay) {
+                        if let Message::Assistant(reply) = &message {
+                            call_ids.extend(
+                                content
+                                    .iter()
+                                    .filter_map(|block| match block {
+                                        ContentBlock::ToolCall { id, .. } => Some(id.to_string()),
+                                        _ => None,
+                                    })
+                                    .zip(reply.tool_calls().map(|call| call.id.clone())),
+                            );
+                        }
                         messages.push(message);
                     }
                 }
                 AgentMessage::ToolResult { tool_call_id, .. } => {
-                    if let Some(message) = convert_agent_message(
-                        message,
-                        call_replay
-                            .get(tool_call_id.as_str())
-                            .copied()
-                            .unwrap_or(ProtocolReplay::Preserve),
-                    ) {
+                    if let Some(mut message) =
+                        convert_agent_message(message, ProtocolReplay::Preserve)
+                    {
+                        if let Some(id) = call_ids.get(tool_call_id.as_str())
+                            && let Message::User { content } = &mut message
+                        {
+                            for block in content {
+                                if let UserContent::ToolResult(result) = block {
+                                    result.call = id.clone();
+                                }
+                            }
+                        }
                         messages.push(message);
                     }
                 }
@@ -579,15 +583,15 @@ fn project_tool_exchanges(messages: Vec<Message>, target: &HistoryTarget) -> Vec
     let mut reserved_ids = messages
         .iter()
         .flat_map(|message| match message {
-            Message::Assistant { content, .. } => content.as_slice(),
+            Message::Assistant(reply) => reply.content.as_slice(),
             _ => &[],
         })
         .filter_map(|block| match block {
-            AssistantContent::ToolCall(call) => Some(call.wire_call_id().to_owned()),
+            AssistantContent::ToolCall(call) => Some(call.id.wire().into_owned()),
             _ => None,
         })
         .collect::<std::collections::HashSet<_>>();
-    let mut projected_ids = std::collections::HashMap::<ToolCallId, ToolCallId>::new();
+    let mut projected_ids = std::collections::HashMap::<CallId, CallId>::new();
     let mut completed = Vec::with_capacity(messages.len());
     let mut pending = Vec::<ToolCall>::new();
     let mut held_system = Vec::new();
@@ -595,7 +599,6 @@ fn project_tool_exchanges(messages: Vec<Message>, target: &HistoryTarget) -> Vec
         if let Message::User { content } = &mut message {
             for block in content {
                 if let UserContent::ToolResult(result) = block
-                    && result.provider.is_none()
                     && let Some(id) = projected_ids.get(&result.call)
                 {
                     result.call = id.clone();
@@ -612,17 +615,14 @@ fn project_tool_exchanges(messages: Vec<Message>, target: &HistoryTarget) -> Vec
                     .iter()
                     .all(|block| matches!(block, UserContent::ToolResult(_))) =>
             {
-                content.retain(|block| {
+                content.retain_mut(|block| {
                     let UserContent::ToolResult(result) = block else {
                         unreachable!();
                     };
-                    let Some(index) = pending
-                        .iter()
-                        .position(|call| call.wire_call_id() == result.wire_call_id())
-                    else {
+                    let Some(index) = pending.iter().position(|call| call.id == result.call) else {
                         return false;
                     };
-                    pending.remove(index);
+                    result.call = pending.remove(index).id;
                     true
                 });
                 if content.is_empty() {
@@ -631,18 +631,18 @@ fn project_tool_exchanges(messages: Vec<Message>, target: &HistoryTarget) -> Vec
             }
             _ => finish_tool_exchange(&mut completed, &mut pending, &mut held_system),
         }
-        if let Message::Assistant { content, .. } = &mut message {
-            for block in content {
+        if let Message::Assistant(reply) = &mut message {
+            for block in &mut reply.content {
                 if let AssistantContent::ToolCall(call) = block {
                     let original_id = call.id.clone();
-                    if call.provider.is_none() {
+                    if reply.origin.is_none() && call.native.is_none() && !call.id.is_local() {
                         let mut id = crate::provider::generation::normalize_tool_call_id(
-                            original_id.as_str(),
+                            &original_id.wire(),
                             &target.provider,
                             target.api,
                         );
                         let mut collision = 0;
-                        while id != original_id.as_str() && reserved_ids.contains(&id) {
+                        while id != original_id.wire() && reserved_ids.contains(&id) {
                             collision += 1;
                             id = crate::provider::generation::normalize_tool_call_id(
                                 &format!("{original_id}_{collision}"),
@@ -651,7 +651,7 @@ fn project_tool_exchanges(messages: Vec<Message>, target: &HistoryTarget) -> Vec
                             );
                         }
                         reserved_ids.insert(id.clone());
-                        call.id = ToolCallId::new_or_mint(id);
+                        call.id = CallId::from_wire(id);
                     }
                     projected_ids.insert(original_id, call.id.clone());
                     pending.push(call.clone());
@@ -671,11 +671,8 @@ fn finish_tool_exchange(
 ) {
     for call in pending.drain(..) {
         messages.push(Message::User {
-            content: vec![UserContent::tool_result_for(
-                call.id,
-                call.provider,
-                call.function.name,
-                vec![ToolResultContent::text("No result provided")],
+            content: vec![UserContent::ToolResult(
+                call.result(vec![ToolResultContent::text("No result provided")]),
             )],
         });
     }
@@ -740,30 +737,21 @@ fn convert_agent_message(message: &AgentMessage, replay: ProtocolReplay) -> Opti
         AgentMessage::Context { .. } => None,
         AgentMessage::Agent { content } => text_from_blocks(content).map(Message::user),
         AgentMessage::System { content } => Some(Message::system(content.to_string())),
-        AgentMessage::Assistant { id, content, .. } => {
-            let blocks = content
-                .iter()
-                .filter_map(|block| assistant_content_from_block(block, replay))
-                .collect::<Vec<_>>();
-            (!blocks.is_empty()).then(|| Message::Assistant {
-                id: (replay == ProtocolReplay::Preserve)
-                    .then(|| id.as_ref().map(ToString::to_string))
-                    .flatten(),
-                content: blocks,
-            })
-        }
+        AgentMessage::Assistant { .. } => generation::history_assistant(message, replay),
         AgentMessage::ToolResult {
             tool_call_id,
             provider_call_id,
-            provider_item_id,
             tool_name,
             content,
+            is_error,
             ..
         } => {
             let mut result = content
                 .iter()
                 .filter_map(|block| match block {
-                    ContentBlock::Text { text } => Some(ToolResultContent::text(text.to_string())),
+                    ContentBlock::Text { text, .. } => {
+                        Some(ToolResultContent::text(text.to_string()))
+                    }
                     ContentBlock::Image { source } => {
                         Some(ToolResultContent::Image(image_from_source(source)))
                     }
@@ -773,125 +761,22 @@ fn convert_agent_message(message: &AgentMessage, replay: ProtocolReplay) -> Opti
             if result.is_empty() {
                 result.push(ToolResultContent::text(""));
             }
-            let content = match (provider_call_id, provider_item_id, replay) {
-                (_, _, ProtocolReplay::Strip) | (None, None, ProtocolReplay::Preserve) => {
-                    UserContent::tool_result_for(
-                        ToolCallId::new_or_mint(tool_call_id.to_string()),
-                        None,
-                        tool_name.to_string(),
-                        result,
-                    )
-                }
-                (Some(call_id), Some(item_id), ProtocolReplay::Preserve) => {
-                    UserContent::tool_result_with_call_id(
-                        item_id.to_string(),
-                        call_id.to_string(),
-                        tool_name.to_string(),
-                        result,
-                    )
-                }
-                (Some(call_id), None, ProtocolReplay::Preserve) => {
-                    UserContent::tool_result_from_wire(
-                        call_id.to_string(),
-                        tool_name.to_string(),
-                        result,
-                    )
-                }
-                (None, Some(_), ProtocolReplay::Preserve) => return None,
+            let call_id = if replay == ProtocolReplay::Preserve {
+                provider_call_id.as_ref().unwrap_or(tool_call_id)
+            } else {
+                tool_call_id
             };
+            let content = UserContent::ToolResult(ToolResult {
+                call: CallId::from_wire(call_id.to_string()),
+                name: ToolName::new(tool_name.to_string()).ok()?,
+                content: result,
+                is_error: *is_error,
+            });
             Some(Message::User {
                 content: vec![content],
             })
         }
     }
-}
-
-fn assistant_content_from_block(
-    block: &ContentBlock,
-    replay: ProtocolReplay,
-) -> Option<AssistantContent> {
-    match block {
-        ContentBlock::Text { text } => Some(AssistantContent::text(text.to_string())),
-        ContentBlock::Image { source } => Some(AssistantContent::Image(image_from_source(source))),
-        ContentBlock::Thinking { text, .. } if replay == ProtocolReplay::Strip => {
-            (!text.trim().is_empty()).then(|| AssistantContent::text(text.to_string()))
-        }
-        ContentBlock::Thinking { text, metadata } => Some(AssistantContent::Reasoning(
-            metadata
-                .as_ref()
-                .map(reasoning_from_metadata)
-                .unwrap_or_else(|| Reasoning::new(text.as_str())),
-        )),
-        ContentBlock::ToolCall {
-            id,
-            provider_call_id,
-            provider_item_id,
-            name,
-            args,
-        } => {
-            let function = ToolFunction {
-                name: name.to_string(),
-                arguments: args.clone(),
-            };
-            let tool_call = match (provider_call_id, provider_item_id, replay) {
-                (_, _, ProtocolReplay::Strip) | (None, None, ProtocolReplay::Preserve) => {
-                    ToolCall::new(ToolCallId::new_or_mint(id.to_string()), function)
-                }
-                (Some(call_id), Some(item_id), ProtocolReplay::Preserve) => {
-                    ToolCall::from_dual_wire(item_id.to_string(), call_id.to_string(), function)
-                }
-                (Some(call_id), None, ProtocolReplay::Preserve) => {
-                    ToolCall::from_wire(call_id.to_string(), function)
-                }
-                (None, Some(_), ProtocolReplay::Preserve) => return None,
-            };
-            Some(AssistantContent::ToolCall(tool_call))
-        }
-    }
-}
-
-fn image_from_source(source: &ImageSource) -> Image {
-    let (data, mime_type) = match source {
-        ImageSource::Url { url, mime_type } => (
-            DocumentSourceKind::Url(url.to_string()),
-            mime_type.as_deref().and_then(image_media_type),
-        ),
-        ImageSource::Base64 { data, mime_type } => (
-            DocumentSourceKind::Base64(data.to_string()),
-            image_media_type(mime_type),
-        ),
-    };
-    Image {
-        data,
-        media_type: mime_type,
-        detail: None,
-        additional_params: None,
-    }
-}
-
-fn reasoning_from_metadata(metadata: &ReasoningMetadata) -> Reasoning {
-    let mut reasoning = Reasoning::new("");
-    reasoning.id = metadata.id.as_ref().map(ToString::to_string);
-    reasoning.content = metadata
-        .content
-        .iter()
-        .map(|content| match content {
-            ReasoningMetadataContent::Text { text, signature } => ReasoningContent::Text {
-                text: text.to_string(),
-                signature: signature.as_ref().map(ToString::to_string),
-            },
-            ReasoningMetadataContent::Encrypted { data } => {
-                ReasoningContent::Encrypted(data.to_string())
-            }
-            ReasoningMetadataContent::Redacted { data } => ReasoningContent::Redacted {
-                data: data.to_string(),
-            },
-            ReasoningMetadataContent::Summary { text } => {
-                ReasoningContent::Summary(text.to_string())
-            }
-        })
-        .collect();
-    reasoning
 }
 
 pub(crate) fn convert_user_message(
@@ -904,27 +789,12 @@ pub(crate) fn convert_user_message(
         .map(UserContent::text)
         .chain(blocks.iter().filter_map(|block| match block {
             UserContentBlock::Text { .. } => None,
-            UserContentBlock::Image {
-                source: ImageSource::Url { url, mime_type },
-            } => Some(UserContent::image_url(
-                url.to_string(),
-                mime_type.as_deref().and_then(image_media_type),
-                None,
-            )),
-            UserContentBlock::Image {
-                source: ImageSource::Base64 { data, mime_type },
-            } => Some(UserContent::image_base64(
-                data.to_string(),
-                image_media_type(mime_type),
-                None,
-            )),
+            UserContentBlock::Image { source } => {
+                Some(UserContent::Image(image_from_source(source)))
+            }
         }))
         .collect::<Vec<_>>();
     (!content.is_empty()).then(|| Message::User { content })
-}
-
-fn image_media_type(mime_type: &str) -> Option<ImageMediaType> {
-    ImageMediaType::from_mime_type(mime_type)
 }
 
 fn text_from_user_blocks(blocks: &[UserContentBlock]) -> Option<String> {
@@ -943,7 +813,7 @@ fn text_from_blocks(blocks: &[ContentBlock]) -> Option<String> {
     let text = blocks
         .iter()
         .filter_map(|block| match block {
-            ContentBlock::Text { text } => Some(text.as_str()),
+            ContentBlock::Text { text, .. } => Some(text.as_str()),
             _ => None,
         })
         .collect::<Vec<_>>()
@@ -977,13 +847,9 @@ impl RequestBudget {
 }
 
 fn estimate_request(request: &CompletionRequest) -> anyhow::Result<u64> {
-    let mut tokens = request
-        .preamble
-        .as_deref()
-        .map(Transcript::estimate_tokens)
-        .unwrap_or(0);
+    let mut tokens = 0_u64;
     for message in &request.chat_history {
-        let estimated = match message {
+        let estimated = match message.as_ref() {
             Message::System { content } => Transcript::estimate_tokens(content),
             Message::User { content } => {
                 let mut total = 0_u64;
@@ -1010,9 +876,9 @@ fn estimate_request(request: &CompletionRequest) -> anyhow::Result<u64> {
                 }
                 total
             }
-            Message::Assistant { content, .. } => {
+            Message::Assistant(reply) => {
                 let mut total = 0_u64;
-                for block in content {
+                for block in &reply.content {
                     total = total.saturating_add(match block {
                         AssistantContent::Text(text) => Transcript::estimate_tokens(&text.text),
                         AssistantContent::Image(_) => ESTIMATED_IMAGE_TOKENS,
@@ -1220,7 +1086,7 @@ fn serialize_blocks(content: &[ContentBlock]) -> String {
     content
         .iter()
         .map(|block| match block {
-            ContentBlock::Text { text } => text.to_string(),
+            ContentBlock::Text { text, .. } => text.to_string(),
             ContentBlock::Thinking { text, .. } => format!("[Thinking] {text}"),
             ContentBlock::Image { .. } => IMAGE_SUMMARY_PLACEHOLDER.into(),
             ContentBlock::ToolCall { id, name, args, .. } => {
@@ -1877,26 +1743,33 @@ mod tests {
 
     mod history {
         use super::*;
-        use crate::transcript::ContextScope;
-        use rig::client::CompletionClient;
+        use crate::transcript::{
+            AssistantExecution, ContextScope, ReasoningMetadata, ReasoningMetadataContent, Usage,
+        };
+        use rig::message::{AssistantMessage, Origin, ToolFunction};
+        use rig::wire::{Body, Mode, Wire};
+
+        fn encoded_json(encoded: rig::wire::Encoded) -> serde_json::Value {
+            let Body::Bytes(bytes) = encoded.request.into_body() else {
+                panic!("expected JSON body");
+            };
+            serde_json::from_slice(&bytes).unwrap()
+        }
+
+        fn history_request(messages: Vec<Message>) -> CompletionRequest {
+            let mut request = CompletionRequest::new(Message::user("unused"));
+            request.chat_history = messages.into_iter().map(Arc::new).collect();
+            request.max_tokens = Some(1024);
+            request
+        }
 
         fn responses_request(transcript: &Transcript, target: &HistoryTarget) -> serde_json::Value {
-            let client = rig::providers::openai::Client::new("test-key").unwrap();
-            let model = client.completion_model(&target.model);
             let messages = convert_history_for_target(transcript, Some(target)).unwrap();
-            let request = crate::provider::generation::request_builder(
-                &model,
-                messages,
-                crate::provider::ProviderHistoryPolicy::Native,
-            )
-            .unwrap()
-            .build();
-            let request = rig::providers::openai::responses_api::CompletionRequest::try_from((
-                target.model.clone(),
-                request,
-            ))
-            .unwrap();
-            serde_json::to_value(request).unwrap()
+            let wire = rig::providers::openai::responses_api::wire::Responses::new(
+                rig::providers::openai::wire::OpenAIConfig::new("test-key"),
+                &target.model,
+            );
+            encoded_json(wire.encode(history_request(messages), Mode::Unary).unwrap())
         }
 
         fn serialize_target_history(
@@ -1904,31 +1777,25 @@ mod tests {
             api: crate::provider::ProviderApi,
         ) -> String {
             use crate::provider::ProviderApi;
-            let wire = messages
-                .into_iter()
-                .map(|message| match api {
-                    ProviderApi::AnthropicMessages => serde_json::to_value(
-                        rig::providers::anthropic::completion::Message::try_from(message).unwrap(),
-                    )
-                    .unwrap(),
-                    ProviderApi::OpenAiCompletions => serde_json::to_value(
-                        Vec::<rig::providers::openai::completion::Message>::try_from(message)
-                            .unwrap(),
-                    )
-                    .unwrap(),
-                    ProviderApi::OpenAiResponses | ProviderApi::OpenAiCodexResponses => {
-                        serde_json::to_value(
-                            Vec::<rig::providers::openai::responses_api::InputItem>::try_from(
-                                message,
-                            )
-                            .unwrap(),
-                        )
-                        .unwrap()
-                    }
-                    _ => unreachable!(),
-                })
-                .collect::<Vec<_>>();
-            serde_json::to_string(&wire).unwrap()
+            let request = history_request(messages);
+            let config = rig::providers::openai::wire::OpenAIConfig::new("test-key");
+            let encoded = match api {
+                ProviderApi::AnthropicMessages => {
+                    rig::providers::anthropic::wire::AnthropicConfig::new("test-key")
+                        .completion("claude-sonnet-4-5")
+                        .encode(request, Mode::Unary)
+                }
+                ProviderApi::OpenAiCompletions => {
+                    rig::providers::openai::wire::Chat::new(config, "gpt-one")
+                        .encode(request, Mode::Unary)
+                }
+                ProviderApi::OpenAiResponses | ProviderApi::OpenAiCodexResponses => {
+                    rig::providers::openai::responses_api::wire::Responses::new(config, "gpt-one")
+                        .encode(request, Mode::Unary)
+                }
+                _ => unreachable!(),
+            };
+            encoded_json(encoded.unwrap()).to_string()
         }
 
         proptest::proptest! {
@@ -1999,7 +1866,7 @@ mod tests {
             ) {
                 use crate::transcript::{ContextContent, ContextReplacement};
                 let mut transcript = Transcript::new();
-                let calls = (0..3).map(|index| ContentBlock::ToolCall {
+                let calls = (0..3).map(|index| ContentBlock::ToolCall { metadata: None, invalid_arguments: None,
                     id: format!("phi-{index}").into(),
                     provider_call_id: Some(format!("call_{index}").into()),
                     provider_item_id: Some(format!("fc_{index}").into()),
@@ -2008,7 +1875,7 @@ mod tests {
                 for round in 0..2 {
                     transcript.append_user_message("run tools");
                     transcript.append_assistant_message(
-                        None, None, calls.clone(),
+                        Default::default(), None, calls.clone(),
                         if same_source { "target" } else { "foreign" }.into(),
                         api, "model".into(), Default::default(), "tool_use".into(),
                     );
@@ -2044,11 +1911,11 @@ mod tests {
                 let mut result_count = 0;
                 for message in &messages {
                     match message {
-                        Message::Assistant { content, .. } => {
+                        Message::Assistant(reply) => {
                             proptest::prop_assert!(pending.is_empty());
-                            for block in content {
+                            for block in &reply.content {
                                 if let AssistantContent::ToolCall(call) = block {
-                                    proptest::prop_assert!(pending.insert(call.wire_call_id().to_owned()));
+                                    proptest::prop_assert!(pending.insert(call.id.clone()));
                                     call_count += 1;
                                 }
                             }
@@ -2056,7 +1923,7 @@ mod tests {
                         Message::User { content } => {
                             for block in content {
                                 if let UserContent::ToolResult(result) = block {
-                                    proptest::prop_assert!(pending.remove(result.wire_call_id()), "orphan or duplicate result: {:?}", result);
+                                    proptest::prop_assert!(pending.remove(&result.call), "orphan or duplicate result: {:?}", result);
                                     result_count += 1;
                                 } else {
                                     proptest::prop_assert!(pending.is_empty());
@@ -2092,6 +1959,8 @@ mod tests {
         }
 
         proptest::proptest! {
+            #![proptest_config(proptest::test_runner::Config { failure_persistence: None, ..Default::default() })]
+
             #[test]
             fn request_projection_completes_tool_exchanges(
                 result_masks in proptest::collection::vec(0_u8..8, 1..5),
@@ -2104,9 +1973,9 @@ mod tests {
                 for (round, mask) in result_masks.iter().enumerate() {
                     transcript.append_user_message("run tools");
                     transcript.append_assistant_message(
-                        Some("msg_source".into()),
+                        crate::transcript::AssistantExecution { response_id: Some("msg_source".into()), ..Default::default() },
                         None,
-                        (0..3).map(|index| ContentBlock::ToolCall {
+                        (0..3).map(|index| ContentBlock::ToolCall { metadata: None, invalid_arguments: None,
                             id: format!("phi-{index}").into(),
                             provider_call_id: Some(format!("call_{index}").into()),
                             provider_item_id: Some(format!("fc_{index}").into()),
@@ -2132,8 +2001,8 @@ mod tests {
                     0 => { transcript.append_user_message("continue"); }
                     1 => {
                         transcript.append_assistant_message(
-                            None, None,
-                            vec![ContentBlock::Text { text: "assistant boundary".into() }],
+                            Default::default(), None,
+                            vec![ContentBlock::Text { metadata: None,  text: "assistant boundary".into() }],
                             "openai".into(),
                             crate::provider::ProviderApi::OpenAiResponses,
                             "gpt-one".into(), Default::default(), "stop".into(),
@@ -2212,8 +2081,8 @@ mod tests {
                 for round in 0..2 {
                     transcript.append_user_message("run tools");
                     transcript.append_assistant_message(
-                        None, None,
-                        source_ids.iter().map(|id| ContentBlock::ToolCall {
+                        Default::default(), None,
+                        source_ids.iter().map(|id| ContentBlock::ToolCall { metadata: None, invalid_arguments: None,
                             id: id.as_str().into(),
                             provider_call_id: Some(format!("foreign-{id}").into()),
                             provider_item_id: None,
@@ -2237,11 +2106,11 @@ mod tests {
                 let mut result_count = 0;
                 for message in &messages {
                     match message {
-                        Message::Assistant { content, .. } => {
+                        Message::Assistant(reply) => {
                             proptest::prop_assert!(pending.is_empty());
-                            for block in content {
+                            for block in &reply.content {
                                 if let AssistantContent::ToolCall(call) = block {
-                                    let id = call.wire_call_id();
+                                    let id = call.id.wire();
                                     proptest::prop_assert!(!id.is_empty() && id.len() <= max_length);
                                     proptest::prop_assert!(id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')));
                                     let index = call_count % source_ids.len();
@@ -2251,13 +2120,13 @@ mod tests {
                                     } else {
                                         "No result provided".into()
                                     };
-                                    proptest::prop_assert!(pending.insert(id.to_owned(), expected).is_none(), "target IDs collided");
-                                    proptest::prop_assert!(call.provider.is_none());
+                                    proptest::prop_assert!(pending.insert(call.id.clone(), expected).is_none(), "target IDs collided");
+                                    proptest::prop_assert!(call.native.is_none());
                                     let source_id = &source_ids[index];
                                     if source_id.len() <= max_length && source_id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')) {
-                                        proptest::prop_assert_eq!(id, source_id);
+                                        proptest::prop_assert_eq!(id.as_ref(), source_id);
                                     }
-                                    proptest::prop_assert!(wire.contains(&serde_json::to_string(id).unwrap()));
+                                    proptest::prop_assert!(wire.contains(&serde_json::to_string(id.as_ref()).unwrap()));
                                     call_count += 1;
                                 }
                             }
@@ -2265,9 +2134,9 @@ mod tests {
                         Message::User { content } => {
                             for block in content {
                                 if let UserContent::ToolResult(result) = block {
-                                    let expected = pending.remove(result.wire_call_id()).expect("unmatched or duplicate result");
+                                    let expected = pending.remove(&result.call).expect("unmatched or duplicate result");
                                     proptest::prop_assert!(matches!(result.content.as_slice(), [ToolResultContent::Text(text)] if text.text == expected));
-                                    proptest::prop_assert!(result.provider.is_none());
+                                    proptest::prop_assert_eq!(result.name.as_str(), "Read");
                                     result_count += 1;
                                 }
                             }
@@ -2299,7 +2168,7 @@ mod tests {
                     Some("msg_native"),
                     Some("95e2df97-6454-4737-ab6c-800e96dbc1ca"),
                 ]),
-                stop_reason in proptest::sample::select(vec!["tool_use", "error", "aborted"]),
+                stop_reason in proptest::sample::select(vec!["tool_use", "error", "aborted", "unknown"]),
                 boundary in proptest::sample::select(vec![
                     ContextBoundary::Branch,
                     ContextBoundary::Compaction,
@@ -2317,7 +2186,7 @@ mod tests {
                 transcript.append_user_message("retained prompt");
                 let retained = transcript.leaf_id.clone().unwrap();
                 transcript.append_assistant_with_switch(
-                    message_id.map(Into::into),
+                    Default::default(),
                     None,
                     vec![
                         ContentBlock::Thinking {
@@ -2330,8 +2199,10 @@ mod tests {
                                 ],
                             }),
                         },
-                        ContentBlock::Text { text: "visible answer".into() },
-                        ContentBlock::ToolCall {
+                        ContentBlock::Text { metadata: message_id.map(|id| crate::transcript::ReplayMetadata {
+                            item_id: Some(id.into()), phase: None, signature: None,
+                        }), text: "visible answer".into() },
+                        ContentBlock::ToolCall { metadata: None, invalid_arguments: None,
                             id: "phi-call".into(),
                             provider_call_id: Some("call_native".into()),
                             provider_item_id: Some("fc_native".into()),
@@ -2351,23 +2222,20 @@ mod tests {
                     transcript.compress("active summary".into(), &retained).unwrap();
                 }
                 transcript.append_user_message("next prompt");
-                let mut stored = serde_json::to_value(&transcript).unwrap();
-                if source_api.is_none() {
-                    for entry in stored["entries"].as_array_mut().unwrap() {
-                        if let Some(message) = entry.get_mut("message")
-                            && message["role"] == "assistant"
-                        {
-                            proptest::prop_assert_eq!(message.as_object_mut().unwrap().remove("api"), Some(serde_json::Value::Null));
-                        }
-                    }
-                }
-                let restored: Transcript = serde_json::from_value(stored).unwrap();
+                let restored: Transcript = serde_json::from_value(serde_json::to_value(&transcript).unwrap()).unwrap();
                 let before = serde_json::to_value(&restored).unwrap();
                 let target = HistoryTarget {
                     provider: "openai".into(),
                     api: Some(crate::provider::ProviderApi::OpenAiResponses),
                     model: "gpt-one".into(),
                 };
+                let messages = convert_history_for_target(&restored, Some(&target)).unwrap();
+                let (assistant_position, reply) = messages.iter().enumerate().find_map(|(position, message)| {
+                    match message {
+                        Message::Assistant(reply) => Some((position, reply)),
+                        _ => None,
+                    }
+                }).unwrap();
                 let request = responses_request(&restored, &target);
                 let input = request["input"].as_array().unwrap();
                 let wire = request.to_string();
@@ -2382,10 +2250,22 @@ mod tests {
                 }
                 proptest::prop_assert_eq!(wire.contains("opaque reasoning"), matching_source);
                 proptest::prop_assert_eq!(wire.contains("rs_native"), matching_source);
+                let text = reply.content.iter().find(|block| matches!(block, AssistantContent::Text(_))).unwrap();
+                proptest::prop_assert_eq!(
+                    text.native_item().and_then(|item| item["id"].as_str()),
+                    message_id.filter(|_| matching_source),
+                );
+                proptest::prop_assert_eq!(reply.origin.is_some(), matching_source);
+                if !matching_source {
+                    proptest::prop_assert!(reply.content.iter().all(|block| block.native_item().is_none()));
+                    proptest::prop_assert!(!reply.content.iter().any(|block| matches!(block, AssistantContent::Reasoning(_) | AssistantContent::Opaque(_))));
+                }
                 let assistant = input.iter().find(|item| item["role"] == "assistant").unwrap();
+                // Rig assigns request-local IDs to rebuilt text, not source replay identity.
+                let synthetic_id = format!("msg_rig_{assistant_position}");
                 proptest::prop_assert_eq!(
                     assistant.get("id").and_then(serde_json::Value::as_str),
-                    message_id.filter(|_| matching_source),
+                    Some(message_id.filter(|_| matching_source).unwrap_or(&synthetic_id)),
                 );
                 proptest::prop_assert_eq!(input.iter().any(|item| item["type"] == "reasoning"), matching_source);
                 let call = input.iter().find(|item| item["type"] == "function_call").unwrap();
@@ -2393,8 +2273,326 @@ mod tests {
                 proptest::prop_assert_eq!(&call["call_id"], &result["call_id"]);
                 proptest::prop_assert_eq!(call["call_id"].as_str(), Some(if matching_source { "call_native" } else { "phi-call" }));
                 proptest::prop_assert_eq!(call.get("id").and_then(serde_json::Value::as_str), matching_source.then_some("fc_native"));
+                proptest::prop_assert_eq!(responses_request(&restored, &target), request);
                 proptest::prop_assert_eq!(serde_json::to_value(&restored).unwrap(), before);
             }
+        }
+
+        proptest::proptest! {
+            #![proptest_config(proptest::test_runner::Config { failure_persistence: None, ..Default::default() })]
+
+            #[test]
+            fn signatures_follow_projected_blocks_after_reopen(
+                answer in "[a-z]{1,30}",
+                local_call in proptest::bool::ANY,
+                edited_text in proptest::bool::ANY,
+                edited_reasoning in proptest::bool::ANY,
+                edited_call in proptest::bool::ANY,
+                extra_block in proptest::bool::ANY,
+                matching_provider in proptest::bool::ANY,
+            ) {
+                use crate::transcript::{ContextContent, ContextReplacement};
+                use rig::message::LocalCallId;
+
+                let signature = "c2lnbmVk";
+                let text = AssistantContent::text(answer.clone()).with_native(serde_json::json!({
+                    "text": answer, "thoughtSignature": signature,
+                }));
+                let reasoning = AssistantContent::reasoning("thinking").with_native(serde_json::json!({
+                    "thought": true, "text": "thinking", "thoughtSignature": signature,
+                }));
+                let function = ToolFunction::new(ToolName::new("Read").unwrap(), serde_json::json!({"path": answer}));
+                let call = if local_call {
+                    ToolCall::new(LocalCallId::new().into(), function)
+                } else {
+                    ToolCall::from_wire("call-source", function)
+                };
+                let mut item = serde_json::json!({
+                    "functionCall": {"name": "Read", "args": {"path": answer}},
+                    "thoughtSignature": signature,
+                });
+                if !local_call { item["functionCall"]["id"] = serde_json::json!("call-source"); }
+                let call_id = generation::tool_item_id(&call);
+                let call = AssistantContent::ToolCall(call).with_native(item);
+                let blocks = [text, reasoning, call].iter()
+                    .map(|block| generation::content_block(block).unwrap()).collect::<Vec<_>>();
+                let mut transcript = Transcript::new();
+                transcript.append_assistant_message(
+                    Default::default(), None, blocks.clone(), "google".into(),
+                    crate::provider::ProviderApi::GeminiGenerateContent, "model".into(),
+                    Usage::default(), "tool_use".into(),
+                );
+                let assistant = transcript.leaf_id.clone().unwrap();
+                transcript.append_tool_result(&call_id, "output", false, None);
+                let mut replacement = blocks;
+                if let ContentBlock::Text { metadata: Some(metadata), .. } = &mut replacement[0] {
+                    metadata.signature = Some("replacement-signature".into());
+                }
+                if edited_text {
+                    let ContentBlock::Text { text, .. } = &mut replacement[0] else { unreachable!() };
+                    *text = format!("edited {answer}").into();
+                }
+                if edited_reasoning {
+                    let ContentBlock::Thinking { text, .. } = &mut replacement[1] else { unreachable!() };
+                    *text = "edited thinking".into();
+                }
+                if edited_call {
+                    let ContentBlock::ToolCall { args, .. } = &mut replacement[2] else { unreachable!() };
+                    *args = serde_json::json!({"path": format!("edited {answer}")});
+                }
+                if extra_block {
+                    replacement.push(replacement[0].clone());
+                }
+                transcript.append_context_edit(&assistant, Some(ContextReplacement {
+                    content: ContextContent::Blocks(replacement),
+                })).unwrap();
+                let stored = serde_json::to_vec(&transcript).unwrap();
+                let restored: Transcript = serde_json::from_slice(&stored).unwrap();
+                let before = serde_json::to_value(&restored).unwrap();
+                for field in ["origin", "fingerprint", "native"] {
+                    let contains_field = String::from_utf8_lossy(&stored).contains(&format!("\"{field}\""));
+                    proptest::prop_assert!(!contains_field);
+                }
+                let messages = convert_history_for_target(&restored, Some(&HistoryTarget {
+                    provider: if matching_provider { "google" } else { "foreign" }.into(),
+                    api: Some(crate::provider::ProviderApi::GeminiGenerateContent), model: "model".into(),
+                })).unwrap();
+                let Message::Assistant(reply) = &messages[0] else { unreachable!() };
+                let edited = [edited_text, edited_reasoning, edited_call];
+                for (block, edited) in reply.content.iter().zip(edited) {
+                    let actual_signature = block.native_item()
+                        .and_then(|item| item.get("thoughtSignature"))
+                        .and_then(serde_json::Value::as_str);
+                    proptest::prop_assert_eq!(actual_signature, (matching_provider && !edited).then_some(signature));
+                }
+                let call = reply.tool_calls().next().unwrap();
+                if matching_provider {
+                    proptest::prop_assert_eq!(call.id.is_local(), local_call);
+                }
+                let Message::User { content } = &messages[1] else { unreachable!() };
+                proptest::prop_assert!(matches!(&content[0], UserContent::ToolResult(result) if result.call == call.id));
+                let wire = rig::providers::gemini::completion::GenerateContent::new(
+                    rig::providers::gemini::GeminiConfig::new("test-key"), "model",
+                );
+                let adapted = rig::completion::history::adapt(&messages, &wire);
+                let body = encoded_json(wire.encode(history_request(adapted), Mode::Unary).unwrap());
+                let signed_parts = body["contents"].as_array().unwrap().iter()
+                    .flat_map(|content| content["parts"].as_array().unwrap())
+                    .filter(|part| part.get("thoughtSignature").is_some()).count();
+                let expected_signatures = if matching_provider {
+                    edited.iter().filter(|edited| !**edited).count()
+                } else { 0 };
+                proptest::prop_assert_eq!(signed_parts, expected_signatures);
+                proptest::prop_assert_eq!(serde_json::to_value(&restored).unwrap(), before);
+            }
+        }
+
+        #[test]
+        fn local_call_ids_keep_their_identity_and_pairing() {
+            use rig::message::LocalCallId;
+            let local = CallId::from(LocalCallId::new());
+            let provider = CallId::from_wire(local.wire().into_owned());
+            assert_ne!(local, provider);
+            let function = ToolFunction::new(ToolName::new("Read").unwrap(), serde_json::json!({}));
+            let calls = [local.clone(), provider.clone()].map(|id| {
+                let mut call = ToolCall::from_wire("unused", function.clone());
+                call.id = id;
+                call
+            });
+            let mut reply = AssistantMessage::new(
+                calls
+                    .iter()
+                    .cloned()
+                    .map(AssistantContent::ToolCall)
+                    .collect(),
+            );
+            reply.origin = Some(Origin::new("openai.responses", "openai", "model"));
+            let messages = vec![
+                Message::Assistant(reply),
+                Message::User {
+                    content: vec![
+                        UserContent::ToolResult(
+                            calls[1].result(vec![ToolResultContent::text("provider")]),
+                        ),
+                        UserContent::ToolResult(
+                            calls[0].result(vec![ToolResultContent::text("local")]),
+                        ),
+                    ],
+                },
+            ];
+            let projected = project_tool_exchanges(
+                messages.clone(),
+                &HistoryTarget {
+                    provider: "openai".into(),
+                    api: Some(crate::provider::ProviderApi::OpenAiResponses),
+                    model: "model".into(),
+                },
+            );
+            assert_eq!(projected, messages);
+            let Message::User { content } = &projected[1] else {
+                panic!("missing results")
+            };
+            assert!(
+                matches!(&content[0], UserContent::ToolResult(result) if result.call == provider)
+            );
+            assert!(matches!(&content[1], UserContent::ToolResult(result) if result.call == local));
+        }
+
+        #[test]
+        fn response_items_replay_after_reopen_and_content_edits() {
+            use crate::provider::generation;
+            use crate::transcript::{ContextContent, ContextReplacement};
+
+            let mut transcript = Transcript::new();
+            transcript.append_user_message("prompt");
+            let blocks = [
+                ("msg_comment", "commentary", "working"),
+                ("msg_final", "final_answer", "answer"),
+            ]
+            .into_iter()
+            .map(|(id, phase, text)| {
+                generation::content_block(&AssistantContent::text(text).with_native(
+                    serde_json::json!({
+                        "type": "message", "id": id, "phase": phase,
+                    }),
+                ))
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+            transcript.append_assistant_message(
+                AssistantExecution {
+                    response_id: Some("response-id".into()),
+                    response_model: Some("reported-model".into()),
+                    ..Default::default()
+                },
+                None,
+                blocks.clone(),
+                "openai".into(),
+                crate::provider::ProviderApi::OpenAiResponses,
+                "requested-model".into(),
+                Usage::default(),
+                "stop".into(),
+            );
+            let assistant = transcript.leaf_id.clone().unwrap();
+            transcript.append_user_message("continue");
+            let mut reopened: Transcript =
+                serde_json::from_slice(&serde_json::to_vec(&transcript).unwrap()).unwrap();
+            for edited in [false, true] {
+                if edited {
+                    let mut replacement = blocks.clone();
+                    let ContentBlock::Text { text, .. } = &mut replacement[1] else {
+                        unreachable!()
+                    };
+                    *text = "edited answer".into();
+                    reopened
+                        .append_context_edit(
+                            &assistant,
+                            Some(ContextReplacement {
+                                content: ContextContent::Blocks(replacement),
+                            }),
+                        )
+                        .unwrap();
+                }
+                let before = serde_json::to_value(&reopened).unwrap();
+                for provider in ["openai", "foreign"] {
+                    let target = HistoryTarget {
+                        provider: provider.into(),
+                        api: Some(crate::provider::ProviderApi::OpenAiResponses),
+                        model: "requested-model".into(),
+                    };
+                    let wire = rig::providers::openai::responses_api::wire::Responses::new(
+                        rig::providers::openai::wire::OpenAIConfig::new("test-key"),
+                        &target.model,
+                    );
+                    let messages = convert_history_for_target(&reopened, Some(&target)).unwrap();
+                    let adapted = rig::completion::history::adapt(&messages, &wire);
+                    let body =
+                        encoded_json(wire.encode(history_request(adapted), Mode::Unary).unwrap());
+                    let items = body["input"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter(|item| item["role"] == "assistant")
+                        .collect::<Vec<_>>();
+                    assert_eq!(items.len(), 2);
+                    for (item, (id, phase)) in items
+                        .iter()
+                        .zip([("msg_comment", "commentary"), ("msg_final", "final_answer")])
+                    {
+                        if provider == "openai" {
+                            assert_eq!(item["id"], id);
+                            assert_eq!(item["phase"], phase);
+                        } else {
+                            assert_ne!(item["id"], id);
+                            assert!(item.get("phase").is_none());
+                        }
+                    }
+                    assert_eq!(body.to_string().contains("edited answer"), edited);
+                    assert!(!body.to_string().contains("response-id"));
+                }
+                assert_eq!(serde_json::to_value(&reopened).unwrap(), before);
+            }
+        }
+
+        #[test]
+        fn context_edits_replace_protocol_metadata() {
+            use crate::transcript::{ContextContent, ContextReplacement};
+            let mut transcript = Transcript::new();
+            let response = rig::completion::CompletionResponse::new(
+                vec![
+                    AssistantContent::reasoning("original").with_native(serde_json::json!({
+                        "type": "thinking", "thinking": "original", "signature": "signed-data",
+                    })),
+                ],
+                Default::default(),
+                Origin::new("anthropic.messages", "anthropic", "claude"),
+                serde_json::Value::Null,
+            );
+            transcript.append_assistant_message(
+                generation::response_execution(
+                    &response,
+                    Some(crate::provider::ProviderApi::AnthropicMessages),
+                ),
+                None,
+                vec![generation::content_block(&response.choice[0]).unwrap()],
+                "anthropic".into(),
+                crate::provider::ProviderApi::AnthropicMessages,
+                "claude".into(),
+                Usage::default(),
+                "stop".into(),
+            );
+            let target_id = transcript.leaf_id.clone().unwrap();
+            let target = HistoryTarget {
+                provider: "anthropic".into(),
+                api: Some(crate::provider::ProviderApi::AnthropicMessages),
+                model: "claude".into(),
+            };
+            let messages = convert_history_for_target(&transcript, Some(&target)).unwrap();
+            assert!(
+                serde_json::to_string(&messages)
+                    .unwrap()
+                    .contains("signed-data")
+            );
+            transcript
+                .append_context_edit(
+                    &target_id,
+                    Some(ContextReplacement {
+                        content: ContextContent::Text("edited".into()),
+                    }),
+                )
+                .unwrap();
+            let messages = convert_history_for_target(&transcript, Some(&target)).unwrap();
+            assert!(
+                !serde_json::to_string(&messages)
+                    .unwrap()
+                    .contains("signed-data")
+            );
+            assert_eq!(messages[0].final_answer().as_deref(), Some("edited"));
+            assert!(
+                serde_json::to_string(&transcript)
+                    .unwrap()
+                    .contains("signed-data")
+            );
         }
 
         #[test]
@@ -2407,9 +2605,11 @@ mod tests {
             let mut transcript = Transcript::new();
             transcript.append_user_message("first");
             transcript.append_assistant_message(
-                None,
+                Default::default(),
                 None,
                 vec![ContentBlock::ToolCall {
+                    metadata: None,
+                    invalid_arguments: None,
                     id: "read:file".into(),
                     provider_call_id: None,
                     provider_item_id: None,
@@ -2423,18 +2623,20 @@ mod tests {
                 "tool_use".into(),
             );
             let projected = convert_history_for_target(&transcript, Some(&target)).unwrap();
-            let Message::Assistant { content, .. } = &projected[1] else {
+            let Message::Assistant(reply) = &projected[1] else {
                 panic!("missing assistant")
             };
-            let AssistantContent::ToolCall(call) = &content[0] else {
+            let AssistantContent::ToolCall(call) = &reply.content[0] else {
                 panic!("missing call")
             };
-            let reserved_id = call.wire_call_id().to_owned();
+            let reserved_id = call.id.wire().into_owned();
             transcript.append_user_message("next");
-            transcript.append_assistant_message(
-                None,
+            transcript.append_assistant_with_switch(
+                Default::default(),
                 None,
                 vec![ContentBlock::ToolCall {
+                    metadata: None,
+                    invalid_arguments: None,
                     id: "native-phi".into(),
                     provider_call_id: Some(reserved_id.as_str().into()),
                     provider_item_id: Some("fc_native".into()),
@@ -2442,8 +2644,9 @@ mod tests {
                     args: serde_json::json!({}),
                 }],
                 target.provider.as_str().into(),
-                target.api.unwrap(),
+                target.api,
                 target.model.as_str().into(),
+                None,
                 Default::default(),
                 "tool_use".into(),
             );
@@ -2467,47 +2670,6 @@ mod tests {
                 assert_eq!(call["call_id"], result["call_id"]);
             }
             assert_eq!(serde_json::to_value(&transcript).unwrap(), before);
-        }
-
-        #[test]
-        fn responses_keeps_partial_reasoning_as_text() {
-            for stop_reason in ["error", "aborted"] {
-                let mut transcript = Transcript::new();
-                transcript.append_user_message("first prompt");
-                transcript.append_assistant_with_switch(
-                    None,
-                    None,
-                    vec![ContentBlock::Thinking {
-                        text: "retained partial reasoning".into(),
-                        metadata: None,
-                    }],
-                    "openai".into(),
-                    Some(crate::provider::ProviderApi::OpenAiResponses),
-                    "gpt-one".into(),
-                    None,
-                    crate::transcript::Usage::default(),
-                    stop_reason.into(),
-                );
-                transcript.append_user_message("continue");
-                let before = serde_json::to_value(&transcript).unwrap();
-                let request = responses_request(
-                    &transcript,
-                    &HistoryTarget {
-                        provider: "openai".into(),
-                        api: Some(crate::provider::ProviderApi::OpenAiResponses),
-                        model: "gpt-one".into(),
-                    },
-                );
-                assert!(request.to_string().contains("retained partial reasoning"));
-                assert!(
-                    !request["input"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .any(|item| item["type"] == "reasoning")
-                );
-                assert_eq!(serde_json::to_value(&transcript).unwrap(), before);
-            }
         }
 
         #[test]
@@ -2612,19 +2774,7 @@ mod tests {
         use rig::completion::{Document, ToolDefinition};
 
         fn request() -> CompletionRequest {
-            CompletionRequest {
-                model: None,
-                preamble: None,
-                chat_history: vec![Message::user("prompt")],
-                documents: Vec::new(),
-                tools: Vec::new(),
-                temperature: None,
-                max_tokens: Some(128),
-                tool_choice: None,
-                additional_params: None,
-                output_schema: None,
-                record_telemetry_content: false,
-            }
+            CompletionRequest::new(Message::user("prompt")).max_tokens(128)
         }
 
         #[test]
@@ -2638,18 +2788,20 @@ mod tests {
                 assert!(!budget.exceeds(&request).unwrap());
                 let text = "界".repeat(100);
                 match source {
-                    "system" => request.chat_history.insert(0, Message::system(text)),
-                    "tools" => request.tools.push(ToolDefinition {
-                        name: "tool".into(),
-                        description: text,
-                        parameters: serde_json::json!({"type":"object"}),
-                    }),
+                    "system" => request
+                        .chat_history
+                        .insert(0, Arc::new(Message::system(text))),
+                    "tools" => request.tools.push(Arc::new(ToolDefinition::new(
+                        ToolName::new("tool").unwrap(),
+                        text,
+                        serde_json::json!({"type":"object"}),
+                    ))),
                     "documents" => request.documents.push(Document {
                         id: "document".into(),
                         text,
                         additional_props: Default::default(),
                     }),
-                    "dynamic" => request.chat_history.push(Message::system(text)),
+                    "dynamic" => request.chat_history.push(Arc::new(Message::system(text))),
                     "output" => request.max_tokens = Some(129),
                     _ => unreachable!(),
                 }
@@ -2670,14 +2822,14 @@ mod tests {
             let mut estimates = Vec::new();
             for size in [4, 4_000, 400_000] {
                 let mut request = request();
-                request.chat_history = vec![Message::User {
+                request.chat_history = vec![Arc::new(Message::User {
                     content: vec![UserContent::Image(Image {
                         data: DocumentSourceKind::Base64("a".repeat(size)),
                         media_type: Some(rig::message::ImageMediaType::PNG),
                         detail: None,
-                        additional_params: None,
+                        native: None,
                     })],
-                }];
+                })];
                 estimates.push(estimate_request(&request).unwrap());
             }
             assert!(estimates.windows(2).all(|pair| pair[0] == pair[1]));
@@ -2755,7 +2907,7 @@ mod tests {
                 "attached file",
             );
             transcript.append_assistant_message(
-                None,
+                Default::default(),
                 None,
                 vec![
                     ContentBlock::Thinking {
@@ -2763,6 +2915,8 @@ mod tests {
                         metadata: None,
                     },
                     ContentBlock::ToolCall {
+                        metadata: None,
+                        invalid_arguments: None,
                         id: "call".into(),
                         provider_call_id: None,
                         provider_item_id: None,

@@ -714,7 +714,7 @@ async fn creation_and_submission_prepare_once_without_committing_intercepted_inp
     assert_eq!(history.entries.iter().filter(|entry| matches!(&entry.kind,
         TranscriptEntryKind::Message { message: AgentMessage::Context { content, .. } }
             if content.iter().any(|block| matches!(block,
-                crate::transcript::ContentBlock::Text { text } if text.as_str() == "task-preparation-context")))).count(), 3);
+                crate::transcript::ContentBlock::Text { text, ..  } if text.as_str() == "task-preparation-context")))).count(), 3);
     let mut requests = Vec::new();
     while let Ok(request) = received.try_recv() {
         requests.push(request.to_string());
@@ -924,13 +924,13 @@ async fn directed_modes_preserve_delivery_and_turn_scope() {
         let server = tokio::spawn(mock_provider(listener, requests, move |request| {
             let mut response = completion(request);
             if system_text(request).contains("[Directed delegation for this turn only]")
-                && request["messages"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|message| message["role"] == "tool")
+                && request["tools"].as_array().is_none_or(Vec::is_empty)
             {
-                response["choices"][0]["delta"] = json!({"content": "parent-summary"});
+                // Rig renders tool exchanges as text when the request declares no tools.
+                response["choices"][0] = json!({
+                    "delta": {"content": "parent-summary"},
+                    "finish_reason": "stop"
+                });
             }
             if let Some(call) = response.pointer_mut("/choices/0/delta/tool_calls/0/function") {
                 let mut arguments = json!({
@@ -1042,7 +1042,7 @@ async fn directed_modes_preserve_delivery_and_turn_scope() {
                     crate::transcript::TranscriptEntryKind::Message {
                         message: crate::transcript::AgentMessage::Assistant { content, .. },
                     } if content.iter().any(|block| matches!(block,
-                        crate::transcript::ContentBlock::Text { text } if text.as_str() == "parent-summary"
+                        crate::transcript::ContentBlock::Text { text, ..  } if text.as_str() == "parent-summary"
                     ))
                 )));
         } else {
@@ -1087,6 +1087,7 @@ async fn directed_modes_preserve_delivery_and_turn_scope() {
                 })
                 .expect("foreground delegation must request a summary");
             assert!(summary["tools"].as_array().is_none_or(Vec::is_empty));
+            assert!(summary["messages"].to_string().contains("child-result"));
             let system = system_text(summary);
             assert!(system.contains("<available_tools>\n(none)\n</available_tools>"));
             assert!(system.contains("<tool_guidelines>\n\n</tool_guidelines>"));
@@ -1571,7 +1572,7 @@ async fn cancelling_parent_preserves_child_and_settles_foreground_tool() {
         .collect::<Vec<_>>();
     assert_eq!(results.len(), 1);
     assert!(results[0].1);
-    let crate::transcript::ContentBlock::Text { text } = &results[0].0[0] else {
+    let crate::transcript::ContentBlock::Text { text, .. } = &results[0].0[0] else {
         panic!("expected interrupted foreground result")
     };
     assert!(text.starts_with("agent tool call interrupted; subagent is still running"));

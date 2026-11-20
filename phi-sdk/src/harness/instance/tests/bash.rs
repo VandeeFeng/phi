@@ -54,6 +54,7 @@ async fn restored_bash_history_is_passive_and_idempotent() {
                     provider_item_id: None,
                     tool_name: "Bash".into(),
                     content: vec![crate::transcript::ContentBlock::Text {
+                        metadata: None,
                         text: json!({ "status": "background_started", "execution_id": execution.id,
                             "output_path": execution.output_path })
                         .to_string()
@@ -186,7 +187,7 @@ async fn foreground_bash_json_output_is_not_a_launch_receipt() {
         message: AgentMessage::ToolResult {
             tool_call_id: "foreground-call".into(), provider_call_id: None, provider_item_id: None,
             tool_name: "Bash".into(), is_error: false,
-            content: vec![ContentBlock::Text { text: json!({ "status": "background_started",
+            content: vec![ContentBlock::Text { metadata: None,  text: json!({ "status": "background_started",
                 "execution_id": "printed-not-launched", "output_path": "/tmp/not-a-real-execution" }).to_string().into() }],
             details: Some(ToolResultDetails { diff: None, output: Some(ToolOutputDetails {
                 total_bytes: 100, total_lines: 1, truncated: false, full_output_path: None, exit_code: 0,

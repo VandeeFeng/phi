@@ -198,7 +198,7 @@ async fn peer_messages_join_active_turn_at_safe_points() {
             &entry.kind,
             TranscriptEntryKind::Message {
                 message: AgentMessage::Context { source: crate::transcript::ContextSource::Hook, content, .. }
-            } if matches!(content.as_slice(), [crate::transcript::ContentBlock::Text { text }] if text.as_str() == "peer-context")
+            } if matches!(content.as_slice(), [crate::transcript::ContentBlock::Text { text, ..  }] if text.as_str() == "peer-context")
         )).count(),
         receipts.len()
     );

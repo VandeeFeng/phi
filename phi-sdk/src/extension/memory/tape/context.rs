@@ -46,7 +46,7 @@ pub fn extract_message_content(content: &[ContentBlock]) -> String {
     content
         .iter()
         .filter_map(|block| match block {
-            ContentBlock::Text { text } | ContentBlock::Thinking { text, .. } => {
+            ContentBlock::Text { text, .. } | ContentBlock::Thinking { text, .. } => {
                 Some(text.as_str())
             }
             ContentBlock::Image { .. } | ContentBlock::ToolCall { .. } => None,

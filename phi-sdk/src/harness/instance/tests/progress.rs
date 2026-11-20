@@ -19,6 +19,8 @@ async fn progress_recovers_usage_parallel_tools_and_terminal_state() {
     for id in ["first", "second"] {
         events
             .send(AgentEvent::ToolCall {
+                metadata: None,
+                invalid_arguments: None,
                 id: id.into(),
                 provider_call_id: None,
                 provider_item_id: None,
@@ -31,7 +33,7 @@ async fn progress_recovers_usage_parallel_tools_and_terminal_state() {
     events
         .send(AgentEvent::AssistantFinished {
             id: "response".into(),
-            provider_message_id: None,
+            execution: Default::default(),
             turn_id: "active-turn".into(),
             provider: "test".into(),
             api: None,
@@ -207,6 +209,8 @@ async fn duration_samples_and_freezes() {
 
         events
             .send(AgentEvent::ToolCall {
+                metadata: None,
+                invalid_arguments: None,
                 id: "running".into(),
                 provider_call_id: None,
                 provider_item_id: None,

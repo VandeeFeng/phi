@@ -401,6 +401,8 @@ async fn late_observer_recovers_in_flight_state() {
     .unwrap();
     events
         .send(AgentEvent::ToolCall {
+            metadata: None,
+            invalid_arguments: None,
             id: "tool-1".into(),
             provider_call_id: Some("tool-1".into()),
             provider_item_id: None,

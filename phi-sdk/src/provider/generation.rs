@@ -1,19 +1,54 @@
 use super::{ProviderApi, ProviderHistoryPolicy};
 use crate::config::OpenAiReasoningConfig;
 use crate::models::ModelDescriptor;
-use crate::transcript::{ContentBlock, ImageSource, ReasoningMetadata, ReasoningMetadataContent};
+use crate::transcript::{
+    AgentMessage, AssistantExecution, ContentBlock, ImageSource, ReasoningMetadata,
+    ReasoningMetadataContent, ReplayMetadata,
+};
 use base64::Engine;
 use compact_str::CompactString;
-use rig::completion::{
-    AssistantContent, CompletionError, CompletionModel, CompletionRequest,
-    CompletionRequestBuilder, CompletionResponse, Message,
+use rig::completion::{AssistantContent, CompletionRequest, CompletionResponse, Message};
+use rig::driver::DynModel;
+use rig::error::ProviderError as CompletionError;
+use rig::message::{
+    AssistantMessage, DocumentSourceKind, Image, ImageMediaType, MimeType, Origin, Reasoning,
+    ToolCall, ToolFunction, ToolName,
 };
-use rig::message::{DocumentSourceKind, MimeType, ReasoningContent, ToolCall};
-use rig::streaming::StreamingCompletionResponse;
+use rig::operation::Completion;
+use rig::streaming::CompletionStream as StreamingCompletionResponse;
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::sync::Arc;
 
 use crate::messages::{GenerationSettings, MessageError, MessageErrorKind, ModelSelection};
+
+pub(crate) trait GenerationModel: Send + Sync {
+    fn completion(
+        &self,
+        request: CompletionRequest,
+    ) -> impl Future<Output = Result<CompletionResponse, CompletionError>> + Send;
+
+    fn stream(
+        &self,
+        request: CompletionRequest,
+    ) -> impl Future<Output = Result<StreamingCompletionResponse, CompletionError>> + Send;
+}
+
+impl GenerationModel for DynModel<Completion> {
+    async fn completion(
+        &self,
+        request: CompletionRequest,
+    ) -> Result<CompletionResponse, CompletionError> {
+        self.call(request).await
+    }
+
+    async fn stream(
+        &self,
+        request: CompletionRequest,
+    ) -> Result<StreamingCompletionResponse, CompletionError> {
+        DynModel::stream(self, request)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GenerationFinish {
@@ -44,7 +79,7 @@ impl GenerationFinish {
                 Self::Refusal
             }
             Some(FinishReason::Other(reason)) => Self::Other(reason.clone()),
-            None => Self::Unknown,
+            Some(_) | None => Self::Unknown,
         }
     }
 
@@ -61,25 +96,23 @@ impl GenerationFinish {
     }
 }
 
+pub(crate) fn response_failure(response: &CompletionResponse) -> Option<&'static str> {
+    if response.error.is_some() {
+        Some("provider response failed")
+    } else if response.aborted.is_some() {
+        Some("provider response was aborted")
+    } else {
+        None
+    }
+}
+
 pub(crate) fn supports_output_schema(descriptor: &ModelDescriptor) -> bool {
-    // Only established native adapter/model combinations are admitted initially.
     descriptor.provider == "openai"
         && matches!(
             descriptor.api,
             ProviderApi::OpenAiResponses | ProviderApi::OpenAiCompletions
         )
-        && matches!(
-            descriptor.id.as_str(),
-            "gpt-4o-2024-08-06"
-                | "gpt-4o-2024-11-20"
-                | "gpt-4o-mini-2024-07-18"
-                | "gpt-4.1"
-                | "gpt-4.1-2025-04-14"
-                | "gpt-4.1-mini"
-                | "gpt-4.1-mini-2025-04-14"
-                | "gpt-4.1-nano"
-                | "gpt-4.1-nano-2025-04-14"
-        )
+        && rig_model_spec(descriptor).is_some_and(|spec| spec.structured_output)
 }
 
 pub(crate) fn normalize_tool_call_id(id: &str, provider: &str, api: Option<ProviderApi>) -> String {
@@ -281,24 +314,23 @@ pub(crate) fn serialized_size(value: &impl serde::Serialize, limit: usize) -> Re
     Ok(counter.bytes)
 }
 
-pub(crate) fn request_builder<M: CompletionModel + Clone>(
-    model: &M,
+pub(crate) fn request_builder(
     messages: Vec<Message>,
     history_policy: ProviderHistoryPolicy,
-) -> Result<CompletionRequestBuilder<M>, CompletionError> {
+) -> Result<CompletionRequest, CompletionError> {
     let mut messages = history_policy.prepare(messages);
     let prompt = messages
         .pop()
-        .ok_or_else(|| CompletionError::RequestError("generation messages are empty".into()))?;
-    Ok(model.completion_request(prompt).messages(messages))
+        .ok_or_else(|| CompletionError::request("generation messages are empty"))?;
+    Ok(CompletionRequest::new(prompt).messages(messages))
 }
 
-pub(crate) struct PreparedGeneration<M: CompletionModel> {
+pub(crate) struct PreparedGeneration<M: GenerationModel> {
     model: M,
     request: CompletionRequest,
 }
 
-impl<M: CompletionModel> PreparedGeneration<M> {
+impl<M: GenerationModel> PreparedGeneration<M> {
     pub(crate) fn new(model: M, request: CompletionRequest) -> Result<Self, CompletionError> {
         request.validate_message_content()?;
         Ok(Self { model, request })
@@ -323,42 +355,376 @@ pub(crate) fn content_block(content: &AssistantContent) -> Result<ContentBlock, 
     Ok(match content {
         AssistantContent::Text(text) => ContentBlock::Text {
             text: CompactString::new(&text.text).into(),
+            metadata: replay_metadata(content),
         },
         AssistantContent::Reasoning(reasoning) => ContentBlock::Thinking {
-            text: CompactString::new(reasoning.display_text()).into(),
-            metadata: Some(ReasoningMetadata {
-                id: reasoning.id.as_deref().map(CompactString::new),
-                content: reasoning
-                    .content
-                    .iter()
-                    .map(reasoning_metadata_content)
-                    .collect(),
-            }),
+            text: CompactString::new(&reasoning.text).into(),
+            metadata: reasoning_metadata(content),
         },
         AssistantContent::ToolCall(call) => tool_call_content(call),
         AssistantContent::Image(image) => ContentBlock::Image {
             source: image_source(image)?,
         },
+        _ => return Err(UnsupportedImage),
     })
 }
 
-pub(crate) fn tool_item_id(call: &ToolCall) -> &str {
-    call.provider
-        .as_ref()
-        .and_then(|provider| provider.item_id.as_deref())
-        .unwrap_or(call.id.as_str())
+fn replay_metadata(content: &AssistantContent) -> Option<ReplayMetadata> {
+    let item = content.native_item()?;
+    let string = |key| {
+        item.get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(Into::into)
+    };
+    let text_item = matches!(content, AssistantContent::Text(_));
+    let metadata = ReplayMetadata {
+        item_id: text_item.then(|| string("id")).flatten(),
+        phase: text_item.then(|| string("phase")).flatten(),
+        signature: string("thoughtSignature"),
+    };
+    (metadata.item_id.is_some() || metadata.phase.is_some() || metadata.signature.is_some())
+        .then_some(metadata)
+}
+
+fn replay_text(
+    block: AssistantContent,
+    metadata: Option<&ReplayMetadata>,
+    api: Option<ProviderApi>,
+) -> AssistantContent {
+    let Some(metadata) = metadata else {
+        return block;
+    };
+    let AssistantContent::Text(text) = &block else {
+        return block;
+    };
+    match api {
+        Some(ProviderApi::OpenAiResponses | ProviderApi::OpenAiCodexResponses) => {
+            let mut item = serde_json::json!({
+                "type": "message", "role": "assistant",
+                "content": [{"type": "output_text", "text": text.text, "annotations": []}],
+            });
+            if let Some(id) = &metadata.item_id {
+                item["id"] = serde_json::json!(id);
+            }
+            if let Some(phase) = &metadata.phase {
+                item["phase"] = serde_json::json!(phase);
+            }
+            block.with_native(item)
+        }
+        Some(ProviderApi::GeminiGenerateContent) => match &metadata.signature {
+            Some(signature) => block.clone().with_native(serde_json::json!({
+                "text": text.text, "thoughtSignature": signature,
+            })),
+            None => block,
+        },
+        _ => block,
+    }
+}
+
+pub(crate) fn response_execution(
+    response: &CompletionResponse,
+    api: Option<ProviderApi>,
+) -> AssistantExecution {
+    let identity = response.identity();
+    AssistantExecution {
+        response_id: identity.response_id.as_deref().map(Into::into),
+        request_id: identity.provider_request_id.as_deref().map(Into::into),
+        response_model: response.origin.response_model.as_deref().map(Into::into),
+        provider_thinking_level: response
+            .extras::<rig::providers::openai::extension::OpenAiExt>()
+            .and_then(Result::ok)
+            .and_then(|extras| extras.reasoning_effort)
+            .or_else(|| {
+                response
+                    .extras::<rig::providers::chatgpt::extension::ChatGptExt>()
+                    .and_then(Result::ok)
+                    .and_then(|extras| extras.reasoning_effort)
+            })
+            .map(Into::into),
+        observed_usage: api.map_or_else(
+            || response.usage.into(),
+            |api| super::usage::observe_usage(response, api, usize::MAX),
+        ),
+        ..Default::default()
+    }
+}
+
+fn reasoning_metadata(content: &AssistantContent) -> Option<ReasoningMetadata> {
+    let AssistantContent::Reasoning(reasoning) = content else {
+        return None;
+    };
+    let item = content.native_item()?;
+    let string = |key| {
+        item.get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(CompactString::new)
+    };
+    let mut parts = Vec::new();
+    if let Some(summary) = item.get("summary").and_then(serde_json::Value::as_array) {
+        parts.extend(summary.iter().filter_map(|part| {
+            part.get("text")
+                .and_then(serde_json::Value::as_str)
+                .map(|text| ReasoningMetadataContent::Summary { text: text.into() })
+        }));
+    } else if item.get("type").and_then(serde_json::Value::as_str) == Some("redacted_thinking") {
+        if let Some(data) = string("data") {
+            parts.push(ReasoningMetadataContent::Redacted { data });
+        }
+    } else {
+        parts.push(ReasoningMetadataContent::Text {
+            text: reasoning.text.as_str().into(),
+            signature: string("signature").or_else(|| string("thoughtSignature")),
+        });
+    }
+    if let Some(data) = string("encrypted_content") {
+        parts.push(ReasoningMetadataContent::Encrypted { data });
+    }
+    Some(ReasoningMetadata {
+        id: string("id"),
+        content: parts,
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProtocolReplay {
+    Preserve,
+    Strip,
+}
+
+pub(crate) fn history_assistant(message: &AgentMessage, replay: ProtocolReplay) -> Option<Message> {
+    let AgentMessage::Assistant {
+        content,
+        provider,
+        api,
+        model,
+        ..
+    } = message
+    else {
+        return None;
+    };
+    let blocks = content.iter().filter_map(|block| {
+        let converted = match block {
+            ContentBlock::Text { text, metadata } => {
+                let block = AssistantContent::text(text.to_string());
+                if replay == ProtocolReplay::Preserve {
+                    replay_text(block, metadata.as_ref(), *api)
+                } else {
+                    block
+                }
+            },
+            ContentBlock::Image { source } => AssistantContent::Image(image_from_source(source)),
+            ContentBlock::Thinking { text, .. } if replay == ProtocolReplay::Strip => {
+                if text.trim().is_empty() {
+                    return None;
+                }
+                AssistantContent::text(text.to_string())
+            }
+            ContentBlock::Thinking { text, metadata } => {
+                let mut reasoning = Reasoning::new(text.as_str());
+                reasoning.redacted = metadata.as_ref().is_some_and(|metadata| {
+                    metadata.content.iter().any(|part| matches!(part, ReasoningMetadataContent::Redacted { .. }))
+                });
+                let reasoning = AssistantContent::Reasoning(reasoning);
+                match metadata {
+                    Some(metadata) => replay_reasoning(reasoning, text, metadata, *api),
+                    None => reasoning,
+                }
+            }
+            ContentBlock::ToolCall { id, provider_call_id, provider_item_id, name, args, metadata, invalid_arguments } => {
+                let call_id = if replay == ProtocolReplay::Preserve {
+                    provider_call_id.as_ref().unwrap_or(id)
+                } else {
+                    id
+                };
+                let mut function = ToolFunction::new(ToolName::new(name.as_str()).ok()?, args.clone());
+                function.invalid_arguments = invalid_arguments.as_ref().map(ToString::to_string);
+                let identity = if replay == ProtocolReplay::Preserve && provider_call_id.is_none() {
+                    serde_json::from_value::<rig::message::LocalCallId>(serde_json::json!(id))
+                        .map(rig::message::CallId::from)
+                        .unwrap_or_else(|_| rig::message::CallId::from_wire(call_id.to_string()))
+                } else {
+                    rig::message::CallId::from_wire(call_id.to_string())
+                };
+                let call = AssistantContent::ToolCall(ToolCall::new(identity, function));
+                let item = if replay == ProtocolReplay::Preserve {
+                    match api {
+                        Some(ProviderApi::OpenAiResponses | ProviderApi::OpenAiCodexResponses) if provider_call_id.is_some() => {
+                            let mut item = serde_json::json!({"type": "function_call", "call_id": call_id, "name": name, "arguments": args.to_string()});
+                            if let Some(id) = provider_item_id {
+                                item["id"] = serde_json::json!(id);
+                            }
+                            Some(item)
+                        }
+                        Some(ProviderApi::AnthropicMessages) if provider_call_id.is_some() => Some(serde_json::json!({
+                            "type": "tool_use", "id": call_id, "name": name, "input": args,
+                        })),
+                        Some(ProviderApi::GeminiGenerateContent) => metadata.as_ref()
+                            .and_then(|metadata| metadata.signature.as_ref())
+                            .map(|signature| {
+                                let mut item = serde_json::json!({
+                                    "functionCall": {"name": name, "args": args},
+                                    "thoughtSignature": signature,
+                                });
+                                if let Some(id) = provider_call_id { item["functionCall"]["id"] = serde_json::json!(id); }
+                                item
+                            }),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                return Some(match item { Some(item) => call.with_native(item), None => call });
+            }
+        };
+        Some(converted)
+    }).collect::<Vec<_>>();
+    if blocks.is_empty() {
+        return None;
+    }
+    let mut reply = AssistantMessage::new(blocks);
+    if replay == ProtocolReplay::Preserve {
+        reply.origin = api.map(|api| wire_origin(provider, api, model));
+    }
+    Some(Message::Assistant(reply))
+}
+
+fn wire_origin(provider: &str, api: ProviderApi, model: &str) -> Origin {
+    use rig::providers::{anthropic, chatgpt, gemini, ollama, openai};
+
+    let (wire_api, wire_provider) = match api {
+        ProviderApi::OpenAiResponses => ("openai.responses", openai::wire::OPENAI.name),
+        ProviderApi::OpenAiCodexResponses => ("openai.responses", chatgpt::DIALECT.name),
+        ProviderApi::OpenAiCompletions => {
+            let dialect = if super::parse_provider_adapter(provider)
+                == Some(super::ProviderAdapter::OpenRouter)
+            {
+                &openai::wire::OPENROUTER
+            } else {
+                &openai::wire::OPENAI
+            };
+            ("openai.chat", dialect.name)
+        }
+        ProviderApi::AnthropicMessages => ("anthropic.messages", anthropic::PROVIDER_NAME),
+        ProviderApi::GeminiGenerateContent => ("gemini.generate_content", gemini::PROVIDER_NAME),
+        ProviderApi::DeepSeekChat => ("openai.chat", openai::wire::DEEPSEEK.name),
+        ProviderApi::OllamaChat => ("ollama.chat", ollama::PROVIDER_NAME),
+    };
+    Origin::new(wire_api, wire_provider, model)
+}
+
+fn replay_reasoning(
+    reasoning: AssistantContent,
+    text: &str,
+    metadata: &ReasoningMetadata,
+    api: Option<ProviderApi>,
+) -> AssistantContent {
+    let item = match api {
+        Some(ProviderApi::OpenAiResponses | ProviderApi::OpenAiCodexResponses) => {
+            let summary = metadata.content.iter().filter_map(|part| match part {
+                ReasoningMetadataContent::Summary { text } | ReasoningMetadataContent::Text { text, .. } => {
+                    Some(serde_json::json!({"type": "summary_text", "text": text}))
+                }
+                _ => None,
+            }).collect::<Vec<_>>();
+            let mut item = serde_json::json!({"type": "reasoning", "summary": summary});
+            if let Some(id) = &metadata.id { item["id"] = serde_json::json!(id); }
+            for part in &metadata.content {
+                if let ReasoningMetadataContent::Encrypted { data } = part {
+                    item["encrypted_content"] = serde_json::json!(data);
+                }
+            }
+            Some(item)
+        }
+        Some(ProviderApi::AnthropicMessages) => metadata.content.iter().find_map(|part| match part {
+            ReasoningMetadataContent::Text { text, signature } => Some(serde_json::json!({
+                "type": "thinking", "thinking": text, "signature": signature,
+            })),
+            ReasoningMetadataContent::Redacted { data } => Some(serde_json::json!({"type": "redacted_thinking", "data": data})),
+            _ => None,
+        }),
+        Some(ProviderApi::GeminiGenerateContent) => metadata.content.iter().find_map(|part| match part {
+            ReasoningMetadataContent::Text { signature: Some(signature), .. } => {
+                Some(serde_json::json!({"thought": true, "text": text, "thoughtSignature": signature}))
+            }
+            _ => None,
+        }),
+        _ => None,
+    };
+    match item {
+        Some(item) => reasoning.with_native(item),
+        None => reasoning,
+    }
+}
+
+pub(crate) fn image_from_source(source: &ImageSource) -> Image {
+    let (data, media_type) = match source {
+        ImageSource::Url { url, mime_type } => (
+            DocumentSourceKind::Url(url.to_string()),
+            mime_type
+                .as_deref()
+                .and_then(ImageMediaType::from_mime_type),
+        ),
+        ImageSource::Base64 { data, mime_type } => (
+            DocumentSourceKind::Base64(data.to_string()),
+            ImageMediaType::from_mime_type(mime_type),
+        ),
+    };
+    Image {
+        data,
+        media_type,
+        detail: None,
+        native: None,
+    }
+}
+
+pub(crate) fn provider_message_id(
+    response: &CompletionResponse,
+    api: Option<ProviderApi>,
+) -> Option<&str> {
+    match api {
+        Some(ProviderApi::AnthropicMessages) => response.response_id(),
+        Some(ProviderApi::OpenAiResponses | ProviderApi::OpenAiCodexResponses) => response
+            .choice
+            .iter()
+            .filter_map(AssistantContent::native_item)
+            .chain(
+                response
+                    .raw
+                    .get("output")
+                    .and_then(serde_json::Value::as_array)
+                    .into_iter()
+                    .flatten(),
+            )
+            .find_map(|item| {
+                (item.get("type")?.as_str()? == "message")
+                    .then(|| item.get("id")?.as_str())
+                    .flatten()
+            }),
+        _ => None,
+    }
+}
+
+pub(crate) fn tool_item_id(call: &ToolCall) -> String {
+    call.id.to_string()
 }
 
 pub(crate) fn tool_call_content(call: &ToolCall) -> ContentBlock {
-    let provider = call.provider.as_ref();
     ContentBlock::ToolCall {
         id: CompactString::new(tool_item_id(call)),
-        provider_call_id: provider.map(|provider| CompactString::new(&provider.call_id)),
-        provider_item_id: provider
-            .and_then(|provider| provider.item_id.as_deref())
+        provider_call_id: match &call.id {
+            rig::message::CallId::Provider(id) => Some(CompactString::new(id.as_str())),
+            _ => None,
+        },
+        provider_item_id: call
+            .native
+            .as_ref()
+            .and_then(|native| native.item.get("id"))
+            .and_then(serde_json::Value::as_str)
             .map(CompactString::new),
-        name: CompactString::new(&call.function.name),
-        args: call.function.arguments.clone(),
+        name: CompactString::new(call.function.name.as_str()),
+        args: call.function.arguments_value(),
+        metadata: replay_metadata(&AssistantContent::ToolCall(call.clone())),
+        invalid_arguments: call.function.invalid_arguments.as_deref().map(Into::into),
     }
 }
 
@@ -384,7 +750,6 @@ pub(crate) fn image_source(image: &rig::message::Image) -> Result<ImageSource, U
             data: CompactString::new(base64::engine::general_purpose::STANDARD.encode(data)),
             mime_type: mime_type.ok_or(UnsupportedImage)?,
         }),
-        DocumentSourceKind::String(value) => data_url_image_source(value).ok_or(UnsupportedImage),
         _ => Err(UnsupportedImage),
     }
 }
@@ -402,24 +767,6 @@ fn data_url_image_source(url: &str) -> Option<ImageSource> {
     })
 }
 
-fn reasoning_metadata_content(content: &ReasoningContent) -> ReasoningMetadataContent {
-    match content {
-        ReasoningContent::Text { text, signature } => ReasoningMetadataContent::Text {
-            text: CompactString::new(text),
-            signature: signature.as_deref().map(CompactString::new),
-        },
-        ReasoningContent::Encrypted(data) => ReasoningMetadataContent::Encrypted {
-            data: CompactString::new(data),
-        },
-        ReasoningContent::Redacted { data } => ReasoningMetadataContent::Redacted {
-            data: CompactString::new(data),
-        },
-        ReasoningContent::Summary(text) => ReasoningMetadataContent::Summary {
-            text: CompactString::new(text),
-        },
-    }
-}
-
 pub(crate) fn text_blocks(choice: &[AssistantContent]) -> impl Iterator<Item = &str> {
     choice.iter().filter_map(|content| match content {
         AssistantContent::Text(text) => Some(text.text.as_str()),
@@ -427,80 +774,129 @@ pub(crate) fn text_blocks(choice: &[AssistantContent]) -> impl Iterator<Item = &
     })
 }
 
-pub(crate) fn model_thinking_params(
-    api: ProviderApi,
+fn rig_model_spec(descriptor: &ModelDescriptor) -> Option<&'static rig::catalog::ModelSpec> {
+    let origin = wire_origin(&descriptor.provider, descriptor.api, &descriptor.id);
+    let provider = rig::providers::registry::ProviderId::catalog(&origin.provider)?;
+    rig::catalog::Catalog::builtin()
+        .get(provider, &descriptor.id)
+        .map(|resolved| resolved.spec)
+}
+
+pub(crate) fn reasoning_support(
     descriptor: &ModelDescriptor,
-    requested_level: Option<&str>,
-    openai: Option<&OpenAiReasoningConfig>,
-) -> Option<serde_json::Value> {
-    let level = requested_level.map(|level| descriptor.resolve_thinking_level(level));
-    let openai = api.supports_openai_reasoning().then_some(openai).flatten();
-    thinking_params(api, level.as_deref(), openai)
+) -> Option<&'static rig::catalog::ReasoningSupport> {
+    rig_model_spec(descriptor).map(|spec| &spec.reasoning)
 }
 
-fn thinking_params(
-    api: ProviderApi,
-    level: Option<&str>,
-    openai: Option<&OpenAiReasoningConfig>,
-) -> Option<serde_json::Value> {
-    match api {
-        ProviderApi::OpenAiResponses | ProviderApi::OpenAiCodexResponses => {
-            openai_thinking_params(level, openai)
+#[derive(Clone, Default)]
+pub(crate) struct ReasoningSettings {
+    options: rig::completion::GenerationOptions,
+    openai: Option<rig::providers::openai::extension::OpenAiOptions>,
+    codex_params: Option<serde_json::Value>,
+}
+
+impl ReasoningSettings {
+    pub(crate) fn new(
+        descriptor: &ModelDescriptor,
+        requested_level: Option<&str>,
+        openai: Option<&OpenAiReasoningConfig>,
+    ) -> Result<Self, CompletionError> {
+        use crate::config::{
+            OpenAiReasoningContext, OpenAiReasoningEffort, OpenAiReasoningMode,
+            OpenAiReasoningSummary,
+        };
+        use rig::completion::{Effort, Reasoning};
+        use rig::providers::openai::extension::{
+            OpenAiOptions, OpenAiResponsesOptions, ReasoningContext, ReasoningMode,
+            ReasoningSummary,
+        };
+
+        let openai = descriptor
+            .api
+            .supports_openai_reasoning()
+            .then_some(openai)
+            .flatten();
+        let configured = openai
+            .and_then(|config| config.effort)
+            .map(|effort| match effort {
+                OpenAiReasoningEffort::None => Reasoning::Off,
+                OpenAiReasoningEffort::Minimal => Effort::Minimal.into(),
+                OpenAiReasoningEffort::Low => Effort::Low.into(),
+                OpenAiReasoningEffort::Medium => Effort::Medium.into(),
+                OpenAiReasoningEffort::High => Effort::High.into(),
+                OpenAiReasoningEffort::Xhigh => Effort::XHigh.into(),
+                OpenAiReasoningEffort::Max => Effort::Max.into(),
+            });
+        let reasoning = requested_level
+            .map(|level| {
+                if level == "off" {
+                    return Ok(Reasoning::Off);
+                }
+                if let Some(support) = reasoning_support(descriptor)
+                    && support.levels().is_some()
+                {
+                    return support
+                        .named(level)
+                        .map_err(CompletionError::request)
+                        .and_then(|choice| {
+                            choice.reasoning.ok_or_else(|| {
+                                CompletionError::request("an explicit thinking level is required")
+                            })
+                        });
+                }
+                serde_json::from_value::<Effort>(serde_json::Value::String(level.to_owned()))
+                    .map(Reasoning::from)
+                    .map_err(CompletionError::request)
+            })
+            .transpose()?
+            .or(configured);
+        let mut settings = Self::default();
+        if let Some(reasoning) = reasoning {
+            settings.options = settings.options.reasoning(reasoning);
         }
-        ProviderApi::OpenAiCompletions | ProviderApi::OllamaChat => {
-            openai_thinking_params(level, None)
+        if let Some(config) = openai {
+            let mut responses = OpenAiResponsesOptions::default();
+            if let Some(mode) = config.mode {
+                responses = responses.reasoning_mode(match mode {
+                    OpenAiReasoningMode::Pro => ReasoningMode::Pro,
+                });
+            }
+            if let Some(context) = config.context {
+                responses = responses.reasoning_context(match context {
+                    OpenAiReasoningContext::Auto => ReasoningContext::Auto,
+                    OpenAiReasoningContext::AllTurns => ReasoningContext::AllTurns,
+                    OpenAiReasoningContext::CurrentTurn => ReasoningContext::CurrentTurn,
+                });
+            }
+            if let Some(summary) = config.summary {
+                responses = responses.reasoning_summary(match summary {
+                    OpenAiReasoningSummary::Auto => ReasoningSummary::Auto,
+                    OpenAiReasoningSummary::Concise => ReasoningSummary::Concise,
+                    OpenAiReasoningSummary::Detailed => ReasoningSummary::Detailed,
+                });
+            }
+            if responses.reasoning.is_some() {
+                if descriptor.api == ProviderApi::OpenAiCodexResponses {
+                    // Rig's ChatGPT extension has no reasoning-field setters.
+                    settings.codex_params =
+                        Some(serde_json::to_value(responses).map_err(CompletionError::request)?);
+                } else {
+                    settings.openai = Some(OpenAiOptions::default().responses(responses));
+                }
+            }
         }
-        ProviderApi::AnthropicMessages => level.and_then(anthropic_thinking_params),
-        ProviderApi::GeminiGenerateContent => level.and_then(gemini_thinking_params),
-        ProviderApi::DeepSeekChat => level.map(deepseek_thinking_params),
+        Ok(settings)
     }
-}
 
-fn openai_thinking_params(
-    level: Option<&str>,
-    config: Option<&OpenAiReasoningConfig>,
-) -> Option<serde_json::Value> {
-    let mut reasoning = config
-        .and_then(|config| serde_json::to_value(config).ok())
-        .and_then(|value| value.as_object().cloned())
-        .unwrap_or_default();
-    if let Some(level) = level {
-        let effort = if level == "off" { "none" } else { level };
-        reasoning.insert("effort".to_string(), effort.into());
+    pub(crate) fn apply(&self, request: CompletionRequest) -> CompletionRequest {
+        let request = request
+            .options(self.options.clone())
+            .additional_params(self.codex_params.clone());
+        match &self.openai {
+            Some(options) => request.provider_option(options.clone()),
+            None => request,
+        }
     }
-    (!reasoning.is_empty()).then(|| serde_json::json!({ "reasoning": reasoning }))
-}
-
-fn anthropic_thinking_params(level: &str) -> Option<serde_json::Value> {
-    if level == "off" {
-        return Some(serde_json::json!({ "thinking": { "type": "disabled" } }));
-    }
-    let effort = if level == "minimal" { "low" } else { level };
-    Some(serde_json::json!({
-        "thinking": { "type": "adaptive" },
-        "output_config": { "effort": effort }
-    }))
-}
-
-fn gemini_thinking_params(level: &str) -> Option<serde_json::Value> {
-    let thinking_config = if level == "off" {
-        serde_json::json!({ "thinkingBudget": 0 })
-    } else {
-        serde_json::json!({ "thinkingLevel": level, "includeThoughts": true })
-    };
-    Some(serde_json::json!({
-        "generationConfig": { "thinkingConfig": thinking_config }
-    }))
-}
-
-fn deepseek_thinking_params(level: &str) -> serde_json::Value {
-    if level.eq_ignore_ascii_case("off") || level.eq_ignore_ascii_case("none") {
-        return serde_json::json!({ "thinking": { "type": "disabled" } });
-    }
-    serde_json::json!({
-        "thinking": { "type": "enabled" },
-        "reasoning_effort": level,
-    })
 }
 
 #[cfg(test)]
@@ -553,6 +949,184 @@ mod tests {
         );
     }
 
+    proptest! {
+        #![proptest_config(proptest::test_runner::Config { failure_persistence: None, ..Default::default() })]
+
+        #[test]
+        fn response_identity_is_independent_of_item_identity(
+            suffix in "[a-z0-9]{1,24}",
+        ) {
+            let mut origin = Origin::new("openai.responses", "test", "requested-model");
+            origin.response_id = Some(format!("response-{suffix}"));
+            origin.response_model = Some("reported-model".into());
+            let response = CompletionResponse::new(
+                vec![AssistantContent::text("answer").with_native(serde_json::json!({
+                    "type": "message", "id": format!("item-{suffix}"),
+                }))],
+                Default::default(), origin, serde_json::Value::Null,
+            );
+            let facts = response_execution(&response, None);
+            let expected_response = format!("response-{suffix}");
+            prop_assert_eq!(facts.response_id.as_deref(), Some(expected_response.as_str()));
+            prop_assert_eq!(facts.response_model.as_deref(), Some("reported-model"));
+            let ContentBlock::Text { metadata: Some(item), .. } = content_block(&response.choice[0]).unwrap() else {
+                panic!("missing item identity");
+            };
+            let expected_item = format!("item-{suffix}");
+            prop_assert_eq!(item.item_id.as_deref(), Some(expected_item.as_str()));
+        }
+    }
+
+    #[test]
+    fn reasoning_protocol_data_uses_phi_history() {
+        for (api, wire_api, native, value) in [
+            (
+                ProviderApi::AnthropicMessages,
+                "anthropic.messages",
+                serde_json::json!({"type": "thinking", "thinking": "visible reasoning", "signature": "signed-data"}),
+                "signed-data",
+            ),
+            (
+                ProviderApi::OpenAiResponses,
+                "openai.responses",
+                serde_json::json!({"type": "reasoning", "id": "rs_source", "summary": [{"type": "summary_text", "text": "visible reasoning"}], "encrypted_content": "encrypted-data"}),
+                "encrypted-data",
+            ),
+            (
+                ProviderApi::AnthropicMessages,
+                "anthropic.messages",
+                serde_json::json!({"type": "redacted_thinking", "data": "redacted-data"}),
+                "redacted-data",
+            ),
+            (
+                ProviderApi::GeminiGenerateContent,
+                "gemini.generate_content",
+                serde_json::json!({"thought": true, "text": "visible reasoning", "thoughtSignature": "signed-data"}),
+                "signed-data",
+            ),
+        ] {
+            let redacted = native["type"] == "redacted_thinking";
+            let mut reasoning = Reasoning::new(if redacted { "" } else { "visible reasoning" });
+            reasoning.redacted = redacted;
+            let reasoning = AssistantContent::Reasoning(reasoning).with_native(native.clone());
+            let block = content_block(&reasoning).unwrap();
+            let stored = serde_json::to_value(&block).unwrap();
+            assert!(stored["metadata"].to_string().contains(value));
+            assert!(!stored.to_string().contains("\"native\""));
+            let response = CompletionResponse::new(
+                vec![reasoning],
+                Default::default(),
+                Origin::new(wire_api, "provider", "model"),
+                serde_json::Value::Null,
+            );
+            let message = AgentMessage::Assistant {
+                execution: response_execution(&response, Some(api)),
+                turn_id: None,
+                content: vec![block],
+                provider: "provider".into(),
+                api: Some(api),
+                model: "model".into(),
+                switch: None,
+                usage: Default::default(),
+                stop_reason: "stop".into(),
+            };
+            let restored: AgentMessage =
+                serde_json::from_value(serde_json::to_value(&message).unwrap()).unwrap();
+            let Message::Assistant(reply) =
+                history_assistant(&restored, ProtocolReplay::Preserve).unwrap()
+            else {
+                panic!("missing assistant");
+            };
+            assert_eq!(reply.content[0].native_item(), Some(&native));
+        }
+    }
+
+    #[test]
+    fn text_item_identity_survives_history_round_trip() {
+        let choice = [
+            AssistantContent::text("working").with_native(serde_json::json!({
+                "type": "message", "id": "msg_comment", "phase": "commentary",
+                "role": "assistant", "content": [{"type": "output_text", "text": "working", "annotations": []}],
+            })),
+            AssistantContent::text("done").with_native(serde_json::json!({
+                "type": "message", "id": "msg_final", "phase": "final_answer",
+                "role": "assistant", "content": [{"type": "output_text", "text": "done", "annotations": []}],
+            })),
+        ];
+        let response = CompletionResponse::new(
+            choice.to_vec(),
+            Default::default(),
+            Origin::new("openai.responses", "openai", "model"),
+            serde_json::Value::Null,
+        );
+        let message: AgentMessage = serde_json::from_value(serde_json::json!({
+            "role": "assistant", "execution": response_execution(&response, Some(ProviderApi::OpenAiResponses)), "turn_id": null,
+            "content": choice.iter().map(|block| content_block(block).unwrap()).collect::<Vec<_>>(),
+            "provider": "openai", "api": "openai-responses", "model": "model",
+            "usage": crate::transcript::Usage::default(), "stop_reason": "stop",
+        }))
+        .unwrap();
+        let stored = serde_json::to_vec(&message).unwrap();
+        let restored = serde_json::from_slice(&stored).unwrap();
+        let Message::Assistant(reply) =
+            history_assistant(&restored, ProtocolReplay::Preserve).unwrap()
+        else {
+            panic!("expected assistant");
+        };
+        for (original, replayed) in choice.iter().zip(&reply.content) {
+            assert_eq!(replayed.native_item(), original.native_item());
+        }
+        let Message::Assistant(foreign) =
+            history_assistant(&restored, ProtocolReplay::Strip).unwrap()
+        else {
+            panic!("expected assistant");
+        };
+        assert!(
+            foreign
+                .content
+                .iter()
+                .all(|block| block.native_item().is_none())
+        );
+    }
+
+    #[test]
+    fn malformed_tool_arguments_remain_execution_evidence() {
+        let raw = "{\"path\":\"file\",\"unfinished\":";
+        let call = ToolCall::from_wire(
+            "call",
+            ToolFunction::parse(ToolName::new("Read").unwrap(), raw),
+        );
+        let block = tool_call_content(&call);
+        let stored = serde_json::to_value(&block).unwrap();
+        assert_eq!(stored["invalid_arguments"], raw);
+        let message = AgentMessage::Assistant {
+            execution: Default::default(),
+            turn_id: None,
+            content: vec![serde_json::from_value(stored).unwrap()],
+            provider: "openai".into(),
+            api: Some(ProviderApi::OpenAiResponses),
+            model: "model".into(),
+            switch: None,
+            usage: Default::default(),
+            stop_reason: "tool_use".into(),
+        };
+        let Message::Assistant(reply) =
+            history_assistant(&message, ProtocolReplay::Preserve).unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!(
+            reply
+                .tool_calls()
+                .next()
+                .unwrap()
+                .function
+                .invalid_arguments
+                .as_deref(),
+            Some(raw)
+        );
+    }
+
     #[test]
     fn tool_id_rules_preserve_unconstrained_protocols() {
         let id = format!("read:file/{}", "x".repeat(100));
@@ -576,18 +1150,78 @@ mod tests {
         );
     }
 
+    #[test]
+    fn tool_call_identity_preserves_provider_and_local_ids() {
+        for id in [
+            rig::message::CallId::from_wire("provider-call"),
+            rig::message::CallId::from_wire(""),
+        ] {
+            let call = ToolCall::new(
+                id.clone(),
+                rig::message::ToolFunction::new(
+                    rig::message::ToolName::new("Read").unwrap(),
+                    serde_json::json!({"path": "file"}),
+                ),
+            );
+            let ContentBlock::ToolCall {
+                id: display_id,
+                provider_call_id,
+                provider_item_id,
+                ..
+            } = tool_call_content(&call)
+            else {
+                panic!("expected tool call");
+            };
+            assert_eq!(display_id.as_str(), id.to_string());
+            assert_eq!(tool_item_id(&call), tool_item_id(&call.clone()));
+            assert_eq!(
+                provider_call_id.as_deref(),
+                id.provider().map(|id| id.as_str())
+            );
+            assert_eq!(provider_item_id, None);
+        }
+    }
+
+    #[test]
+    fn responses_item_ids_never_replace_call_ids() {
+        let content = AssistantContent::ToolCall(ToolCall::new(
+            rig::message::CallId::from_wire("call-identity"),
+            rig::message::ToolFunction::new(
+                rig::message::ToolName::new("Read").unwrap(),
+                serde_json::json!({}),
+            ),
+        ))
+        .with_native(serde_json::json!({
+            "type": "function_call",
+            "id": "item-identity",
+            "call_id": "call-identity",
+        }));
+        let ContentBlock::ToolCall {
+            id,
+            provider_call_id,
+            provider_item_id,
+            ..
+        } = content_block(&content).unwrap()
+        else {
+            panic!("expected tool call");
+        };
+        assert_eq!(id, "call-identity");
+        assert_eq!(provider_call_id.as_deref(), Some("call-identity"));
+        assert_eq!(provider_item_id.as_deref(), Some("item-identity"));
+    }
+
     #[derive(Clone, Default)]
     struct AttemptProbe {
         attempts: Arc<AtomicUsize>,
     }
 
-    impl CompletionModel for AttemptProbe {
+    impl GenerationModel for AttemptProbe {
         async fn completion(
             &self,
             _request: CompletionRequest,
         ) -> Result<CompletionResponse, CompletionError> {
             self.attempts.fetch_add(1, Ordering::SeqCst);
-            Err(CompletionError::ProviderError("probe failure".into()))
+            Err(CompletionError::Provider("probe failure".into()))
         }
 
         async fn stream(
@@ -595,7 +1229,7 @@ mod tests {
             _request: CompletionRequest,
         ) -> Result<StreamingCompletionResponse, CompletionError> {
             self.attempts.fetch_add(1, Ordering::SeqCst);
-            Err(CompletionError::ProviderError("probe failure".into()))
+            Err(CompletionError::Provider("probe failure".into()))
         }
     }
 
@@ -604,12 +1238,10 @@ mod tests {
         let model = AttemptProbe::default();
         let prepare = || {
             let request = request_builder(
-                &model,
                 vec![Message::user("explicit input")],
                 ProviderHistoryPolicy::Native,
             )
-            .unwrap()
-            .build();
+            .unwrap();
             PreparedGeneration::new(model.clone(), request).unwrap()
         };
         let completion = prepare();
@@ -617,12 +1249,12 @@ mod tests {
         assert_eq!(model.attempts.load(Ordering::SeqCst), 0);
         assert!(matches!(
             completion.complete().await,
-            Err(CompletionError::ProviderError(_))
+            Err(CompletionError::Provider(_))
         ));
         assert_eq!(model.attempts.load(Ordering::SeqCst), 1);
         assert!(matches!(
             stream.start_attempt().await,
-            Err(CompletionError::ProviderError(_))
+            Err(CompletionError::Provider(_))
         ));
         assert_eq!(model.attempts.load(Ordering::SeqCst), 2);
     }
@@ -631,24 +1263,19 @@ mod tests {
     fn preparation_rejects_empty_context_before_dispatch() {
         let model = AttemptProbe::default();
         assert!(matches!(
-            request_builder(&model, Vec::new(), ProviderHistoryPolicy::Native),
-            Err(CompletionError::RequestError(_))
+            request_builder(Vec::new(), ProviderHistoryPolicy::Native),
+            Err(CompletionError::Request(_))
         ));
         for message in [
             Message::User {
                 content: Vec::new(),
             },
-            Message::Assistant {
-                id: None,
-                content: Vec::new(),
-            },
+            Message::Assistant(rig::message::AssistantMessage::new(Vec::new())),
         ] {
-            let request = request_builder(&model, vec![message], ProviderHistoryPolicy::Native)
-                .unwrap()
-                .build();
+            let request = request_builder(vec![message], ProviderHistoryPolicy::Native).unwrap();
             assert!(matches!(
                 PreparedGeneration::new(model.clone(), request),
-                Err(CompletionError::RequestError(_))
+                Err(CompletionError::Request(_))
             ));
         }
         assert_eq!(model.attempts.load(Ordering::SeqCst), 0);
@@ -672,9 +1299,10 @@ mod tests {
                 ProviderHistoryPolicy::Attached,
                 ProviderHistoryPolicy::TextOnly,
             ] {
-                let request = request_builder(&model, messages.clone(), policy).unwrap().build();
+                let request = request_builder(messages.clone(), policy).unwrap();
                 let prepared = PreparedGeneration::new(model.clone(), request).unwrap();
-                prop_assert_eq!(&prepared.request.chat_history, &messages);
+                let history = prepared.request.chat_history.iter().map(AsRef::as_ref).collect::<Vec<_>>();
+                prop_assert_eq!(history, messages.iter().collect::<Vec<_>>());
             }
             prop_assert_eq!(model.attempts.load(Ordering::SeqCst), 0);
         }
@@ -683,7 +1311,7 @@ mod tests {
     #[test]
     fn unsupported_images_remain_conversion_failures() {
         for source in [
-            DocumentSourceKind::String("not an image".into()),
+            DocumentSourceKind::FileId("not an image".into()),
             DocumentSourceKind::Base64("aW1hZ2U=".into()),
             DocumentSourceKind::Raw(vec![1, 2, 3]),
         ] {
@@ -691,67 +1319,197 @@ mod tests {
                 data: source,
                 media_type: None,
                 detail: None,
-                additional_params: None,
+                native: None,
             };
             assert!(content_block(&AssistantContent::Image(image)).is_err());
         }
     }
 
-    #[test]
-    fn builds_provider_specific_thinking_params() {
-        assert_eq!(
-            thinking_params(ProviderApi::OpenAiResponses, Some("xhigh"), None),
-            Some(serde_json::json!({ "reasoning": { "effort": "xhigh" } }))
-        );
-        assert_eq!(
-            thinking_params(ProviderApi::OpenAiResponses, Some("off"), None),
-            Some(serde_json::json!({ "reasoning": { "effort": "none" } }))
-        );
-        assert_eq!(
-            thinking_params(ProviderApi::AnthropicMessages, Some("minimal"), None),
-            Some(serde_json::json!({
-                "thinking": { "type": "adaptive" },
-                "output_config": { "effort": "low" }
-            }))
-        );
-        assert_eq!(
-            thinking_params(ProviderApi::GeminiGenerateContent, Some("off"), None),
-            Some(serde_json::json!({
-                "generationConfig": { "thinkingConfig": { "thinkingBudget": 0 } }
-            }))
-        );
+    fn reasoning_descriptor(api: ProviderApi, model: &str) -> ModelDescriptor {
+        ModelDescriptor {
+            provider: "custom".into(),
+            id: model.into(),
+            name: model.into(),
+            api,
+            reasoning: false,
+            input: vec![crate::models::ModelInput::Text],
+            context_window: 128_000,
+            max_output_tokens: 16_384,
+            cost: Default::default(),
+        }
+    }
+
+    fn reasoning_wire_body<W>(
+        wire: &W,
+        request: CompletionRequest,
+        mode: rig::wire::Mode,
+    ) -> Result<serde_json::Value, CompletionError>
+    where
+        W: rig::wire::Wire<Op = Completion, Payload = rig::wire::Encoded>,
+    {
+        let request = <Completion as rig::wire::Operation>::prepare(request, &wire.describe())?;
+        let encoded = wire.encode(request, mode).map_err(CompletionError::from)?;
+        let rig::wire::Body::Bytes(bytes) = encoded.request.into_body() else {
+            panic!("expected JSON request");
+        };
+        Ok(serde_json::from_slice(&bytes).unwrap())
     }
 
     #[test]
-    fn composes_openai_reasoning_params() {
+    fn typed_reasoning_preserves_openai_overrides_on_both_routes() {
+        use rig::providers::{chatgpt, openai};
+        use rig::wire::Mode;
         let config = OpenAiReasoningConfig {
             effort: Some(crate::config::OpenAiReasoningEffort::Max),
             mode: Some(crate::config::OpenAiReasoningMode::Pro),
             context: Some(crate::config::OpenAiReasoningContext::AllTurns),
             summary: Some(crate::config::OpenAiReasoningSummary::Detailed),
         };
+        for (api, dialect) in [
+            (ProviderApi::OpenAiResponses, &openai::wire::OPENAI),
+            (ProviderApi::OpenAiCodexResponses, &chatgpt::DIALECT),
+        ] {
+            let descriptor = reasoning_descriptor(api, "gpt-5.6-sol");
+            let wire = openai::responses_api::wire::Responses::new(
+                openai::OpenAIConfig::with_key(dialect, "test-key"),
+                &descriptor.id,
+            );
+            for (level, effort) in [(None, "max"), (Some("high"), "high"), (Some("off"), "none")] {
+                let request = ReasoningSettings::new(&descriptor, level, Some(&config))
+                    .unwrap()
+                    .apply(CompletionRequest::new("Inspect."));
+                assert_eq!(
+                    request.additional_params.is_some(),
+                    api == ProviderApi::OpenAiCodexResponses
+                );
+                assert_eq!(
+                    request.options.unsupported_policy(),
+                    rig::completion::OnUnsupported::Error
+                );
+                for mode in [Mode::Unary, Mode::Streaming] {
+                    let body = reasoning_wire_body(&wire, request.clone(), mode).unwrap();
+                    assert_eq!(
+                        body["reasoning"],
+                        serde_json::json!({
+                            "effort": effort, "mode": "pro", "context": "all_turns", "summary": "detailed",
+                        })
+                    );
+                }
+            }
+        }
+    }
 
-        assert_eq!(
-            thinking_params(ProviderApi::OpenAiResponses, None, Some(&config)),
-            Some(serde_json::json!({
-                "reasoning": {
-                    "effort": "max",
-                    "mode": "pro",
-                    "context": "all_turns",
-                    "summary": "detailed"
-                }
-            }))
+    #[test]
+    fn schema_support_uses_rig_model_facts() {
+        let mut descriptor = reasoning_descriptor(ProviderApi::OpenAiResponses, "gpt-5.6-sol");
+        descriptor.provider = "openai".into();
+        assert!(supports_output_schema(&descriptor));
+        descriptor.id = "unlisted-model".into();
+        assert!(!supports_output_schema(&descriptor));
+    }
+
+    #[test]
+    fn provider_thinking_attribution_requires_reported_evidence() {
+        for provider in ["openai", "chatgpt"] {
+            let mut response = CompletionResponse::new(
+                vec![AssistantContent::text("answer")],
+                Default::default(),
+                Origin::new("openai.responses", provider, "gpt-5.6-sol"),
+                serde_json::json!({"reasoning": {"effort": "high"}}),
+            );
+            assert_eq!(
+                response_execution(&response, None)
+                    .provider_thinking_level
+                    .as_deref(),
+                Some("high")
+            );
+            response.raw = serde_json::Value::Null;
+            assert!(
+                response_execution(&response, None)
+                    .provider_thinking_level
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn rig_resolves_named_budgets_and_rejects_unsupported_levels() {
+        use rig::completion::Reasoning;
+        use rig::providers::{anthropic, gemini};
+        use rig::wire::Mode;
+        let descriptor =
+            reasoning_descriptor(ProviderApi::GeminiGenerateContent, "gemini-2.5-flash");
+        let wire = gemini::completion::GenerateContent::new(
+            gemini::GeminiConfig::new("test-key"),
+            &descriptor.id,
         );
-        assert_eq!(
-            thinking_params(ProviderApi::OpenAiResponses, Some("low"), Some(&config)),
-            Some(serde_json::json!({
-                "reasoning": {
-                    "effort": "low",
-                    "mode": "pro",
-                    "context": "all_turns",
-                    "summary": "detailed"
-                }
-            }))
+        for level in ["low", "medium", "high"] {
+            let request = ReasoningSettings::new(&descriptor, Some(level), None)
+                .unwrap()
+                .apply(CompletionRequest::new("Inspect."));
+            let Some(Reasoning::Budget { tokens }) = request.options.reasoning else {
+                panic!("expected Rig's named budget");
+            };
+            for mode in [Mode::Unary, Mode::Streaming] {
+                let body = reasoning_wire_body(&wire, request.clone(), mode).unwrap();
+                assert_eq!(
+                    body["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+                    tokens
+                );
+                assert!(
+                    body["generationConfig"]["thinkingConfig"]
+                        .get("thinkingLevel")
+                        .is_none()
+                );
+            }
+        }
+        assert!(ReasoningSettings::new(&descriptor, Some("xhigh"), None).is_err());
+        assert!(ReasoningSettings::new(&descriptor, Some("provider-level"), None).is_err());
+
+        let descriptor = reasoning_descriptor(ProviderApi::AnthropicMessages, "unlisted-model");
+        let wire = anthropic::wire::AnthropicConfig::new("test-key").completion(&descriptor.id);
+        let request = ReasoningSettings::new(&descriptor, Some("minimal"), None)
+            .unwrap()
+            .apply(CompletionRequest::new("Inspect."));
+        assert!(reasoning_wire_body(&wire, request, Mode::Unary).is_err());
+
+        let descriptor = reasoning_descriptor(ProviderApi::GeminiGenerateContent, "gemini-3.1-pro");
+        let wire = gemini::completion::GenerateContent::new(
+            gemini::GeminiConfig::new("test-key"),
+            &descriptor.id,
         );
+        let request = ReasoningSettings::new(&descriptor, Some("off"), None)
+            .unwrap()
+            .apply(CompletionRequest::new("Inspect."));
+        assert!(reasoning_wire_body(&wire, request, Mode::Unary).is_err());
+    }
+
+    proptest! {
+        #[test]
+        fn typed_reasoning_never_leaks_foreign_openai_config(
+            level in proptest::sample::select(crate::models::ThinkingLevel::ALL.to_vec()),
+            api in proptest::sample::select(vec![
+                ProviderApi::OpenAiCompletions, ProviderApi::AnthropicMessages,
+                ProviderApi::GeminiGenerateContent, ProviderApi::DeepSeekChat, ProviderApi::OllamaChat,
+            ]),
+        ) {
+            let descriptor = reasoning_descriptor(api, "unlisted-model");
+            let config = OpenAiReasoningConfig {
+                effort: Some(crate::config::OpenAiReasoningEffort::Max),
+                summary: Some(crate::config::OpenAiReasoningSummary::Detailed),
+                ..Default::default()
+            };
+            let request = ReasoningSettings::new(&descriptor, Some(level.as_str()), Some(&config))
+                .unwrap().apply(CompletionRequest::new("Inspect."));
+            let expected = if level == crate::models::ThinkingLevel::Off {
+                rig::completion::Reasoning::Off
+            } else {
+                serde_json::from_value::<rig::completion::Effort>(serde_json::json!(level.as_str()))
+                    .unwrap().into()
+            };
+            prop_assert_eq!(request.options.reasoning, Some(expected));
+            prop_assert!(!request.provider_options.contains::<rig::providers::openai::extension::OpenAiExt>());
+            prop_assert!(request.additional_params.is_none());
+        }
     }
 }

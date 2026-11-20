@@ -282,6 +282,8 @@ mod tests {
             .into_iter()
             .enumerate()
             .map(|(index, name)| ContentBlock::ToolCall {
+                metadata: None,
+                invalid_arguments: None,
                 id: format!("call-{index}").into(),
                 provider_call_id: Some(format!("call-{index}").into()),
                 provider_item_id: None,
@@ -290,7 +292,7 @@ mod tests {
             })
             .collect();
         transcript.append_assistant_message(
-            None,
+            Default::default(),
             None,
             calls,
             "test".into(),

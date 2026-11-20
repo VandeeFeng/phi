@@ -63,7 +63,7 @@ phi
 
 Other providers use `OPENAI_API_KEY`, `GEMINI_API_KEY`, `DEEPSEEK_API_KEY`, `OLLAMA_API_KEY`, or `OPENROUTER_API_KEY`. Prefer environment variables over `--api-key` to avoid exposing credentials in process arguments.
 
-For an OpenAI Codex subscription, run `/login codex` locally. Authorization lasts 30 days and requires a new login when expired; token refresh does not extend it. RPC cannot initiate login.
+For an OpenAI Codex subscription, run `/login codex` locally. Sign-in opens a browser, falling back to a device code if local callback ports are unavailable. Authorization lasts 30 days and requires a new login when expired; token refresh does not extend it. RPC cannot initiate login.
 
 Phi initializes its model catalog on first run. Set `PHI_OFFLINE=1` to disable online discovery and updates.
 

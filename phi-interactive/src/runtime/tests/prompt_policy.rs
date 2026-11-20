@@ -106,7 +106,7 @@ async fn rejected_or_handled_prompt_policy_never_grants_or_saves_permissions() {
     session.working_dir = root.to_string_lossy().into();
     session.transcript.append_user_message("saved history");
     session.transcript.append_assistant_message(
-        None,
+        Default::default(),
         None,
         Vec::new(),
         "test".into(),
@@ -744,9 +744,10 @@ async fn rewind_branches_keep_history_and_current_switch_independent() {
     session.working_dir = root.to_string_lossy().into();
     session.transcript.append_user_message("historical branch");
     session.transcript.append_assistant_message(
-        None,
+        Default::default(),
         None,
         vec![phi_sdk::transcript::ContentBlock::Text {
+            metadata: None,
             text: "shared answer".into(),
         }],
         "local".into(),
@@ -778,9 +779,10 @@ async fn rewind_branches_keep_history_and_current_switch_independent() {
         .transcript
         .append_entry(crate::session::TranscriptEntryKind::Message {
             message: crate::session::AgentMessage::Assistant {
-                id: None,
+                execution: Default::default(),
                 turn_id: None,
                 content: vec![phi_sdk::transcript::ContentBlock::Text {
+                    metadata: None,
                     text: "original branch answer".into(),
                 }],
                 provider: "local".into(),
@@ -1033,7 +1035,7 @@ async fn session_grants_survive_replacement_branch_reload_and_saved_resume() {
     session.transcript.append_user_message("first branch");
     let first_leaf = session.transcript.leaf_id.clone();
     session.transcript.append_assistant_message(
-        None,
+        Default::default(),
         None,
         Vec::new(),
         "local".into(),

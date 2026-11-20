@@ -412,6 +412,7 @@ mod tests {
         let mut calls = HashMap::new();
         let outcome = AgentMessage::Agent {
             content: vec![ContentBlock::Text {
+                metadata: None,
                 text: "private child result".into(),
             }],
         };
@@ -419,9 +420,10 @@ mod tests {
         project_transcript_message(&mut state.conversation, &outcome, &formatter, &mut calls);
         assert!(state.conversation.blocks.is_empty());
         let parent = AgentMessage::Assistant {
-            id: None,
+            execution: Default::default(),
             turn_id: None,
             content: vec![ContentBlock::Text {
+                metadata: None,
                 text: "parent response".into(),
             }],
             provider: "test".into(),
@@ -444,6 +446,8 @@ mod tests {
         let formatter = super::super::components::format::tool_display_formatter;
         let mut tool_calls = HashMap::new();
         let call = |id: &str| ContentBlock::ToolCall {
+            metadata: None,
+            invalid_arguments: None,
             id: id.into(),
             provider_call_id: Some(id.into()),
             provider_item_id: None,
@@ -453,7 +457,7 @@ mod tests {
         project_transcript_message(
             &mut state.conversation,
             &AgentMessage::Assistant {
-                id: None,
+                execution: Default::default(),
                 turn_id: None,
                 content: vec![call("first"), call("second")],
                 provider: "test".into(),
@@ -479,7 +483,10 @@ mod tests {
             provider_call_id: None,
             provider_item_id: None,
             tool_name: "Read".into(),
-            content: vec![ContentBlock::Text { text: text.into() }],
+            content: vec![ContentBlock::Text {
+                metadata: None,
+                text: text.into(),
+            }],
             is_error: false,
             details: None,
         };
@@ -515,9 +522,10 @@ mod tests {
             &std::env::current_dir().unwrap(),
         );
         session.append_assistant_message(
-            None,
+            Default::default(),
             None,
             vec![ContentBlock::Text {
+                metadata: None,
                 text: "done".into(),
             }],
             "openai-codex".into(),
@@ -543,9 +551,10 @@ mod tests {
         assert!(!view.refresh_usage(&session, &session.transcript));
         let branch = session.transcript.leaf_id.clone().unwrap();
         session.append_assistant_message(
-            None,
+            Default::default(),
             None,
             vec![ContentBlock::Text {
+                metadata: None,
                 text: "next".into(),
             }],
             "openai-codex".into(),

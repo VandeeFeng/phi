@@ -1985,9 +1985,10 @@ pub(super) mod tests {
         target.transcript.append_user_message("anchor");
         let anchor = target.leaf_id.clone().unwrap();
         target.transcript.append_assistant_message(
-            None,
+            Default::default(),
             None,
             vec![crate::session::ContentBlock::Text {
+                metadata: None,
                 text: "destination".into(),
             }],
             "local".into(),
@@ -2064,7 +2065,7 @@ pub(super) mod tests {
         session.transcript.append_user_message("restore draft");
         let target = session.leaf_id.clone().unwrap();
         session.transcript.append_assistant_message(
-            None,
+            Default::default(),
             None,
             Vec::new(),
             "test".into(),

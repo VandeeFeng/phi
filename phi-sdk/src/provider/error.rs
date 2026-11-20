@@ -1,8 +1,5 @@
 use http::StatusCode;
-use rig::completion::CompletionError;
-
-const RIG_TRANSPORT_ERROR_PREFIX: &str = "Http client error: ";
-const RIG_STREAM_ENDED: &str = "Stream ended";
+use rig::error::{ErrorKind, ProviderError as CompletionError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ProviderErrorKind {
@@ -43,24 +40,16 @@ pub(crate) fn error_facts(error: &CompletionError) -> ProviderErrorFacts {
             Some(status) if status.is_server_error() => ProviderErrorKind::Unavailable,
             Some(status) if status.is_client_error() => ProviderErrorKind::Rejected,
             _ => match error {
-                CompletionError::HttpError(_) => ProviderErrorKind::Unavailable,
-                // Rig flattens SSE transport failures into provider strings.
-                CompletionError::ProviderError(message)
-                    if message.starts_with(RIG_TRANSPORT_ERROR_PREFIX)
-                        || message == RIG_STREAM_ENDED =>
-                {
+                CompletionError::Truncated | CompletionError::Stalled(_) => {
                     ProviderErrorKind::Unavailable
                 }
-                CompletionError::ProviderError(_) => ProviderErrorKind::Unknown,
-                CompletionError::JsonError(_) | CompletionError::ResponseError(_) => {
-                    ProviderErrorKind::InvalidResponse
-                }
-                CompletionError::ProviderResponse(_) => detail
-                    .and_then(stream_error_kind)
-                    .unwrap_or(ProviderErrorKind::Rejected),
-                CompletionError::UrlError(_) | CompletionError::RequestError(_) => {
-                    ProviderErrorKind::InvalidRequest
-                }
+                _ => match error.kind() {
+                    ErrorKind::Http | ErrorKind::Timeout => ProviderErrorKind::Unavailable,
+                    ErrorKind::Json | ErrorKind::Response => ProviderErrorKind::InvalidResponse,
+                    ErrorKind::ProviderResponse => stream_error_kind(error, detail),
+                    ErrorKind::Url | ErrorKind::Request => ProviderErrorKind::InvalidRequest,
+                    _ => ProviderErrorKind::Unknown,
+                },
             },
         }
     };
@@ -72,24 +61,27 @@ pub(crate) fn error_facts(error: &CompletionError) -> ProviderErrorFacts {
     }
 }
 
-fn stream_error_kind(detail: &serde_json::Value) -> Option<ProviderErrorKind> {
+fn stream_error_kind(
+    error: &CompletionError,
+    detail: Option<&serde_json::Value>,
+) -> ProviderErrorKind {
     for identity in ["code", "type"]
         .iter()
-        .filter_map(|key| detail.get(key)?.as_str())
+        .filter_map(|key| detail?.get(key)?.as_str())
     {
         match identity {
-            "server_is_overloaded"
-            | "overloaded_error"
-            | "service_unavailable_error"
-            | "server_error"
-            | "internal_server_error" => return Some(ProviderErrorKind::Unavailable),
-            "rate_limit_exceeded" | "rate_limit_error" => {
-                return Some(ProviderErrorKind::RateLimited);
+            "rate_limit_exceeded" | "rate_limit_error" => return ProviderErrorKind::RateLimited,
+            "service_unavailable_error" | "internal_server_error" => {
+                return ProviderErrorKind::Unavailable;
             }
             _ => {}
         }
     }
-    None
+    if error.is_retryable() {
+        ProviderErrorKind::Unavailable
+    } else {
+        ProviderErrorKind::Rejected
+    }
 }
 
 fn retry_after(
@@ -109,6 +101,10 @@ fn retry_after(
         {
             return Some(delay);
         }
+    }
+    if header("retry-after-ms").is_none() && header("retry-after").is_none() {
+        error.provider_response_body()?;
+        return error.report().retry_after(std::time::SystemTime::now());
     }
     let date = chrono::DateTime::parse_from_rfc2822(header("retry-after")?).ok()?;
     (date.with_timezone(&chrono::Utc) - chrono::Utc::now())
@@ -225,6 +221,10 @@ mod tests {
         for (identity, expected) in [
             ("overloaded_error", ProviderErrorKind::Unavailable),
             ("server_error", ProviderErrorKind::Unavailable),
+            ("api_error", ProviderErrorKind::Unavailable),
+            ("ThrottlingException", ProviderErrorKind::Unavailable),
+            ("service_unavailable_error", ProviderErrorKind::Unavailable),
+            ("internal_server_error", ProviderErrorKind::Unavailable),
             ("rate_limit_error", ProviderErrorKind::RateLimited),
             ("insufficient_quota", ProviderErrorKind::Rejected),
             ("invalid_api_key", ProviderErrorKind::Rejected),
@@ -262,7 +262,7 @@ mod tests {
             }
             let error =
                 CompletionError::from_http_response(StatusCode::SERVICE_UNAVAILABLE, "busy")
-                    .with_response_headers(Some(Box::new(headers)));
+                    .with_response_headers(Some(headers));
             assert_eq!(
                 error_facts(&error).retry_after,
                 expected.map(std::time::Duration::from_millis)
@@ -278,28 +278,43 @@ mod tests {
     }
 
     #[test]
+    fn provider_retry_hints_use_rig_without_overriding_invalid_headers() {
+        for body in [
+            r#"{"error":{"details":[{"retryDelay":"2.5s"}]}}"#,
+            r#"{"error":{"message":"try again in 2.5s"}}"#,
+        ] {
+            let error = CompletionError::from_provider_body(body);
+            assert_eq!(
+                error_facts(&error).retry_after,
+                Some(std::time::Duration::from_millis(2500))
+            );
+            let mut headers = http::HeaderMap::new();
+            headers.insert("retry-after", "-1".parse().unwrap());
+            assert_eq!(
+                error_facts(&error.with_response_headers(Some(headers))).retry_after,
+                None
+            );
+        }
+    }
+
+    #[test]
     fn ambiguous_errors_do_not_imply_transport_failure() {
         for (error, expected) in [
             (
-                CompletionError::ProviderError("provider error".into()),
+                CompletionError::Provider("provider error".into()),
                 ProviderErrorKind::Unknown,
             ),
             (
-                CompletionError::ProviderError(
-                    "Http client error: error decoding response body".into(),
-                ),
-                ProviderErrorKind::Unavailable,
+                CompletionError::Provider("Http client error: error decoding response body".into()),
+                ProviderErrorKind::Unknown,
             ),
+            (CompletionError::Truncated, ProviderErrorKind::Unavailable),
             (
-                CompletionError::ProviderError("Stream ended".into()),
-                ProviderErrorKind::Unavailable,
-            ),
-            (
-                CompletionError::ResponseError("invalid response".into()),
+                CompletionError::Response("invalid response".into()),
                 ProviderErrorKind::InvalidResponse,
             ),
             (
-                CompletionError::RequestError(anyhow::anyhow!("invalid request").into()),
+                CompletionError::request(anyhow::anyhow!("invalid request")),
                 ProviderErrorKind::InvalidRequest,
             ),
         ] {
@@ -350,10 +365,8 @@ mod tests {
             );
         }
         assert!(
-            !error_facts(&CompletionError::ResponseError(
-                "context_length_exceeded".into()
-            ))
-            .context_overflow
+            !error_facts(&CompletionError::Response("context_length_exceeded".into()))
+                .context_overflow
         );
     }
 }

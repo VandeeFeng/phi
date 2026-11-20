@@ -342,7 +342,7 @@ mod tests {
         session.working_dir = admin.working_dir.display().to_string().into();
         session.transcript.append_user_message("saved history");
         session.transcript.append_assistant_message(
-            None,
+            Default::default(),
             None,
             Vec::new(),
             "local".into(),

@@ -34,25 +34,30 @@ impl McpRegisteredTool {
         let permission = self.permission;
         let server = self.server_name;
         let tool = self.tool_name;
-        DynamicTool::new(name, description, parameters, move |context, args| {
-            let manager = manager.clone();
-            let permission = permission.clone();
-            let server = server.clone();
-            let tool = tool.clone();
-            Box::pin(async move {
-                authorize_mcp(&permission, &mcp_target_input(&server, &tool))
-                    .await
-                    .map_err(tool_error)?;
-                let result = manager
-                    .call_tool(&server, &tool, args.as_object().cloned())
-                    .await
-                    .map_err(tool_error)?;
-                context.insert_result(crate::tools::ScriptToolResult(
-                    serde_json::to_value(&result).map_err(|error| tool_error(error.into()))?,
-                ));
-                render_call_result(result).map(ToolOutput::text)
-            })
-        })
+        DynamicTool::new_with_context(
+            rig::message::ToolName::new(name).expect("nonempty MCP tool name"),
+            description,
+            parameters,
+            move |context: &mut rig::tool::ToolContext, args| {
+                let manager = manager.clone();
+                let permission = permission.clone();
+                let server = server.clone();
+                let tool = tool.clone();
+                Box::pin(async move {
+                    authorize_mcp(&permission, &mcp_target_input(&server, &tool))
+                        .await
+                        .map_err(tool_error)?;
+                    let result = manager
+                        .call_tool(&server, &tool, args.as_object().cloned())
+                        .await
+                        .map_err(tool_error)?;
+                    context.insert_result(crate::tools::ScriptToolResult(
+                        serde_json::to_value(&result).map_err(|error| tool_error(error.into()))?,
+                    ))?;
+                    render_call_result(result).map(ToolOutput::text)
+                })
+            },
+        )
     }
 }
 
@@ -234,7 +239,8 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
 
-    use rig::tool::{ToolContext, ToolSet};
+    use crate::tools::ToolSet;
+    use rig::tool::ToolContext;
     use rmcp::model::{CallToolResult, ContentBlock, Resource};
 
     use super::super::config::McpServerConfig;
@@ -395,6 +401,7 @@ for line in sys.stdin:
             assert!(result.output().render().contains("conflict"));
             let data = &context
                 .result::<crate::tools::ScriptToolResult>()
+                .unwrap()
                 .unwrap()
                 .0;
             assert_eq!(data["isError"], true);

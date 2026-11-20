@@ -8,10 +8,10 @@ use std::sync::Arc;
 fn lua_agent_tool(spec: ExtensionToolSpec, runtime: Arc<ExtensionRuntime>) -> DynamicTool {
     let runtime_name = spec.name.clone();
     DynamicTool::new(
-        canonical_tool_name(&spec.name),
+        rig::message::ToolName::new(canonical_tool_name(&spec.name)).expect("nonempty tool name"),
         spec.description,
         spec.parameters,
-        move |_context, args| {
+        move |args| {
             let name = runtime_name.clone();
             let runtime = runtime.clone();
             Box::pin(async move {
@@ -84,7 +84,7 @@ register_tool("counter", {
         let tools = agent_tools(runtime);
 
         assert!(tools[0].owner.as_ref().starts_with("lua:"));
-        let toolset = rig::tool::ToolSet::from_dynamic_tools(
+        let toolset = crate::tools::ToolSet::from_dynamic_tools(
             tools
                 .into_iter()
                 .map(|registration| registration.tool)

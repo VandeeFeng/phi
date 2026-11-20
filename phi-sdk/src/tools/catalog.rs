@@ -4,12 +4,84 @@ use crate::core::event::ToolResultDetails;
 use crate::permission::runtime::PermissionRuntime;
 use compact_str::CompactString;
 use rig::completion::ToolDefinition;
-use rig::tool::{DynamicTool, Tool, ToolContext, ToolResult, ToolSet};
+use rig::serve::adapters::ToolAdapter;
+use rig::tool::{ContextValue, DynamicTool, Tool, ToolContext, ToolExecutionError, ToolResult};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 pub(crate) const DEFAULT_TOOL_SEARCH_LIMIT: usize = 8;
+
+/// Phi's dispatch storage; policy and registration remain in the catalog.
+#[derive(Default)]
+pub(crate) struct ToolSet {
+    tools: HashMap<String, DynamicTool>,
+}
+
+impl ToolSet {
+    #[cfg(test)]
+    pub(crate) fn from_dynamic_tools(tools: Vec<DynamicTool>) -> Self {
+        let mut set = Self::default();
+        for tool in tools {
+            set.add_dynamic_tool(tool);
+        }
+        set
+    }
+
+    pub(crate) fn add_tool<T: Tool + 'static>(&mut self, tool: T) {
+        let definition = rig::tool::tool_definition(&tool);
+        let adapter = Arc::new(ToolAdapter::new(tool));
+        self.add_dynamic_tool(
+            DynamicTool::new_with_context(
+                definition.name,
+                definition.description,
+                definition.parameters,
+                move |context: &mut ToolContext, args| {
+                    let adapter = adapter.clone();
+                    Box::pin(async move { adapter.run_with(context, args).await })
+                },
+            )
+            .with_annotations(definition.annotations),
+        );
+    }
+
+    pub(crate) fn add_dynamic_tool(&mut self, tool: DynamicTool) {
+        self.tools.insert(tool.name().to_string(), tool);
+    }
+
+    pub(crate) fn get_tool_definitions(&self) -> Vec<ToolDefinition> {
+        let mut definitions = self
+            .tools
+            .values()
+            .map(DynamicTool::definition)
+            .collect::<Vec<_>>();
+        definitions.sort_by(|left, right| left.name.as_str().cmp(right.name.as_str()));
+        definitions
+    }
+
+    pub(crate) async fn execute(
+        &self,
+        name: &str,
+        args: &str,
+        context: &mut ToolContext,
+    ) -> ToolResult {
+        let result = async {
+            let tool = self.tools.get(name).ok_or_else(|| {
+                ToolExecutionError::invalid_args(format!("unknown tool `{name}`"))
+            })?;
+            let args = serde_json::from_str(args).map_err(|error| {
+                ToolExecutionError::invalid_args(format!("invalid tool arguments: {error}"))
+                    .with_source(error)
+            })?;
+            tool.run_with(context, args).await
+        }
+        .await;
+        match result {
+            Ok(output) => ToolResult::success(output),
+            Err(error) => ToolResult::failed(error),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum ToolExecutionMode {
@@ -533,11 +605,23 @@ fn append_schema_text(schema: &serde_json::Value, text: &mut String) {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ScriptToolResult(pub(crate) serde_json::Value);
 
-#[derive(Clone)]
+impl ContextValue for ScriptToolResult {
+    const KEY: &'static str = "phi.script_tool_result";
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ToolTurnEnd;
+
+impl ContextValue for ToolTurnEnd {
+    const KEY: &'static str = "phi.tool_turn_end";
+}
+
+impl ContextValue for ToolResultDetails {
+    const KEY: &'static str = "phi.tool_result_details";
+}
 
 pub(crate) struct ToolCallOutput {
     pub(crate) result: ToolResult,
@@ -927,16 +1011,22 @@ impl ToolRegistry {
             .tools
             .execute(&canonical_name, args, &mut context)
             .await;
-        let details = context.result::<ToolResultDetails>().cloned();
+        let details = context
+            .result::<ToolResultDetails>()
+            .map_err(|error| error.to_string())?;
         let script_value = context
             .result::<ScriptToolResult>()
-            .map(|value| value.0.clone());
+            .map_err(|error| error.to_string())?
+            .map(|value| value.0);
         Ok(ToolCallOutput {
             result,
             details,
             script_value,
             terminate_on_success: entry.metadata.runtime.terminate_on_success
-                || context.result::<ToolTurnEnd>().is_some(),
+                || context
+                    .result::<ToolTurnEnd>()
+                    .map_err(|error| error.to_string())?
+                    .is_some(),
         })
     }
 
@@ -989,7 +1079,7 @@ mod runtime_tests {
                     definition.name,
                     definition.description,
                     definition.parameters,
-                    |_context, _args| Box::pin(async { Ok(rig::tool::ToolOutput::text("called")) }),
+                    |_args| Box::pin(async { Ok(rig::tool::ToolOutput::text("called")) }),
                 ),
                 "test",
                 ToolOwner::Phi,
@@ -1001,9 +1091,10 @@ mod runtime_tests {
 
     fn tool_definition(name: &str, description: &str) -> ToolDefinition {
         ToolDefinition {
-            name: name.to_string(),
+            name: rig::message::ToolName::new(name).unwrap(),
             description: description.to_string(),
             parameters: serde_json::json!({ "type": "object", "properties": {} }),
+            annotations: Default::default(),
         }
     }
 
@@ -1011,7 +1102,7 @@ mod runtime_tests {
         registry
             .provider_declarations()
             .into_iter()
-            .map(|definition| definition.name)
+            .map(|definition| definition.name.to_string())
             .collect()
     }
 
@@ -1156,10 +1247,10 @@ mod runtime_tests {
 
     fn test_tool(name: &str, description: &str) -> DynamicTool {
         DynamicTool::new(
-            canonical_tool_name(name),
+            rig::message::ToolName::new(canonical_tool_name(name)).unwrap(),
             description,
             serde_json::json!({ "type": "object" }),
-            |_context, _args| Box::pin(async { Ok(rig::tool::ToolOutput::text("called")) }),
+            |_args| Box::pin(async { Ok(rig::tool::ToolOutput::text("called")) }),
         )
     }
 
@@ -1477,10 +1568,10 @@ mod runtime_tests {
         ));
         catalog.register(ToolRegistration::phi_dynamic(
             DynamicTool::new(
-                "Fail",
+                rig::message::ToolName::new("Fail").unwrap(),
                 "failing tool",
                 serde_json::json!({ "type": "object" }),
-                |_context, _args| {
+                |_args| {
                     Box::pin(async {
                         Err(rig::tool::ToolExecutionError::provider("operator detail")
                             .with_model_feedback("safe feedback"))

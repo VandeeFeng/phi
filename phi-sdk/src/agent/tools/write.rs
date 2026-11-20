@@ -86,10 +86,12 @@ async fn apply_write(
         .await
         .map_err(|error| ToolError::Msg(error.to_string()))?;
 
-    context.insert_result(ToolResultDetails {
-        diff: Some(diff),
-        ..Default::default()
-    });
+    context
+        .insert_result(ToolResultDetails {
+            diff: Some(diff),
+            ..Default::default()
+        })
+        .map_err(|error| ToolError::Msg(error.to_string()))?;
 
     Ok(format!("Written {} bytes to {}", bytes, args.path))
 }

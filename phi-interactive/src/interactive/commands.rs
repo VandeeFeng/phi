@@ -152,6 +152,15 @@ pub(super) fn handle_memory_review_command(
 #[derive(Default)]
 pub(super) struct Authentication {
     task: Option<tokio::task::JoinHandle<anyhow::Result<()>>>,
+    prompts: Option<tokio::sync::mpsc::UnboundedReceiver<phi_sdk::providers::LoginPrompt>>,
+}
+
+impl Drop for Authentication {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
 }
 
 impl Authentication {
@@ -198,31 +207,50 @@ impl Authentication {
             return;
         }
 
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let provider = provider.to_string();
-        let login = tokio::spawn(async move {
-            phi_sdk::providers::login_chatgpt(&provider, move |url, code| {
-                let _ = tx.send((url, code));
+        self.prompts = Some(rx);
+        self.task = Some(tokio::spawn(async move {
+            phi_sdk::providers::login_chatgpt_browser(&provider, move |prompt| {
+                let _ = tx.send(prompt);
             })
             .await
-        });
-
-        match rx.recv().await {
-            Some((url, code)) => {
-                self.task = Some(login);
-                show_chatgpt_device_code(state, &url, &code).await;
-            }
-            None => report_login_result(state, login.await),
-        }
+        }));
     }
 
     pub(super) async fn poll(&mut self, state: &mut UiState) -> bool {
-        if !self.task.as_ref().is_some_and(|task| task.is_finished()) {
-            return false;
+        let mut changed = false;
+        if let Some(prompts) = &mut self.prompts {
+            while let Ok(prompt) = prompts.try_recv() {
+                match prompt {
+                    phi_sdk::providers::LoginPrompt::Browser { url, launched } => {
+                        let message = if launched {
+                            format!("Complete sign-in in your browser.\nIf needed, open: {url}")
+                        } else {
+                            format!("Browser could not be opened. Open this URL to sign in:\n{url}")
+                        };
+                        state.notify(NotifyKind::Info, message);
+                    }
+                    phi_sdk::providers::LoginPrompt::BrowserUnavailable { reason } => {
+                        state.notify(
+                            NotifyKind::Warning,
+                            format!("Browser callback unavailable; using a device code: {reason}"),
+                        );
+                    }
+                    phi_sdk::providers::LoginPrompt::DeviceCode { url, code } => {
+                        show_chatgpt_device_code(state, &url, &code).await;
+                    }
+                }
+                changed = true;
+            }
         }
-        let task = self.task.take().unwrap();
-        report_login_result(state, task.await);
-        true
+        if self.task.as_ref().is_some_and(|task| task.is_finished()) {
+            let task = self.task.take().unwrap();
+            self.prompts = None;
+            report_login_result(state, task.await);
+            changed = true;
+        }
+        changed
     }
 }
 
@@ -392,6 +420,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn browser_prompts_are_projected_without_waiting_for_login() {
+        use phi_sdk::providers::LoginPrompt;
+
+        let mut state = super::UiState::default();
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let mut authentication = super::Authentication {
+            task: Some(tokio::spawn(std::future::pending())),
+            prompts: Some(receiver),
+        };
+        for (prompt, expected) in [
+            (
+                LoginPrompt::Browser {
+                    url: "https://example.invalid/sign-in".into(),
+                    launched: true,
+                },
+                "Complete sign-in in your browser.",
+            ),
+            (
+                LoginPrompt::Browser {
+                    url: "https://example.invalid/manual".into(),
+                    launched: false,
+                },
+                "Browser could not be opened.",
+            ),
+            (
+                LoginPrompt::BrowserUnavailable {
+                    reason: "ports occupied".into(),
+                },
+                "Browser callback unavailable; using a device code: ports occupied",
+            ),
+        ] {
+            sender.send(prompt).unwrap();
+            assert!(authentication.poll(&mut state).await);
+            assert!(matches!(
+                &state.conversation.blocks.last().unwrap().block.body,
+                phi_tui::BlockBody::Notify(notice) if notice.message.contains(expected)
+            ));
+            assert!(!authentication.task.as_ref().unwrap().is_finished());
+        }
+        assert!(!authentication.poll(&mut state).await);
+    }
+
+    #[tokio::test]
+    async fn dropping_authentication_cancels_the_login_task() {
+        let (sender, receiver) = tokio::sync::oneshot::channel::<()>();
+        let authentication = super::Authentication {
+            task: Some(tokio::spawn(async move {
+                let _sender = sender;
+                std::future::pending().await
+            })),
+            prompts: None,
+        };
+        drop(authentication);
+        assert!(receiver.await.is_err());
+    }
+
+    #[tokio::test]
     async fn login_completion_is_observed_without_blocking_the_ui() {
         let mut state = super::UiState::default();
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -400,6 +485,7 @@ mod tests {
                 rx.await?;
                 Ok(())
             })),
+            prompts: None,
         };
         assert!(!authentication.poll(&mut state).await);
         state = super::UiState::default();

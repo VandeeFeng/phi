@@ -116,10 +116,11 @@ impl InteractiveController<'_> {
         if !self.require_idle("apply Switch configuration") {
             return;
         }
-        match self
-            .agent_instance
-            .apply_switch_config(settings.switches.clone())
-            .await
+        match Box::pin(
+            self.agent_instance
+                .apply_switch_config(settings.switches.clone()),
+        )
+        .await
         {
             Ok(accepted) => {
                 install_runtime_update(
@@ -540,7 +541,7 @@ impl InteractiveController<'_> {
             selection,
             crate::runtime::preparation::RuntimeSelection::ThinkingLevel { .. }
         );
-        match self.agent_instance.configure_runtime(selection).await {
+        match Box::pin(self.agent_instance.configure_runtime(selection)).await {
             Ok(accepted) => {
                 install_runtime_update(
                     self.capabilities,

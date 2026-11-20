@@ -1,41 +1,32 @@
-use super::{ProviderApi, generation};
+use super::ProviderApi;
 use crate::models::{InputTokenAccounting, ModelCost};
-use rig::streaming::StreamFinal;
+use rig::completion::{CompletionResponse, Usage};
 
-#[derive(Debug, Clone, Default)]
-pub(crate) struct ObservedUsage {
-    pub(crate) input_tokens: Option<u64>,
-    pub(crate) output_tokens: Option<u64>,
-    pub(crate) total_tokens: Option<u64>,
-    pub(crate) cache_read_tokens: Option<u64>,
-    pub(crate) cache_write_tokens: Option<u64>,
-    pub(crate) reasoning_tokens: Option<u64>,
+pub(crate) use crate::transcript::UsageObservation as ObservedUsage;
+
+impl From<Usage> for ObservedUsage {
+    fn from(usage: Usage) -> Self {
+        Self {
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            total_tokens: usage.total_tokens,
+            cache_read_tokens: usage.cached_input_tokens,
+            cache_write_tokens: usage.cache_creation_input_tokens,
+            reasoning_tokens: usage.reasoning_tokens,
+        }
+    }
 }
 
-impl From<rig::completion::Usage> for ObservedUsage {
-    fn from(usage: rig::completion::Usage) -> Self {
-        // Zero-default adapter fields cannot establish that a zero was reported.
-        let known = |value| (value != 0).then_some(value);
-        Self {
-            input_tokens: known(usage.input_tokens),
-            output_tokens: known(usage.output_tokens),
-            total_tokens: known(usage.total_tokens),
-            cache_read_tokens: known(usage.cached_input_tokens),
-            cache_write_tokens: known(usage.cache_creation_input_tokens),
-            reasoning_tokens: known(usage.reasoning_tokens),
-        }
+impl From<&Usage> for ObservedUsage {
+    fn from(usage: &Usage) -> Self {
+        Self::from(*usage)
     }
 }
 
 pub(crate) fn input_accounting(api: ProviderApi) -> InputTokenAccounting {
     match api {
         ProviderApi::AnthropicMessages => InputTokenAccounting::ExcludesCache,
-        ProviderApi::OpenAiResponses
-        | ProviderApi::OpenAiCodexResponses
-        | ProviderApi::OpenAiCompletions
-        | ProviderApi::GeminiGenerateContent
-        | ProviderApi::DeepSeekChat
-        | ProviderApi::OllamaChat => InputTokenAccounting::IncludesCache,
+        _ => InputTokenAccounting::IncludesCache,
     }
 }
 
@@ -95,131 +86,51 @@ impl ObservedUsage {
 }
 
 pub(crate) fn observe_usage(
-    terminal: &StreamFinal,
+    response: &CompletionResponse,
     api: ProviderApi,
     raw_limit: usize,
 ) -> ObservedUsage {
-    let usage = terminal.usage;
-    let mut observed = ObservedUsage::from(usage);
-    if generation::serialized_size(&terminal.raw, raw_limit).is_err() {
-        return observed;
+    let mut observed = ObservedUsage::from(response.usage);
+    // Phi's persisted accounting predates Rig's inclusive normalized counters.
+    if api == ProviderApi::AnthropicMessages {
+        observed.input_tokens = observed.input_tokens.and_then(|input| {
+            input
+                .checked_sub(observed.cache_read_tokens?)?
+                .checked_sub(observed.cache_write_tokens?)
+        });
     }
-    use serde::Deserialize;
-    match api {
-        ProviderApi::OpenAiResponses | ProviderApi::OpenAiCodexResponses => {
-            if let Ok(native) = rig::providers::openai::responses_api::ResponsesUsage::deserialize(
-                &terminal.raw["usage"],
-            ) {
-                // Rig synthesizes all-zero Responses usage when the provider omits it.
-                if native.input_tokens != 0 || native.output_tokens != 0 || native.total_tokens != 0
-                {
-                    observed.input_tokens = Some(native.input_tokens);
-                    observed.output_tokens = Some(native.output_tokens);
-                    observed.total_tokens = Some(native.total_tokens);
-                    observed.cache_read_tokens = native
-                        .input_tokens_details
-                        .map(|details| details.cached_tokens);
-                    observed.reasoning_tokens = native
-                        .output_tokens_details
-                        .map(|details| details.reasoning_tokens);
-                }
+    if api == ProviderApi::GeminiGenerateContent {
+        observed.output_tokens = observed
+            .output_tokens
+            .and_then(|output| output.checked_sub(observed.reasoning_tokens?));
+    }
+    if matches!(
+        api,
+        ProviderApi::OpenAiCompletions | ProviderApi::DeepSeekChat
+    ) && let Some(usage) = response.raw.get("usage").filter(|usage| usage.is_object())
+    {
+        // Rig can infer output from total; inferred counts are not provider observations.
+        observed.output_tokens = usage
+            .get("completion_tokens")
+            .and_then(serde_json::Value::as_u64);
+    }
+    if super::generation::serialized_size(&response.raw, raw_limit).is_ok() {
+        match api {
+            ProviderApi::AnthropicMessages => {
+                observed.input_tokens = response
+                    .raw
+                    .pointer("/usage/input_tokens")
+                    .and_then(serde_json::Value::as_u64)
+                    .or(observed.input_tokens);
             }
-        }
-        ProviderApi::OpenAiCompletions => {
-            if let Ok(native) =
-                rig::providers::openai::completion::Usage::deserialize(&terminal.raw["usage"])
-            {
-                if native.completion_tokens.is_some()
-                    || native.prompt_tokens != 0
-                    || native.total_tokens != 0
-                {
-                    observed.input_tokens = u64::try_from(native.prompt_tokens).ok();
-                    observed.output_tokens = native
-                        .completion_tokens
-                        .and_then(|tokens| u64::try_from(tokens).ok());
-                    observed.total_tokens = u64::try_from(native.total_tokens).ok();
-                    observed.cache_read_tokens = native
-                        .prompt_tokens_details
-                        .and_then(|details| u64::try_from(details.cached_tokens).ok())
-                        .or(observed.cache_read_tokens);
-                    observed.reasoning_tokens = native
-                        .completion_tokens_details
-                        .and_then(|details| u64::try_from(details.reasoning_tokens).ok())
-                        .or(observed.reasoning_tokens);
-                }
+            ProviderApi::GeminiGenerateContent => {
+                observed.output_tokens = response
+                    .raw
+                    .pointer("/usageMetadata/candidatesTokenCount")
+                    .and_then(serde_json::Value::as_u64)
+                    .or(observed.output_tokens);
             }
-        }
-        ProviderApi::OllamaChat => {
-            if let Ok(native) =
-                rig::providers::ollama::StreamingCompletionResponse::deserialize(&terminal.raw)
-            {
-                observed.input_tokens = native.prompt_eval_count;
-                observed.output_tokens = native.eval_count;
-                observed.total_tokens = native
-                    .prompt_eval_count
-                    .zip(native.eval_count)
-                    .and_then(|(input, output)| input.checked_add(output));
-            }
-        }
-        ProviderApi::AnthropicMessages => {
-            if let Ok(native) =
-                rig::providers::anthropic::streaming::StreamingCompletionResponse::deserialize(
-                    &terminal.raw,
-                )
-            {
-                if native.usage.input_tokens.is_some() {
-                    observed.input_tokens = Some(usage.input_tokens);
-                }
-                observed.output_tokens = u64::try_from(native.usage.output_tokens).ok();
-                observed.cache_read_tokens = native.usage.cache_read_input_tokens;
-                observed.cache_write_tokens = native.usage.cache_creation_input_tokens;
-                observed.reasoning_tokens = native
-                    .usage
-                    .output_tokens_details
-                    .map(|details| details.thinking_tokens);
-            }
-        }
-        ProviderApi::GeminiGenerateContent => {
-            if let Ok(native) =
-                rig::providers::gemini::streaming::StreamingCompletionResponse::deserialize(
-                    &terminal.raw,
-                )
-            {
-                observed.input_tokens = u64::try_from(native.usage_metadata.prompt_token_count)
-                    .ok()
-                    .filter(|value| *value > 0);
-                observed.total_tokens = u64::try_from(native.usage_metadata.total_token_count)
-                    .ok()
-                    .filter(|value| *value > 0);
-                observed.output_tokens = native
-                    .usage_metadata
-                    .candidates_token_count
-                    .and_then(|value| u64::try_from(value).ok());
-                observed.cache_read_tokens = native
-                    .usage_metadata
-                    .cached_content_token_count
-                    .and_then(|value| u64::try_from(value).ok());
-                observed.reasoning_tokens = native
-                    .usage_metadata
-                    .thoughts_token_count
-                    .and_then(|value| u64::try_from(value).ok());
-            }
-        }
-        ProviderApi::DeepSeekChat => {
-            if let Ok(native) = rig::providers::deepseek::Usage::deserialize(&terminal.raw["usage"])
-            {
-                // Rig defaults and reserializes scalar counts, erasing zero presence.
-                observed.cache_read_tokens = native
-                    .prompt_tokens_details
-                    .and_then(|details| details.cached_tokens)
-                    .map(u64::from)
-                    .or(observed.cache_read_tokens);
-                observed.reasoning_tokens = native
-                    .completion_tokens_details
-                    .and_then(|details| details.reasoning_tokens)
-                    .map(u64::from)
-                    .or(observed.reasoning_tokens);
-            }
+            _ => {}
         }
     }
     observed
@@ -230,80 +141,75 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
+    fn response() -> CompletionResponse {
+        CompletionResponse::new(
+            Vec::new(),
+            Usage::default(),
+            rig::message::Origin::new("test", "test", "test"),
+            serde_json::Value::Null,
+        )
+    }
+
     #[test]
-    fn native_presence_recovers_zero_without_guessing_defaulted_fields() {
-        use serde_json::json;
-        for (api, raw, expected) in [
+    fn normalized_counters_preserve_phi_accounting() {
+        let mut response = response();
+        response.usage = Usage::new()
+            .input_tokens(100)
+            .output_tokens(30)
+            .cached_input_tokens(20)
+            .cache_creation_input_tokens(10)
+            .reasoning_tokens(5);
+        let anthropic = observe_usage(&response, ProviderApi::AnthropicMessages, 0);
+        assert_eq!(anthropic.input_tokens, Some(70));
+        assert_eq!(anthropic.output_tokens, Some(30));
+        let gemini = observe_usage(&response, ProviderApi::GeminiGenerateContent, 0);
+        assert_eq!(gemini.input_tokens, Some(100));
+        assert_eq!(gemini.output_tokens, Some(25));
+        assert_eq!(
+            gemini.output_for_cost(ProviderApi::GeminiGenerateContent, 25),
+            30
+        );
+    }
+
+    #[test]
+    fn bounded_native_counts_preserve_known_usage() {
+        for (api, raw) in [
             (
                 ProviderApi::AnthropicMessages,
-                json!({"usage": {"output_tokens": 0}}),
-                [None, Some(0), None, None, None],
-            ),
-            (
-                ProviderApi::OpenAiResponses,
-                json!({"usage": {
-                    "input_tokens": 7, "output_tokens": 0, "total_tokens": 7,
-                    "input_tokens_details": {"cached_tokens": 0},
-                    "output_tokens_details": {"reasoning_tokens": 0}
-                }}),
-                [Some(7), Some(0), Some(7), Some(0), Some(0)],
-            ),
-            (
-                ProviderApi::OpenAiCodexResponses,
-                json!({"usage": {
-                    "input_tokens": 7, "output_tokens": 0, "total_tokens": 7
-                }}),
-                [Some(7), Some(0), Some(7), None, None],
-            ),
-            (
-                ProviderApi::OpenAiCompletions,
-                json!({"usage": {
-                    "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0
-                }}),
-                [Some(0), Some(0), Some(0), None, None],
-            ),
-            (
-                ProviderApi::OpenAiCompletions,
-                json!({"usage": {
-                    "prompt_tokens": 0, "total_tokens": 0
-                }}),
-                [None; 5],
-            ),
-            (
-                ProviderApi::OpenAiResponses,
-                json!({"usage": {
-                    "input_tokens": 0, "output_tokens": 0, "total_tokens": 0,
-                    "input_tokens_details": {"cached_tokens": 0},
-                    "output_tokens_details": {"reasoning_tokens": 0}
-                }}),
-                [None; 5],
+                serde_json::json!({"usage": {"input_tokens": 0}}),
             ),
             (
                 ProviderApi::GeminiGenerateContent,
-                json!({"usage_metadata": {
-                    "promptTokenCount": -1, "candidatesTokenCount": 0, "totalTokenCount": -1,
-                    "cachedContentTokenCount": 0, "thoughtsTokenCount": 0
-                }}),
-                [None, Some(0), None, Some(0), Some(0)],
+                serde_json::json!({"usageMetadata": {"candidatesTokenCount": 0}}),
             ),
         ] {
-            let terminal =
-                StreamFinal::new("alias", rig::completion::Usage::default()).with_raw(raw);
-            let observed = observe_usage(&terminal, api, 4096);
-            assert_eq!(
-                [
-                    observed.input_tokens,
-                    observed.output_tokens,
-                    observed.total_tokens,
-                    observed.cache_read_tokens,
-                    observed.reasoning_tokens
-                ],
-                expected,
-                "{api:?}"
-            );
-            assert_eq!(observed.cache_write_tokens, None);
-            assert_eq!(observe_usage(&terminal, api, 1).output_tokens, None);
+            let mut response = response();
+            response.raw = raw;
+            let observed = observe_usage(&response, api, 4096);
+            match api {
+                ProviderApi::AnthropicMessages => assert_eq!(observed.input_tokens, Some(0)),
+                _ => assert_eq!(observed.output_tokens, Some(0)),
+            }
+            assert_eq!(observed.cache_read_tokens, None);
+            assert_eq!(observed.reasoning_tokens, None);
+            let bounded = observe_usage(&response, api, 1);
+            assert_eq!(bounded.input_tokens, None);
+            assert_eq!(bounded.output_tokens, None);
         }
+    }
+
+    #[test]
+    fn missing_subcounts_never_become_known_zero() {
+        let mut response = response();
+        response.usage = Usage::new().input_tokens(100).output_tokens(30);
+        assert_eq!(
+            observe_usage(&response, ProviderApi::AnthropicMessages, 0).input_tokens,
+            None
+        );
+        assert_eq!(
+            observe_usage(&response, ProviderApi::GeminiGenerateContent, 0).output_tokens,
+            None
+        );
     }
 
     #[test]
@@ -333,7 +239,7 @@ mod tests {
     }
 
     #[test]
-    fn gemini_thinking_is_billed_as_output_without_double_counting_other_protocols() {
+    fn gemini_reasoning_is_billed_once() {
         let observed = ObservedUsage {
             input_tokens: Some(10),
             output_tokens: Some(2),
@@ -347,38 +253,12 @@ mod tests {
             output: 1.0,
             ..Default::default()
         };
-        let gemini = observed
-            .estimated_cost(ProviderApi::GeminiGenerateContent, &rates)
-            .unwrap();
-        assert!((gemini - 15.0 / 1_000_000.0).abs() < f64::EPSILON);
-        let openai = observed
-            .estimated_cost(ProviderApi::OpenAiResponses, &rates)
-            .unwrap();
-        assert!((openai - 12.0 / 1_000_000.0).abs() < f64::EPSILON);
-    }
-
-    #[test]
-    fn deepseek_defaulted_zeros_are_unknown_but_optional_details_retain_evidence() {
-        for output in [None, Some(0), Some(2)] {
-            let mut wire = serde_json::json!({
-                "prompt_tokens": 10, "total_tokens": 10 + output.unwrap_or(0),
-                "completion_tokens_details": {"reasoning_tokens": 0}
-            });
-            if let Some(output) = output {
-                wire["completion_tokens"] = serde_json::json!(output);
-            }
-            let native: rig::providers::deepseek::Usage = serde_json::from_value(wire).unwrap();
-            let terminal = StreamFinal::new("alias", (&native).into())
-                .with_raw(serde_json::json!({"usage": native}));
-            let observed = observe_usage(&terminal, ProviderApi::DeepSeekChat, 4096);
-            assert_eq!(observed.input_tokens, Some(10));
-            assert_eq!(observed.output_tokens, output.filter(|count| *count > 0));
-            assert_eq!(observed.cache_read_tokens, None);
-            assert_eq!(observed.reasoning_tokens, Some(0));
-            assert_eq!(
-                observe_usage(&terminal, ProviderApi::DeepSeekChat, 1).reasoning_tokens,
-                None
-            );
+        for (api, tokens) in [
+            (ProviderApi::GeminiGenerateContent, 15.0),
+            (ProviderApi::OpenAiResponses, 12.0),
+        ] {
+            let cost = observed.estimated_cost(api, &rates).unwrap();
+            assert!((cost - tokens / 1_000_000.0).abs() < f64::EPSILON);
         }
     }
 
@@ -411,58 +291,28 @@ mod tests {
         }
 
         #[test]
-        fn missing_native_usage_never_fabricates_reported_zeros(
-            counts in prop::array::uniform6(0u64..1000),
+        fn optional_counters_are_lossless(
+            counters in proptest::array::uniform6(proptest::option::of(prop_oneof![Just(0), any::<u64>()])),
         ) {
-            let usage = rig::completion::Usage {
-                input_tokens: counts[0],
-                output_tokens: counts[1],
-                total_tokens: counts[2],
-                cached_input_tokens: counts[3],
-                cache_creation_input_tokens: counts[4],
-                reasoning_tokens: counts[5],
-                ..Default::default()
-            };
-            let terminal = StreamFinal::new("test", usage);
-            for api in [
-                ProviderApi::OpenAiResponses,
-                ProviderApi::OpenAiCodexResponses,
-                ProviderApi::OpenAiCompletions,
-                ProviderApi::AnthropicMessages,
-                ProviderApi::GeminiGenerateContent,
-                ProviderApi::OllamaChat,
-                ProviderApi::DeepSeekChat,
-            ] {
-                let observed = observe_usage(&terminal, api, 4096);
-                let fields = [
-                    observed.input_tokens,
-                    observed.output_tokens,
-                    observed.total_tokens,
-                    observed.cache_read_tokens,
-                    observed.cache_write_tokens,
-                    observed.reasoning_tokens,
-                ];
-                for (reported, count) in fields.into_iter().zip(counts) {
-                    prop_assert_eq!(reported, (count != 0).then_some(count));
-                }
+            let [input, output, total, cache_read, cache_write, reasoning] = counters;
+            let mut response = response();
+            response.usage = Usage::new()
+                .input_tokens(input)
+                .output_tokens(output)
+                .total_tokens(total)
+                .cached_input_tokens(cache_read)
+                .cache_creation_input_tokens(cache_write)
+                .reasoning_tokens(reasoning);
+            for api in [ProviderApi::OpenAiResponses, ProviderApi::OpenAiCodexResponses,
+                ProviderApi::OpenAiCompletions, ProviderApi::DeepSeekChat, ProviderApi::OllamaChat] {
+                let observed = observe_usage(&response, api, 0);
+                prop_assert_eq!(observed.input_tokens, input);
+                prop_assert_eq!(observed.output_tokens, output);
+                prop_assert_eq!(observed.total_tokens, total);
+                prop_assert_eq!(observed.cache_read_tokens, cache_read);
+                prop_assert_eq!(observed.cache_write_tokens, cache_write);
+                prop_assert_eq!(observed.reasoning_tokens, reasoning);
             }
-        }
-
-        #[test]
-        fn native_zero_and_missing_output_remain_distinct(input in 0u64..1000) {
-            let terminal = StreamFinal::new("ollama", rig::completion::Usage::default())
-                .with_raw(serde_json::json!({"model": "test", "prompt_eval_count": input, "eval_count": 0}));
-            let observed = observe_usage(&terminal, ProviderApi::OllamaChat, 4096);
-            prop_assert_eq!(observed.input_tokens, Some(input));
-            prop_assert_eq!(observed.output_tokens, Some(0));
-            prop_assert_eq!(observed.total_tokens, Some(input));
-            let missing = StreamFinal::new("ollama", rig::completion::Usage::default())
-                .with_raw(serde_json::json!({"model": "test", "prompt_eval_count": input}));
-            let observed = observe_usage(&missing, ProviderApi::OllamaChat, 4096);
-            prop_assert_eq!(observed.input_tokens, Some(input));
-            prop_assert_eq!(observed.output_tokens, None);
-            prop_assert_eq!(observed.total_tokens, None);
-            prop_assert_eq!(observed.estimated_cost(ProviderApi::OllamaChat, &ModelCost::default()), None);
         }
     }
 }

@@ -2,10 +2,17 @@ use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use rig::client::CompletionClient;
-use rig::completion::{CompletionError, CompletionModel, CompletionRequest, CompletionResponse};
+use rig::completion::{CompletionRequest, CompletionResponse};
+use rig::error::ProviderError as CompletionError;
 use rig::providers::chatgpt;
-use rig::streaming::StreamingCompletionResponse;
+use rig::providers::chatgpt::auth::{
+    AuthSource, Authenticator, DeviceCodeHandler, MemoryTokenStore, SignInMethod, SignInPrompt,
+    TokenStore,
+};
+use rig::streaming::CompletionStream;
+
+use super::LoginPrompt;
+use super::generation::GenerationModel;
 use serde::{Deserialize, Serialize};
 
 const LEASE_SECONDS: i64 = 30 * 24 * 60 * 60;
@@ -173,18 +180,29 @@ impl AuthStore {
 
     async fn maintain<F, Fut>(&self, login: bool, operation: F) -> anyhow::Result<serde_json::Value>
     where
-        F: FnOnce(PathBuf) -> Fut,
+        F: FnOnce(Arc<MemoryTokenStore>) -> Fut,
         Fut: std::future::Future<Output = anyhow::Result<()>>,
     {
         let _lock = self.lock().await?;
-        // Rig overwrites flat records; only the candidate receives its writes.
         let mut state = self.prepare(login)?;
-        let candidate = Candidate::new(&self.path)?;
+        // Rig only mutates this transaction's memory; Phi alone publishes the lease and tokens.
+        let candidate = Arc::new(MemoryTokenStore::default());
         if let Some(state) = &state {
-            serde_json::to_writer(private_file(&candidate.path)?, &state.credentials)?;
+            candidate
+                .save(
+                    chatgpt::PROVIDER_NAME,
+                    &serde_json::to_string(&state.credentials)?,
+                )
+                .await
+                .map_err(anyhow::Error::from_boxed)?;
         }
-        operation(candidate.path.clone()).await?;
-        let credentials = serde_json::from_slice(&std::fs::read(&candidate.path)?)
+        operation(candidate.clone()).await?;
+        let record = candidate
+            .load(chatgpt::PROVIDER_NAME)
+            .await
+            .map_err(anyhow::Error::from_boxed)?
+            .ok_or_else(|| anyhow::anyhow!("missing OAuth candidate credentials"))?;
+        let credentials = serde_json::from_str(&record)
             .map_err(|_| anyhow::anyhow!("invalid OAuth candidate credentials"))?;
         validate_credentials(&credentials).map_err(AuthorizationError)?;
         let state = self.finish(&mut state, credentials)?;
@@ -223,29 +241,63 @@ impl AuthStore {
     }
 
     async fn credentials(&self) -> anyhow::Result<serde_json::Value> {
-        self.maintain(false, |path| async move {
-            oauth_client(path, false)?.authorize().await?;
+        self.maintain(false, |store| async move {
+            Authenticator::new(
+                AuthSource::OAuth,
+                store,
+                DeviceCodeHandler::default(),
+                false,
+            )
+            .auth_context(&rig::http_client::ReqwestClient::default())
+            .await?;
             Ok(())
         })
         .await
     }
 
-    pub(super) async fn login<F>(&self, on_device_code: F) -> anyhow::Result<()>
+    pub(super) async fn login<F>(&self, method: SignInMethod, on_prompt: F) -> anyhow::Result<()>
     where
-        F: Fn(String, String) + Send + Sync + 'static,
+        F: Fn(LoginPrompt) + Send + Sync + 'static,
     {
-        self.maintain(true, |path| async move {
-            chatgpt::Client::builder()
-                .oauth()
-                .auth_file(path)
-                .allow_device_flow(true)
-                .originator("phi")
-                .user_agent(format!("phi/{}", env!("CARGO_PKG_VERSION")))
-                .on_device_code(move |prompt| {
-                    on_device_code(prompt.verification_uri, prompt.user_code)
+        self.login_with_transport(
+            method,
+            on_prompt,
+            rig::http_client::ReqwestClient::default(),
+        )
+        .await
+    }
+
+    async fn login_with_transport<F, H>(
+        &self,
+        method: SignInMethod,
+        on_prompt: F,
+        http: H,
+    ) -> anyhow::Result<()>
+    where
+        F: Fn(LoginPrompt) + Send + Sync + 'static,
+        H: rig::http_client::HttpClientExt + 'static,
+    {
+        let on_prompt = Arc::new(on_prompt);
+        self.maintain(true, |store| async move {
+            let device_prompt = on_prompt.clone();
+            let handler = DeviceCodeHandler::new(move |prompt| {
+                device_prompt(LoginPrompt::DeviceCode {
+                    url: prompt.verification_uri,
+                    code: prompt.user_code,
+                });
+            });
+            Authenticator::new(AuthSource::OAuth, store, handler, true)
+                .sign_in(&http, method, move |prompt| {
+                    on_prompt(match prompt {
+                        SignInPrompt::Browser(page) => LoginPrompt::Browser {
+                            url: page.authorize_url,
+                            launched: page.browser_launched,
+                        },
+                        SignInPrompt::BrowserUnavailable(reason) => {
+                            LoginPrompt::BrowserUnavailable { reason }
+                        }
+                    });
                 })
-                .build()?
-                .authorize()
                 .await?;
             Ok(())
         })
@@ -313,17 +365,6 @@ impl Drop for Candidate {
     }
 }
 
-fn oauth_client(path: PathBuf, allow_device_flow: bool) -> anyhow::Result<chatgpt::Client> {
-    chatgpt::Client::builder()
-        .oauth()
-        .auth_file(path)
-        .allow_device_flow(allow_device_flow)
-        .originator("phi")
-        .user_agent(format!("phi/{}", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(Into::into)
-}
-
 #[derive(Clone)]
 pub(super) struct ChatGPTClient {
     store: AuthStore,
@@ -357,32 +398,29 @@ pub(crate) struct ChatGPTModel {
 impl ChatGPTModel {
     async fn authorized_model(
         &self,
-    ) -> Result<
-        chatgpt::ResponsesCompletionModel<super::transport::ProviderTransport>,
-        CompletionError,
-    > {
+    ) -> Result<rig::driver::DynModel<rig::operation::Completion>, CompletionError> {
+        use rig::providers::openai::{OpenAIConfig, wire::CallerIdentity};
+
         let credentials = self.store.credentials().await.map_err(auth_error)?;
-        let auth = chatgpt::ChatGPTAuth::AccessToken {
-            access_token: credentials["access_token"].as_str().unwrap().to_owned(),
-            account_id: credentials
-                .get("account_id")
-                .and_then(|value| value.as_str())
-                .map(ToOwned::to_owned),
-        };
+        let token = credentials["access_token"].as_str().unwrap().to_owned();
         // Authentication has settled under the store lock; requests cannot refresh again.
-        let builder = chatgpt::Client::builder()
-            .api_key(auth)
-            .http_client(super::transport::ProviderTransport::default())
-            .originator("phi")
-            .user_agent(format!("phi/{}", env!("CARGO_PKG_VERSION")));
+        let mut config = OpenAIConfig::with_key(&chatgpt::DIALECT, token);
+        config.account_id = credentials
+            .get("account_id")
+            .and_then(|value| value.as_str())
+            .map(ToOwned::to_owned);
+        config.identity = Some(CallerIdentity {
+            originator: "phi".into(),
+            user_agent: format!("phi/{}", env!("CARGO_PKG_VERSION")),
+        });
         #[cfg(test)]
-        let builder = if let Some(base_url) = &self.base_url {
-            builder.base_url(base_url)
-        } else {
-            builder
-        };
-        let client = builder.build().map_err(auth_error)?;
-        Ok(client.completion_model(self.model.clone()))
+        if let Some(base_url) = &self.base_url {
+            config = config.with_base_url(base_url);
+        }
+        Ok(config
+            .connect(super::transport::ProviderTransport::default())
+            .responses(self.model.clone())
+            .erase())
     }
 }
 
@@ -392,36 +430,28 @@ struct AuthorizationError(#[source] anyhow::Error);
 
 fn auth_error(error: impl Into<anyhow::Error>) -> CompletionError {
     match error.into().downcast::<AuthorizationError>() {
-        Ok(error) => CompletionError::RequestError(Box::new(error)),
-        Err(error) => CompletionError::ProviderError(error.to_string()),
+        Ok(error) => CompletionError::request(error),
+        Err(error) => CompletionError::Provider(error.to_string()),
     }
 }
 
 pub(crate) fn is_authorization_error(error: &CompletionError) -> bool {
-    matches!(error, CompletionError::RequestError(source) if source.is::<AuthorizationError>())
+    matches!(error, CompletionError::Request(source) if source.is::<AuthorizationError>())
 }
 
-impl CompletionModel for ChatGPTModel {
+impl GenerationModel for ChatGPTModel {
     async fn completion(
         &self,
-        mut request: CompletionRequest,
+        request: CompletionRequest,
     ) -> Result<CompletionResponse, CompletionError> {
-        self.authorized_model()
-            .await?
-            .with_tools(super::backend::take_responses_tools(&mut request))
-            .completion(request)
-            .await
+        self.authorized_model().await?.call(request).await
     }
 
     async fn stream(
         &self,
-        mut request: CompletionRequest,
-    ) -> Result<StreamingCompletionResponse, CompletionError> {
-        self.authorized_model()
-            .await?
-            .with_tools(super::backend::take_responses_tools(&mut request))
-            .stream(request)
-            .await
+        request: CompletionRequest,
+    ) -> Result<CompletionStream, CompletionError> {
+        self.authorized_model().await?.stream(request)
     }
 }
 
@@ -496,9 +526,14 @@ mod tests {
         serde_json::json!({ "access_token": token, "refresh_token": "refresh", "expires_at": 9_999_999_999_i64, "account_id": "account" })
     }
 
-    async fn write_credentials(path: PathBuf, token: &str) -> anyhow::Result<()> {
-        std::fs::write(path, serde_json::to_vec(&credentials(token))?)?;
-        Ok(())
+    async fn write_credentials(store: Arc<MemoryTokenStore>, token: &str) -> anyhow::Result<()> {
+        store
+            .save(
+                chatgpt::PROVIDER_NAME,
+                &serde_json::to_string(&credentials(token))?,
+            )
+            .await
+            .map_err(anyhow::Error::from_boxed)
     }
 
     #[tokio::test]
@@ -509,7 +544,7 @@ mod tests {
         let failed = fixture
             .store
             .maintain(true, |path| async move {
-                assert!(!path.exists());
+                assert!(path.load(chatgpt::PROVIDER_NAME).await.unwrap().is_none());
                 write_credentials(path, "failed").await?;
                 anyhow::bail!("failed login")
             })
@@ -521,7 +556,7 @@ mod tests {
         fixture
             .store
             .maintain(true, |path| async move {
-                assert!(!path.exists());
+                assert!(path.load(chatgpt::PROVIDER_NAME).await.unwrap().is_none());
                 write_credentials(path, "new-login").await
             })
             .await
@@ -663,7 +698,7 @@ mod tests {
             store: fixture.store.clone(),
         };
         let model = client.completion_model("test");
-        let request = model.completion_request("test").build();
+        let request = CompletionRequest::new("test");
         let completion =
             crate::provider::generation::PreparedGeneration::new(model.clone(), request.clone())
                 .unwrap();
@@ -721,21 +756,20 @@ mod tests {
             None,
         );
         let parameters = agent.parameters();
-        let request = model
-            .completion_request("Inspect.")
-            .tools(vec![
-                ToolDefinition {
-                    name: AgentTool::NAME.into(),
-                    description: agent.description(),
-                    parameters: parameters.clone(),
-                },
-                ToolDefinition {
-                    name: "Task".into(),
-                    description: "Track work".into(),
-                    parameters: json!({"type": "object", "properties": {}}),
-                },
-            ])
-            .build();
+        let request = CompletionRequest::new("Inspect.").tools(vec![
+            ToolDefinition {
+                name: rig::message::ToolName::new(AgentTool::NAME).unwrap(),
+                description: agent.description(),
+                parameters: parameters.clone(),
+                annotations: Default::default(),
+            },
+            ToolDefinition {
+                name: rig::message::ToolName::new("Task").unwrap(),
+                description: "Track work".into(),
+                parameters: json!({"type": "object", "properties": {}}),
+                annotations: Default::default(),
+            },
+        ]);
 
         for streaming in [false, true] {
             let capture = async {
@@ -796,8 +830,226 @@ mod tests {
             let agent = tool("Agent");
             assert_eq!(agent.get("strict"), Some(&json!(false)));
             assert_eq!(agent["parameters"], parameters);
-            assert!(tool("Task").get("strict").is_none());
+            assert_eq!(tool("Task").get("strict"), Some(&json!(false)));
         }
+    }
+
+    #[derive(Clone, Default)]
+    struct LoginTransport(Arc<std::sync::Mutex<Vec<rig::http_client::Request<bytes::Bytes>>>>);
+
+    impl rig::http_client::HttpClientExt for LoginTransport {
+        fn send<T, U>(
+            &self,
+            request: rig::http_client::Request<T>,
+        ) -> impl Future<
+            Output = rig::http_client::Result<
+                rig::http_client::Response<rig::http_client::LazyBody<U>>,
+            >,
+        > + Send
+        + 'static
+        where
+            T: Into<bytes::Bytes> + Send,
+            U: From<bytes::Bytes> + Send + 'static,
+        {
+            let request = request.map(Into::into);
+            let response = match request.uri().path() {
+                "/api/accounts/deviceauth/usercode" => serde_json::json!({
+                    "device_auth_id": "device", "user_code": "TEST-CODE", "interval": 1
+                }),
+                "/api/accounts/deviceauth/token" => serde_json::json!({
+                    "authorization_code": "device-code", "code_verifier": "device-verifier"
+                }),
+                "/oauth/token" => serde_json::json!({
+                    "access_token": "signed-in", "refresh_token": "refresh"
+                }),
+                other => panic!("unexpected authentication endpoint: {other}"),
+            };
+            self.0.lock().unwrap().push(request);
+            async move {
+                let bytes = bytes::Bytes::from(serde_json::to_vec(&response).unwrap());
+                let body: rig::http_client::LazyBody<U> =
+                    Box::pin(async move { Ok(U::from(bytes)) });
+                Ok(rig::http_client::Response::new(body))
+            }
+        }
+
+        fn send_multipart<U>(
+            &self,
+            _request: rig::http_client::Request<rig::http_client::MultipartForm>,
+        ) -> impl Future<
+            Output = rig::http_client::Result<
+                rig::http_client::Response<rig::http_client::LazyBody<U>>,
+            >,
+        > + Send
+        + 'static
+        where
+            U: From<bytes::Bytes> + Send + 'static,
+        {
+            async { panic!("authentication must not use multipart") }
+        }
+
+        fn send_streaming<T>(
+            &self,
+            _request: rig::http_client::Request<T>,
+        ) -> impl Future<Output = rig::http_client::Result<rig::http_client::StreamingResponse>> + Send
+        where
+            T: Into<bytes::Bytes> + Send,
+        {
+            async { panic!("authentication must not use a streaming response") }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn browser_login_commits_only_success_and_falls_back_on_occupied_ports() {
+        use base64::Engine;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const CHILD_FLAG: &str = "PHI_TEST_BROWSER_LOGIN";
+        if std::env::var_os(CHILD_FLAG).is_none() {
+            let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "provider::auth::tests::browser_login_commits_only_success_and_falls_back_on_occupied_ports", "--nocapture"])
+                .env(CHILD_FLAG, "1")
+                .env("PATH", "/nonexistent-phi-browser-test")
+                .output()
+                .await
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let first_port = std::net::TcpListener::bind("127.0.0.1:1455").unwrap();
+        let available = std::net::TcpListener::bind("127.0.0.1:1457").unwrap();
+        drop(available);
+        let fixture = Fixture::new();
+        fixture.seed();
+        fixture.set_time(2_000);
+        let transport = LoginTransport::default();
+
+        for outcome in ["denied", "cancelled", "success"] {
+            let original = std::fs::read(&fixture.store.path).unwrap();
+            let store = fixture.store.clone();
+            let http = transport.clone();
+            let (sender, mut prompts) = tokio::sync::mpsc::unbounded_channel();
+            let login = tokio::spawn(async move {
+                store
+                    .login_with_transport(
+                        SignInMethod::Browser,
+                        move |prompt| {
+                            let _ = sender.send(prompt);
+                        },
+                        http,
+                    )
+                    .await
+            });
+            let LoginPrompt::Browser { url, launched } = prompts.recv().await.unwrap() else {
+                panic!("browser authorization must be the default flow");
+            };
+            assert!(!launched, "test must not launch a real browser");
+            let url = reqwest::Url::parse(&url).unwrap();
+            let query = url
+                .query_pairs()
+                .into_owned()
+                .collect::<std::collections::HashMap<_, _>>();
+            assert_eq!(query["code_challenge_method"], "S256");
+            assert!(!query["state"].is_empty());
+            let expected_challenge = query["code_challenge"].clone();
+            let mut callback = reqwest::Url::parse(&query["redirect_uri"]).unwrap();
+            assert_eq!(callback.port(), Some(1457));
+            if outcome == "cancelled" {
+                login.abort();
+                assert!(login.await.unwrap_err().is_cancelled());
+            } else {
+                let query = if outcome == "denied" {
+                    format!("error=access_denied&state={}", query["state"])
+                } else {
+                    format!("code=browser-code&state={}", query["state"])
+                };
+                callback.set_query(Some(&query));
+                let mut socket = tokio::net::TcpStream::connect("127.0.0.1:1457")
+                    .await
+                    .unwrap();
+                socket
+                    .write_all(
+                        format!(
+                            "GET {}?{} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+                            callback.path(),
+                            callback.query().unwrap()
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                let mut response = Vec::new();
+                socket.read_to_end(&mut response).await.unwrap();
+                let result = login.await.unwrap();
+                if outcome == "denied" {
+                    assert!(result.is_err());
+                } else {
+                    result.unwrap();
+                    let requests = transport.0.lock().unwrap();
+                    assert_eq!(requests.len(), 1);
+                    let body = String::from_utf8(requests[0].body().to_vec()).unwrap();
+                    let form = reqwest::Url::parse(&format!("http://localhost/?{body}")).unwrap();
+                    let form = form
+                        .query_pairs()
+                        .into_owned()
+                        .collect::<std::collections::HashMap<_, _>>();
+                    assert_eq!(form["code"], "browser-code");
+                    let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+                        <sha2::Sha256 as sha2::Digest>::digest(form["code_verifier"].as_bytes()),
+                    );
+                    assert_eq!(challenge, expected_challenge);
+                }
+            }
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                loop {
+                    if let Ok(listener) = std::net::TcpListener::bind("127.0.0.1:1457") {
+                        drop(listener);
+                        break;
+                    }
+                    tokio::time::sleep(LOCK_RETRY_INTERVAL).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(!fixture.store.lock_path().exists());
+            if outcome != "success" {
+                assert_eq!(std::fs::read(&fixture.store.path).unwrap(), original);
+                assert!(transport.0.lock().unwrap().is_empty());
+            }
+        }
+        let state = fixture.store.load().unwrap();
+        assert_eq!(state.credentials["access_token"], "signed-in");
+        assert_eq!(state.lease.issued_at, 2_000);
+        assert_eq!(state.lease.deadline, 2_000 + LEASE_SECONDS);
+
+        let second_port = std::net::TcpListener::bind("127.0.0.1:1457").unwrap();
+        let (sender, mut prompts) = tokio::sync::mpsc::unbounded_channel();
+        fixture
+            .store
+            .login_with_transport(
+                SignInMethod::Browser,
+                move |prompt| {
+                    let _ = sender.send(prompt);
+                },
+                transport,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            prompts.recv().await,
+            Some(LoginPrompt::BrowserUnavailable { .. })
+        ));
+        assert!(
+            matches!(prompts.recv().await, Some(LoginPrompt::DeviceCode { code, .. }) if code == "TEST-CODE")
+        );
+        drop((first_port, second_port));
     }
 
     #[test]

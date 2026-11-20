@@ -420,7 +420,7 @@ mod tests {
         let entry = serde_json::json!({"type": "entry", "entry": session.entries[0]});
         let input = format!(
             "{}\n{entry}\n",
-            r#"{"type":"metadata","id":"session-id","name":"","created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z","total_tokens":0,"total_cost":0.0,"total_estimated_tokens":0,"context_window":128000,"model":"model","provider":"provider","working_dir":"/tmp","agent_kind":{"kind":"master"}}"#,
+            r#"{"type":"metadata","version":1,"id":"session-id","name":"","created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z","total_tokens":0,"total_cost":0.0,"total_estimated_tokens":0,"context_window":128000,"model":"model","provider":"provider","working_dir":"/tmp","agent_kind":{"kind":"master"}}"#,
         );
 
         let summary = session_summary_from_jsonl(Cursor::new(input)).unwrap();

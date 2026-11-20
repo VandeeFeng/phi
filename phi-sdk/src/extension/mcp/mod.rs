@@ -1891,7 +1891,7 @@ mod tests {
             McpClientManager::contracts_for(snapshot.tool_specs.as_ref().unwrap()),
             contracts
         );
-        let definitions = rig::tool::ToolSet::from_dynamic_tools(
+        let definitions = crate::tools::ToolSet::from_dynamic_tools(
             snapshot
                 .tool_registrations(None)
                 .await

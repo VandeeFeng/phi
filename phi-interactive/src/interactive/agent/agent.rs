@@ -263,9 +263,10 @@ mod tests {
             .transcript
             .append_user_message("context already committed to the agent");
         session.append_assistant_message(
-            None,
+            Default::default(),
             None,
             vec![phi_sdk::transcript::ContentBlock::Text {
+                metadata: None,
                 text: "response".into(),
             }],
             "local".into(),
@@ -614,9 +615,11 @@ mod tests {
             crate::session::new("test", "model", 1_000, &std::env::current_dir().unwrap());
         session.transcript.append_user_message("committed prompt");
         session.transcript.append_assistant_message(
-            None,
+            Default::default(),
             None,
             vec![crate::session::ContentBlock::ToolCall {
+                metadata: None,
+                invalid_arguments: None,
                 id: "tool-1".into(),
                 provider_call_id: None,
                 provider_item_id: None,
@@ -740,10 +743,12 @@ mod tests {
                 id: "partial".into(),
                 content: vec![
                     crate::session::ContentBlock::Text {
+                        metadata: None,
                         text: "before".into(),
                     },
                     crate::session::ContentBlock::Image { source },
                     crate::session::ContentBlock::Text {
+                        metadata: None,
                         text: "after".into(),
                     },
                 ],

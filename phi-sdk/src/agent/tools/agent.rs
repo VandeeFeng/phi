@@ -195,7 +195,7 @@ impl Tool for AgentTool {
         if matches!(&output, AgentToolOutput::Created(creation)
             if creation.mode() == DelegationMode::Background)
         {
-            context.insert_result(crate::tools::ToolTurnEnd);
+            context.insert_result(crate::tools::ToolTurnEnd)?;
         }
         Ok(output.into_model_output())
     }
@@ -281,7 +281,10 @@ mod tests {
             );
             assert_eq!(result.is_err(), failed);
             assert_eq!(
-                context.result::<crate::tools::ToolTurnEnd>().is_some(),
+                context
+                    .result::<crate::tools::ToolTurnEnd>()
+                    .unwrap()
+                    .is_some(),
                 terminates
             );
         }

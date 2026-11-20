@@ -60,6 +60,7 @@ async fn withdrawing_queued_inputs_preserves_active_execution() {
     assert!(!view.transcript.has_user_message());
     events
         .send(AgentEvent::AssistantStarted {
+            execution: Default::default(),
             id: "active".into(),
         })
         .await
@@ -159,6 +160,7 @@ async fn prompt_preparation_keeps_controls_and_execution_responsive() {
         if let Some(events) = &events {
             events
                 .send(AgentEvent::AssistantStarted {
+                    execution: Default::default(),
                     id: "partial".into(),
                 })
                 .await
@@ -284,6 +286,7 @@ async fn abort_publishes_partial_message_completion_before_cancellation() {
     let mut observer = instance.subscribe();
     for event in [
         AgentEvent::AssistantStarted {
+            execution: Default::default(),
             id: "partial".into(),
         },
         AgentEvent::Reasoning("partial thinking".into()),
@@ -487,6 +490,7 @@ async fn stream_interrupt_terminates_after_partial_commit() {
     );
     for event in [
         AgentEvent::AssistantStarted {
+            execution: Default::default(),
             id: "partial".into(),
         },
         AgentEvent::AssistantDelta {
@@ -564,7 +568,7 @@ async fn interrupt_preserves_unterminated_stream_text_without_retry() {
     .unwrap()
     .unwrap();
     let view = base.instance.view().await.unwrap();
-    assert!(view.transcript.entries.iter().any(|entry| matches!(&entry.kind, TranscriptEntryKind::Message { message:AgentMessage::Assistant { content, stop_reason, .. } } if stop_reason == "aborted" && matches!(content.as_slice(), [crate::transcript::ContentBlock::Text { text }] if text == &"unfinished line"))));
+    assert!(view.transcript.entries.iter().any(|entry| matches!(&entry.kind, TranscriptEntryKind::Message { message:AgentMessage::Assistant { content, stop_reason, .. } } if stop_reason == "aborted" && matches!(content.as_slice(), [crate::transcript::ContentBlock::Text { text, ..  }] if text == &"unfinished line"))));
     let observed = std::iter::from_fn(|| events.try_recv().ok()).collect::<Vec<_>>();
     assert!(
         observed

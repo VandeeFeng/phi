@@ -38,7 +38,9 @@ pub mod models;
 pub mod permission;
 mod provider;
 pub mod providers {
-    pub use crate::provider::{ProviderApi, api_key_available, login_chatgpt};
+    pub use crate::provider::{
+        LoginPrompt, ProviderApi, api_key_available, login_chatgpt, login_chatgpt_browser,
+    };
 }
 mod factory;
 pub mod sandbox;

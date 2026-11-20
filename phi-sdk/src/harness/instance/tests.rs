@@ -31,7 +31,6 @@ pub(super) fn test_catalog() -> Arc<ModelCatalog> {
         name: "GPT-5.6-Sol".to_string(),
         api: ProviderApi::OpenAiCodexResponses,
         reasoning: true,
-        thinking_level_map: None,
         input: vec![ModelInput::Text],
         context_window: 272_000,
         max_output_tokens: 128_000,

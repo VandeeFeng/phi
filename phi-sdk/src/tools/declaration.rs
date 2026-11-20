@@ -3,9 +3,47 @@ use super::catalog::{
     ToolRegistration, ToolRuntimeMetadata,
 };
 use super::policy::ToolExposure;
-use rig::tool::{DynamicTool, PortableDynamicTool, PortableTool};
+use rig::completion::ToolAnnotations;
+use rig::message::ToolName;
+use rig::tool::{DynamicTool, ToolExecutionError, ToolOutput};
 use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
+
+/// A repeatable JSON callback without access to Phi's runtime context.
+#[derive(Clone)]
+pub struct PortableDynamicTool(DynamicTool);
+
+impl PortableDynamicTool {
+    pub fn new<F>(
+        name: impl AsRef<str>,
+        description: impl Into<String>,
+        parameters: serde_json::Value,
+        callback: F,
+    ) -> Self
+    where
+        F: Fn(
+                serde_json::Value,
+            )
+                -> Pin<Box<dyn Future<Output = Result<ToolOutput, ToolExecutionError>> + Send>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let name = ToolName::new(name.as_ref()).expect("tool name must not be empty");
+        Self(DynamicTool::new(name, description, parameters, callback))
+    }
+
+    pub fn name(&self) -> &str {
+        self.0.name().as_str()
+    }
+
+    pub fn with_annotations(mut self, annotations: ToolAnnotations) -> Self {
+        self.0 = self.0.with_annotations(annotations);
+        self
+    }
+}
 
 /// Scheduling requirement for a declared tool.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -36,24 +74,6 @@ pub struct ToolDeclaration {
 }
 
 impl ToolDeclaration {
-    pub fn new<T>(tool: T) -> Self
-    where
-        T: PortableTool + Clone + 'static,
-    {
-        Self {
-            name: T::NAME.to_string(),
-            metadata: ToolDeclarationMetadata::default(),
-            registration: Arc::new(move |metadata| {
-                ToolRegistration::phi(
-                    tool.clone(),
-                    format!("rust-sdk:{}", T::NAME),
-                    ToolOwner::Phi,
-                    metadata,
-                )
-            }),
-        }
-    }
-
     pub fn dynamic(tool: PortableDynamicTool) -> Self {
         let name = tool.name().to_string();
         let source_name = name.clone();
@@ -62,7 +82,7 @@ impl ToolDeclaration {
             metadata: ToolDeclarationMetadata::default(),
             registration: Arc::new(move |metadata| {
                 ToolRegistration::phi_dynamic(
-                    DynamicTool::from_portable(tool.clone()),
+                    tool.0.clone(),
                     format!("rust-sdk:{source_name}"),
                     ToolOwner::Phi,
                     metadata,
@@ -153,36 +173,54 @@ mod declaration_tests {
     use super::*;
     use crate::tools::ToolCatalogBuilder;
     use rig::tool::ToolContext;
-    use serde::Deserialize;
 
-    #[derive(Clone)]
-    struct EchoTool;
-
-    #[derive(Deserialize)]
-    struct EchoArgs {
-        text: String,
+    fn echo_declaration() -> ToolDeclaration {
+        ToolDeclaration::dynamic(PortableDynamicTool::new(
+            "echo",
+            "Echo text",
+            serde_json::json!({"type": "object"}),
+            |args| {
+                Box::pin(
+                    async move { Ok(ToolOutput::text(args["text"].as_str().unwrap_or_default())) },
+                )
+            },
+        ))
     }
 
-    impl PortableTool for EchoTool {
-        const NAME: &'static str = "echo";
-        type Args = EchoArgs;
-        type Output = String;
-        type Error = std::convert::Infallible;
-
-        fn description(&self) -> String {
-            "Echo text".to_string()
-        }
-
-        fn parameters(&self) -> serde_json::Value {
-            serde_json::json!({"type": "object"})
-        }
-
-        async fn call(&self, args: Self::Args) -> Result<Self::Output, Self::Error> {
-            Ok(args.text)
+    #[tokio::test]
+    async fn dynamic_declarations_preserve_output_and_annotations() {
+        let annotations = ToolAnnotations {
+            read_only_hint: Some(true),
+            ..Default::default()
+        };
+        let declaration = ToolDeclaration::dynamic(
+            PortableDynamicTool::new(
+                ToolName::new("external_probe").unwrap(),
+                "External probe",
+                serde_json::json!({"type":"object"}),
+                |args| Box::pin(async move { Ok(ToolOutput::json(args)) }),
+            )
+            .with_annotations(annotations.clone()),
+        );
+        for _ in 0..2 {
+            let mut catalog = ToolCatalogBuilder::new(false);
+            catalog.register(declaration.registration());
+            let registry = catalog.build().unwrap();
+            assert_eq!(registry.provider_declarations()[0].annotations, annotations);
+            let output = registry
+                .call("external_probe", r#"{"value":7}"#, ToolContext::new())
+                .await
+                .unwrap();
+            assert_eq!(
+                output.result.output().as_json(),
+                Some(&serde_json::json!({"value":7}))
+            );
         }
     }
 
     proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config { failure_persistence: None, ..Default::default() })]
+
         #[test]
         fn exposure_and_loading_preserve_capability_boundaries(
             exposure in proptest::sample::select(vec![ToolExposure::Direct, ToolExposure::Deferred, ToolExposure::Hidden]),
@@ -191,7 +229,7 @@ mod declaration_tests {
             selected in proptest::bool::ANY,
         ) {
             let mut catalog = ToolCatalogBuilder::new(globally_disabled);
-            catalog.register(ToolDeclaration::new(EchoTool)
+            catalog.register(echo_declaration()
                 .prompt_snippet("Echo snippet")
                 .prompt_guidelines(["Echo guideline"])
                 .exposure(exposure)
@@ -225,7 +263,7 @@ mod declaration_tests {
 
     #[tokio::test]
     async fn codemode_deferred_exposure_changes_presentation_not_authority() {
-        let declaration = ToolDeclaration::new(EchoTool)
+        let declaration = echo_declaration()
             .prompt_snippet("Deferred echo snippet")
             .prompt_guidelines(["Deferred echo guideline"])
             .exposure(ToolExposure::Deferred);

@@ -10,9 +10,10 @@ async fn history_changes_checkpoint_without_a_turn() {
         crate::session::new("local", "test", 128_000, &std::env::current_dir().unwrap());
     session.working_dir = root.display().to_string().into();
     session.transcript.append_assistant_message(
-        None,
+        Default::default(),
         Some("prior-turn".into()),
         vec![phi_sdk::transcript::ContentBlock::Text {
+            metadata: None,
             text: "previous answer".into(),
         }],
         "local".into(),
@@ -90,7 +91,7 @@ async fn saved_bash_history_recovers_once_without_starting_work() {
             .transcript
             .append_user_message("run background work");
         session.transcript.append_assistant_message(
-            None,
+            Default::default(),
             None,
             Vec::new(),
             "local".into(),

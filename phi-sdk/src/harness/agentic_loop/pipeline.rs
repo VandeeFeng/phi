@@ -762,6 +762,11 @@ mod pipeline_tests {
             let mut transcript = Transcript::new();
             for event in [
                 AgentEvent::AssistantStarted {
+                    execution: crate::transcript::AssistantExecution {
+                        thinking_level: Some("high".into()),
+                        provider_thinking_level: Some("medium".into()),
+                        ..Default::default()
+                    },
                     id: "display-only".into(),
                 },
                 AgentEvent::AssistantDelta {
@@ -788,7 +793,7 @@ mod pipeline_tests {
             let TranscriptEntryKind::Message {
                 message:
                     AgentMessage::Assistant {
-                        id,
+                        execution,
                         turn_id,
                         provider,
                         api,
@@ -803,9 +808,13 @@ mod pipeline_tests {
                 panic!("missing partial response")
             };
             assert!(
-                id.is_none(),
+                execution.response_id.is_none(),
                 "display identity must never become a provider ID"
             );
+            assert_eq!(execution.thinking_level.as_deref(), Some("high"));
+            assert_eq!(execution.provider_thinking_level.as_deref(), Some("medium"));
+            assert!(execution.observed_usage.output_tokens.is_none());
+            assert!(execution.estimated_output_tokens.is_none());
             assert_eq!(turn_id.as_deref(), Some("partial-turn"));
             assert_eq!(provider, "selected-provider");
             assert_eq!(*api, Some(ProviderApi::OpenAiResponses));
@@ -813,7 +822,7 @@ mod pipeline_tests {
             assert_eq!(switch.as_deref(), Some("review-1"));
             assert_eq!(stop_reason, termination);
             assert!(
-                matches!(content.as_slice(), [ContentBlock::Text { text }] if text == &"retained content")
+                matches!(content.as_slice(), [ContentBlock::Text { text, ..  }] if text == &"retained content")
             );
             assert_eq!(
                 events

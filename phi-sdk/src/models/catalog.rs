@@ -554,30 +554,6 @@ fn validate_override(model: &ModelDescriptor, patch: &ModelOverride) -> anyhow::
             model.id
         );
     }
-    if let Some(levels) = &patch.thinking_level_map {
-        let reasoning = patch.reasoning.unwrap_or(model.reasoning);
-        if !reasoning && levels.values().any(Option::is_some) {
-            anyhow::bail!(
-                "model {}/{} does not support thinking levels",
-                model.provider,
-                model.id
-            );
-        }
-        if levels.iter().any(|(level, value)| {
-            value.is_some()
-                && model
-                    .thinking_level_map
-                    .as_ref()
-                    .and_then(|known| known.get(level))
-                    == Some(&None)
-        }) {
-            anyhow::bail!(
-                "model {}/{} thinking level exceeds provider metadata",
-                model.provider,
-                model.id
-            );
-        }
-    }
     if let Some(input) = &patch.input
         && input.iter().any(|value| !model.input.contains(value))
     {
@@ -614,12 +590,6 @@ fn apply_override(model: &mut ModelDescriptor, patch: ModelOverride) {
     if let Some(value) = patch.reasoning {
         model.reasoning = value;
     }
-    if let Some(value) = patch.thinking_level_map {
-        model
-            .thinking_level_map
-            .get_or_insert_with(BTreeMap::new)
-            .extend(value);
-    }
     if let Some(value) = patch.input {
         model.input = value;
     }
@@ -641,9 +611,6 @@ fn custom_descriptor(
     patch: ModelOverride,
 ) -> anyhow::Result<ModelDescriptor> {
     let reasoning = patch.reasoning.unwrap_or(false);
-    if !reasoning && patch.thinking_level_map.is_some() {
-        anyhow::bail!("custom model {provider}/{id} requires reasoning for thinkingLevelMap");
-    }
     let context_window = patch
         .context_window
         .unwrap_or(DEFAULT_CUSTOM_MODEL_CONTEXT_WINDOW);
@@ -660,7 +627,6 @@ fn custom_descriptor(
         id,
         api,
         reasoning,
-        thinking_level_map: patch.thinking_level_map,
         input: patch.input.unwrap_or_else(|| vec![ModelInput::Text]),
         context_window,
         max_output_tokens,
@@ -721,14 +687,6 @@ pub fn validate_provider(provider: &str, models: &ProviderModels) -> anyhow::Res
             anyhow::bail!("model {provider}/{id} has invalid token limits");
         }
         validate_cost(provider, id, &model.cost)?;
-        if let Some(levels) = &model.thinking_level_map
-            && levels
-                .values()
-                .flatten()
-                .any(|value| value.trim().is_empty())
-        {
-            anyhow::bail!("model {provider}/{id} has an empty thinking-level mapping");
-        }
     }
     Ok(())
 }
@@ -853,7 +811,6 @@ mod tests {
             name: "Model".to_string(),
             api: ProviderApi::OpenAiResponses,
             reasoning: false,
-            thinking_level_map: None,
             input: vec![ModelInput::Text],
             context_window: 128_000,
             max_output_tokens: 32_000,
@@ -987,22 +944,6 @@ mod tests {
         );
         assert_eq!(provider.api_key.as_deref(), Some("$COMPANY_API_KEY"));
 
-        let invalid_patch = ModelOverride {
-            thinking_level_map: Some(BTreeMap::from([(
-                super::super::schema::ThinkingLevel::High,
-                Some("high".to_string()),
-            )])),
-            ..ModelOverride::default()
-        };
-        assert!(
-            custom_descriptor(
-                "company-api",
-                "company-coder-v2".to_string(),
-                ProviderApi::OpenAiCompletions,
-                invalid_patch,
-            )
-            .is_err()
-        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
