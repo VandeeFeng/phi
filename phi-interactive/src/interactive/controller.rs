@@ -108,6 +108,7 @@ impl InteractiveController<'_> {
         match intent {
             switch::SwitchIntent::Updated => {}
             switch::SwitchIntent::Select(name) => self.select_switch(name).await,
+            switch::SwitchIntent::Save(settings) => switch::save_switches(&settings, self.state),
             switch::SwitchIntent::Apply(settings) => self.apply_switch_config(settings).await,
         }
     }

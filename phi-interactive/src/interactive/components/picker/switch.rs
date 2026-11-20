@@ -42,6 +42,7 @@ fn configuration_value(value: &str) -> bool {
 pub(in crate::interactive) enum SwitchIntent {
     Updated,
     Select(String),
+    Save(SwitchSettings),
     Apply(SwitchSettings),
 }
 
@@ -136,14 +137,18 @@ impl SwitchPicker {
         let mut draft = editor.draft.borrow_mut();
         match value {
             "switch:configure" => open_switch_configure_picker(state, &draft),
-            "switch:back" => open_switch_picker(state, session, &draft),
+            "switch:back" => {
+                open_switch_picker(state, session, &draft);
+                return Some(SwitchIntent::Apply(draft.clone()));
+            }
             "switch:add" => start_add_switch(state),
             _ => {
                 if let Some(name) = value.strip_prefix("switch:add:") {
                     add_switch(name, state, session, &mut draft);
-                    return Some(SwitchIntent::Apply(draft.clone()));
+                    return Some(SwitchIntent::Save(draft.clone()));
                 } else if value.starts_with("switch:back:configure:") {
                     open_switch_configure_picker(state, &draft);
+                    return Some(SwitchIntent::Apply(draft.clone()));
                 } else if let Some(name) = value.strip_prefix("switch:edit:") {
                     open_switch_edit_picker(name, state, session, &draft);
                 } else if let Some(rest) = value.strip_prefix("switch:set:") {
@@ -160,14 +165,14 @@ impl SwitchPicker {
                                 session,
                                 &mut draft,
                             );
-                            return Some(SwitchIntent::Apply(draft.clone()));
+                            return Some(SwitchIntent::Save(draft.clone()));
                         }
                     }
                 } else if let Some(rest) = value.strip_prefix("switch:model:") {
                     if let Some((name, selection)) = rest.split_once(':') {
                         set_switch_model(name, selection, state, session, &mut draft);
                         open_switch_edit_picker(name, state, session, &draft);
-                        return Some(SwitchIntent::Apply(draft.clone()));
+                        return Some(SwitchIntent::Save(draft.clone()));
                     }
                 } else if value.starts_with("switch:delete:") {
                     if let Some(picker) = &mut state.picker {
@@ -197,7 +202,7 @@ impl SwitchPicker {
         match action {
             UiAction::SetSwitchAlias { switch_name, alias } => {
                 set_switch_alias(&switch_name, &alias, state, session, &mut draft);
-                return Some(SwitchIntent::Apply(draft.clone()));
+                return Some(SwitchIntent::Save(draft.clone()));
             }
             UiAction::CycleSwitchField { value, direction } => {
                 if let Some(rest) = value.strip_prefix("switch:set:")
@@ -212,7 +217,7 @@ impl SwitchPicker {
                         session,
                         &mut draft,
                     );
-                    return Some(SwitchIntent::Apply(draft.clone()));
+                    return Some(SwitchIntent::Save(draft.clone()));
                 }
             }
             UiAction::DeletePick(value) => {
@@ -556,7 +561,6 @@ fn next_work_mode(
     }
 }
 
-// Persistence failure cannot roll back an accepted runtime selection.
 pub(crate) fn save_switches(settings: &SwitchSettings, state: &mut UiState) {
     use crate::config::settings::SettingsWriteOutcome;
     match crate::config::settings::save_switches(settings.switches.clone()) {

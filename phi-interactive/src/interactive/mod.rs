@@ -1517,13 +1517,13 @@ mod tests {
         );
         std::fs::remove_dir_all(root).unwrap();
         assert_eq!(std::fs::read_to_string(&project).unwrap(), content);
-        characterize_switch_runtime(
+        Box::pin(characterize_switch_runtime(
             &path,
             &project,
             &mut settings,
             &mut picker_draft,
             &mut state,
-        )
+        ))
         .await;
     }
 
@@ -1640,6 +1640,7 @@ mod tests {
         controller
             .select_picker_value("switch:model:project:model:local:test".into())
             .await;
+        Box::pin(controller.select_picker_value("switch:back:configure:project".into())).await;
         Box::pin(controller.select_picker_value("switch:project".into())).await;
         assert_eq!(controller.session.current_switch, "project");
         assert_eq!(controller.session.model, "test");
@@ -1672,7 +1673,30 @@ mod tests {
             generation
         );
         picker_draft.borrow_mut().switches.as_mut().unwrap().pop();
+        Box::pin(controller.select_picker_value("switch:edit:project".into())).await;
+        Box::pin(controller.handle_picker_action(UiAction::SetSwitchAlias {
+            switch_name: "project".into(),
+            alias: "edited-alias".into(),
+        }))
+        .await;
         let saved = std::fs::read(path).unwrap();
+        let persisted: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+        if let Some(switches) = persisted["switches"].as_array() {
+            assert!(switches.iter().any(|switch| {
+                switch["name"] == "project" && switch["alias"] == "edited-alias"
+            }));
+        } else {
+            assert_configuration_notice(controller.state, NotifyKind::Warning, "read-only");
+        }
+        assert_eq!(
+            agent
+                .current_runtime_view()
+                .await
+                .declarations
+                .generation_id,
+            generation,
+            "saving a field must not replace the runtime"
+        );
         std::fs::remove_file(path).unwrap();
         std::fs::create_dir(path).unwrap();
         controller.state.editor.set_text("failed save draft");
@@ -1684,12 +1708,33 @@ mod tests {
             .await;
         assert_eq!(controller.state.editor.text(), "failed save draft");
         assert_eq!(controller.session.current_switch, "project");
+        assert_eq!(
+            agent
+                .current_runtime_view()
+                .await
+                .declarations
+                .generation_id,
+            generation,
+            "multiple field edits must wait until leaving the configuration page"
+        );
+        Box::pin(controller.select_picker_value("switch:set:project:model".into())).await;
+        Box::pin(controller.select_picker_value("switch:edit:project".into())).await;
+        assert_eq!(
+            agent
+                .current_runtime_view()
+                .await
+                .declarations
+                .generation_id,
+            generation,
+            "returning from the model subpage must not apply edits"
+        );
+        Box::pin(controller.select_picker_value("switch:back:configure:project".into())).await;
         let accepted = agent.current_runtime_view().await;
         assert_ne!(accepted.declarations.generation_id, generation);
         assert_eq!(
             accepted.declarations.capabilities.thinking_level.as_deref(),
             Some("minimal"),
-            "settings write failure must not roll back accepted execution parameters"
+            "leaving the configuration page applies edits despite a failed save"
         );
         let generation = accepted.declarations.generation_id;
         std::fs::remove_dir(path).unwrap();
