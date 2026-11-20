@@ -8,6 +8,98 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 
 #[tokio::test]
+async fn withdrawing_queued_inputs_preserves_active_execution() {
+    let (instance, events) = test_running_instance().await;
+    let mut observer = instance.subscribe();
+    let mut accepted = Vec::new();
+    for dispatch in [
+        SubmissionDispatch::Steer,
+        SubmissionDispatch::FollowUp,
+        SubmissionDispatch::Steer,
+    ] {
+        let SubmissionDisposition::Queued { submission_id, .. } = instance
+            .dispatch(
+                TurnPrompt {
+                    prompt: "same prompt".into(),
+                    source: UserPromptSubmitSource::Sdk,
+                    images: Vec::new(),
+                    injected_context: Vec::new(),
+                    tool_policy: Default::default(),
+                },
+                dispatch,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected queued submission")
+        };
+        accepted.push(submission_id);
+    }
+    let requested = vec![
+        accepted[0].clone(),
+        accepted[1].clone(),
+        "unknown".into(),
+        accepted[0].clone(),
+    ];
+    let removed = instance
+        .withdraw_submissions(requested.clone())
+        .await
+        .unwrap();
+    assert_eq!(removed.len(), 2);
+    assert!(accepted[..2].iter().all(|id| removed.contains(id)));
+    assert!(
+        instance
+            .withdraw_submissions(requested)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let view = instance.view().await.unwrap();
+    assert_eq!(view.pending_submission_ids, accepted[2..]);
+    assert_eq!(view.snapshot.status, AgentInstanceStatus::Running);
+    assert!(!view.transcript.has_user_message());
+    events
+        .send(AgentEvent::AssistantStarted {
+            id: "active".into(),
+        })
+        .await
+        .unwrap();
+    events
+        .send(AgentEvent::AssistantDelta {
+            original: "still running".into(),
+            display: "still running".into(),
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        let mut discarded = Vec::new();
+        loop {
+            match observer.recv().await.unwrap() {
+                AgentInstanceEvent::RunCancelled { .. } => panic!("withdrawal cancelled execution"),
+                AgentInstanceEvent::Phi(envelope) => match envelope.event {
+                    PhiEvent::SubmissionDiscarded {
+                        submission_id,
+                        reason,
+                    } => {
+                        assert_eq!(reason, crate::turn::SubmissionDiscardReason::Withdrawn);
+                        discarded.push(submission_id);
+                    }
+                    PhiEvent::AssistantDelta { .. } => {
+                        assert_eq!(discarded.len(), 2);
+                        break;
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+    instance.stop().await.unwrap();
+}
+
+#[tokio::test]
 async fn prompt_preparation_keeps_controls_and_execution_responsive() {
     use crate::core::lifecycle::PromptContextOutcome;
     use crate::hooks::Hook;

@@ -204,6 +204,21 @@ impl InputSurfaceHandle {
 pub(crate) fn key_bindings() -> KeyBindingResolver<UiAction> {
     KeyBindingResolver::new()
         .bind(
+            InputContext::Editor,
+            KeyInput::AltUp,
+            UiAction::EditQueuedMessages,
+        )
+        .bind(
+            InputContext::custom("slash_menu"),
+            KeyInput::AltUp,
+            UiAction::EditQueuedMessages,
+        )
+        .bind(
+            InputContext::custom("file_mentions"),
+            KeyInput::AltUp,
+            UiAction::EditQueuedMessages,
+        )
+        .bind(
             InputContext::Global,
             KeyInput::Ctrl('b'),
             UiAction::BackgroundRunningBash,
@@ -317,6 +332,7 @@ pub(crate) enum UiAction {
     McpElicitationCancel,
     McpElicitationOpenUrl(String),
     CancelRun,
+    EditQueuedMessages,
     CancelSubagent(String),
     EnterSubagent(String),
     OpenMemoryAnchor(String),
@@ -324,13 +340,13 @@ pub(crate) enum UiAction {
     Quit,
 }
 
-pub(crate) fn poll_action(
+pub(crate) fn handle_terminal_event(
     state: &mut UiState,
     last_ctrl_c: &mut Option<Instant>,
     agents: &AgentCatalog,
-    timeout: Duration,
+    event: RuntimeEvent,
 ) -> anyhow::Result<UiAction> {
-    let key = match state.runtime.poll_event_with_timeout(timeout)? {
+    let key = match event {
         RuntimeEvent::Idle => return Ok(UiAction::None),
         RuntimeEvent::Resize => return Ok(UiAction::Resize),
         RuntimeEvent::TerminalFocus(_) => return Ok(UiAction::None),
@@ -1082,21 +1098,29 @@ fn apply_file_mention(state: &mut UiState, key: KeyInput) {
 }
 
 pub(super) fn render_queued_submissions(state: &UiState, width: u16) -> Vec<StyledLine> {
-    let mut lines = Vec::new();
-    if !state.queued_submissions.is_empty() {
-        lines.push(StyledLine::new(String::new(), ThemeColor::Default).fit(width));
+    use phi_sdk::turn::SubmissionDispatch;
+
+    if state.queued_submissions.is_empty() {
+        return Vec::new();
     }
-    for input in &state.queued_submissions {
+    let mut lines = vec![StyledLine::new(String::new(), ThemeColor::Default).fit(width)];
+    for input in state.queued_in_dispatch_order() {
         let label = match input.dispatch {
-            phi_sdk::turn::SubmissionDispatch::Steer => "steer",
-            phi_sdk::turn::SubmissionDispatch::FollowUp => "follow-up",
+            SubmissionDispatch::Steer => "steer",
+            SubmissionDispatch::FollowUp => "follow-up",
         };
+        let display = input
+            .display
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
         lines.push(
-            StyledLine::new(
-                format!("[{label} queued] {}", input.display),
-                ThemeColor::Muted,
-            )
-            .fit(width),
+            StyledLine::new(format!("[{label} queued] {display}"), ThemeColor::Muted).fit(width),
+        );
+    }
+    if state.features.queue_editing {
+        lines.push(
+            StyledLine::new("↳ Alt+Up to edit all queued messages", ThemeColor::Dim).fit(width),
         );
     }
     lines
@@ -2002,6 +2026,40 @@ mod tests {
         state.clear_interaction();
         sync_input_surface(&mut state);
         assert_eq!(state.runtime.input_context(), InputContext::Editor);
+    }
+
+    #[test]
+    fn queue_edit_key_is_scoped_to_prompt_surfaces() {
+        let bindings = key_bindings();
+        for context in [
+            InputContext::Editor,
+            InputContext::custom("slash_menu"),
+            InputContext::custom("file_mentions"),
+        ] {
+            assert_eq!(
+                bindings.resolve(context, &KeyInput::AltUp),
+                Some(UiAction::EditQueuedMessages)
+            );
+        }
+        for context in [
+            InputContext::Picker,
+            InputContext::Transcript,
+            InputContext::Confirm,
+            InputContext::custom("picker.switch_name"),
+        ] {
+            assert_eq!(bindings.resolve(context, &KeyInput::AltUp), None);
+        }
+        let mut state = UiState::default();
+        assert!(matches!(
+            handle_terminal_event(
+                &mut state,
+                &mut None,
+                &AgentCatalog::default(),
+                RuntimeEvent::Key(KeyInput::AltUp)
+            )
+            .unwrap(),
+            UiAction::EditQueuedMessages,
+        ));
     }
 
     #[test]

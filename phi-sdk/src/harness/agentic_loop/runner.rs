@@ -222,6 +222,25 @@ impl AgentSteerMailbox {
         Ok(drain_steering(&mut state.steering, self.drain_mode))
     }
 
+    pub(crate) fn remove_queued_inputs(
+        &self,
+        ids: &[crate::core::turn::SubmissionId],
+    ) -> anyhow::Result<Vec<crate::core::turn::SubmissionId>> {
+        let mut state = self.state()?;
+        let mut removed_ids = Vec::new();
+        state.steering.retain(|submission| {
+            if submission.commit.is_none()
+                && let Some(id) = &submission.prompt.submission_id
+                && ids.contains(id)
+            {
+                removed_ids.push(id.clone());
+                return false;
+            }
+            true
+        });
+        Ok(removed_ids)
+    }
+
     pub(crate) async fn drain_or_close(&self) -> anyhow::Result<Vec<AgentSteerSubmission>> {
         loop {
             let changed = self.changed.notified();
@@ -1425,6 +1444,46 @@ mod tests {
         );
         assert!(matches!(event_rx.recv().await,
             Some(AgentEvent::SubmissionDiscarded { submission_id }) if submission_id == "failed-steer"));
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn removal_never_reclaims_drained_inputs(
+            selected in proptest::collection::vec(proptest::bool::ANY, 1..32),
+            drain_first in proptest::bool::ANY,
+            all_pending in proptest::bool::ANY,
+        ) {
+            let mode = if all_pending { QueuedSubmissionDrainMode::AllPending } else { QueuedSubmissionDrainMode::OneAtATime };
+            let steering = Arc::new(AgentSteerMailbox::new(mode));
+            let submit = |id: String| steering.reserve().unwrap().unwrap().commit(AgentSteerSubmission {
+                prompt: PreparedTurnPrompt {
+                    submission_id: Some(id), prompt: "queued".into(),
+                    source: UserPromptSubmitSource::Sdk, contexts: Vec::new(), user_content: Vec::new(),
+                    hook_notices: Vec::new(), tool_policy: Default::default(),
+                },
+                before_dispatch: Box::new(|| panic!("removal activated input")),
+                commit: None,
+            }).unwrap();
+            for index in 0..selected.len() { submit(index.to_string()); }
+            let drained = if drain_first { steering.drain().unwrap() } else { Vec::new() };
+            let drained_ids = drained.iter().map(|input| input.prompt.submission_id.clone().unwrap()).collect::<Vec<_>>();
+            let requested = selected.iter().enumerate().filter(|(_, selected)| **selected).map(|(index, _)| index.to_string()).collect::<Vec<_>>();
+            let expected_removed = requested.iter()
+                .filter(|id| !drained_ids.contains(id))
+                .cloned()
+                .collect::<Vec<_>>();
+            let removed_ids = steering.remove_queued_inputs(&requested).unwrap();
+            proptest::prop_assert_eq!(&removed_ids, &expected_removed);
+            proptest::prop_assert!(steering.remove_queued_inputs(&requested).unwrap().is_empty());
+            submit("new".into());
+            let mut remaining = Vec::new();
+            while steering.has_pending().unwrap() {
+                remaining.extend(steering.drain().unwrap().into_iter().map(|input| input.prompt.submission_id.unwrap()));
+            }
+            let expected = (0..selected.len()).map(|index| index.to_string()).filter(|id| !drained_ids.contains(id) && !removed_ids.contains(id)).chain(std::iter::once("new".into())).collect::<Vec<_>>();
+            proptest::prop_assert_eq!(&remaining, &expected);
+            proptest::prop_assert_eq!(removed_ids.len() + drained_ids.len() + remaining.len(), selected.len() + 1);
+        }
     }
 
     #[tokio::test]

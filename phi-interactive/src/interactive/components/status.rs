@@ -63,6 +63,7 @@ mod tests {
     #[test]
     fn status_combines_queue_and_run_without_history_notices() {
         let mut state = UiState::default();
+        state.features.queue_editing = true;
         state.notify(NotifyKind::Info, "history notice");
         let theme = Theme::default();
         let idle = render(&state, &RenderContext::width(80, &theme));
@@ -71,8 +72,8 @@ mod tests {
         state.conversation.project_main_run_started();
 
         for (id, dispatch) in [
-            ("steer", SubmissionDispatch::Steer),
             ("follow-up", SubmissionDispatch::FollowUp),
+            ("steer", SubmissionDispatch::Steer),
         ] {
             state.queued_submissions.push_back(QueuedSubmissionView {
                 submission_id: id.into(),
@@ -84,7 +85,7 @@ mod tests {
         }
         for width in 0..=80 {
             let lines = render(&state, &RenderContext::width(width, &theme));
-            assert_eq!(lines.len(), 6);
+            assert_eq!(lines.len(), 7);
             assert!(
                 lines
                     .iter()
@@ -101,11 +102,76 @@ mod tests {
                     lines[2].text.trim_end(),
                     "[follow-up queued] queued display"
                 );
-                assert!(lines[4].text.contains("Cooking..."));
+                assert_eq!(
+                    lines[3].text.trim_end(),
+                    "↳ Alt+Up to edit all queued messages"
+                );
+                assert!(lines[5].text.contains("Cooking..."));
             }
         }
         assert_eq!(state.queued_submissions.len(), 2);
         assert!(state.conversation.blocks.last().unwrap().local_notification);
+        state.queued_submissions.clear();
+        let lines = render(&state, &RenderContext::width(80, &theme));
+        assert_eq!(lines.len(), 3);
+        assert!(!lines.iter().any(|line| line.text.contains("Alt+Up")));
+        assert!(lines[1].text.contains("Cooking..."));
+        state.features = crate::interactive::assembly::InteractiveComponents::gateway().features();
+        state.queued_submissions.push_back(QueuedSubmissionView {
+            submission_id: "gateway-queued".into(),
+            prompt: "remote input".into(),
+            display: "remote input".into(),
+            editor_prompt: "remote input".into(),
+            dispatch: SubmissionDispatch::Steer,
+        });
+        let lines = render(&state, &RenderContext::width(80, &theme));
+        assert!(lines.iter().any(|line| line.text.contains("remote input")));
+        assert!(!lines.iter().any(|line| line.text.contains("Alt+Up")));
+    }
+
+    #[test]
+    fn queued_multiline_inputs_keep_one_row_and_one_spinner() {
+        let theme = Theme::default();
+        for dispatch in [SubmissionDispatch::Steer, SubmissionDispatch::FollowUp] {
+            for display in [
+                "first\nsecond",
+                "first\r\nsecond",
+                "first\rsecond",
+                "first\tsecond",
+            ] {
+                let mut state = UiState::default();
+                state.features.queue_editing = true;
+                state.conversation.project_main_run_started();
+                state.queued_submissions.push_back(QueuedSubmissionView {
+                    submission_id: "queued".into(),
+                    prompt: display.into(),
+                    display: display.into(),
+                    editor_prompt: display.into(),
+                    dispatch,
+                });
+                for width in [0, 12, 80] {
+                    let lines = render(&state, &RenderContext::width(width, &theme));
+                    assert_eq!(lines.len(), 6);
+                    assert!(
+                        lines
+                            .iter()
+                            .all(|line| !line.text.chars().any(char::is_control))
+                    );
+                    if width == 80 {
+                        assert!(lines[1].text.contains("first second"));
+                        assert_eq!(
+                            lines
+                                .iter()
+                                .filter(|line| line.text.contains("Cooking..."))
+                                .count(),
+                            1
+                        );
+                    }
+                }
+                assert_eq!(state.queued_submissions[0].prompt, display);
+                assert_eq!(state.queued_submissions[0].editor_prompt, display);
+            }
+        }
     }
 
     #[test]

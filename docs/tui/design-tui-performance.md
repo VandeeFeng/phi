@@ -96,7 +96,7 @@ Concrete request/result fields and limits: [TranscriptTail](../../phi-tui/src/wi
 
 ## Block revisions and cache invalidation
 
-Mutation clocks follow the [TrackedBlock contract](design-tui.md#display-transcript). Role and group-flow inputs belong to the borrowed display view and are included in retained/layout keys, so their changes cannot reuse incompatible rows. Expansion is a separate cache input: toggling it invalidates composition without pretending source text changed. Content epoch distinguishes replacement from append-only growth so incremental Markdown cannot reuse an unrelated prefix. Applications still advance collection-wide projection revision when display content/order/presentation changes.
+Mutation clocks follow the [TrackedBlock contract](design-tui.md#display-transcript). Role and group-flow inputs belong to the borrowed display view and are included in retained/layout keys, so their changes cannot reuse incompatible rows. Expansion is a separate cache input: toggling it invalidates composition without pretending source text changed. Content epoch distinguishes changed-source replacement from append-only growth so incremental Markdown cannot reuse an unrelated prefix. Exact Text-to-Text byte equality preserves both block clocks while adopting incoming storage; live-to-committed handoff can therefore reuse existing retained chunks. Equal length or allocation identity alone is not sufficient. Changed final display text, including transformed output, still resets layout. Applications still advance collection-wide projection revision when display content/order/presentation changes.
 
 Keys cover identity/revision, width, theme and presentation; incremental parsing uses source epoch rather than unrelated status changes. Width invalidates wrapping, theme invalidates styling, and session/branch/compaction changes retire unreachable IDs. A live delta should invalidate its active block, not unchanged history.
 
@@ -108,11 +108,15 @@ Cache eviction accounts estimated bytes including metadata/empty layouts, not en
 
 Append-grown Markdown reuses parser-confirmed stable top-level sections and reparses the mutable trailing section. Unclosed constructs and reference-sensitive content cannot be assumed stable; later reference definitions may require resetting earlier layout. Inline links do not automatically imply the same reset.
 
+Paragraph and table-cell styling use a forward-only `StyledRuns` cursor over monotonically increasing wrapped byte ranges, avoiding a full run scan per row while preserving Unicode, style and link metadata.
+
+Wrapping separates words before forced splitting. Words fitting the row bypass grapheme splitting; overwide words retain grapheme-safe breaks. Sources without ESC use `unicode-linebreak` directly with textwrap-compatible hyphen suppression, trailing-space and final-boundary rules; ANSI-bearing sources retain textwrap's separator. Width/truncation shortcuts preserve the existing semantics: ASCII width excludes carriage-return inputs, and byte length can prove truncation unnecessary; other cases retain Unicode width/grapheme traversal.
+
 Stability comes from the same options/event stream/source offsets used for rendering. Width/theme/source changes reset incompatible checkpoints. If stability cannot be proven, retain mutable source or fall back safely. Derived state leaves with its block; it is not history truth. See [Markdown renderer/parser integration](../../phi-tui/src/render/markdown.rs).
 
 ## Frame and line ownership
 
-Bounded materialization flows forward through CodingFrame, TuiRuntime composition and Renderer preprocessing. Consume/borrow owned sections instead of cloning entire line vectors at every layer. Image expansion is limited to admitted frame/image footprint.
+Bounded materialization flows forward through CodingFrame, TuiRuntime composition and Renderer preprocessing. TranscriptTail supplies width-fitted rows, including cache hits and narrow widths; CodingFrame fits only chrome, not unchanged historical text. Normalization belongs before insertion into the existing layout cache, not in an additional per-frame cache or fitting pass. Consume/borrow owned sections instead of cloning entire line vectors at every layer. Image expansion is limited to admitted frame/image footprint.
 
 Avoid duplicate complete text plus segmented text representations where possible; sharing/fingerprints are optimizations, not canonical identity. Equality remains collision-safe and Unicode/style/link metadata remains intact. See [lines](../../phi-tui/src/render/line.rs), [layout](../../phi-tui/src/layout.rs), and [TuiRuntime](../../phi-tui/src/runtime/tui.rs).
 
@@ -120,11 +124,17 @@ Avoid duplicate complete text plus segmented text representations where possible
 
 TuiRuntime owns render scheduling and paint-failure retries; see the [scheduling contract](design-tui.md#render-scheduling-and-painting). Application history retirement is acknowledged only after successful paint.
 
+Input waits and passive reads follow the [application event-loop contract](../design-interactive.md#interactive-event-loop): stream readiness releases the executor, finished reads are applied without waiting for pending queries, and input mutations paint before the next observation round. Hidden observation changes request painting only when the current presentation changes. Interactive priority bypasses background pacing, not synchronous work already running.
+
 Streaming appends in place to its one live buffer, updates block revision and requests coalesced painting rather than one paint per delta. Materialize only necessary bounded layout; animation/timing changes should not parse unchanged Transcript Markdown. Scheduling rates and render priorities belong to [TUI runtime](../../phi-tui/src/runtime/tui.rs).
 
 ## Terminal renderer and acknowledged replacement
 
-Renderer owns synchronized IO, clipping, images, cursors and differential state. It keeps bounded tail/chrome rows and a shared last-successful history snapshot. Prefix comparison skips identical chunks and compares remaining rows without flattening history. Buffered differential writes neither replay prefixes nor scroll deleted rows; invalidation is advisory. See [redraw boundaries](design-tui.md#paint-intent-and-terminal-ownership).
+Renderer owns synchronized IO, clipping, images, cursors and differential state. It keeps bounded tail/chrome rows and a shared last-successful history snapshot. Prefix comparison skips identical chunk ranges and compares remaining rows without flattening history; different chunk boundaries do not imply different content. Invalidation is advisory. See [redraw boundaries](design-tui.md#paint-intent-and-terminal-ownership).
+
+A large append can advance the logical tail origin beyond the previous bounded row map without changing earlier history. Before treating that advance as discontinuous, Renderer finds the shared history prefix and maps the first new/changed row through the previous logical-to-physical row heights. If reachable in the old viewport, it overwrites old chrome, emits only the missing history range in bounded batches, then writes current tail/chrome and positions the cursor. This preserves native scrollback without retaining a full flattened row map. Image footprints participate in physical-origin accounting.
+
+This reconciliation requires unchanged geometry, no current/previous overlays, a compatible shrink policy and enough new rows to cover the overwritten suffix. Unreachable mutations or unsafe reconciliation retain the conservative fallback; ordinary deletion clears rows without scrolling. State remains a cloned candidate until output flush succeeds.
 
 Forced redraw is a **replacement**, not an append:
 
@@ -132,11 +142,19 @@ Forced redraw is a **replacement**, not an append:
 Clear viewport -> move home -> purge old scrollback -> replay retained history + chrome
 ```
 
-Replacement purges all native scrollback to prevent stale or duplicate rows. First paint and differential updates do not purge; existing scrollback or layout-cache eviction alone does not authorize replacement. Geometry changes, prefix differences, origin discontinuities, unreachable updates and [optional shrink](design-tui.md#scrollback-replacement-invariant) can require replacement.
+Replacement purges all native scrollback to prevent stale or duplicate rows. First paint and differential updates do not purge; existing scrollback or layout-cache eviction alone does not authorize replacement. Geometry changes, unreconciled prefix/origin differences, unreachable updates and [optional shrink](design-tui.md#scrollback-replacement-invariant) can require replacement. Forward tail advancement alone is not such a condition.
 
-Long replacements first commit the actual current viewport/editor/footer as a bounded synchronized preview, then purge that preview and replay retained prefix in bounded batches. Clipped image continuation rows stay blank until full replay. This is not a loading screen or asynchronous input service: history replay remains synchronous.
+Long text-only replacements first flush the current viewport/editor/footer as a synchronized preview. Renderer then inserts retained history through a top two-row scrolling region, restores the borrowed rows and cursor, and returns pending/completed progress after each flushed batch. Batches are bounded by rows and encoded bytes. Compatible editor/viewport updates reuse the continuation; changed geometry or an incompatible emitted prefix restarts replacement. Images, insufficient geometry and oversized atomic output retain synchronous fallback; clipped image continuation rows stay blank until full replay.
 
-History revision/boundary and image release become acknowledged only after successful output. Failed paint preserves retryable replacement intent; unchanged repeated frames must not replace again. Exact buffer/batch sizes, image deletion and preview behavior are in [Renderer and regressions](../../phi-tui/src/render/renderer.rs).
+TuiRuntime tracks pending painting; the application services ready terminal input before continuing another batch and yields between batches. A preview or intermediate flush does not acknowledge history: the final successful flush commits the renderer snapshot, after which the matching application paint receipt acknowledges revision/boundary and permits retirement. Output failure discards partial continuation and retains replacement intent for recovery. Unchanged completed frames must not replace again. Exact guards, batch limits and recovery behavior are in [Renderer and regressions](../../phi-tui/src/render/renderer.rs).
+
+### Latency evidence and limits
+
+Isolated debug-build PTY/local-provider probes reproduced roughly 200–268ms editor echo stalls during four actual child completions followed by large parent continuations. One cause was erroneous full retained-history replay after a large append, even without budget eviction or an application replacement request. Native-terminal regressions now cover that append boundary, old chrome removal, visible/unreachable mutations, overlays, rechunking and repeated frames.
+
+Separate semantic regressions cover fitted cache rows across resize, exact-text commit reuse, Unicode wrapping/style/link equivalence, immediate input retry after paint failure, async input deadlines and hidden observation invalidation. A budget-eviction regression verifies draft growth/wrapping/shrink does not itself change retained membership or request replacement. Synthetic history probes did not reproduce a typing-triggered eviction threshold cliff.
+
+Historical timing samples are not CI thresholds or graphical-terminal guarantees. Early PTY probes repeatedly rescanned accumulated output, adding receiver backpressure; later comparisons used incremental draining. Instrumented/native builds must be isolated and checked for stale timing artifacts. No-op render-hook measurements do not characterize user extensions. Cooperative replacement now permits input painting between history batches; it does not eliminate replay backlog or preempt layout, an individual write/flush, ordinary append painting or synchronous fallback. Earlier completion-backlog observations do not characterize the cooperative path. EventStream, cache reuse and smaller writes alone do not establish responsive replay. Terminal-specific validation limits, including Ghostty resize/copy behavior, are recorded in the [benchmark notes](../../phi-tui/benches/README.md#ghostty-resize-and-copied-text).
 
 ### Session replacement latency
 

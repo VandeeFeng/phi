@@ -1,5 +1,5 @@
 use crate::interactive::state::{self, UiState};
-use crate::interactive::sync_transcript_metadata;
+use crate::interactive::sync_transcript_projection;
 use crate::runtime::attachment::{AgentAttachment, AgentCatalog};
 use crate::session::Session;
 use phi_sdk::extension::memory::MemoryContextKind;
@@ -132,7 +132,7 @@ pub(in crate::interactive) async fn submit_prompt(
         );
     }
     if let Ok(transcript) = client.transcript().await {
-        sync_transcript_metadata(session, &transcript);
+        sync_transcript_projection(session, &mut state.conversation, &transcript);
     }
     if let Some((submission_id, dispatch)) = queued {
         state
@@ -148,6 +148,32 @@ pub(in crate::interactive) async fn submit_prompt(
     }
     state.conversation.reset_live_assistant_display();
     state.conversation.reset_live_reasoning();
+}
+
+pub(in crate::interactive) async fn edit_queued_messages(
+    state: &mut UiState,
+    client: &AgentAttachment,
+) {
+    let ids = state
+        .queued_submissions
+        .iter()
+        .map(|input| input.submission_id.clone())
+        .collect::<Vec<_>>();
+    if ids.is_empty() {
+        return;
+    }
+    match client.withdraw_submissions(ids).await {
+        Ok(withdrawn_ids) if !withdrawn_ids.is_empty() => {
+            state.restore_withdrawn_to_editor(&withdrawn_ids);
+            state.file_mentions.close();
+            state.slash_menu.close();
+        }
+        Ok(_) => {}
+        Err(error) => state.notify(
+            NotifyKind::Error,
+            format!("failed to withdraw queued messages: {error}"),
+        ),
+    }
 }
 
 pub(in crate::interactive) fn directed_agent_invocation(
@@ -194,6 +220,174 @@ fn parse_agent_invocation_parts(rest: &str) -> Option<(&str, &str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn queue_edit_withdraws_before_restoring_and_keeps_draft_on_failure() {
+        use phi_sdk::turn::SubmissionDispatch;
+        use std::sync::Arc;
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let hook = phi_sdk::hooks::Hook::agent_turn_start({
+            let entered = entered.clone();
+            move |_| {
+                entered.notify_one();
+                std::future::pending::<phi_sdk::hooks::HookResult<()>>()
+            }
+        })
+        .with_timeout(std::time::Duration::from_secs(120));
+        let (root, policy, runtime) =
+            crate::runtime::preparation::tests::session_test_runtime_with_hooks(vec![hook]);
+        policy.install(&runtime.preparation);
+        let workflows = crate::runtime::preparation::SessionWorkflows::new(
+            runtime.sessions.clone(),
+            runtime.preparation.clone(),
+        )
+        .unwrap();
+        let mut session = crate::session::new("local", "test", 128_000, &root);
+        session.working_dir = root.to_string_lossy().into();
+        let binding = Box::pin(workflows.start_session(session, false))
+            .await
+            .unwrap();
+        let client = AgentAttachment::new(
+            &binding,
+            runtime.sessions.session_access(binding.instance().id()),
+            runtime.preparation.clone(),
+        );
+        let mut session = binding.session().await;
+        let mut state = UiState::default();
+        let mut events = client.subscribe();
+        let prompt = |text: &str| TurnPrompt {
+            prompt: text.into(),
+            source: phi_sdk::lifecycle::UserPromptSubmitSource::Interactive,
+            images: Vec::new(),
+            injected_context: Vec::new(),
+            tool_policy: Default::default(),
+        };
+        submit_prompt(
+            prompt("active"),
+            "active".into(),
+            "active".into(),
+            &mut state,
+            &mut session,
+            &client,
+            SubmissionDispatch::Steer,
+            None,
+        )
+        .await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                super::super::agent::drain_agent_events(
+                    &client,
+                    &mut events,
+                    &mut state,
+                    &mut session,
+                )
+                .await;
+                if state.conversation.run_active_projection() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("active turn did not reach the UI projection");
+        for (dispatch, name) in [
+            (SubmissionDispatch::FollowUp, "follow-up"),
+            (SubmissionDispatch::Steer, "steer"),
+        ] {
+            submit_prompt(
+                prompt(&format!("expanded {name}")),
+                format!("compact {name}"),
+                format!("original {name}\nbody"),
+                &mut state,
+                &mut session,
+                &client,
+                dispatch,
+                None,
+            )
+            .await;
+        }
+        super::super::agent::drain_agent_events(&client, &mut events, &mut state, &mut session)
+            .await;
+        let before = binding.instance().view().await.unwrap();
+        assert!(before.snapshot.active_turn_id.is_some());
+        let blocks = state
+            .conversation
+            .blocks
+            .iter()
+            .map(|block| block.id)
+            .collect::<Vec<_>>();
+        state.editor.replace_text("current draft");
+        edit_queued_messages(&mut state, &client).await;
+        let after = binding.instance().view().await.unwrap();
+        assert!(after.pending_submission_ids.is_empty());
+        assert_eq!(
+            after.snapshot.active_turn_id,
+            before.snapshot.active_turn_id
+        );
+        assert_eq!(
+            serde_json::to_value(after.transcript).unwrap(),
+            serde_json::to_value(before.transcript).unwrap()
+        );
+        assert!(state.queued_submissions.is_empty());
+        assert_eq!(
+            state.editor.text(),
+            "original steer\nbody\n\noriginal follow-up\nbody\n\ncurrent draft"
+        );
+        edit_queued_messages(&mut state, &client).await;
+        super::super::agent::drain_agent_events(&client, &mut events, &mut state, &mut session)
+            .await;
+        assert!(state.conversation.run_active_projection());
+        assert_eq!(
+            state
+                .conversation
+                .blocks
+                .iter()
+                .map(|block| block.id)
+                .collect::<Vec<_>>(),
+            blocks
+        );
+        assert_eq!(
+            state.editor.text(),
+            "original steer\nbody\n\noriginal follow-up\nbody\n\ncurrent draft"
+        );
+        submit_prompt(
+            prompt("pending"),
+            "pending".into(),
+            "pending".into(),
+            &mut state,
+            &mut session,
+            &client,
+            SubmissionDispatch::FollowUp,
+            None,
+        )
+        .await;
+        binding.instance().stop().await.unwrap();
+        edit_queued_messages(&mut state, &client).await;
+        assert_eq!(state.queued_submissions.len(), 1);
+        assert_eq!(state.queued_submissions[0].editor_prompt, "pending");
+        assert_eq!(
+            state.editor.text(),
+            "original steer\nbody\n\noriginal follow-up\nbody\n\ncurrent draft"
+        );
+        assert!(
+            matches!(&state.conversation.blocks.last().unwrap().block.body, phi_tui::BlockBody::Notify(notice) if notice.kind == NotifyKind::Error)
+        );
+        state.project_run_cancelled();
+        assert!(state.queued_submissions.is_empty());
+        assert_eq!(
+            state.editor.text(),
+            "pending\n\noriginal steer\nbody\n\noriginal follow-up\nbody\n\ncurrent draft"
+        );
+        runtime
+            .sessions
+            .shutdown(phi_sdk::lifecycle::SessionEndReason::Quit)
+            .await
+            .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn session_notices_preserve_kind_and_identify_children() {

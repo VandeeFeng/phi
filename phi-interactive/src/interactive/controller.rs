@@ -602,6 +602,9 @@ pub(super) fn install_runtime_update(
     operation: &str,
 ) {
     *session = accepted.session;
+    state
+        .conversation
+        .refresh_usage(session, &session.transcript);
     release_transcript_snapshot(session);
     install_runtime_declarations(capabilities, state, accepted.declarations);
     if let Some(error) = accepted.snapshot.persistence_error {

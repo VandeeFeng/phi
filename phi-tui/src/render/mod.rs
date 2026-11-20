@@ -7,8 +7,8 @@ mod renderer;
 pub mod text;
 mod theme;
 
-pub(crate) use history::line_footprint;
 pub use history::{HistoryBudget, HistoryFootprint, HistorySnapshot};
+pub(crate) use history::{line_footprint, resident_lines_bytes};
 pub use image::{ImageProtocol, TerminalImage};
 pub use line::{StyledLine, StyledSegment};
 pub use markdown::render_markdown;
@@ -16,6 +16,6 @@ pub(crate) use markdown::{IncrementalMarkdownState, MarkdownTail, render_markdow
 pub use overlay::{OverlayLayer, render_overlay_layers};
 pub use renderer::{
     Cursor, Frame, Overlay, OverlayAnchor, OverlayFrame, OverlayMargin, OverlayOptions,
-    OverlaySize, RenderState, TuiRenderer, resolve_overlay_frame,
+    OverlaySize, RenderProgress, RenderState, TuiRenderer, resolve_overlay_frame,
 };
 pub use theme::{Theme, ThemeColor};

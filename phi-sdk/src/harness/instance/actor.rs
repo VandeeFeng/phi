@@ -140,6 +140,10 @@ pub(crate) enum AgentInstanceCommand {
         response: InteractionResponse,
         reply: oneshot::Sender<anyhow::Result<InteractionAnswer>>,
     },
+    WithdrawSubmissions {
+        submission_ids: Vec<crate::core::turn::SubmissionId>,
+        reply: oneshot::Sender<Result<Vec<crate::core::turn::SubmissionId>, AgentInstanceError>>,
+    },
     Abort {
         reply: oneshot::Sender<()>,
     },
@@ -360,6 +364,21 @@ impl AgentInstanceActor {
                 response,
                 reply,
             } => self.respond_interaction(request_id, response, reply).await,
+            AgentInstanceCommand::WithdrawSubmissions {
+                submission_ids,
+                reply,
+            } => {
+                let result = self
+                    .state
+                    .withdraw_submissions(&submission_ids)
+                    .map(|(withdrawn_ids, events)| {
+                        self.publish_phi_events(events);
+                        withdrawn_ids
+                    })
+                    .map_err(|source| AgentInstanceError::Operation { source });
+                self.publish_snapshot(None);
+                let _ = reply.send(result);
+            }
             AgentInstanceCommand::Abort { reply } => self.abort(reply),
             AgentInstanceCommand::BackgroundBash {
                 execution_id,

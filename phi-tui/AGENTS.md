@@ -30,9 +30,9 @@ Do not add Phi sessions, providers, tools, permissions, MCP, memory, SDK runtime
 - Mutate mounted widgets through `TuiRuntime` so render invalidation remains runtime-owned.
 - Keep keybinding resolution separate from widget-local input handling.
 - Use `InputContext` and typed handles instead of application booleans for routing.
-- Keep runtime scheduling/composition separate from Renderer painting/diffing.
+- Keep runtime scheduling/composition separate from Renderer painting/diffing. Input-triggered rendering must not wait for background frame pacing.
 - Keep overlays as separate layers; overlay meaning stays application-owned.
-- `CodingFrame` remains the fixed transcript/status/editor/menu/footer layout; editor and menu cursors are local to their blocks.
+- `CodingFrame` remains the fixed transcript/status/editor/menu/footer layout; transcript layout owns width fitting, and editor/menu cursors are local to their blocks.
 - `StyledLine`/`StyledSegment` are the primary presentation primitives.
 - Use `pulldown-cmark` for Markdown syntax; Phi owns terminal presentation, wrapping, budgeting, and incremental layout, not a parallel parser grammar.
 - Derive Markdown stability boundaries from the same configured parser event stream used for rendering.
@@ -41,6 +41,8 @@ Do not add Phi sessions, providers, tools, permissions, MCP, memory, SDK runtime
 - Terminal writes and mode changes belong only in render/terminal modules.
 - `EditorState` owns editing mechanics; callers decide submitted-history policy.
 - TUI `Transcript` is a display model, never the SDK transcript. `TrackedBlock` owns display mutation/clocks, not domain identity/routing/retirement; follow the existing [display transcript contract](../docs/tui/design-tui.md#display-transcript).
+- Invalidate derived layout for semantic changes, not storage handoffs. Reuse existing transcript caches rather than adding parallel cache owners.
+- Keep retained-history identity separate from bounded paint-tail coordinates. Renderer alone reconciles append versus replacement; acknowledge history only after successful output.
 - Keep `BlockBody` centralized and semantic; raw log-like content uses `BlockBody::Log`.
 - Diff widgets render `DiffView` data only; do not add old/new file comparison, patch generation, or editor-navigation logic to `phi-tui`.
 - Do not expose the erased mounted-widget runtime.

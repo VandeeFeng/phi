@@ -9,8 +9,8 @@ use anyhow::Context;
 use phi_sdk::agent_instance::LiveRunSnapshot;
 
 use phi_sdk::tools::{ToolDisplay, ToolDisplayFormatter};
-use phi_sdk::transcript::{ImageSource, TranscriptEntry, UserContentBlock};
-use phi_sdk::{PhiEvent, PhiFailure, PhiFailureKind, PhiUsage};
+use phi_sdk::transcript::{ImageSource, Transcript, TranscriptEntry, UserContentBlock};
+use phi_sdk::{PhiEvent, PhiFailure, PhiFailureKind};
 use phi_tui::{
     BlockBody, BlockRole, BlockStatus, ImageBlock, NotifyKind, NotifyMessage, TerminalImage,
     TranscriptTail,
@@ -86,33 +86,58 @@ pub(in crate::interactive) struct LiveRunView {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub(in crate::interactive) struct UsageView {
+pub(in crate::interactive) struct UsageStats {
     pub(in crate::interactive) input: u64,
     pub(in crate::interactive) output: u64,
     pub(in crate::interactive) cache_read: u64,
     pub(in crate::interactive) cost: f64,
+    pub(in crate::interactive) context_tokens: u64,
+    pub(in crate::interactive) context_window: u64,
 }
 
-impl UsageView {
-    fn from_session(session: &Session) -> Self {
-        let mut usage = Self::default();
-        for entry in &session.entries {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UsageStatsKey {
+    session_id: String,
+    leaf_id: Option<String>,
+    entry_count: usize,
+    provider: String,
+    model: String,
+    context_window: u64,
+}
+
+impl UsageStatsKey {
+    fn new(session: &Session, transcript: &Transcript) -> Self {
+        Self {
+            session_id: transcript.id.to_string(),
+            leaf_id: transcript.leaf_id.as_ref().map(ToString::to_string),
+            entry_count: transcript.entries.len(),
+            provider: session.provider.to_string(),
+            model: session.model.to_string(),
+            context_window: session.context_window,
+        }
+    }
+}
+
+impl UsageStats {
+    fn from_transcript(session: &Session, transcript: &Transcript) -> Self {
+        let mut usage = Self {
+            context_tokens: transcript.estimated_context_tokens(),
+            context_window: session.context_window,
+            ..Self::default()
+        };
+        for entry in &transcript.entries {
             let TranscriptEntryKind::Message {
                 message: AgentMessage::Assistant { usage: value, .. },
             } = &entry.kind
             else {
                 continue;
             };
-            usage.add(value.input, value.output, value.cache_read, value.cost);
+            usage.input = usage.input.saturating_add(value.input);
+            usage.output = usage.output.saturating_add(value.output);
+            usage.cache_read = usage.cache_read.saturating_add(value.cache_read);
+            usage.cost += value.cost;
         }
         usage
-    }
-
-    fn add(&mut self, input: u64, output: u64, cache_read: u64, cost: f64) {
-        self.input = self.input.saturating_add(input);
-        self.output = self.output.saturating_add(output);
-        self.cache_read = self.cache_read.saturating_add(cache_read);
-        self.cost += cost;
     }
 }
 
@@ -138,7 +163,8 @@ pub(in crate::interactive) struct ConversationView {
     pub(in crate::interactive) buffer_first_block: Option<BlockId>,
     pub(in crate::interactive) buffer_initialized: bool,
     pub(in crate::interactive) blocks_expanded: Option<bool>,
-    pub(in crate::interactive) usage: UsageView,
+    pub(in crate::interactive) usage: UsageStats,
+    usage_key: Option<UsageStatsKey>,
     run_active: bool,
     provider_recovery: Option<(phi_sdk::ProviderRecovery, Instant)>,
     // Image segmentation clears the live text block without clearing text observation.
@@ -167,7 +193,8 @@ impl Default for ConversationView {
             buffer_first_block: None,
             buffer_initialized: false,
             blocks_expanded: None,
-            usage: UsageView::default(),
+            usage: UsageStats::default(),
+            usage_key: None,
             run_active: false,
             provider_recovery: None,
             assistant_visible: false,
@@ -258,10 +285,8 @@ impl ConversationView {
                 content,
                 response,
                 display,
-                usage,
                 ..
             } => {
-                self.record_usage(&usage);
                 let rendered = if display.is_empty() {
                     response
                 } else {
@@ -331,11 +356,12 @@ impl ConversationView {
         session: &Session,
         tool_names: HashMap<String, String>,
     ) -> Self {
-        Self {
-            usage: UsageView::from_session(session),
+        let mut view = Self {
             tool_display_name_projection: tool_names,
             ..Self::default()
-        }
+        };
+        view.refresh_usage(session, &session.transcript);
+        view
     }
 
     pub(in crate::interactive) fn acknowledge_history_render(
@@ -577,13 +603,20 @@ impl ConversationView {
         self.project_main_run_finished();
     }
 
-    pub(in crate::interactive) fn record_usage(&mut self, usage: &PhiUsage) {
-        self.usage.add(
-            usage.input_tokens,
-            usage.output_tokens,
-            usage.cache_read,
-            usage.cost,
-        );
+    pub(in crate::interactive) fn refresh_usage(
+        &mut self,
+        session: &Session,
+        transcript: &Transcript,
+    ) -> bool {
+        let key = UsageStatsKey::new(session, transcript);
+        if self.usage_key.as_ref() == Some(&key) {
+            return false;
+        }
+        let stats = UsageStats::from_transcript(session, transcript);
+        let changed = self.usage != stats;
+        self.usage = stats;
+        self.usage_key = Some(key);
+        changed
     }
 
     pub(in crate::interactive) fn recover_history(&mut self, session: &Session) {
@@ -608,7 +641,7 @@ impl ConversationView {
 
     pub(in crate::interactive) fn rebuild_history(&mut self, session: &Session) {
         self.clear_history_projection();
-        self.usage = UsageView::from_session(session);
+        self.refresh_usage(session, &session.transcript);
         self.project_history(session, &super::format::tool_display_formatter);
     }
 
@@ -768,7 +801,7 @@ impl ConversationView {
             }
         }
         observed.tools = previous.tools;
-        self.usage = UsageView::from_session(session);
+        self.refresh_usage(session, &session.transcript);
         self.child_history = Some(observed);
         self.refresh_child_live(live, working);
         Ok(())
@@ -1331,6 +1364,55 @@ mod tests {
     }
 
     #[test]
+    fn main_commit_preserves_layout_only_for_identical_display_text() {
+        for (live, committed, display) in [
+            ("same **text**", "same **text**", ""),
+            ("old text", "new text", ""),
+            ("shown text", "raw text", "shown text"),
+            ("raw text", "raw text", "shown text"),
+        ] {
+            let mut view = ConversationView::default();
+            view.project_main_run_started();
+            view.project_event(PhiEvent::AssistantStarted { id: "reply".into() });
+            view.project_event(PhiEvent::AssistantDelta {
+                original: live.into(),
+                display: live.into(),
+            });
+            let id = view.live_assistant_block().unwrap();
+            let before = view.blocks[0].block.view(id, BlockRole::Assistant, true);
+            let clocks = (before.content_epoch, before.layout_revision);
+            let shared = phi_sdk::transcript::SharedText::new(committed);
+            let expected_storage = shared.shared();
+            view.project_event(PhiEvent::AssistantFinished {
+                id: "reply".into(),
+                content: vec![ContentBlock::Text { text: shared }],
+                response: committed.into(),
+                display: display.into(),
+                usage: Default::default(),
+                has_tool_calls: false,
+            });
+            let rendered = if display.is_empty() {
+                committed
+            } else {
+                display
+            };
+            let after = view.blocks[0].block.view(id, BlockRole::Assistant, true);
+            assert_eq!(view.blocks[0].id, id);
+            assert_eq!(
+                (after.content_epoch, after.layout_revision) == clocks,
+                live == rendered,
+            );
+            assert!(matches!(&after.block.body, BlockBody::Text(text) if text == rendered));
+            if committed == rendered {
+                let BlockBody::Text(phi_tui::BlockText::Shared(stored)) = &after.block.body else {
+                    panic!("committed text must adopt shared storage");
+                };
+                assert!(std::sync::Arc::ptr_eq(stored, &expected_storage));
+            }
+        }
+    }
+
+    #[test]
     fn child_live_commit_preserves_identity_content_order_and_timing() {
         let mut session =
             crate::session::new("local", "test", 1_000, &std::env::current_dir().unwrap());
@@ -1399,6 +1481,8 @@ mod tests {
                 .content_epoch,
             epoch
         );
+        let text_view = view.blocks[1].block.view(text, BlockRole::Assistant, false);
+        let text_clocks = (text_view.content_epoch, text_view.layout_revision);
         append_child_response(
             &mut session,
             vec![
@@ -1433,6 +1517,15 @@ mod tests {
         assert_eq!(view.blocks.len(), 5);
         assert_eq!(view.blocks[0].id, reasoning);
         assert_eq!(view.blocks[1].id, text);
+        let text_view = view.blocks[1].block.view(text, BlockRole::Assistant, false);
+        assert_eq!(
+            (text_view.content_epoch, text_view.layout_revision),
+            text_clocks
+        );
+        assert!(matches!(
+            &text_view.block.body,
+            BlockBody::Text(phi_tui::BlockText::Shared(_))
+        ));
         assert!(matches!(&view.blocks[2].block.body, BlockBody::Image(_)));
         assert!(matches!(&view.blocks[3].block.body, BlockBody::Text(text) if text == "after"));
         assert_eq!(view.blocks[4].id, tool);

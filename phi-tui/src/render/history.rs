@@ -142,7 +142,11 @@ pub(crate) fn line_footprint(line: &StyledLine, width: u16) -> HistoryFootprint 
         .len()
         .max(1)
         .saturating_mul(STYLE_ALLOWANCE_BYTES);
-    let graphemes = line.text.graphemes(true).map(grapheme_bytes).sum::<usize>();
+    let graphemes = if line.text.bytes().all(|byte| (b' '..=b'~').contains(&byte)) {
+        0
+    } else {
+        line.text.graphemes(true).map(grapheme_bytes).sum::<usize>()
+    };
     let (rows, image_bytes) = image_footprint(line, width);
     let terminal_bytes = minimum_row_bytes(width)
         .saturating_mul(rows)
@@ -178,6 +182,10 @@ fn image_footprint(line: &StyledLine, width: u16) -> (usize, usize) {
         image.cell_size(available).rows as usize,
         decoded.saturating_add(image.png_base64().len()),
     )
+}
+
+pub(crate) fn resident_lines_bytes(lines: &[StyledLine]) -> usize {
+    lines.iter().map(resident_line_bytes).sum()
 }
 
 fn resident_line_bytes(line: &StyledLine) -> usize {
@@ -219,6 +227,56 @@ mod tests {
         assert!(
             line_footprint(&plain, 160).terminal_bytes > line_footprint(&plain, 80).terminal_bytes
         );
+    }
+
+    #[test]
+    fn footprint_matches_grapheme_reference() {
+        let fragments = [
+            "",
+            "plain text",
+            "\r",
+            "\n",
+            "\r\n",
+            "\t",
+            "\0",
+            "\x1b[31m",
+            "中文",
+            "e\u{301}",
+            "👩‍💻",
+            "🇨🇳",
+            "\u{600}a",
+        ];
+        let ascii = (0..=127).map(char::from).collect::<String>();
+        let texts = fragments
+            .iter()
+            .flat_map(|left| fragments.iter().map(move |right| format!("{left}{right}")))
+            .chain((0..=127).map(|byte| format!("{ascii}{}\r\n", char::from(byte))))
+            .chain((b' '..=b'~').map(|byte| char::from(byte).to_string().repeat(120)));
+        for text in texts {
+            let lines = [
+                StyledLine::new(text.clone(), ThemeColor::Default),
+                StyledLine::segments([
+                    (text.as_str(), ThemeColor::Success),
+                    (" tail", ThemeColor::Error),
+                ]),
+            ];
+            for line in lines {
+                for width in [1, 80, 120] {
+                    let graphemes = line.text.graphemes(true).map(grapheme_bytes).sum::<usize>();
+                    let styles = line.segments.len().max(1) * STYLE_ALLOWANCE_BYTES;
+                    assert_eq!(
+                        line_footprint(&line, width),
+                        HistoryFootprint {
+                            terminal_bytes: minimum_row_bytes(width)
+                                + (styles + graphemes) * ALLOCATION_ALLOWANCE_FACTOR,
+                            resident_bytes: resident_line_bytes(&line),
+                            image_bytes: 0,
+                        },
+                        "text={text:?}, width={width}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

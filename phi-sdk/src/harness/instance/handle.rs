@@ -386,6 +386,19 @@ impl AgentInstance {
         }
     }
 
+    /// Removes only user submissions still queued, without interrupting active execution.
+    /// Inputs already taken by the runner are not returned.
+    pub async fn withdraw_submissions(
+        &self,
+        submission_ids: Vec<crate::core::turn::SubmissionId>,
+    ) -> Result<Vec<crate::core::turn::SubmissionId>, AgentInstanceError> {
+        self.request(|reply| AgentInstanceCommand::WithdrawSubmissions {
+            submission_ids,
+            reply,
+        })
+        .await?
+    }
+
     pub async fn abort(&self) -> Result<(), AgentInstanceError> {
         self.request(|reply| AgentInstanceCommand::Abort { reply })
             .await

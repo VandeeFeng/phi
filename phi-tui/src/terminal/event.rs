@@ -14,6 +14,7 @@ pub enum KeyInput {
     Enter,
     ShiftEnter,
     AltEnter,
+    AltUp,
     Esc,
     Tab,
     Backspace,
@@ -106,6 +107,7 @@ fn normalize_event(event: Event) -> KeyInput {
         KeyCode::Down if key.modifiers.contains(KeyModifiers::CONTROL) => KeyInput::CtrlDown,
         KeyCode::Left if key.modifiers.contains(KeyModifiers::CONTROL) => KeyInput::CtrlLeft,
         KeyCode::Right if key.modifiers.contains(KeyModifiers::CONTROL) => KeyInput::CtrlRight,
+        KeyCode::Up if key.modifiers.contains(KeyModifiers::ALT) => KeyInput::AltUp,
         KeyCode::Up => KeyInput::Up,
         KeyCode::Down => KeyInput::Down,
         KeyCode::Left => KeyInput::Left,
@@ -121,6 +123,12 @@ fn normalize_event(event: Event) -> KeyInput {
     }
 }
 
+impl From<Event> for KeyInput {
+    fn from(event: Event) -> Self {
+        normalize_event(event)
+    }
+}
+
 impl FromStr for KeyInput {
     type Err = String;
 
@@ -130,6 +138,7 @@ impl FromStr for KeyInput {
             "enter" => Self::Enter,
             "shift+enter" => Self::ShiftEnter,
             "alt+enter" => Self::AltEnter,
+            "alt+up" => Self::AltUp,
             "esc" => Self::Esc,
             "tab" => Self::Tab,
             "backspace" => Self::Backspace,
@@ -250,7 +259,7 @@ mod tests {
             ),
         ];
         for (event, expected) in cases {
-            assert_eq!(normalize_event(event), expected);
+            assert_eq!(KeyInput::from(event), expected);
         }
     }
 
@@ -262,6 +271,14 @@ mod tests {
             KeyInput::ShiftEnter
         );
         assert_eq!("alt+enter".parse::<KeyInput>().unwrap(), KeyInput::AltEnter);
+        assert_eq!("alt+up".parse::<KeyInput>().unwrap(), KeyInput::AltUp);
+        assert_eq!(
+            KeyInput::from(Event::Key(crossterm::event::KeyEvent::new(
+                KeyCode::Up,
+                KeyModifiers::ALT
+            ))),
+            KeyInput::AltUp,
+        );
         assert_eq!("ctrl+left".parse::<KeyInput>().unwrap(), KeyInput::CtrlLeft);
         assert_eq!(
             "ctrl+right".parse::<KeyInput>().unwrap(),

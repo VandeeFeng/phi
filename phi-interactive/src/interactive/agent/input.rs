@@ -1,5 +1,3 @@
-use std::time::Duration;
-
 use phi_tui::{KeyInput, RuntimeEvent};
 
 use super::SubagentProjection;
@@ -18,7 +16,7 @@ pub(in crate::interactive) async fn handle_active_subagent_input(
     subagents: &mut SubagentProjection,
     agent_instance: &AgentAttachment,
     state: &mut UiState,
-    timeout: Duration,
+    event: &RuntimeEvent,
 ) -> anyhow::Result<Option<ActiveSubagentAction>> {
     if state.interaction.is_some()
         || state.bash_selector.is_some()
@@ -34,9 +32,8 @@ pub(in crate::interactive) async fn handle_active_subagent_input(
         InputSurfaceKind::Subagent,
         phi_tui::InputContext::Transcript,
     );
-    let event = state.runtime.poll_event_with_timeout(timeout)?;
     let key = match event {
-        RuntimeEvent::Key(key) => match state.runtime.dispatch_key(key) {
+        RuntimeEvent::Key(key) => match state.runtime.dispatch_key(key.clone()) {
             phi_tui::InputOutcome::Action(UiAction::SurfaceKey {
                 surface: InputSurfaceKind::Subagent,
                 key,

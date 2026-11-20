@@ -1,19 +1,38 @@
 use phi_tui::{
-    CodingFrame, RenderArea, RenderContext, StyledLine, Theme, ThemeColor, TranscriptRenderRequest,
-    Widget,
+    CodingFrame, RenderArea, RenderContext, RenderProgress, StyledLine, Theme, ThemeColor,
+    TranscriptRenderRequest, TuiRenderer, TuiRuntime, Widget,
 };
 
 use super::agent::SubagentProjection;
 use super::components::conversation::{ConversationSource, ConversationView};
 use super::components::footer::SessionFooter;
-use super::components::input::{render_editor, render_menu};
+use super::components::input::{UiAction, render_editor, render_menu};
 use super::components::status;
 use super::state::UiState;
 use crate::runtime::attachment::AgentAttachment;
 use crate::session::Session;
 
+pub(super) async fn render_if_due(
+    renderer: &mut TuiRenderer,
+    subagents: &mut SubagentProjection,
+    state: &mut UiState,
+    session: &Session,
+    attachment: &AgentAttachment,
+) -> anyhow::Result<()> {
+    state.runtime.terminal_resized()?;
+    if state.runtime.render_due() {
+        render_current_target(renderer, subagents, state, session, attachment).await
+    } else if state.runtime.render_pending() {
+        subagents
+            .render_target(state, session)
+            .continue_paint(|runtime| runtime.continue_render(renderer))
+    } else {
+        Ok(())
+    }
+}
+
 pub(super) async fn render_current_target(
-    renderer: &mut phi_tui::TuiRenderer,
+    renderer: &mut TuiRenderer,
     subagents: &mut SubagentProjection,
     state: &mut UiState,
     session: &Session,
@@ -22,36 +41,77 @@ pub(super) async fn render_current_target(
     if state.features.extensions {
         let _ = attachment.extension_ui_rendered().await;
     }
-    render_frame(renderer, subagents, state, session)
+    paint_target(renderer, subagents, state, session, FramePaint::Cooperative)
 }
 
 pub(super) fn render_frame(
-    renderer: &mut phi_tui::TuiRenderer,
+    renderer: &mut TuiRenderer,
     subagents: &mut SubagentProjection,
     state: &mut UiState,
     session: &Session,
+) -> anyhow::Result<()> {
+    paint_target(renderer, subagents, state, session, FramePaint::Synchronous)
+}
+
+#[derive(Clone, Copy)]
+enum FramePaint {
+    Synchronous,
+    Cooperative,
+}
+
+fn paint_target(
+    renderer: &mut TuiRenderer,
+    subagents: &mut SubagentProjection,
+    state: &mut UiState,
+    session: &Session,
+    mode: FramePaint,
 ) -> anyhow::Result<()> {
     let area = state.runtime.render_area()?;
     let theme = Theme::default();
     let mut target = subagents.render_target(state, session);
     let built = build_ui_frame(&mut target, area, &theme);
-    target.paint(built, |runtime, built| {
+    let invalidate = built.replace_history
+        && target
+            .terminal()
+            .pending_paint
+            .as_ref()
+            .is_none_or(|pending| pending.source != built.receipt.source);
+    target.paint_step(built, |runtime, built| {
         renderer.set_history(built.history);
-        if built.replace_history {
+        if invalidate {
             renderer.invalidate_history();
         }
-        runtime.render_owned_frame(renderer, area, built.frame, &theme)
+        match mode {
+            FramePaint::Synchronous => runtime
+                .render_owned_frame(renderer, area, built.frame, &theme)
+                .map(|()| RenderProgress::Complete),
+            FramePaint::Cooperative => {
+                runtime.render_owned_frame_step(renderer, area, built.frame, &theme)
+            }
+        }
     })
 }
 
 pub(super) struct BuiltUiFrame {
-    source: ConversationSource,
+    receipt: PaintReceipt,
     pub(super) frame: phi_tui::Frame,
-    pub(super) retire_before: Option<u64>,
-    pub(super) first_block: Option<u64>,
-    pub(super) history_revision: u64,
     pub(super) replace_history: bool,
     pub(super) history: phi_tui::HistorySnapshot,
+}
+
+#[cfg(test)]
+impl BuiltUiFrame {
+    pub(super) fn first_block(&self) -> Option<u64> {
+        self.receipt.first
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct PaintReceipt {
+    source: ConversationSource,
+    revision: u64,
+    first: Option<u64>,
+    retire: Option<u64>,
 }
 
 pub(super) enum RenderTarget<'a> {
@@ -82,29 +142,67 @@ impl RenderTarget<'_> {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn paint(
         &mut self,
         built: BuiltUiFrame,
-        paint: impl FnOnce(
-            &mut phi_tui::TuiRuntime<super::components::input::UiAction>,
-            BuiltUiFrame,
-        ) -> anyhow::Result<()>,
+        paint: impl FnOnce(&mut TuiRuntime<UiAction>, BuiltUiFrame) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        self.paint_step(built, |runtime, built| {
+            paint(runtime, built).map(|()| RenderProgress::Complete)
+        })
+    }
+
+    fn paint_step(
+        &mut self,
+        built: BuiltUiFrame,
+        paint: impl FnOnce(&mut TuiRuntime<UiAction>, BuiltUiFrame) -> anyhow::Result<RenderProgress>,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
-            self.conversation().source() == &built.source,
+            self.conversation().source() == &built.receipt.source,
             "prepared frame belongs to another conversation"
         );
-        let source = built.source.clone();
-        let (revision, first, retire) = (
-            built.history_revision,
-            built.first_block,
-            built.retire_before,
-        );
-        paint(&mut self.terminal().runtime, built)?;
-        self.conversation()
-            .acknowledge_history_render(revision, first, retire);
-        self.terminal().painted_conversation = Some(source);
+        let receipt = built.receipt.clone();
+        match paint(&mut self.terminal().runtime, built)? {
+            RenderProgress::Pending => self.terminal().pending_paint = Some(receipt),
+            RenderProgress::Complete => self.acknowledge_paint(receipt),
+        }
         Ok(())
+    }
+
+    fn continue_paint(
+        &mut self,
+        paint: impl FnOnce(&mut TuiRuntime<UiAction>) -> anyhow::Result<RenderProgress>,
+    ) -> anyhow::Result<()> {
+        let source = self.conversation().source().clone();
+        if self
+            .terminal()
+            .pending_paint
+            .as_ref()
+            .is_none_or(|pending| pending.source != source)
+        {
+            self.terminal().runtime.request_immediate_render();
+            return Ok(());
+        }
+        if paint(&mut self.terminal().runtime)? == RenderProgress::Complete {
+            let receipt = self
+                .terminal()
+                .pending_paint
+                .take()
+                .expect("pending paint has a receipt");
+            self.acknowledge_paint(receipt);
+        }
+        Ok(())
+    }
+
+    fn acknowledge_paint(&mut self, receipt: PaintReceipt) {
+        self.conversation().acknowledge_history_render(
+            receipt.revision,
+            receipt.first,
+            receipt.retire,
+        );
+        self.terminal().painted_conversation = Some(receipt.source);
+        self.terminal().pending_paint = None;
     }
 
     pub(super) fn conversation(&mut self) -> &mut ConversationView {
@@ -141,11 +239,13 @@ pub(super) fn build_ui_frame(
     };
     // The first paint must preserve pre-existing terminal content and scrollback.
     // Only switching an already painted conversation requires history replacement.
-    built.replace_history |= target
-        .terminal()
-        .painted_conversation
+    let terminal = target.terminal();
+    built.replace_history |= terminal
+        .pending_paint
         .as_ref()
-        .is_some_and(|source| source != &built.source);
+        .map(|pending| &pending.source)
+        .or(terminal.painted_conversation.as_ref())
+        .is_some_and(|source| source != &built.receipt.source);
     built
 }
 
@@ -242,16 +342,17 @@ fn finish_ui_frame(
             .then(|| area.height.unwrap_or(24).saturating_div(3).max(1)),
     });
 
-    let retire_before = transcript.retire_before;
     coding_frame.transcript = transcript.lines;
     coding_frame.transcript_origin = transcript.logical_origin;
     let frame = coding_frame.compose(width);
     BuiltUiFrame {
-        source: state.source().clone(),
+        receipt: PaintReceipt {
+            source: state.source().clone(),
+            revision: transcript.history_revision,
+            first: transcript.first_block,
+            retire: transcript.retire_before,
+        },
         frame,
-        retire_before,
-        first_block: transcript.first_block,
-        history_revision: transcript.history_revision,
         replace_history: transcript.history_revision != state.painted_history_revision,
         history: transcript.history,
     }
@@ -337,7 +438,7 @@ mod tests {
     }
 
     #[test]
-    fn source_switches_replace_history_and_failed_paints_do_not_acknowledge() {
+    fn only_completed_matching_paints_acknowledge_history() {
         let session = crate::session::new("test", "test", 0, &std::env::current_dir().unwrap());
         let mut terminal = UiState::default();
         assert!(!history_frame(&mut terminal, 24).replace_history);
@@ -366,37 +467,57 @@ mod tests {
                 &Theme::default(),
             )
         };
-        let unpainted_blocks = child.blocks.len();
+        let main_blocks = terminal.conversation.blocks.len();
+        let child_blocks = child.blocks.len();
         let first_child_block = child.blocks[0].id;
-        let (main_revision, foreign_frame) = {
+        let foreign_frame = {
             let mut target = RenderTarget::Main {
                 state: &mut terminal,
                 session: &session,
             };
             let built = build(&mut target);
-            assert!(!built.replace_history);
-            let revision = built.history_revision;
-            target.paint(built, |_, _| Ok(())).unwrap();
-            let built = build(&mut target);
-            assert!(!built.replace_history);
-            (revision, built)
+            assert!(!built.replace_history, "initial paint preserves scrollback");
+            let first = target.conversation().blocks[0].id;
+            assert!(built.receipt.retire.is_some_and(|id| id > first));
+            target
+                .paint_step(built, |_, _| Ok(RenderProgress::Pending))
+                .unwrap();
+            assert_eq!(target.conversation().blocks.len(), main_blocks);
+            assert!(!target.conversation().buffer_initialized);
+            assert!(target.terminal().painted_conversation.is_none());
+            build(&mut target)
         };
-        {
+        let child_revision = {
             let mut target = RenderTarget::Subagent {
                 conversation: &mut child,
                 session: &session,
                 compact_enabled: None,
                 terminal: &mut terminal,
             };
+            let render_revision = target.terminal().runtime.render_revision();
+            target
+                .continue_paint(|_| panic!("must not advance the main replay through the child"))
+                .unwrap();
+            assert!(target.terminal().runtime.render_revision() > render_revision);
+            assert!(target.terminal().runtime.render_due());
+            let main_revision = foreign_frame.receipt.revision;
             assert!(
                 target
                     .paint(foreign_frame, |_, _| panic!("wrong-source paint"))
                     .is_err()
             );
             let built = build(&mut target);
-            assert_eq!(built.history_revision, main_revision);
-            assert!(built.replace_history);
-            assert!(built.retire_before.is_some_and(|id| id > first_child_block));
+            assert_eq!(built.receipt.revision, main_revision);
+            assert!(
+                built.replace_history,
+                "switching away from a pending source"
+            );
+            assert!(
+                built
+                    .receipt
+                    .retire
+                    .is_some_and(|id| id > first_child_block)
+            );
             assert!(
                 target
                     .paint(built, |_, _| anyhow::bail!("paint failed"))
@@ -404,24 +525,70 @@ mod tests {
             );
             assert!(!target.conversation().buffer_initialized);
             assert_eq!(target.conversation().painted_history_revision, 0);
-            assert_eq!(target.conversation().blocks.len(), unpainted_blocks);
+            assert_eq!(target.conversation().blocks.len(), child_blocks);
             let retry = build(&mut target);
             assert!(retry.replace_history);
-            target.paint(retry, |_, _| Ok(())).unwrap();
-            assert!(target.conversation().blocks.len() < unpainted_blocks);
+            let revision = retry.receipt.revision;
+            target
+                .paint_step(retry, |_, _| Ok(RenderProgress::Pending))
+                .unwrap();
+            assert!(!target.conversation().buffer_initialized);
+            assert_eq!(target.conversation().blocks.len(), child_blocks);
+            revision
+        };
+        {
+            let mut target = RenderTarget::Main {
+                state: &mut terminal,
+                session: &session,
+            };
+            target
+                .continue_paint(|_| panic!("must not advance the child replay through main"))
+                .unwrap();
+            assert!(build(&mut target).replace_history);
+            assert!(!target.conversation().buffer_initialized);
+            assert_eq!(target.conversation().blocks.len(), main_blocks);
+        }
+        {
+            let mut target = RenderTarget::Subagent {
+                conversation: &mut child,
+                session: &session,
+                compact_enabled: None,
+                terminal: &mut terminal,
+            };
+            target
+                .continue_paint(|_| Ok(RenderProgress::Pending))
+                .unwrap();
+            assert!(
+                target
+                    .continue_paint(|_| anyhow::bail!("replay flush failed"))
+                    .is_err()
+            );
+            assert!(!target.conversation().buffer_initialized);
+            assert_eq!(target.conversation().blocks.len(), child_blocks);
+            target
+                .continue_paint(|_| Ok(RenderProgress::Complete))
+                .unwrap();
+            assert!(target.conversation().buffer_initialized);
+            assert_eq!(
+                target.conversation().painted_history_revision,
+                child_revision
+            );
+            assert!(target.conversation().blocks.len() < child_blocks);
+            assert!(target.terminal().pending_paint.is_none());
             assert!(!build(&mut target).replace_history);
         }
-        assert_eq!(
-            terminal.conversation.painted_history_revision,
-            main_revision
-        );
+        assert!(!terminal.conversation.buffer_initialized);
+        assert_eq!(terminal.conversation.blocks.len(), main_blocks);
         {
             let mut target = RenderTarget::Main {
                 state: &mut terminal,
                 session: &session,
             };
             let returned = build(&mut target);
-            assert!(returned.replace_history);
+            assert!(
+                returned.replace_history,
+                "switching away from a completed source"
+            );
             target.paint(returned, |_, _| Ok(())).unwrap();
             assert!(!build(&mut target).replace_history);
         }
@@ -538,6 +705,80 @@ mod tests {
     }
 
     #[test]
+    fn editor_input_preserves_history_before_and_after_budget_eviction() {
+        const OVERFLOW_BLOCKS: usize = 512;
+        const OUTPUT_ROWS: usize = 40;
+        let output = (0..OUTPUT_ROWS)
+            .map(|row| format!("history row {row}: retained terminal content"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let session = crate::session::new("test", "test", 0, &std::env::current_dir().unwrap());
+        for budget in [
+            phi_tui::HistoryBudget::default(),
+            phi_tui::HistoryBudget {
+                terminal_bytes: 400_000,
+                ..phi_tui::HistoryBudget::default()
+            },
+        ] {
+            let mut state = UiState::default();
+            state
+                .conversation
+                .transcript_tail
+                .set_history_budget(budget);
+            let mut appended_blocks = 0;
+            for block_count in [1, OVERFLOW_BLOCKS] {
+                state.editor.clear();
+                for _ in 0..block_count {
+                    state.conversation.push_agent_result_block(
+                        "tool",
+                        &output,
+                        phi_tui::BlockStatus::Success,
+                    );
+                    appended_blocks += 1;
+                    let built = history_frame(&mut state, 24);
+                    RenderTarget::Main {
+                        state: &mut state,
+                        session: &session,
+                    }
+                    .paint(built, |_, _| Ok(()))
+                    .unwrap();
+                }
+                if block_count == OVERFLOW_BLOCKS {
+                    assert!(state.conversation.blocks.len() < appended_blocks);
+                } else {
+                    assert_eq!(state.conversation.blocks.len(), appended_blocks);
+                }
+                let baseline = history_frame(&mut state, 24);
+                assert!(!baseline.replace_history);
+                let retained_blocks = state.conversation.blocks.len();
+                let projection_revision = state.conversation.projection_revision;
+                let initial_rows = baseline.frame.lines.len();
+                let mut longest_frame = initial_rows;
+                for input_length in [1, 20, 76, 77, 78, 79, 80, 81, 160, 320, 1, 0] {
+                    let draft = "x".repeat(input_length);
+                    state.editor.set_text(&draft);
+                    let built = history_frame(&mut state, 24);
+                    assert!(!built.replace_history, "draft length {input_length}");
+                    assert_eq!(built.receipt.revision, baseline.receipt.revision);
+                    assert_eq!(built.receipt.first, baseline.receipt.first);
+                    assert_eq!(built.receipt.retire, baseline.receipt.retire);
+                    assert_eq!(state.conversation.projection_revision, projection_revision);
+                    assert_eq!(state.editor.text(), draft);
+                    longest_frame = longest_frame.max(built.frame.lines.len());
+                    RenderTarget::Main {
+                        state: &mut state,
+                        session: &session,
+                    }
+                    .paint(built, |_, _| Ok(()))
+                    .unwrap();
+                    assert_eq!(state.conversation.blocks.len(), retained_blocks);
+                }
+                assert!(longest_frame > initial_rows, "editor did not wrap");
+            }
+        }
+    }
+
+    #[test]
     fn history_window_survives_resize_and_repeated_expansion() {
         let mut state = UiState::default();
         state
@@ -559,17 +800,17 @@ mod tests {
             );
         }
         let initial = history_frame(&mut state, 24);
-        let first = initial.retire_before.expect("retained history");
+        let first = initial.receipt.retire.expect("retained history");
         state.conversation.retire_transcript_before(first);
         state.conversation.buffer_first_block = Some(first);
         assert!(state.conversation.blocks.len() < 250);
         let resized = history_frame(&mut state, 60);
-        assert_eq!(resized.retire_before, Some(first));
-        assert_eq!(resized.history_revision, initial.history_revision);
+        assert_eq!(resized.receipt.retire, Some(first));
+        assert_eq!(resized.receipt.revision, initial.receipt.revision);
         for _ in 0..4 {
             assert!(state.conversation.toggle_all_collapsible_blocks());
             let built = history_frame(&mut state, 24);
-            assert_eq!(built.retire_before, Some(first));
+            assert_eq!(built.receipt.retire, Some(first));
             assert!(built.replace_history);
             RenderTarget::Main {
                 state: &mut state,

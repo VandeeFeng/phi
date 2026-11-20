@@ -8,6 +8,19 @@ use crate::runtime::attachment::{AgentAttachment, AgentCatalog};
 #[derive(Default)]
 pub(in crate::interactive) struct AgentMentions {
     catalog: AgentCatalog,
+    registration: Option<(String, Option<phi_sdk::agent_manager::AgentRegistrationId>)>,
+    events: Option<tokio::sync::broadcast::Receiver<crate::runtime::attachment::AgentEvent>>,
+    pending: Option<
+        tokio::task::JoinHandle<Result<AgentCatalog, phi_sdk::agent_instance::AgentInstanceError>>,
+    >,
+}
+
+impl Drop for AgentMentions {
+    fn drop(&mut self) {
+        if let Some(task) = self.pending.take() {
+            task.abort();
+        }
+    }
 }
 
 impl AgentMentions {
@@ -15,7 +28,40 @@ impl AgentMentions {
         &mut self,
         attachment: &AgentAttachment,
     ) -> anyhow::Result<&AgentCatalog> {
-        self.catalog = attachment.supported_agents().await?;
+        let registration = (attachment.id().to_string(), attachment.registration_id()?);
+        if self.registration.as_ref() != Some(&registration) {
+            if let Some(task) = self.pending.take() {
+                task.abort();
+            }
+            self.registration = Some(registration);
+            self.catalog = AgentCatalog::default();
+            self.events = None;
+        }
+        let mut refresh = self.events.is_none();
+        let events = self.events.get_or_insert_with(|| attachment.subscribe());
+        loop {
+            use crate::runtime::attachment::AgentEvent;
+            use tokio::sync::broadcast::error::TryRecvError;
+            match events.try_recv() {
+                Ok(
+                    AgentEvent::RuntimeReplaced | AgentEvent::PumpFailed | AgentEvent::Lagged(_),
+                )
+                | Err(TryRecvError::Lagged(_)) => refresh = true,
+                Ok(_) => {}
+                Err(TryRecvError::Empty | TryRecvError::Closed) => break,
+            }
+        }
+        if refresh {
+            if let Some(task) = self.pending.take() {
+                task.abort();
+            }
+            let attachment = attachment.clone();
+            self.pending = Some(tokio::spawn(
+                async move { attachment.supported_agents().await },
+            ));
+        } else if self.pending.as_ref().is_some_and(|task| task.is_finished()) {
+            self.catalog = self.pending.take().unwrap().await??;
+        }
         Ok(&self.catalog)
     }
 }

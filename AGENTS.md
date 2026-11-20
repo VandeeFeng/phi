@@ -25,6 +25,7 @@ clear SDK boundary
 - [`phi-sdk` design](docs/design-sdk.md)
 - [Hooks and handlers](docs/design-hook.md)
 - [`phi-tui` design](docs/tui/design-tui.md)
+- [TUI performance and measurement](docs/tui/design-tui-performance.md)
 - [`phi-interactive` design](docs/design-interactive.md)
 - [`phi-remote` and Gateway design](docs/design-remote.md)
 - [`phi-remote` setup](phi-remote/README.md)
@@ -63,9 +64,7 @@ Before modifying a crate, read its local `AGENTS.md`:
 
 ## Common commands
 
-ALWAYS use `test.sh` for phi tests.
-
-set timeout 600s.
+ALWAYS use `test.sh` for phi tests and set test's timeout to 600s.
 
 ```bash
 ./test.sh full                       # parallel workspace tests and checks
@@ -76,4 +75,8 @@ set timeout 600s.
 ./test.sh check                      # check, fmt and whitespace
 ```
 
-`TEST_REPEAT_ROUNDS` configures repeat count. The helper requires Bash and `setsid`; each job isolates Session/config/temp data under `/tmp/` and deletes it on exit. Logs remain in the printed `/tmp/phi-validation-*` directory; existing Sessions are untouched.
+Defaults: 4 build jobs, 8 test threads, no debug info and an 8G memory cap per job. Override with `CARGO_BUILD_JOBS`, `RUST_TEST_THREADS` and `TEST_MEMORY_MAX`; `TEST_REPEAT_ROUNDS` configures repeat count. The helper requires Bash, `setsid` and a user systemd manager; Cargo suites do not overlap. Each job isolates Session/config/temp data under `/tmp/` and deletes it on exit. Logs remain in the printed `/tmp/phi-validation-*` directory; existing Sessions are untouched.
+
+## Benchmarks
+
+See [benchmark workflows and metrics](phi-tui/benches/README.md) for rendering/input probes, commands, fixture isolation and historical measurements. Benchmarks are separate from correctness tests; artifacts stay under `/tmp/`. PTY output arrival is not graphical-terminal presentation, and timings are observations rather than CI thresholds.

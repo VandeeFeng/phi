@@ -85,9 +85,15 @@ impl TrackedBlock {
     }
 
     pub fn set_body(&mut self, body: BlockBody) {
+        let unchanged_text = matches!(
+            (&self.block.body, &body),
+            (BlockBody::Text(current), BlockBody::Text(next)) if **current == **next
+        );
         self.block.body = body;
-        self.content_epoch = self.content_epoch.saturating_add(1);
-        self.invalidate_layout();
+        if !unchanged_text {
+            self.content_epoch = self.content_epoch.saturating_add(1);
+            self.invalidate_layout();
+        }
     }
 
     pub fn append_text(&mut self, text: &str) {
@@ -108,6 +114,65 @@ impl TrackedBlock {
 mod tests {
     use super::*;
     use crate::{BlockRole, BlockStatus, ThemeColor, TranscriptRenderRequest, TranscriptTail};
+
+    #[test]
+    fn identical_text_replacement_preserves_layout_and_adopts_shared_storage() {
+        for text in [
+            "",
+            "plain text",
+            "中文 e\u{301} 👩‍💻",
+            "[link][id]\n\n[id]: /target",
+        ] {
+            let mut block = TrackedBlock::from(TranscriptBlock::text(text));
+            block.append_text(" appended");
+            let before = block.view(1, BlockRole::Assistant, true);
+            let clocks = (before.content_epoch, before.layout_revision);
+            let request = TranscriptRenderRequest {
+                width: 40,
+                row_budget: 128,
+                projection_revision: 0,
+                theme_revision: 0,
+                expansion_key_hint: None,
+                text_expansion_row_limit: None,
+            };
+            let mut tail = TranscriptTail::default();
+            let initial = tail.materialize([before].into_iter(), request);
+            let shared: std::sync::Arc<str> = format!("{text} appended").into();
+            block.set_body(BlockBody::Text(crate::BlockText::shared(shared.clone())));
+            let after = block.view(1, BlockRole::Assistant, true);
+            assert_eq!((after.content_epoch, after.layout_revision), clocks);
+            let BlockBody::Text(crate::BlockText::Shared(stored)) = &block.body else {
+                panic!("committed text must adopt shared storage");
+            };
+            assert!(std::sync::Arc::ptr_eq(stored, &shared));
+            let committed = tail.materialize(
+                [after].into_iter(),
+                TranscriptRenderRequest {
+                    projection_revision: 1,
+                    ..request
+                },
+            );
+            assert_eq!(committed.lines, initial.lines);
+            assert!(std::sync::Arc::ptr_eq(
+                &initial.history.chunks()[0],
+                &committed.history.chunks()[0],
+            ));
+        }
+    }
+
+    #[test]
+    fn changed_text_and_body_kind_still_replace_the_source() {
+        for (original, replacement) in [("old text", "new text"), ("甲", "乙")] {
+            assert_eq!(original.len(), replacement.len());
+            let mut block = TrackedBlock::from(TranscriptBlock::text(original));
+            block.set_body(BlockBody::Text(replacement.into()));
+            let replaced = block.view(1, BlockRole::Assistant, true);
+            assert_eq!((replaced.content_epoch, replaced.layout_revision), (1, 1));
+            block.set_body(BlockBody::Output(replacement.into()));
+            let replaced = block.view(1, BlockRole::Event, true);
+            assert_eq!((replaced.content_epoch, replaced.layout_revision), (2, 2));
+        }
+    }
 
     #[test]
     fn append_after_body_kind_change_replaces_the_incremental_source() {

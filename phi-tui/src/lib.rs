@@ -8,8 +8,8 @@ pub use layout::CodingFrame;
 pub use render::{
     Cursor, Frame, HistoryBudget, HistoryFootprint, HistorySnapshot, ImageProtocol, Overlay,
     OverlayAnchor, OverlayFrame, OverlayLayer, OverlayMargin, OverlayOptions, OverlaySize,
-    RenderState, StyledLine, StyledSegment, TerminalImage, Theme, ThemeColor, TuiRenderer,
-    render_markdown, render_overlay_layers, resolve_overlay_frame, text,
+    RenderProgress, RenderState, StyledLine, StyledSegment, TerminalImage, Theme, ThemeColor,
+    TuiRenderer, render_markdown, render_overlay_layers, resolve_overlay_frame, text,
 };
 pub use runtime::{
     ComposedFrame, CursorPosition, FocusId, InputContext, InputOutcome, KeyBinding,

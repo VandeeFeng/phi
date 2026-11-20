@@ -1,5 +1,5 @@
 use crate::interactive::state::{self, UiState};
-use crate::interactive::{release_transcript_snapshot, sync_transcript_metadata};
+use crate::interactive::{release_transcript_snapshot, sync_transcript_projection};
 use crate::runtime::attachment::{AgentAttachment, AgentEvent};
 use crate::session::Session;
 use phi_sdk::PhiEvent;
@@ -17,7 +17,14 @@ pub(in crate::interactive) async fn drain_agent_events(
     loop {
         match events.try_recv() {
             Ok(AgentEvent::Phi(envelope)) if is_main_event(&envelope, client.id()) => {
-                if matches!(envelope.event, PhiEvent::TurnFinished { .. }) {
+                if matches!(
+                    envelope.event,
+                    PhiEvent::TurnStarted { .. }
+                        | PhiEvent::UserInputInjected { .. }
+                        | PhiEvent::AssistantFinished { .. }
+                        | PhiEvent::ToolCallFinished { .. }
+                        | PhiEvent::TurnFinished { .. }
+                ) {
                     sync_metadata = true;
                 }
                 changed |= apply_phi_event(envelope.event, state);
@@ -95,7 +102,7 @@ pub(in crate::interactive) async fn drain_agent_events(
         }
     }
     if sync_metadata && let Ok(transcript) = client.transcript().await {
-        sync_transcript_metadata(session, &transcript);
+        changed |= sync_transcript_projection(session, &mut state.conversation, &transcript);
     }
     changed
 }
@@ -136,7 +143,9 @@ fn apply_phi_event(event: PhiEvent, state: &mut UiState) -> bool {
     match &event {
         PhiEvent::SubmissionDiscarded {
             submission_id,
-            reason: phi_sdk::turn::SubmissionDiscardReason::DispatchFailed,
+            reason:
+                phi_sdk::turn::SubmissionDiscardReason::DispatchFailed
+                | phi_sdk::turn::SubmissionDiscardReason::Withdrawn,
         } => state
             .queued_submissions
             .retain(|input| &input.submission_id != submission_id),
@@ -243,6 +252,115 @@ mod tests {
                 assert_eq!(is_main_event(&envelope, &instance), expected);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn footer_context_refreshes_before_turn_finishes() {
+        let (root, policy, runtime) = crate::runtime::preparation::tests::session_test_runtime();
+        policy.install(&runtime.preparation);
+        let mut session = crate::session::new("local", "test", 128_000, &root);
+        session
+            .transcript
+            .append_user_message("context already committed to the agent");
+        session.append_assistant_message(
+            None,
+            None,
+            vec![phi_sdk::transcript::ContentBlock::Text {
+                text: "response".into(),
+            }],
+            "local".into(),
+            phi_sdk::providers::ProviderApi::OpenAiCompletions,
+            "test".into(),
+            phi_sdk::transcript::Usage {
+                input: 100,
+                output: 20,
+                cache_read: 5,
+                cost: 0.25,
+                ..Default::default()
+            },
+            "stop".into(),
+        );
+        let agent = crate::runtime::preparation::SessionWorkflows::new(
+            runtime.sessions.clone(),
+            runtime.preparation.clone(),
+        )
+        .unwrap()
+        .start_session(session.clone(), false)
+        .await
+        .unwrap();
+        let attachment = AgentAttachment::new(
+            &agent,
+            runtime.sessions.session_access(agent.instance().id()),
+            runtime.preparation.clone(),
+        );
+        let expected_tokens = attachment
+            .transcript()
+            .await
+            .unwrap()
+            .estimated_context_tokens();
+        assert!(expected_tokens > 0);
+        let (sender, mut events) = tokio::sync::broadcast::channel(16);
+        let mut state = UiState::default();
+        for event in [
+            PhiEvent::TurnStarted {
+                submission_id: None,
+                prompt: "context already committed to the agent".into(),
+                source: "interactive".into(),
+            },
+            PhiEvent::UserInputInjected {
+                submission_id: None,
+                prompt: "additional context".into(),
+                source: "interactive".into(),
+            },
+            PhiEvent::AssistantFinished {
+                id: "assistant".into(),
+                content: Vec::new(),
+                response: String::new(),
+                display: String::new(),
+                usage: phi_sdk::PhiUsage {
+                    input_tokens: 100,
+                    output_tokens: 20,
+                    cache_read: 5,
+                    cost: 0.25,
+                    ..Default::default()
+                },
+                has_tool_calls: true,
+            },
+            PhiEvent::ToolCallFinished {
+                id: "tool".into(),
+                output: "tool result".into(),
+                is_error: false,
+                details: None,
+            },
+        ] {
+            session.total_estimated_tokens = 0;
+            sender
+                .send(AgentEvent::Phi(phi_sdk::PhiEventEnvelope {
+                    id: "event".into(),
+                    emitted_at: chrono::Utc::now(),
+                    session_id: attachment.id().to_string(),
+                    turn_id: Some("turn".into()),
+                    message_id: None,
+                    agent_id: None,
+                    parent_agent_id: None,
+                    parent_tool_call_id: None,
+                    event,
+                }))
+                .unwrap();
+            drain_agent_events(&attachment, &mut events, &mut state, &mut session).await;
+            assert_eq!(session.total_estimated_tokens, expected_tokens);
+            assert_eq!(state.conversation.usage.input, 100);
+            assert_eq!(state.conversation.usage.output, 20);
+            assert_eq!(state.conversation.usage.cache_read, 5);
+            assert_eq!(state.conversation.usage.cost, 0.25);
+            assert_eq!(state.conversation.usage.context_tokens, expected_tokens);
+        }
+        runtime
+            .sessions
+            .shutdown(phi_sdk::lifecycle::SessionEndReason::Quit)
+            .await
+            .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

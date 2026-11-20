@@ -27,6 +27,7 @@ Architecture: [application](../docs/design-interactive.md), [runtime boundaries]
 - `src/commands.rs` — application command definitions, grammar, typed invocations, reserved names and declaration aggregation/projection; no UI matching or execution.
 - `src/resources/` — discovery/selection, Prompt/Skill loading, resource declarations/expansion and diagnostics; not the command registry.
 - `src/interactive/mod.rs` — terminal event loop, transcript metadata synchronization and read-only save notices.
+- `src/interactive/terminal_input.rs` — deadline-aware async terminal stream consumption using shared TUI event normalization.
 - `src/interactive/agent/` — main recovery/submission/queue projection and passive child observations/details.
 - `src/interactive/controller.rs` / `commands.rs` — typed command execution, local handlers and accepted transactional transitions.
 - `src/interactive/completion.rs` — presentation-only completion ranking and fuzzy matching shared by slash input, argument hints and mentions.
@@ -105,6 +106,9 @@ Architecture: [application](../docs/design-interactive.md), [runtime boundaries]
 - MCP snapshots/events are SDK-canonical; UI owns drafts/forms, application owns scoped acceptance. Contract changes are full reloads, never in-place tool mutation. `/mcp-auth` is diagnostic-only, not OAuth or a wire feature.
 - Commands/components/background tasks never write directly to terminal. Use typed effects/channels and render in the main loop. Initial diagnostics go to stderr before terminal entry; protocol stdout is framing-only.
 - Use TuiRuntime focus/contexts/overlays/invalidation, TerminalGuard and explicit root Frame. Widgets emit typed UiAction; controllers retain reply authority. Preserve editor/overlay state during recovery.
+- Keep terminal input event-driven and single-owner; never mix stream consumption with synchronous terminal reads. Release input before terminal restoration.
+- Paint input mutations before the next observation round. Passive child/activity/catalog reads must not suspend input turns; cancel obsolete reads and reject stale-target results.
+- Separate observation freshness from visible invalidation: hidden data changes alone do not repaint the selected conversation or closed panels. See [event-loop design](../docs/design-interactive.md#interactive-event-loop).
 - MCP and Lua are always compiled; configuration controls loading/activation. Do not make phi-tui depend on SDK or application.
 
 ## Related

@@ -17,6 +17,9 @@ pub fn pad(text: &str, width: usize) -> String {
 }
 
 pub fn truncate(text: &str, width: usize) -> String {
+    if text.len() <= width {
+        return text.to_string();
+    }
     let mut end = 0;
     let mut used = 0;
     for grapheme in text.graphemes(true) {
@@ -92,20 +95,57 @@ impl Fragment for WrapFragment<'_> {
     }
 }
 
+fn wrap_words(source: &str) -> Box<dyn Iterator<Item = WrapFragment<'_>> + '_> {
+    if source.as_bytes().contains(&b'\x1b') {
+        return Box::new(
+            WordSeparator::new()
+                .find_words(source)
+                .map(|word| WrapFragment {
+                    text: word.word,
+                    whitespace: word.whitespace,
+                }),
+        );
+    }
+    let mut boundaries = unicode_linebreak::linebreaks(source)
+        .filter(|(end, _)| !matches!(source[..*end].chars().next_back(), Some('-' | '\u{ad}')))
+        .map(|(end, _)| end)
+        .collect::<Vec<_>>();
+    // Match textwrap's final-boundary replacement even after suppressing hyphen breaks.
+    boundaries.pop();
+    let boundaries = boundaries
+        .into_iter()
+        .chain(std::iter::once(source.len()))
+        .filter(|end| *end > 0);
+    let mut start = 0;
+    Box::new(boundaries.map(move |end| {
+        let word = &source[start..end];
+        start = end;
+        let text = word.trim_end_matches(' ');
+        WrapFragment {
+            text,
+            whitespace: &word[text.len()..],
+        }
+    }))
+}
+
 fn wrap_line(source: &str, width: usize) -> Vec<&str> {
     if display_width(source) <= width {
         return vec![source.trim_end_matches(' ')];
     }
     let mut fragments = Vec::new();
-    for word in WordSeparator::new().find_words(source) {
+    for word in wrap_words(source) {
+        if display_width(word.text) <= width {
+            fragments.push(word);
+            continue;
+        }
         let mut start = 0;
         let mut used = 0;
         // textwrap's forced word breaks count code points rather than graphemes.
-        for (index, grapheme) in word.word.grapheme_indices(true) {
+        for (index, grapheme) in word.text.grapheme_indices(true) {
             let grapheme_width = display_width(grapheme);
             if used > 0 && used + grapheme_width > width {
                 fragments.push(WrapFragment {
-                    text: &word.word[start..index],
+                    text: &word.text[start..index],
                     whitespace: "",
                 });
                 start = index;
@@ -114,7 +154,7 @@ fn wrap_line(source: &str, width: usize) -> Vec<&str> {
             used += grapheme_width;
         }
         fragments.push(WrapFragment {
-            text: &word.word[start..],
+            text: &word.text[start..],
             whitespace: word.whitespace,
         });
     }
@@ -135,6 +175,9 @@ fn wrap_line(source: &str, width: usize) -> Vec<&str> {
 }
 
 pub fn display_width(text: &str) -> usize {
+    if text.is_ascii() && !text.as_bytes().contains(&b'\r') {
+        return text.len();
+    }
     UnicodeWidthStr::width(text)
 }
 
@@ -245,6 +288,94 @@ fn pad_in_place(text: &mut String, width: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn word_boundaries_match_unicode_separator() {
+        let check = |text: &str| {
+            let actual = wrap_words(text)
+                .map(|word| (word.text, word.whitespace))
+                .collect::<Vec<_>>();
+            let expected = WordSeparator::new()
+                .find_words(text)
+                .map(|word| (word.word, word.whitespace))
+                .collect::<Vec<_>>();
+            assert_eq!(actual, expected, "{text:?}");
+        };
+        for first in 0..=127_u8 {
+            for second in 0..=127_u8 {
+                let bytes = [first, second];
+                check(std::str::from_utf8(&bytes).unwrap());
+            }
+        }
+        let parts = [
+            "",
+            "abc",
+            " ",
+            "  ",
+            "-",
+            "\u{ad}",
+            "\t",
+            "\r\n",
+            "中文",
+            "（中）",
+            "e\u{301}",
+            "👩‍💻",
+            "🇨🇳",
+            "\u{a0}",
+            "\u{200b}",
+            "\u{2060}",
+            "لا",
+            "https://a/b",
+            "\x1b[31mred\x1b[0m",
+            "\x1b]8;;https://a\x1b\\link\x1b]8;;\x1b\\",
+        ];
+        for first in parts {
+            for second in parts {
+                for third in parts {
+                    check(&format!("{first}{second}{third}"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ascii_width_matches_unicode_width() {
+        for first in 0..=127_u8 {
+            for second in 0..=127_u8 {
+                let bytes = [first, second];
+                let text = std::str::from_utf8(&bytes).unwrap();
+                assert_eq!(
+                    display_width(text),
+                    UnicodeWidthStr::width(text),
+                    "{text:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn truncation_preserves_grapheme_prefixes() {
+        for unit in ["", "abc", "中文", "e\u{301}", "👩‍💻", "🇨🇳", "👨‍👩‍👧‍👦", "\r\n", "لا"]
+        {
+            for repetitions in 1..=4 {
+                let text = unit.repeat(repetitions);
+                for padding in [0, 4, 40] {
+                    let text = format!("{text}{}", " ".repeat(padding));
+                    for width in 0..=text.len() + 1 {
+                        let mut used = 0;
+                        let expected = text
+                            .graphemes(true)
+                            .take_while(|grapheme| {
+                                used += display_width(grapheme);
+                                used <= width
+                            })
+                            .collect::<String>();
+                        assert_eq!(truncate(&text, width), expected, "{text:?}, width {width}");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn wrapping_preserves_graphemes_and_row_budgets() {

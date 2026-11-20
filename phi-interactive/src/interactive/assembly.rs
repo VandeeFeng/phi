@@ -26,6 +26,7 @@ pub(super) struct InteractiveFeatures {
     pub(super) extensions: bool,
     pub(super) agent_mentions: bool,
     pub(super) workflow_observation: bool,
+    pub(super) queue_editing: bool,
 }
 
 impl InteractiveFeatures {
@@ -59,6 +60,7 @@ impl InteractiveFeatures {
             return supported;
         }
         match action {
+            UiAction::EditQueuedMessages => self.queue_editing,
             UiAction::RunExtensionKeybinding(_) => self.extensions,
             UiAction::Pick(value) if value.starts_with("login:") => self.authentication,
             UiAction::Pick(value) if value.starts_with("rewind:") => self.navigation,
@@ -154,6 +156,7 @@ pub(super) struct InteractiveComponents<'a> {
     pub(super) shell: Option<super::commands::ShellCommands>,
     pub(super) agent_mentions: Option<super::components::mentions::AgentMentions>,
     pub(super) workflow_observation: Option<super::components::workflow::WorkflowRefresh>,
+    queue_editing: bool,
 }
 
 impl<'a> InteractiveComponents<'a> {
@@ -178,6 +181,7 @@ impl<'a> InteractiveComponents<'a> {
             shell: None,
             agent_mentions: None,
             workflow_observation: None,
+            queue_editing: false,
         }
     }
 
@@ -202,6 +206,7 @@ impl<'a> InteractiveComponents<'a> {
             extensions: self.extensions.is_some(),
             agent_mentions: self.agent_mentions.is_some(),
             workflow_observation: self.workflow_observation.is_some(),
+            queue_editing: self.queue_editing,
         }
     }
 }
@@ -228,6 +233,7 @@ pub async fn run_interactive(
         session::SessionPicker::new(SessionSelection::Embedded(workflows.clone()))
             .with_deletion(session::SessionDeletion::new(sessions.clone())),
     );
+    components.queue_editing = true;
     components.memory = Some(&memory);
     components.navigation = Some(&workflows);
     components.mcp_auth = Some(&mcp_auth);
@@ -374,6 +380,13 @@ mod tests {
                 .resolve(phi_tui::InputContext::Editor, &phi_tui::KeyInput::Ctrl('t'))
                 .is_none()
         );
+        for context in [
+            phi_tui::InputContext::Editor,
+            phi_tui::InputContext::custom("slash_menu"),
+            phi_tui::InputContext::custom("file_mentions"),
+        ] {
+            assert_eq!(bindings.resolve(context, &phi_tui::KeyInput::AltUp), None);
+        }
         assert_eq!(
             bindings.resolve(phi_tui::InputContext::Editor, &phi_tui::KeyInput::CtrlDown),
             Some(UiAction::CycleSwitch(1))
@@ -391,6 +404,7 @@ mod tests {
         }
         for action in [
             UiAction::ToggleTasks,
+            UiAction::EditQueuedMessages,
             UiAction::Pick("switch:configure".into()),
             UiAction::DeletePick("resume:session".into()),
             UiAction::McpElicitationSubmit(Some(serde_json::json!({}))),
@@ -676,6 +690,7 @@ impl InteractiveFeatures {
             extensions: true,
             agent_mentions: true,
             workflow_observation: true,
+            queue_editing: true,
         }
     }
 }

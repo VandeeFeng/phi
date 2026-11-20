@@ -30,6 +30,7 @@ pub enum SubmissionDiscardReason {
     #[default]
     DispatchFailed,
     Cancelled,
+    Withdrawn,
 }
 
 /// Prompt content carried by a submission: text, images, and injected context.

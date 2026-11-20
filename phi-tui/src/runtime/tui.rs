@@ -3,8 +3,8 @@ use std::time::{Duration, Instant};
 use super::mounts::WidgetRuntime;
 use crate::{
     FocusId, Frame, InputContext, InputOutcome, KeyBindingResolver, KeyInput, MountOptions,
-    RenderArea, Theme, TuiRenderer, Widget, WidgetHandle, poll_key_input_with_timeout,
-    render_overlay_layers,
+    Overlay, RenderArea, RenderProgress, Theme, TuiRenderer, Widget, WidgetHandle,
+    poll_key_input_with_timeout, render_overlay_layers,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -45,8 +45,12 @@ impl RenderInvalidator {
 
     pub fn request_with_priority(&mut self, priority: RenderPriority) {
         self.revision = self.revision.saturating_add(1);
+        self.priority = if self.requested {
+            self.priority.max(priority)
+        } else {
+            priority
+        };
         self.requested = true;
-        self.priority = self.priority.max(priority);
     }
 
     pub fn is_requested(&self) -> bool {
@@ -140,8 +144,9 @@ pub struct TuiRuntime<A: 'static> {
     bindings: KeyBindingResolver<A>,
     render: RenderScheduler,
     min_render_interval: Duration,
-    last_render_at: Option<Instant>,
+    last_frame_at: Option<Instant>,
     last_terminal_size: Option<(u16, u16)>,
+    pending_render: Option<RenderRequest>,
     terminal_focused: bool,
 }
 
@@ -152,8 +157,9 @@ impl<A: 'static> Default for TuiRuntime<A> {
             bindings: KeyBindingResolver::default(),
             render: RenderScheduler::default(),
             min_render_interval: Duration::from_millis(16),
-            last_render_at: None,
+            last_frame_at: None,
             last_terminal_size: None,
+            pending_render: None,
             terminal_focused: true,
         }
     }
@@ -303,15 +309,19 @@ impl<A: 'static> TuiRuntime<A> {
 
     pub fn poll_event_with_timeout(&mut self, timeout: Duration) -> anyhow::Result<RuntimeEvent> {
         let event = RuntimeEvent::from_key_input(poll_key_input_with_timeout(timeout)?);
+        self.accept_event(&event);
+        Ok(event)
+    }
+
+    pub fn accept_event(&mut self, event: &RuntimeEvent) {
         match event {
             RuntimeEvent::Resize => self.request_immediate_render(),
             RuntimeEvent::TerminalFocus(focused) => {
-                self.terminal_focused = focused;
+                self.terminal_focused = *focused;
                 self.request_render();
             }
             RuntimeEvent::Idle | RuntimeEvent::Key(_) => {}
         }
-        Ok(event)
     }
 
     pub fn terminal_focused(&self) -> bool {
@@ -336,7 +346,9 @@ impl<A: 'static> TuiRuntime<A> {
             .last_terminal_size
             .is_some_and(|previous| previous != size);
         self.last_terminal_size = Some(size);
-        self.request_render_when(resized);
+        if resized {
+            self.request_immediate_render();
+        }
         Ok(resized)
     }
 
@@ -370,34 +382,24 @@ impl<A: 'static> TuiRuntime<A> {
         self.min_render_interval = interval;
     }
 
-    fn mark_rendered_now(&mut self) {
-        self.last_render_at = Some(Instant::now());
-    }
-
     pub fn render_due(&self) -> bool {
         self.render_requested()
-            && self.last_render_at.is_none_or(|last_render_at| {
-                last_render_at.elapsed()
-                    >= self.render_interval_for_priority(self.render.priority())
-            })
+            && self
+                .render_wait_duration()
+                .is_none_or(|wait| wait.is_zero())
     }
 
     pub fn render_wait_duration(&self) -> Option<Duration> {
         if !self.render_requested() {
             return None;
         }
-        let last_render_at = self.last_render_at?;
+        let last_frame_at = self.last_frame_at?;
         self.render_interval_for_priority(self.render.priority())
-            .checked_sub(last_render_at.elapsed())
+            .checked_sub(last_frame_at.elapsed())
     }
 
     fn next_render_request(&mut self) -> Option<RenderRequest> {
         self.render.next_request()
-    }
-
-    fn mark_rendered(&mut self, request: RenderRequest) {
-        self.render.mark_rendered(request);
-        self.mark_rendered_now();
     }
 
     pub fn render_revision(&self) -> u64 {
@@ -463,10 +465,104 @@ impl<A: 'static> TuiRuntime<A> {
         base: Frame,
         theme: &Theme,
     ) -> anyhow::Result<()> {
+        self.paint_owned_frame(area, base, theme, |frame, overlays| {
+            renderer
+                .render_materialized_with_overlays(frame, overlays)
+                .map(|()| RenderProgress::Complete)
+        })
+        .map(|_| ())
+    }
+
+    /// Paint once; resume pending history with `continue_render`.
+    pub fn render_owned_frame_step(
+        &mut self,
+        renderer: &mut TuiRenderer,
+        area: RenderArea,
+        base: Frame,
+        theme: &Theme,
+    ) -> anyhow::Result<RenderProgress> {
+        self.paint_owned_frame(area, base, theme, |frame, overlays| {
+            renderer.render_materialized_step(frame, overlays)
+        })
+    }
+
+    fn paint_owned_frame(
+        &mut self,
+        area: RenderArea,
+        base: Frame,
+        theme: &Theme,
+        paint: impl FnOnce(Frame, &[Overlay<'_>]) -> anyhow::Result<RenderProgress>,
+    ) -> anyhow::Result<RenderProgress> {
         let request = self.next_render_request();
-        let composed = self.compose_owned(area, base, theme);
-        let result = paint_composed(renderer, area, composed);
-        self.finish_render(request, result)
+        let ComposedFrame { frame, overlays } = self.compose_owned(area, base, theme);
+        let overlays = render_overlay_layers(
+            &overlays,
+            area.width,
+            area.height.unwrap_or(frame.lines.len()),
+        );
+        self.finish_frame_paint(request, paint(frame, &overlays))
+    }
+
+    fn finish_frame_paint(
+        &mut self,
+        request: Option<RenderRequest>,
+        result: anyhow::Result<RenderProgress>,
+    ) -> anyhow::Result<RenderProgress> {
+        // A replay-only flush does not create a new frame or restart its deadline.
+        if result.is_ok() {
+            self.last_frame_at = Some(Instant::now());
+        }
+        self.finish_render_step(request, result)
+    }
+
+    pub fn render_pending(&self) -> bool {
+        self.pending_render.is_some()
+    }
+
+    /// Advance history; resize requests a fresh frame.
+    pub fn continue_render(
+        &mut self,
+        renderer: &mut TuiRenderer,
+    ) -> anyhow::Result<RenderProgress> {
+        let result = renderer.continue_render().map(|progress| {
+            progress.unwrap_or_else(|| {
+                self.request_immediate_render();
+                RenderProgress::Pending
+            })
+        });
+        self.finish_render_step(None, result)
+    }
+
+    fn finish_render_step(
+        &mut self,
+        request: Option<RenderRequest>,
+        result: anyhow::Result<RenderProgress>,
+    ) -> anyhow::Result<RenderProgress> {
+        let request = match (request, self.pending_render.take()) {
+            (Some(current), Some(pending)) => RenderRequest {
+                priority: current.priority.max(pending.priority),
+                ..current
+            },
+            (Some(request), None) | (None, Some(request)) => request,
+            (None, None) => RenderRequest {
+                revision: self.render.revision(),
+                priority: RenderPriority::Normal,
+            },
+        };
+        match result {
+            Ok(RenderProgress::Pending) => {
+                self.pending_render = Some(request);
+                Ok(RenderProgress::Pending)
+            }
+            Ok(RenderProgress::Complete) => {
+                self.render.mark_rendered(request);
+                Ok(RenderProgress::Complete)
+            }
+            Err(error) => {
+                self.request_render_with_priority(request.priority);
+                Err(error)
+            }
+        }
     }
 
     pub fn render_if_requested(
@@ -482,52 +578,13 @@ impl<A: 'static> TuiRuntime<A> {
         Ok(true)
     }
 
-    fn finish_render(
-        &mut self,
-        request: Option<RenderRequest>,
-        result: anyhow::Result<()>,
-    ) -> anyhow::Result<()> {
-        if let Err(error) = result {
-            if let Some(request) = request {
-                self.request_render_with_priority(request.priority);
-            }
-            return Err(error);
-        }
-        if let Some(request) = request {
-            self.mark_rendered(request);
-        } else {
-            self.mark_rendered_now();
-        }
-        Ok(())
-    }
-
     fn render_interval_for_priority(&self, priority: RenderPriority) -> Duration {
         match priority {
-            RenderPriority::Immediate => Duration::ZERO,
-            RenderPriority::Interactive => self.min_render_interval / 4,
+            RenderPriority::Immediate | RenderPriority::Interactive => Duration::ZERO,
             RenderPriority::Normal => self.min_render_interval,
             RenderPriority::Animation | RenderPriority::Background => self.min_render_interval * 2,
         }
     }
-}
-
-fn paint_composed(
-    renderer: &mut TuiRenderer,
-    area: RenderArea,
-    composed: ComposedFrame,
-) -> anyhow::Result<()> {
-    let ComposedFrame { frame, overlays } = composed;
-    let rendered_overlays = render_overlay_layers(
-        &overlays,
-        area.width,
-        area.height.unwrap_or(frame.lines.len()),
-    );
-    renderer.render_materialized_with_overlays(
-        frame.lines,
-        &rendered_overlays,
-        frame.cursor,
-        frame.logical_origin,
-    )
 }
 
 #[cfg(test)]
@@ -563,6 +620,35 @@ mod tests {
 
     fn focused_options(context: InputContext) -> MountOptions {
         MountOptions::after_root(context).focusable()
+    }
+
+    #[test]
+    fn external_events_preserve_focus_resize_and_input_scheduling() {
+        let mut runtime = TuiRuntime::<Action>::new();
+        runtime.set_min_render_interval(Duration::from_secs(60));
+        runtime.accept_event(&RuntimeEvent::TerminalFocus(false));
+        assert!(!runtime.terminal_focused());
+        let request = runtime.next_render_request().unwrap();
+        runtime
+            .finish_frame_paint(Some(request), Ok(RenderProgress::Complete))
+            .unwrap();
+
+        runtime.accept_event(&RuntimeEvent::TerminalFocus(true));
+        assert!(runtime.terminal_focused());
+        assert!(runtime.render_requested());
+        assert!(!runtime.render_due());
+
+        runtime.accept_event(&RuntimeEvent::Resize);
+        assert!(runtime.render_due());
+        let request = runtime.next_render_request().unwrap();
+        runtime
+            .finish_frame_paint(Some(request), Ok(RenderProgress::Complete))
+            .unwrap();
+
+        runtime.accept_event(&RuntimeEvent::Key(KeyInput::Char('x')));
+        assert!(!runtime.render_requested());
+        runtime.accept_event(&RuntimeEvent::Idle);
+        assert!(!runtime.render_requested());
     }
 
     #[test]
@@ -641,7 +727,9 @@ mod tests {
             |_| Action::Submit,
         );
         let request = runtime.next_render_request().expect("mount render request");
-        runtime.mark_rendered(request);
+        runtime
+            .finish_frame_paint(Some(request), Ok(RenderProgress::Complete))
+            .unwrap();
 
         runtime.update_widget(handle, |_| {});
 
@@ -649,18 +737,92 @@ mod tests {
     }
 
     #[test]
-    fn failed_render_requeues_the_consumed_priority() {
+    fn input_preempts_background_render_without_timer_wait() {
         let mut runtime = TuiRuntime::<Action>::new();
-        runtime.request_render_with_priority(RenderPriority::Immediate);
-        let request = runtime.next_render_request();
+        runtime.set_min_render_interval(Duration::from_secs(60));
+        runtime.mount(
+            TestWidget {
+                outcome: InputOutcome::Consumed,
+            },
+            MountOptions::input(InputContext::Editor).focused(),
+            |_| Action::Submit,
+        );
+        let request = runtime.next_render_request().unwrap();
+        runtime
+            .finish_frame_paint(Some(request), Ok(RenderProgress::Complete))
+            .unwrap();
+        runtime.request_render_with_priority(RenderPriority::Background);
+        assert!(!runtime.render_due());
 
+        assert!(runtime.dispatch_key(KeyInput::Char('x')).is_consumed());
+
+        assert!(runtime.render_due());
+        assert_eq!(runtime.render_wait_duration(), None);
+        let request = runtime.next_render_request().unwrap();
+        runtime
+            .finish_render_step(Some(request), Err(anyhow::anyhow!("paint failed")))
+            .unwrap_err();
+        assert!(runtime.render_due());
+    }
+
+    #[test]
+    fn replay_batches_do_not_restart_the_frame_deadline() {
+        let mut runtime = TuiRuntime::<Action>::new();
+        let interval = Duration::from_secs(60);
+        runtime.set_min_render_interval(interval);
+        runtime.request_render();
+        let request = runtime.next_render_request();
+        runtime
+            .finish_frame_paint(request, Ok(RenderProgress::Pending))
+            .unwrap();
+        runtime.request_render_with_priority(RenderPriority::Background);
+        runtime.last_frame_at = Some(Instant::now() - interval);
+        assert!(!runtime.render_due());
+
+        let frame_time = Instant::now() - interval * 2;
+        runtime.last_frame_at = Some(frame_time);
+        for progress in [RenderProgress::Pending, RenderProgress::Complete] {
+            runtime.finish_render_step(None, Ok(progress)).unwrap();
+            assert_eq!(runtime.last_frame_at, Some(frame_time));
+            assert!(runtime.render_requested());
+            assert!(runtime.render_due());
+        }
+    }
+
+    #[test]
+    fn pending_paint_keeps_completion_unacknowledged_and_failure_retryable() {
+        let mut runtime = TuiRuntime::<Action>::new();
+        runtime.request_interactive_render();
+        let request = runtime.next_render_request().unwrap();
+        assert_eq!(
+            runtime
+                .finish_render_step(Some(request), Ok(RenderProgress::Pending))
+                .unwrap(),
+            RenderProgress::Pending
+        );
+        assert!(runtime.render_pending());
+        assert_ne!(runtime.render.last_rendered_revision, request.revision);
+        runtime.request_render_with_priority(RenderPriority::Background);
+        let later = runtime.next_render_request().unwrap();
+        assert_eq!(later.priority, RenderPriority::Background);
+        runtime
+            .finish_frame_paint(Some(later), Ok(RenderProgress::Pending))
+            .unwrap();
+        assert_ne!(runtime.render.last_rendered_revision, later.revision);
         assert!(
             runtime
-                .finish_render(request, Err(anyhow::anyhow!("paint failed")))
+                .finish_render_step(None, Err(anyhow::anyhow!("output failed")))
                 .is_err()
         );
-        assert!(runtime.render_requested());
-        assert_eq!(runtime.render.priority(), RenderPriority::Immediate);
+        assert!(!runtime.render_pending());
+        assert!(runtime.render_due());
+        let retry = runtime.next_render_request().unwrap();
+        assert_eq!(retry.priority, RenderPriority::Interactive);
+        runtime
+            .finish_render_step(Some(retry), Ok(RenderProgress::Complete))
+            .unwrap();
+        assert_eq!(runtime.render.last_rendered_revision, retry.revision);
+        assert!(!runtime.render_pending());
     }
 
     #[test]

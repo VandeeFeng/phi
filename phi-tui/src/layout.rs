@@ -13,8 +13,9 @@ pub struct CodingFrame {
 }
 
 impl CodingFrame {
+    /// Transcript rows must already be fitted to `width`, as returned by `TranscriptTail`.
     pub fn compose(mut self, width: u16) -> Frame {
-        self.fit(width);
+        self.fit_chrome(width);
         let mut lines = Vec::new();
         lines.extend(self.transcript);
         lines.extend(self.status);
@@ -44,11 +45,10 @@ impl CodingFrame {
         }
     }
 
-    fn fit(&mut self, width: u16) {
+    fn fit_chrome(&mut self, width: u16) {
         for line in self
-            .transcript
+            .status
             .iter_mut()
-            .chain(self.status.iter_mut())
             .chain(self.editor.iter_mut())
             .chain(self.menu.iter_mut())
             .chain(self.footer.iter_mut())
@@ -74,7 +74,7 @@ mod tests {
                 for width in 0..=20 {
                     for menu_cursor in [None, Some(Cursor { row: 1, col: 0 })] {
                         let frame = CodingFrame {
-                            transcript: vec![line("history"); transcript_rows],
+                            transcript: vec![line("history").fit(width); transcript_rows],
                             status: vec![line("status"); status_rows],
                             editor: vec![line("editor"); 2],
                             menu: vec![line("menu"); 2],
@@ -105,9 +105,68 @@ mod tests {
     }
 
     #[test]
+    fn fitted_transcript_preserves_lines_and_chrome_layout() {
+        let image = crate::TerminalImage::from_base64(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+            "image/png",
+        )
+        .unwrap();
+        for width in [0, 1, 4, 24, 80] {
+            for menu_cursor in [None, Some(Cursor { row: 0, col: 0 })] {
+                let mut coding = CodingFrame {
+                    transcript: vec![
+                        line("history 中文 e\u{301}"),
+                        StyledLine::rich_segments([crate::StyledSegment::new(
+                            "linked history",
+                            ThemeColor::Success,
+                        )
+                        .with_link_uri(Some("https://example.com".into()))]),
+                        StyledLine::image(image.clone()),
+                    ],
+                    status: vec![line("status wider than a narrow terminal")],
+                    editor: vec![line("editor 中文")],
+                    menu: vec![line("menu")],
+                    footer: vec![line("footer")],
+                    editor_cursor: Some(Cursor { row: 0, col: 1 }),
+                    transcript_origin: 42,
+                    menu_cursor,
+                };
+                for line in &mut coding.transcript {
+                    line.fit_mut(width);
+                }
+                let mut expected_lines = coding.transcript.clone();
+                expected_lines.extend(
+                    coding
+                        .status
+                        .iter()
+                        .chain(&coding.editor)
+                        .chain(&coding.menu)
+                        .chain(&coding.footer)
+                        .cloned()
+                        .map(|line| line.fit(width)),
+                );
+                let composed = coding.compose(width);
+                assert_eq!(composed.lines, expected_lines);
+                assert_eq!(
+                    composed.cursor,
+                    Some(Cursor {
+                        row: if menu_cursor.is_some() { 5 } else { 4 },
+                        col: if menu_cursor.is_some() { 0 } else { 1 },
+                    })
+                );
+                assert_eq!(composed.logical_origin, 42);
+            }
+        }
+    }
+
+    #[test]
     fn keeps_full_transcript_and_offsets_editor_cursor() {
         let frame = CodingFrame {
-            transcript: vec![line("one"), line("two"), line("three")],
+            transcript: vec![
+                line("one").fit(20),
+                line("two").fit(20),
+                line("three").fit(20),
+            ],
             status: vec![line("status")],
             editor: vec![line("editor")],
             editor_cursor: Some(Cursor { row: 0, col: 3 }),

@@ -815,6 +815,17 @@ impl AgentAttachment {
             .await
     }
 
+    pub(crate) async fn withdraw_submissions(
+        &self,
+        ids: Vec<phi_sdk::turn::SubmissionId>,
+    ) -> Result<Vec<phi_sdk::turn::SubmissionId>, AgentInstanceError> {
+        self.session_binding()
+            .map_err(operation_error)?
+            .instance()
+            .withdraw_submissions(ids)
+            .await
+    }
+
     pub(crate) async fn abort(&self) -> Result<(), AgentInstanceError> {
         if let Some(gateway) = self.gateway() {
             gateway.abort().await.map_err(operation_error)?;

@@ -3,6 +3,7 @@
 
 use std::time::{Duration, Instant};
 
+use crossterm::event::EventStream;
 use phi_tui::{NotifyKind, RenderPriority, TerminalGuard, TuiRenderer};
 
 #[cfg(test)]
@@ -24,6 +25,7 @@ mod memory;
 mod overlays;
 mod render;
 mod state;
+mod terminal_input;
 mod workspace;
 
 use components::format;
@@ -51,20 +53,40 @@ use assembly::InteractiveComponents;
 use assembly::InteractiveFeatures;
 pub(crate) use assembly::run_gateway;
 pub use assembly::run_interactive;
-use components::input::{UiAction, poll_action};
+use components::input::{UiAction, handle_terminal_event};
 use components::permission::answer_mcp_elicitation;
 use components::permission::{answer_permission, drain_permission_requests};
 #[cfg(test)]
 use components::picker::switch::{save_switches, set_switch_alias};
 use controller::InteractiveController;
 use diagnostics::report_resource_diagnostics;
-use phi_tui::{KeyInput, poll_key_input_with_timeout};
-use render::{render_current_target, render_frame};
+use phi_tui::{KeyInput, RuntimeEvent};
+use render::{render_current_target, render_frame, render_if_due};
 use state::{UiState, state_from_session};
+use terminal_input::next_terminal_event;
 
 const SAVE_STATUS_INTERVAL: Duration = Duration::from_millis(100);
 const SHUTDOWN_HOOK_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const INTERRUPTED_EXIT_CODE: i32 = 130;
+
+enum InputBarrier {
+    NewPrompt,
+}
+
+async fn next_round_event(
+    events: &mut (impl futures_util::Stream<Item = std::io::Result<crossterm::event::Event>> + Unpin),
+    wait: Duration,
+    barrier: Option<InputBarrier>,
+) -> anyhow::Result<RuntimeEvent> {
+    if let Some(InputBarrier::NewPrompt) = barrier {
+        // A key already waiting belongs to the old focus, not the unpainted prompt.
+        return match next_terminal_event(events, Duration::ZERO).await? {
+            RuntimeEvent::Key(_) => Ok(RuntimeEvent::Idle),
+            event => Ok(event),
+        };
+    }
+    next_terminal_event(events, wait).await
+}
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 enum ShutdownState {
@@ -123,7 +145,12 @@ fn release_transcript_snapshot(session: &mut Session) {
     session.transcript.switch_snapshots.clear();
 }
 
-fn sync_transcript_metadata(session: &mut Session, transcript: &Transcript) {
+fn sync_transcript_projection(
+    session: &mut Session,
+    conversation: &mut components::conversation::ConversationView,
+    transcript: &Transcript,
+) -> bool {
+    let changed = conversation.refresh_usage(session, transcript);
     session.transcript.id = transcript.id.clone();
     session.transcript.leaf_id = transcript.leaf_id.clone();
     session.transcript.created_at = transcript.created_at.clone();
@@ -132,7 +159,8 @@ fn sync_transcript_metadata(session: &mut Session, transcript: &Transcript) {
     session.transcript.total_cost = transcript.total_cost;
     session.transcript.total_cache_read = transcript.total_cache_read;
     session.transcript.total_cache_write = transcript.total_cache_write;
-    session.total_estimated_tokens = transcript.estimated_context_tokens();
+    session.total_estimated_tokens = conversation.usage.context_tokens;
+    changed
 }
 
 async fn run(
@@ -205,6 +233,7 @@ async fn run(
         )
         .await;
     let mut terminal_guard = TerminalGuard::enter()?;
+    let mut terminal_events = EventStream::new();
     render_current_target(
         &mut renderer,
         &mut subagents,
@@ -213,7 +242,6 @@ async fn run(
         &agent_instance,
     )
     .await?;
-    let mut needs_render = false;
 
     if let Some(extensions) = &components.extensions {
         extensions.ready_hook_notices(agent_instance.clone());
@@ -239,7 +267,8 @@ async fn run(
         }};
     }
 
-    loop {
+    'interactive: loop {
+        let mut needs_render = false;
         if let Some(authentication) = &mut components.authentication {
             needs_render |= authentication.poll(&mut state).await;
         }
@@ -312,13 +341,14 @@ async fn run(
                 .runtime
                 .request_render_with_priority(RenderPriority::Background);
         }
+        let mut prompt_opened = false;
         match subagents
             .interaction_owner(&agent_instance, pending_interaction.as_ref())
             .await
         {
             Ok((owner, requests)) => {
                 interaction_owner = owner;
-                needs_render |= drain_permission_requests(
+                let interaction_changed = drain_permission_requests(
                     &interaction_owner,
                     agent_instance.id(),
                     requests,
@@ -326,6 +356,8 @@ async fn run(
                     &mut state,
                 )
                 .await;
+                prompt_opened = interaction_changed && pending_interaction.is_some();
+                needs_render |= interaction_changed;
             }
             Err(error) => {
                 state.notify(
@@ -365,338 +397,340 @@ async fn run(
                 .runtime
                 .request_render_with_priority(RenderPriority::Animation);
         }
-        state.runtime.terminal_resized()?;
-
-        state.runtime.request_render_when(needs_render);
-        needs_render = false;
-        if state.runtime.render_due() {
-            render_current_target(
-                &mut renderer,
-                &mut subagents,
-                &mut state,
-                session,
-                &agent_instance,
-            )
-            .await?;
-        }
-
-        let input_timeout = subagents.input_timeout(&state, Instant::now());
-        if let Some(action) =
-            handle_active_subagent_input(&mut subagents, &agent_instance, &mut state, input_timeout)
-                .await?
-        {
-            match action {
-                ActiveSubagentAction::Quit => break,
-                ActiveSubagentAction::Render => needs_render = true,
-                ActiveSubagentAction::None => {}
-            }
-            state.runtime.request_render_when(needs_render);
-            tokio::task::yield_now().await;
-            continue;
-        }
-
         let no_agents = Default::default();
         let supported_agents = if let Some(mentions) = &mut components.agent_mentions {
             mentions.refresh(&agent_instance).await?
         } else {
             &no_agents
         };
-        let input_timeout = subagents.input_timeout(&state, Instant::now());
-        let action = poll_action(
-            &mut state,
-            &mut last_ctrl_c,
-            supported_agents,
-            input_timeout,
-        )?;
-        if !features.action(&action) {
-            let message = match &action {
-                UiAction::DeletePick(value) if value.starts_with("resume:") => {
-                    "Session deletion is unavailable in this interface. Use embedded local mode."
-                }
-                _ => "This action is unavailable in this interface.",
-            };
-            state.notify(NotifyKind::Info, message);
-            continue;
-        }
-        match action {
-            UiAction::None | UiAction::SurfaceKey { .. } => {}
-            UiAction::Resize => needs_render = true,
-            UiAction::RunExtensionKeybinding(id) => {
-                if state
-                    .picker
-                    .as_ref()
-                    .is_some_and(|picker| matches!(picker.kind, state::PickerKind::Rewind))
-                {
-                    materialize_transcript_snapshot(session, agent_instance.transcript().await?);
-                }
-                if let Some(extensions) = &components.extensions {
-                    extensions.run_keybinding(id, agent_instance.clone(), &state, session);
-                }
-                release_transcript_snapshot(session);
-                needs_render = true;
-            }
-            UiAction::Quit => break,
-            UiAction::CancelSubagent(id) => {
-                if let Err(error) = subagents.cancel(&id, &agent_instance).await {
-                    state.notify(
-                        NotifyKind::Warning,
-                        format!("failed to cancel subagent: {error}"),
-                    );
-                }
-                needs_render = true;
-            }
-            UiAction::EnterSubagent(id) => {
-                match subagents.open(id, &agent_instance).await {
-                    Ok(true) => activities::close_tasks(&mut state),
-                    Ok(false) => {
-                        state.notify(NotifyKind::Warning, "subagent session is not available")
-                    }
-                    Err(error) => state.notify(
-                        NotifyKind::Warning,
-                        format!("failed to open subagent: {error}"),
-                    ),
-                }
-                needs_render = true;
-            }
-            UiAction::ToggleTasks => {
-                activities::toggle_tasks(&mut state);
-                needs_render = true;
-            }
-            UiAction::OpenTaskOwner(id) => {
-                activities::open_owner(id, &mut subagents, &agent_instance, &mut state).await;
-                needs_render = true;
-            }
-            UiAction::OpenMemoryAnchor(id) => {
-                let mut controller = interactive_controller!();
-                controller.open_memory_anchor(&id).await;
-                needs_render = true;
-            }
-            UiAction::CloseActiveOverlay => {
-                overlays::close_active(&mut state);
-                needs_render = true;
-            }
-            UiAction::CancelRun => {
-                cancel_run(&agent_instance, &mut state).await;
-                needs_render = true;
-            }
-            UiAction::ToggleAllBlocksExpanded => {
-                needs_render |= state.conversation.toggle_all_collapsible_blocks();
-            }
-            UiAction::BackgroundRunningBash => {
-                activities::open_current_bash(
-                    &agent_instance,
-                    agent_instance.id().as_str(),
-                    &mut state,
-                )
-                .await;
-                needs_render = true;
-            }
-            UiAction::CloseBashSelector => {
-                state.close_bash_selector();
-                needs_render = true;
-            }
-            UiAction::BackgroundBash { owner, id } => {
-                activities::background_bash(&agent_instance, &owner, &id, &mut state).await;
-                needs_render = true;
-            }
-            UiAction::StopBash { owner, id } => {
-                activities::stop_bash(&agent_instance, &owner, &id, &mut state).await;
-                needs_render = true;
-            }
-            UiAction::OpenBashOutput { owner, id } => {
-                activities::open_bash_output(&agent_instance, owner, &id, &mut state).await;
-                needs_render = true;
-            }
-            UiAction::PermissionAllowOnce => {
-                answer_permission(
-                    &interaction_owner,
-                    &mut pending_interaction,
-                    &mut state,
-                    session,
-                    PermissionDecision::AllowOnce,
-                )
-                .await;
-                needs_render = true;
-            }
-            UiAction::PermissionAllowAlways => {
-                let pattern = pending_permission_pattern(&pending_interaction);
-                answer_permission(
-                    &interaction_owner,
-                    &mut pending_interaction,
-                    &mut state,
-                    session,
-                    PermissionDecision::AllowAlways(pattern),
-                )
-                .await;
-                needs_render = true;
-            }
-            UiAction::PermissionDeny => {
-                answer_permission(
-                    &interaction_owner,
-                    &mut pending_interaction,
-                    &mut state,
-                    session,
-                    PermissionDecision::Deny,
-                )
-                .await;
-                needs_render = true;
-            }
-            UiAction::McpElicitationSubmit(content) => {
-                answer_mcp_elicitation(
-                    &mut interaction_owner,
-                    &mut pending_interaction,
-                    &mut state,
-                    phi_sdk::extension::mcp::McpElicitationResponse::Accept { content },
-                )
-                .await;
-                needs_render = true;
-            }
-            UiAction::McpElicitationDecline => {
-                answer_mcp_elicitation(
-                    &mut interaction_owner,
-                    &mut pending_interaction,
-                    &mut state,
-                    phi_sdk::extension::mcp::McpElicitationResponse::Decline,
-                )
-                .await;
-                needs_render = true;
-            }
-            UiAction::McpElicitationCancel => {
-                answer_mcp_elicitation(
-                    &mut interaction_owner,
-                    &mut pending_interaction,
-                    &mut state,
-                    phi_sdk::extension::mcp::McpElicitationResponse::Cancel,
-                )
-                .await;
-                needs_render = true;
-            }
-            UiAction::McpElicitationOpenUrl(url) => {
-                if let Err(error) = mcp::open_url(&url) {
-                    state.notify(
-                        NotifyKind::Warning,
-                        format!("failed to open MCP URL: {error}"),
-                    );
-                }
-                needs_render = true;
-            }
-            UiAction::Pick(value) => {
-                let previous_session_id = session.id.clone();
-                if !mcp_actions
-                    .handle_pick(&value, &agent_instance, &mut state)
-                    .await
-                {
-                    interactive_controller!().select_picker_value(value).await;
-                }
-                if session.id != previous_session_id {
-                    // History revisions are view-local; a new Session must replace old scrollback.
-                    // finish() is exit cleanup and would expose an unsynchronized intermediate frame.
-                    renderer.invalidate_history();
-                }
-                needs_render = true;
-            }
-            action @ (UiAction::SetSwitchAlias { .. }
-            | UiAction::CycleSwitchField { .. }
-            | UiAction::DeletePick(_)) => {
-                interactive_controller!().handle_picker_action(action).await;
-                needs_render = true;
-            }
-            UiAction::CycleSwitch(direction) => {
-                interactive_controller!().cycle_switch(direction).await;
-                needs_render = true;
-            }
-            UiAction::AdjustThinkingLevel(direction) => {
-                interactive_controller!()
-                    .adjust_thinking_level(direction)
-                    .await;
-                needs_render = true;
-            }
-            UiAction::Submit {
-                query_prompt,
-                display,
-                history_entry,
-                dispatch,
-            } => {
-                if display.starts_with('!') && components.shell.is_none() {
-                    state.notify(
-                        NotifyKind::Warning,
-                        "Shell commands are unavailable in this interface.",
-                    );
-                    continue;
-                }
-                if let Some(shell) = &components.shell
-                    && shell.execute(&display, &mut state, &agent_instance).await
-                {
-                    state.editor.add_history_entry(history_entry);
-                    needs_render = true;
-                    continue;
-                }
-                let command = match CommandRegistry::new(&capabilities.extension_commands)
-                    .resolve(&display)
-                {
-                    Ok(command) => command,
-                    Err(error) => {
-                        state.notify(NotifyKind::Warning, error.to_string());
-                        needs_render = true;
-                        continue;
-                    }
-                };
-                if let Some(command) = command {
-                    let previous_session_id = session.id.clone();
-                    interactive_controller!()
-                        .execute_command(&display, command)
-                        .await;
-                    if session.id != previous_session_id {
-                        render_current_target(
-                            &mut renderer,
-                            &mut subagents,
-                            &mut state,
-                            session,
-                            &agent_instance,
-                        )
-                        .await?;
-                        needs_render = false;
-                    } else {
-                        needs_render = true;
-                    }
-                    continue;
-                }
-                let directed = match directed_agent_invocation(&display, supported_agents) {
-                    Some(Ok(constraint)) => Some(constraint),
-                    Some(Err(error)) => {
-                        state.notify(NotifyKind::Error, error);
-                        needs_render = true;
-                        continue;
-                    }
-                    None => None,
-                };
-                state.editor.add_history_entry(history_entry);
-                let mut turn_prompt = phi_sdk::turn::TurnPrompt {
-                    prompt: query_prompt.user_prompt.clone(),
-                    source: phi_sdk::lifecycle::UserPromptSubmitSource::Interactive,
-                    injected_context: query_prompt.injected_context,
-                    images: Vec::new(),
-                    tool_policy: Default::default(),
-                };
-                if directed.is_some() {
-                    turn_prompt.prompt = display.clone();
-                }
-                submit_prompt(
-                    turn_prompt,
-                    display,
-                    query_prompt.user_prompt,
-                    &mut state,
-                    session,
-                    &mut agent_instance,
-                    dispatch,
-                    directed,
-                )
-                .await;
-                needs_render = true;
-            }
-        }
-
         state.runtime.request_render_when(needs_render);
+        needs_render = false;
+        if prompt_opened {
+            state.runtime.request_immediate_render();
+        }
+        let event = next_round_event(
+            &mut terminal_events,
+            subagents.input_timeout(&state, Instant::now()),
+            prompt_opened.then_some(InputBarrier::NewPrompt),
+        )
+        .await?;
+        'input: {
+            if matches!(event, RuntimeEvent::Idle) {
+                break 'input;
+            }
+            state.runtime.accept_event(&event);
+            if let Some(action) =
+                handle_active_subagent_input(&mut subagents, &agent_instance, &mut state, &event)
+                    .await?
+            {
+                match action {
+                    ActiveSubagentAction::Quit => break 'interactive,
+                    ActiveSubagentAction::Render => needs_render = true,
+                    ActiveSubagentAction::None => {}
+                }
+                break 'input;
+            }
+
+            let action =
+                handle_terminal_event(&mut state, &mut last_ctrl_c, supported_agents, event)?;
+            if !features.action(&action) {
+                let message = match &action {
+                    UiAction::DeletePick(value) if value.starts_with("resume:") => {
+                        "Session deletion is unavailable in this interface. Use embedded local mode."
+                    }
+                    _ => "This action is unavailable in this interface.",
+                };
+                state.notify(NotifyKind::Info, message);
+                break 'input;
+            }
+            match action {
+                UiAction::None | UiAction::SurfaceKey { .. } => {}
+                UiAction::Resize => needs_render = true,
+                UiAction::RunExtensionKeybinding(id) => {
+                    if state
+                        .picker
+                        .as_ref()
+                        .is_some_and(|picker| matches!(picker.kind, state::PickerKind::Rewind))
+                    {
+                        materialize_transcript_snapshot(
+                            session,
+                            agent_instance.transcript().await?,
+                        );
+                    }
+                    if let Some(extensions) = &components.extensions {
+                        extensions.run_keybinding(id, agent_instance.clone(), &state, session);
+                    }
+                    release_transcript_snapshot(session);
+                    needs_render = true;
+                }
+                UiAction::Quit => break 'interactive,
+                UiAction::CancelSubagent(id) => {
+                    if let Err(error) = subagents.cancel(&id, &agent_instance).await {
+                        state.notify(
+                            NotifyKind::Warning,
+                            format!("failed to cancel subagent: {error}"),
+                        );
+                    }
+                    needs_render = true;
+                }
+                UiAction::EnterSubagent(id) => {
+                    match subagents.open(id, &agent_instance).await {
+                        Ok(true) => activities::close_tasks(&mut state),
+                        Ok(false) => {
+                            state.notify(NotifyKind::Warning, "subagent session is not available")
+                        }
+                        Err(error) => state.notify(
+                            NotifyKind::Warning,
+                            format!("failed to open subagent: {error}"),
+                        ),
+                    }
+                    needs_render = true;
+                }
+                UiAction::ToggleTasks => {
+                    activities::toggle_tasks(&mut state);
+                    needs_render = true;
+                }
+                UiAction::OpenTaskOwner(id) => {
+                    activities::open_owner(id, &mut subagents, &agent_instance, &mut state).await;
+                    needs_render = true;
+                }
+                UiAction::OpenMemoryAnchor(id) => {
+                    let mut controller = interactive_controller!();
+                    controller.open_memory_anchor(&id).await;
+                    needs_render = true;
+                }
+                UiAction::CloseActiveOverlay => {
+                    overlays::close_active(&mut state);
+                    needs_render = true;
+                }
+                UiAction::CancelRun => {
+                    cancel_run(&agent_instance, &mut state).await;
+                    needs_render = true;
+                }
+                UiAction::EditQueuedMessages => {
+                    agent::edit_queued_messages(&mut state, &agent_instance).await;
+                    needs_render = true;
+                }
+                UiAction::ToggleAllBlocksExpanded => {
+                    needs_render |= state.conversation.toggle_all_collapsible_blocks();
+                }
+                UiAction::BackgroundRunningBash => {
+                    activities::open_current_bash(
+                        &agent_instance,
+                        agent_instance.id().as_str(),
+                        &mut state,
+                    )
+                    .await;
+                    needs_render = true;
+                }
+                UiAction::CloseBashSelector => {
+                    state.close_bash_selector();
+                    needs_render = true;
+                }
+                UiAction::BackgroundBash { owner, id } => {
+                    activities::background_bash(&agent_instance, &owner, &id, &mut state).await;
+                    needs_render = true;
+                }
+                UiAction::StopBash { owner, id } => {
+                    activities::stop_bash(&agent_instance, &owner, &id, &mut state).await;
+                    needs_render = true;
+                }
+                UiAction::OpenBashOutput { owner, id } => {
+                    activities::open_bash_output(&agent_instance, owner, &id, &mut state).await;
+                    needs_render = true;
+                }
+                UiAction::PermissionAllowOnce => {
+                    answer_permission(
+                        &interaction_owner,
+                        &mut pending_interaction,
+                        &mut state,
+                        session,
+                        PermissionDecision::AllowOnce,
+                    )
+                    .await;
+                    needs_render = true;
+                }
+                UiAction::PermissionAllowAlways => {
+                    let pattern = pending_permission_pattern(&pending_interaction);
+                    answer_permission(
+                        &interaction_owner,
+                        &mut pending_interaction,
+                        &mut state,
+                        session,
+                        PermissionDecision::AllowAlways(pattern),
+                    )
+                    .await;
+                    needs_render = true;
+                }
+                UiAction::PermissionDeny => {
+                    answer_permission(
+                        &interaction_owner,
+                        &mut pending_interaction,
+                        &mut state,
+                        session,
+                        PermissionDecision::Deny,
+                    )
+                    .await;
+                    needs_render = true;
+                }
+                UiAction::McpElicitationSubmit(content) => {
+                    answer_mcp_elicitation(
+                        &mut interaction_owner,
+                        &mut pending_interaction,
+                        &mut state,
+                        phi_sdk::extension::mcp::McpElicitationResponse::Accept { content },
+                    )
+                    .await;
+                    needs_render = true;
+                }
+                UiAction::McpElicitationDecline => {
+                    answer_mcp_elicitation(
+                        &mut interaction_owner,
+                        &mut pending_interaction,
+                        &mut state,
+                        phi_sdk::extension::mcp::McpElicitationResponse::Decline,
+                    )
+                    .await;
+                    needs_render = true;
+                }
+                UiAction::McpElicitationCancel => {
+                    answer_mcp_elicitation(
+                        &mut interaction_owner,
+                        &mut pending_interaction,
+                        &mut state,
+                        phi_sdk::extension::mcp::McpElicitationResponse::Cancel,
+                    )
+                    .await;
+                    needs_render = true;
+                }
+                UiAction::McpElicitationOpenUrl(url) => {
+                    if let Err(error) = mcp::open_url(&url) {
+                        state.notify(
+                            NotifyKind::Warning,
+                            format!("failed to open MCP URL: {error}"),
+                        );
+                    }
+                    needs_render = true;
+                }
+                UiAction::Pick(value) => {
+                    let previous_session_id = session.id.clone();
+                    if !mcp_actions
+                        .handle_pick(&value, &agent_instance, &mut state)
+                        .await
+                    {
+                        interactive_controller!().select_picker_value(value).await;
+                    }
+                    if session.id != previous_session_id {
+                        // History revisions are view-local; a new Session must replace old scrollback.
+                        // finish() is exit cleanup and would expose an unsynchronized intermediate frame.
+                        renderer.invalidate_history();
+                    }
+                    needs_render = true;
+                }
+                action @ (UiAction::SetSwitchAlias { .. }
+                | UiAction::CycleSwitchField { .. }
+                | UiAction::DeletePick(_)) => {
+                    interactive_controller!().handle_picker_action(action).await;
+                    needs_render = true;
+                }
+                UiAction::CycleSwitch(direction) => {
+                    interactive_controller!().cycle_switch(direction).await;
+                    needs_render = true;
+                }
+                UiAction::AdjustThinkingLevel(direction) => {
+                    interactive_controller!()
+                        .adjust_thinking_level(direction)
+                        .await;
+                    needs_render = true;
+                }
+                UiAction::Submit {
+                    query_prompt,
+                    display,
+                    history_entry,
+                    dispatch,
+                } => {
+                    if display.starts_with('!') && components.shell.is_none() {
+                        state.notify(
+                            NotifyKind::Warning,
+                            "Shell commands are unavailable in this interface.",
+                        );
+                        break 'input;
+                    }
+                    if let Some(shell) = &components.shell
+                        && shell.execute(&display, &mut state, &agent_instance).await
+                    {
+                        state.editor.add_history_entry(history_entry);
+                        needs_render = true;
+                        break 'input;
+                    }
+                    let command = match CommandRegistry::new(&capabilities.extension_commands)
+                        .resolve(&display)
+                    {
+                        Ok(command) => command,
+                        Err(error) => {
+                            state.notify(NotifyKind::Warning, error.to_string());
+                            needs_render = true;
+                            break 'input;
+                        }
+                    };
+                    if let Some(command) = command {
+                        let previous_session_id = session.id.clone();
+                        interactive_controller!()
+                            .execute_command(&display, command)
+                            .await;
+                        if session.id != previous_session_id {
+                            state.runtime.request_immediate_render();
+                        }
+                        needs_render = true;
+                        break 'input;
+                    }
+                    let directed = match directed_agent_invocation(&display, supported_agents) {
+                        Some(Ok(constraint)) => Some(constraint),
+                        Some(Err(error)) => {
+                            state.notify(NotifyKind::Error, error);
+                            needs_render = true;
+                            break 'input;
+                        }
+                        None => None,
+                    };
+                    state.editor.add_history_entry(history_entry);
+                    let mut turn_prompt = phi_sdk::turn::TurnPrompt {
+                        prompt: query_prompt.user_prompt.clone(),
+                        source: phi_sdk::lifecycle::UserPromptSubmitSource::Interactive,
+                        injected_context: query_prompt.injected_context,
+                        images: Vec::new(),
+                        tool_policy: Default::default(),
+                    };
+                    if directed.is_some() {
+                        turn_prompt.prompt = display.clone();
+                    }
+                    submit_prompt(
+                        turn_prompt,
+                        display,
+                        query_prompt.user_prompt,
+                        &mut state,
+                        session,
+                        &mut agent_instance,
+                        dispatch,
+                        directed,
+                    )
+                    .await;
+                    needs_render = true;
+                }
+            }
+        }
+        if needs_render {
+            state.runtime.request_interactive_render();
+        }
+        // Every non-quitting round reaches one paint decision after observation and input.
+        render_if_due(
+            &mut renderer,
+            &mut subagents,
+            &mut state,
+            session,
+            &agent_instance,
+        )
+        .await?;
         tokio::task::yield_now().await;
     }
 
@@ -710,7 +744,10 @@ async fn run(
         let mut shutdown = ShutdownState::default();
         loop {
             let running_hooks = sessions.running_hook_count()?;
-            let key = poll_key_input_with_timeout(Duration::ZERO)?;
+            let key = match next_terminal_event(&mut terminal_events, Duration::ZERO).await? {
+                RuntimeEvent::Key(key) => key,
+                _ => KeyInput::None,
+            };
             let next = shutdown.advance(running_hooks, key);
             if next != shutdown {
                 match next {
@@ -726,6 +763,7 @@ async fn run(
                     }
                     ShutdownState::ForceExit => {
                         let _ = renderer.finish();
+                        drop(terminal_events);
                         drop(terminal_guard);
                         std::process::exit(INTERRUPTED_EXIT_CODE);
                     }
@@ -744,13 +782,19 @@ async fn run(
             }
         }
     }
-    if let Some(sessions) = &owned_sessions
-        && agent::project_session_notices(&mut state, sessions.take_notices()?, agent_instance.id())
-    {
+    let final_notices = if let Some(sessions) = &owned_sessions {
+        agent::project_session_notices(&mut state, sessions.take_notices()?, agent_instance.id())
+    } else {
+        false
+    };
+    if final_notices {
         subagents.switch_to_main();
+    }
+    if final_notices || state.runtime.render_pending() {
         render_frame(&mut renderer, &mut subagents, &mut state, session)?;
     }
     renderer.finish()?;
+    drop(terminal_events);
     terminal_guard.stop_input()?;
     Ok(())
 }
@@ -773,7 +817,7 @@ pub(crate) async fn verify_subagent_view(
     state.features.activities = true;
     state.editor.replace_text("retained parent draft");
     let mut manager = SubagentProjection::default();
-    manager.poll(main, &mut state).await.unwrap();
+    manager.settle(main, &mut state).await.unwrap();
     select_subagent_view(main, &mut state, task_id).await;
     overlays::open_tasks(&mut state);
     activities::open_owner(task_id.into(), &mut manager, main, &mut state).await;
@@ -808,7 +852,7 @@ pub(crate) async fn verify_subagent_interaction_scope(
     let mut state = state::UiState::default();
     state.features.activities = true;
     let mut manager = SubagentProjection::default();
-    manager.poll(main, &mut state).await.unwrap();
+    manager.settle(main, &mut state).await.unwrap();
     let (owner, requests) = manager
         .interaction_owner(main, Some(pending))
         .await
@@ -848,7 +892,7 @@ async fn select_subagent_view(
     task_id: &str,
 ) {
     activities::TaskRefresh::default()
-        .poll(attachment, state, activities::TaskVisibility::Hidden)
+        .settle(attachment, state, activities::TaskVisibility::Hidden)
         .await;
     assert!(matches!(
         state.runtime.dispatch_key(KeyInput::Ctrl('t')),
@@ -1093,6 +1137,35 @@ pub(crate) async fn verify_gateway_commands(mut attachment: AgentAttachment) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn queued_enter_does_not_reach_an_unpainted_prompt() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+
+        let enter = Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let mut events = futures_util::stream::poll_fn(|cx| receiver.poll_recv(cx));
+        sender.send(Ok(enter.clone())).unwrap();
+        assert_eq!(
+            next_round_event(&mut events, Duration::ZERO, Some(InputBarrier::NewPrompt))
+                .await
+                .unwrap(),
+            RuntimeEvent::Idle
+        );
+        assert_eq!(
+            next_round_event(&mut events, Duration::ZERO, None)
+                .await
+                .unwrap(),
+            RuntimeEvent::Idle
+        );
+        sender.send(Ok(enter)).unwrap();
+        assert_eq!(
+            next_round_event(&mut events, Duration::ZERO, None)
+                .await
+                .unwrap(),
+            RuntimeEvent::Key(KeyInput::Enter)
+        );
+    }
 
     #[test]
     fn shutdown_warns_once_then_ctrl_c_forces_exit() {
@@ -1869,24 +1942,26 @@ mod tests {
         }
 
         fn paint(&mut self) -> BuiltUiFrame {
-            let frame = build_ui_frame(
-                &mut RenderTarget::Main {
-                    state: &mut self.state,
-                    session: &self.session,
-                },
+            let mut target = RenderTarget::Main {
+                state: &mut self.state,
+                session: &self.session,
+            };
+            let built = build_ui_frame(
+                &mut target,
                 RenderArea {
                     width: 80,
                     height: Some(24),
                 },
                 &Theme::default(),
             );
-            self.state.conversation.acknowledge_history_render(
-                frame.history_revision,
-                frame.first_block,
-                frame.retire_before,
-            );
-            self.state.painted_conversation = Some(self.state.conversation.source().clone());
-            frame
+            let mut painted = None;
+            target
+                .paint(built, |_, built| {
+                    painted = Some(built);
+                    Ok(())
+                })
+                .unwrap();
+            painted.unwrap()
         }
     }
 
@@ -2217,7 +2292,7 @@ mod tests {
         );
         let mut refresh = activities::TaskRefresh::default();
         refresh
-            .poll(
+            .settle(
                 &ui.attachment,
                 &mut ui.state,
                 activities::TaskVisibility::Hidden,
@@ -2376,6 +2451,31 @@ mod tests {
         }
         outgoing.state.editor.replace_text("retained task draft");
         let mut refresh = activities::TaskRefresh::default();
+        refresh
+            .poll(
+                &outgoing.attachment,
+                &mut outgoing.state,
+                activities::TaskVisibility::Visible,
+            )
+            .await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let changed = refresh
+                    .poll(
+                        &outgoing.attachment,
+                        &mut outgoing.state,
+                        activities::TaskVisibility::Hidden,
+                    )
+                    .await;
+                assert!(!changed, "hidden checklist reads must not request paint");
+                if !outgoing.state.tasks.progress_lines(160).is_empty() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
         wait_for_tasks(
             &mut refresh,
             &outgoing.attachment,
@@ -2543,7 +2643,7 @@ mod tests {
             ui.drain_until(|ui| !ui.state.conversation.run_active_projection())
                 .await;
             let cancelled = ui.paint();
-            assert_eq!(cancelled.first_block, before.first_block);
+            assert_eq!(cancelled.first_block(), before.first_block());
             assert!(!cancelled.replace_history);
             assert_eq!(
                 ui.state.conversation.blocks[..ids.len()]
@@ -2578,7 +2678,7 @@ mod tests {
             })
             .await;
             let continued = ui.paint();
-            assert_eq!(continued.first_block, before.first_block);
+            assert_eq!(continued.first_block(), before.first_block());
             assert!(!continued.replace_history);
             assert_eq!(ui.state.conversation.blocks_expanded, Some(false));
             assert!(ui.state.conversation.blocks.iter().any(|block| matches!(
@@ -2614,7 +2714,7 @@ mod tests {
                 .conversation
                 .push_text_block(BlockRole::User, "continue after recovery");
             let appended = ui.paint();
-            assert_eq!(appended.first_block, recovered.first_block);
+            assert_eq!(appended.first_block(), recovered.first_block());
             assert!(!appended.replace_history);
             assert_eq!(
                 ui.state.conversation.blocks[..recovered_ids.len()]

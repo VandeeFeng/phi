@@ -16,6 +16,11 @@ use crate::render::image::{
 };
 use crate::{HistorySnapshot, ImageProtocol, StyledLine, StyledSegment, Theme, ThemeColor};
 
+const REPLAY_REGION_ROWS: usize = 2;
+const REPLAY_BATCH_BYTES: usize = 16 * 1024;
+const SET_REPLAY_REGION: &str = "\x1b[1;2r";
+const RESET_SCROLL_REGION: &str = "\x1b[r";
+
 const MIN_WIDTH: u16 = 24;
 const MAX_RENDER_LINES: usize = 2_000;
 const HISTORY_REPLAY_BATCH_ROWS: usize = 64;
@@ -27,6 +32,19 @@ const OSC8_CLOSE: &str = "\x1b]8;;\x1b\\";
 pub struct Cursor {
     pub row: usize,
     pub col: u16,
+}
+
+/// Pending history must not be acknowledged until all output has flushed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenderProgress {
+    Pending,
+    Complete,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RenderMode {
+    Synchronous,
+    Cooperative,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -191,6 +209,7 @@ pub struct RenderState {
     hardware_cursor_row: usize,
     max_lines_rendered: usize,
     previous_content_len: usize,
+    previous_has_overlays: bool,
     clear_on_shrink: bool,
 }
 
@@ -208,6 +227,7 @@ impl Default for RenderState {
             hardware_cursor_row: 0,
             max_lines_rendered: 0,
             previous_content_len: 0,
+            previous_has_overlays: false,
             clear_on_shrink: env::var("PHI_CLEAR_ON_SHRINK").map_or(false, |value| {
                 matches!(value.as_str(), "1" | "true") || !matches!(value.as_str(), "0" | "false")
             }),
@@ -270,6 +290,8 @@ pub struct TuiRenderer {
     history_invalidated: bool,
     history: HistorySnapshot,
     retired_image_ids: Vec<u32>,
+    pending_replay: Option<HistoryReplay>,
+    recovery_needed: bool,
 }
 
 impl TuiRenderer {
@@ -292,6 +314,9 @@ impl TuiRenderer {
 
     pub fn invalidate_history(&mut self) {
         self.history_invalidated = true;
+        if self.pending_replay.take().is_some() {
+            self.recovery_needed = true;
+        }
     }
 
     pub fn new(theme: Theme) -> Self {
@@ -302,6 +327,8 @@ impl TuiRenderer {
             history_invalidated: false,
             history: HistorySnapshot::default(),
             retired_image_ids: Vec::new(),
+            pending_replay: None,
+            recovery_needed: false,
         }
     }
 
@@ -320,21 +347,55 @@ impl TuiRenderer {
         overlays: &[Overlay<'_>],
         cursor: Option<Cursor>,
     ) -> anyhow::Result<()> {
-        self.render_materialized_with_overlays(lines.to_vec(), overlays, cursor, 0)
+        self.render_materialized_with_overlays(
+            Frame {
+                lines: lines.to_vec(),
+                cursor,
+                logical_origin: 0,
+            },
+            overlays,
+        )
     }
 
     pub(crate) fn render_materialized_with_overlays(
         &mut self,
-        lines: Vec<StyledLine>,
+        frame: Frame,
         overlays: &[Overlay<'_>],
-        cursor: Option<Cursor>,
-        logical_origin: usize,
     ) -> anyhow::Result<()> {
-        let stdout = io::stdout();
-        let mut stdout = io::BufWriter::with_capacity(OUTPUT_BUFFER_BYTES, stdout.lock());
-        let (width, height) = size()?;
-        let width = width.saturating_sub(1).max(MIN_WIDTH);
-        let height = height as usize;
+        self.render_materialized(frame, overlays, RenderMode::Synchronous)
+            .map(|_| ())
+    }
+
+    fn paint_frame_step(
+        &mut self,
+        stdout: &mut impl Write,
+        frame: Frame,
+        overlays: &[Overlay<'_>],
+        width: u16,
+        height: usize,
+        mode: RenderMode,
+    ) -> anyhow::Result<RenderProgress> {
+        let result = self.paint_frame(stdout, frame, overlays, width, height, mode);
+        if result.is_err() {
+            self.recover_paint(stdout);
+        }
+        result
+    }
+
+    fn paint_frame(
+        &mut self,
+        stdout: &mut impl Write,
+        frame: Frame,
+        overlays: &[Overlay<'_>],
+        width: u16,
+        height: usize,
+        mode: RenderMode,
+    ) -> anyhow::Result<RenderProgress> {
+        let Frame {
+            lines,
+            cursor,
+            logical_origin,
+        } = frame;
         let show_cursor = cursor.is_some();
         let cursor = cursor.unwrap_or(Cursor {
             row: lines.len().saturating_sub(1),
@@ -369,25 +430,15 @@ impl TuiRenderer {
             col: cursor.col,
         };
         let retained_logical_origin = logical_origin.saturating_add(trimmed_logical_rows);
-        let (painted_origin, origin_discontinuity) =
-            self.state.resolve_painted_origin(retained_logical_origin);
-        let painted_origin =
-            painted_origin.saturating_add(trim_start.saturating_sub(trimmed_painted_rows));
         let mut candidate = self.state.clone();
-        let history_change =
-            if origin_discontinuity || candidate.align_painted_origin(painted_origin) {
-                HistoryChange::Discontinuous
-            } else if self.history_invalidated {
-                HistoryChange::Invalidated
-            } else {
-                HistoryChange::Unchanged
-            };
+        let history_change = if self.history_invalidated {
+            HistoryChange::Invalidated
+        } else {
+            HistoryChange::Unchanged
+        };
         let content_len = rendered_lines.len();
-        queue!(stdout, BeginSynchronizedUpdate)?;
-        if self.image_protocol == Some(ImageProtocol::Kitty) {
-            for id in &self.retired_image_ids {
-                queue!(stdout, Print(delete_kitty_image(*id)))?;
-            }
+        if mode == RenderMode::Synchronous && self.pending_replay.take().is_some() {
+            self.recovery_needed = true;
         }
         let paint = PaintContext {
             width,
@@ -400,26 +451,150 @@ impl TuiRenderer {
             history: &self.history,
             history_prefix_rows: retained_logical_origin,
         };
-        let result = render_diff(
-            &mut stdout,
-            &mut candidate,
-            &rendered_lines,
-            paint,
-            !overlays.is_empty(),
-            history_change,
-        );
+        if let Some(mut replay) = self.pending_replay.take() {
+            if replay.accepts(&rendered_lines, paint) {
+                let changed_rows = replay.update(rendered_lines, paint, overlays);
+                let progress = replay.advance(stdout, &changed_rows, &self.theme)?;
+                self.accept_replay(replay, progress);
+                return Ok(progress);
+            }
+            self.recovery_needed = true;
+        }
+        queue!(stdout, BeginSynchronizedUpdate)?;
+        if self.recovery_needed {
+            queue!(stdout, Print(RESET_SCROLL_REGION))?;
+        }
+        if self.image_protocol == Some(ImageProtocol::Kitty) {
+            for id in &self.retired_image_ids {
+                queue!(stdout, Print(delete_kitty_image(*id)))?;
+            }
+        }
+        let result = if self.recovery_needed {
+            candidate.previous_painted_origin = retained_logical_origin;
+            candidate.previous_has_overlays = !overlays.is_empty();
+            replace_history_frame(stdout, &mut candidate, &rendered_lines, paint, mode)
+        } else {
+            render_frame(
+                stdout,
+                &mut candidate,
+                &rendered_lines,
+                paint,
+                !overlays.is_empty(),
+                history_change,
+                mode,
+            )
+        };
         queue!(stdout, EndSynchronizedUpdate)?;
-        result?;
+        let progress = result?;
         stdout.flush()?;
         candidate.previous_painted_rows = rendered_lines;
         candidate.previous_history = self.history.clone();
-        candidate.previous_painted_origin = painted_origin;
+        candidate.previous_painted_origin = candidate
+            .previous_painted_origin
+            .saturating_add(trim_start.saturating_sub(trimmed_painted_rows));
         candidate.previous_logical_origin = retained_logical_origin;
         candidate.previous_logical_row_heights = logical_row_heights;
-        self.state = candidate;
-        self.retired_image_ids.clear();
+        if progress == RenderProgress::Pending {
+            self.pending_replay = Some(HistoryReplay {
+                state: candidate,
+                cursor,
+                show_cursor,
+                next_row: 0,
+            });
+        } else {
+            self.commit_paint(candidate);
+        }
+        Ok(progress)
+    }
+
+    pub(crate) fn render_materialized_step(
+        &mut self,
+        frame: Frame,
+        overlays: &[Overlay<'_>],
+    ) -> anyhow::Result<RenderProgress> {
+        self.render_materialized(frame, overlays, RenderMode::Cooperative)
+    }
+
+    fn render_materialized(
+        &mut self,
+        frame: Frame,
+        overlays: &[Overlay<'_>],
+        mut mode: RenderMode,
+    ) -> anyhow::Result<RenderProgress> {
+        let stdout = io::stdout();
+        let mut stdout = io::BufWriter::with_capacity(OUTPUT_BUFFER_BYTES, stdout.lock());
+        let (width, height) = size()?;
+        // Partial regions can discard native history on Windows Terminal.
+        if mode == RenderMode::Cooperative
+            && (width <= MIN_WIDTH || cfg!(windows) || env::var_os("WT_SESSION").is_some())
+        {
+            mode = RenderMode::Synchronous;
+        }
+        self.paint_frame_step(
+            &mut stdout,
+            frame,
+            overlays,
+            width.saturating_sub(1).max(MIN_WIDTH),
+            height as usize,
+            mode,
+        )
+    }
+
+    pub(crate) fn continue_render(&mut self) -> anyhow::Result<Option<RenderProgress>> {
+        let (width, height) = size()?;
+        if self.pending_replay.as_ref().is_some_and(|replay| {
+            replay.state.previous_width != width.saturating_sub(1).max(MIN_WIDTH)
+                || replay.state.previous_height != height
+        }) {
+            return Ok(None);
+        }
+        let stdout = io::stdout();
+        let mut stdout = io::BufWriter::with_capacity(OUTPUT_BUFFER_BYTES, stdout.lock());
+        self.continue_to(&mut stdout).map(Some)
+    }
+
+    fn continue_to(&mut self, stdout: &mut impl Write) -> anyhow::Result<RenderProgress> {
+        let Some(mut replay) = self.pending_replay.take() else {
+            anyhow::bail!("no history replacement is pending");
+        };
+        match replay.advance(stdout, &[], &self.theme) {
+            Ok(progress) => {
+                self.accept_replay(replay, progress);
+                Ok(progress)
+            }
+            Err(error) => {
+                self.recover_paint(stdout);
+                Err(error)
+            }
+        }
+    }
+
+    fn accept_replay(&mut self, replay: HistoryReplay, progress: RenderProgress) {
+        if progress == RenderProgress::Complete {
+            self.commit_paint(replay.state);
+        } else {
+            self.pending_replay = Some(replay);
+        }
+    }
+
+    fn commit_paint(&mut self, state: RenderState) {
+        self.state = state;
         self.history_invalidated = false;
-        Ok(())
+        self.recovery_needed = false;
+        self.retired_image_ids.clear();
+    }
+
+    fn recover_paint(&mut self, stdout: &mut impl Write) {
+        self.pending_replay = None;
+        self.recovery_needed = true;
+        self.history_invalidated = true;
+        let _ = queue!(
+            stdout,
+            Print("\x1b\\"),
+            Print(RESET_SCROLL_REGION),
+            EndSynchronizedUpdate
+        );
+        let _ = stdout.flush();
     }
 
     pub fn clear(&mut self) -> anyhow::Result<()> {
@@ -442,11 +617,14 @@ impl TuiRenderer {
         queue!(
             stdout,
             Hide,
+            Print(RESET_SCROLL_REGION),
             Clear(ClearType::All),
             crossterm::cursor::MoveTo(0, 0),
             Clear(ClearType::Purge)
         )?;
         stdout.flush()?;
+        self.pending_replay = None;
+        self.recovery_needed = false;
         self.state = RenderState::default();
         self.history_invalidated = false;
         self.history = HistorySnapshot::default();
@@ -455,29 +633,55 @@ impl TuiRenderer {
     }
 
     pub fn finish(&mut self) -> anyhow::Result<()> {
-        if self.state.previous_painted_rows.is_empty() {
-            return Ok(());
-        }
+        self.finish_to(&mut io::stdout())
+    }
 
-        let mut stdout = io::stdout();
-        let visible_lines = self.state.previous_height as usize;
-        let target_row = if visible_lines == 0 {
-            self.state.previous_content_len.saturating_sub(1)
+    fn finish_to(&mut self, stdout: &mut impl Write) -> anyhow::Result<()> {
+        let state = self
+            .pending_replay
+            .as_ref()
+            .map(|replay| &replay.state)
+            .unwrap_or(&self.state);
+        let mut output = Vec::new();
+        if self.recovery_needed {
+            // A partial write can leave both margins and the cursor unknown.
+            queue!(output, Print(RESET_SCROLL_REGION), EndSynchronizedUpdate)?;
+            if state.previous_height > 0 {
+                queue!(
+                    output,
+                    crossterm::cursor::MoveTo(0, state.previous_height - 1),
+                    Print("\r\n")
+                )?;
+            }
+        } else if state.previous_painted_rows.is_empty() {
+            return Ok(());
         } else {
-            self.state
-                .previous_viewport_top
-                .saturating_add(visible_lines.saturating_sub(1))
-                .min(self.state.previous_content_len.saturating_sub(1))
-        };
-        move_to_row(
-            &mut stdout,
-            self.state.hardware_cursor_row,
-            self.state.previous_viewport_top,
-            target_row,
-            self.state.previous_viewport_top,
-        )?;
-        queue!(stdout, MoveToColumn(0), Print("\r\n"), Show)?;
-        stdout.flush()?;
+            // Successful replay batches restore margins before flushing. Keep the cursor anchor.
+            let last_row = state.previous_content_len.saturating_sub(1);
+            let target_row = if state.previous_height == 0 {
+                last_row
+            } else {
+                (state.previous_viewport_top + usize::from(state.previous_height - 1)).min(last_row)
+            };
+            move_to_row(
+                &mut output,
+                state.hardware_cursor_row,
+                state.previous_viewport_top,
+                target_row,
+                state.previous_viewport_top,
+            )?;
+            queue!(output, MoveToColumn(0), Print("\r\n"))?;
+        }
+        queue!(output, Show)?;
+        if let Err(error) = stdout.write_all(&output).and_then(|()| stdout.flush()) {
+            self.pending_replay = None;
+            self.recovery_needed = true;
+            self.history_invalidated = true;
+            return Err(error.into());
+        }
+        self.pending_replay = None;
+        self.recovery_needed = false;
+        self.history_invalidated = false;
         self.state = RenderState::default();
         Ok(())
     }
@@ -836,6 +1040,159 @@ fn slice_line_segments(line: &StyledLine, start: usize, end: usize) -> Vec<Style
     sliced
 }
 
+fn render_frame(
+    stdout: &mut impl Write,
+    state: &mut RenderState,
+    lines: &[StyledLine],
+    paint: PaintContext<'_>,
+    has_overlays: bool,
+    history_change: HistoryChange,
+    mode: RenderMode,
+) -> anyhow::Result<RenderProgress> {
+    if paint.history_prefix_rows > state.previous_logical_origin
+        && state.previous_width == paint.width
+        && state.previous_height == paint.height as u16
+        && history_change != HistoryChange::Discontinuous
+        && !has_overlays
+        && !state.previous_has_overlays
+        && (!state.clear_on_shrink || lines.len() >= state.max_lines_rendered)
+        && append_history(stdout, state, lines, paint)?
+    {
+        return Ok(RenderProgress::Complete);
+    }
+    let (origin, discontinuity) = state.resolve_painted_origin(paint.history_prefix_rows);
+    let history_change = if discontinuity || state.align_painted_origin(origin) {
+        HistoryChange::Discontinuous
+    } else {
+        history_change
+    };
+    let progress = render_diff(
+        stdout,
+        state,
+        lines,
+        paint,
+        has_overlays,
+        history_change,
+        mode,
+    )?;
+    state.previous_painted_origin = origin;
+    state.previous_has_overlays = has_overlays;
+    Ok(progress)
+}
+
+fn append_history(
+    stdout: &mut impl Write,
+    state: &mut RenderState,
+    lines: &[StyledLine],
+    paint: PaintContext<'_>,
+) -> anyhow::Result<bool> {
+    let shared_rows = shared_history_prefix(
+        &state.previous_history,
+        paint.history,
+        paint.history_prefix_rows,
+    );
+    if shared_rows < state.previous_logical_origin || shared_rows >= paint.history_prefix_rows {
+        return Ok(false);
+    }
+    let logical_start = shared_rows - state.previous_logical_origin;
+    let Some(heights) = state.previous_logical_row_heights.get(..logical_start) else {
+        return Ok(false);
+    };
+    let start = heights.iter().sum::<usize>();
+    let prefix_rows = paint.history_prefix_rows - shared_rows;
+    if start < state.previous_viewport_top
+        || start > state.previous_painted_rows.len()
+        || prefix_rows + lines.len() < state.previous_painted_rows.len().saturating_sub(start)
+    {
+        return Ok(false);
+    }
+    let append = start == state.previous_painted_rows.len();
+    let target = start.saturating_sub(usize::from(append));
+    if target < state.previous_viewport_top {
+        return Ok(false);
+    }
+    queue!(stdout, Hide)?;
+    delete_kitty_images(
+        stdout,
+        &state.previous_painted_rows[start..],
+        paint.image_protocol,
+    )?;
+    move_to_row(
+        stdout,
+        state.hardware_cursor_row,
+        state.previous_viewport_top,
+        target,
+        state.previous_viewport_top,
+    )?;
+    if append {
+        queue!(stdout, Print("\r\n"))?;
+    } else {
+        queue!(stdout, MoveToColumn(0))?;
+    }
+    let prefix_height = write_history_range(stdout, paint, shared_rows, paint.history_prefix_rows)?;
+    if !lines.is_empty() {
+        write_lines(
+            stdout,
+            lines,
+            0,
+            lines.len() - 1,
+            paint.width,
+            paint.theme,
+            paint.image_protocol,
+        )?;
+    }
+    let advance = start + prefix_height;
+    let end = advance + lines.len();
+    state.previous_painted_origin = state.previous_painted_origin.saturating_add(advance);
+    state.previous_viewport_top = state
+        .previous_viewport_top
+        .max(end.saturating_sub(paint.height))
+        .saturating_sub(advance);
+    state.hardware_cursor_row = lines.len().saturating_sub(1);
+    state.max_lines_rendered = lines.len();
+    state.previous_content_len = paint.content_len;
+    position_cursor(stdout, state, paint.cursor, paint.show_cursor)?;
+    Ok(true)
+}
+
+fn shared_history_prefix(
+    previous: &HistorySnapshot,
+    current: &HistorySnapshot,
+    limit: usize,
+) -> usize {
+    let mut previous = previous.chunks().iter().map(|chunk| &chunk[..]);
+    let mut current = current.chunks().iter().map(|chunk| &chunk[..]);
+    let mut old = previous.next().unwrap_or_default();
+    let mut new = current.next().unwrap_or_default();
+    let mut shared = 0;
+    while shared < limit {
+        if old.is_empty() {
+            let Some(chunk) = previous.next() else { break };
+            old = chunk;
+            continue;
+        }
+        if new.is_empty() {
+            let Some(chunk) = current.next() else { break };
+            new = chunk;
+            continue;
+        }
+        let count = old.len().min(new.len()).min(limit - shared);
+        if !std::ptr::eq(old.as_ptr(), new.as_ptr()) {
+            if let Some(offset) = old[..count]
+                .iter()
+                .zip(&new[..count])
+                .position(|(a, b)| a != b)
+            {
+                return shared + offset;
+            }
+        }
+        shared += count;
+        old = &old[count..];
+        new = &new[count..];
+    }
+    shared
+}
+
 fn render_diff(
     stdout: &mut impl Write,
     state: &mut RenderState,
@@ -843,7 +1200,8 @@ fn render_diff(
     paint: PaintContext<'_>,
     has_overlays: bool,
     history_change: HistoryChange,
-) -> anyhow::Result<()> {
+    mode: RenderMode,
+) -> anyhow::Result<RenderProgress> {
     let PaintContext {
         width,
         height,
@@ -855,7 +1213,8 @@ fn render_diff(
         ..
     } = paint;
     if state.previous_width == 0 {
-        return full_render(stdout, state, lines, paint, false);
+        full_render(stdout, state, lines, paint, false)?;
+        return Ok(RenderProgress::Complete);
     }
     let width_changed = state.previous_width != width;
     let height_changed = state.previous_height != height as u16;
@@ -878,13 +1237,11 @@ fn render_diff(
     };
     if state.previous_painted_rows.is_empty() || width_changed || height_changed || replace_history
     {
-        return full_render(
-            stdout,
-            state,
-            lines,
-            paint,
-            width_changed || height_changed || replace_history,
-        );
+        if width_changed || height_changed || replace_history {
+            return replace_history_frame(stdout, state, lines, paint, mode);
+        }
+        full_render(stdout, state, lines, paint, false)?;
+        return Ok(RenderProgress::Complete);
     }
 
     let mut prev_viewport_top = state.previous_viewport_top;
@@ -892,7 +1249,7 @@ fn render_diff(
     let mut hardware_cursor_row = state.hardware_cursor_row;
 
     if state.clear_on_shrink && !has_overlays && lines.len() < state.max_lines_rendered {
-        return full_render(stdout, state, lines, paint, true);
+        return replace_history_frame(stdout, state, lines, paint, mode);
     }
 
     let (first_changed, last_changed) = changed_range(&state.previous_painted_rows, lines);
@@ -900,7 +1257,7 @@ fn render_diff(
         position_cursor(stdout, state, cursor, show_cursor)?;
         state.previous_content_len = content_len;
         state.previous_height = height as u16;
-        return Ok(());
+        return Ok(RenderProgress::Complete);
     };
     let last_changed = last_changed.unwrap_or(first_changed);
     let (first_changed, last_changed) = expand_changed_range_for_images(
@@ -912,7 +1269,7 @@ fn render_diff(
     );
     let prev_viewport_bottom = prev_viewport_top + height.saturating_sub(1);
     if first_changed < prev_viewport_top {
-        return full_render(stdout, state, lines, paint, true);
+        return replace_history_frame(stdout, state, lines, paint, mode);
     }
 
     let appended_lines = lines.len() > state.previous_painted_rows.len();
@@ -930,7 +1287,7 @@ fn render_diff(
         first_changed
     };
     if move_target < prev_viewport_top || removed_rows > height {
-        return full_render(stdout, state, lines, paint, true);
+        return replace_history_frame(stdout, state, lines, paint, mode);
     }
 
     queue!(stdout, Hide)?;
@@ -1016,7 +1373,301 @@ fn render_diff(
     state.previous_content_len = content_len;
     state.previous_width = width;
     state.previous_height = height as u16;
+    Ok(RenderProgress::Complete)
+}
+
+#[derive(Debug, Clone)]
+struct HistoryReplay {
+    state: RenderState,
+    cursor: Cursor,
+    show_cursor: bool,
+    next_row: usize,
+}
+
+impl HistoryReplay {
+    fn supported(previous: &RenderState, lines: &[StyledLine], paint: PaintContext<'_>) -> bool {
+        paint.height >= REPLAY_REGION_ROWS
+            && lines.len() >= paint.height
+            && replay_rows_before_viewport(paint) > 0
+            && previous.previous_history.image_ids().is_empty()
+            && previous.previous_painted_rows.iter().all(replay_text_only)
+            && paint.history.image_ids().is_empty()
+            && paint
+                .history
+                .chunks()
+                .iter()
+                .all(|chunk| chunk.iter().all(replay_text_only))
+            && lines.iter().all(replay_text_only)
+    }
+
+    fn accepts(&self, lines: &[StyledLine], paint: PaintContext<'_>) -> bool {
+        if self.state.previous_width != paint.width
+            || self.state.previous_height as usize != paint.height
+            || !Self::supported(&self.state, lines, paint)
+            || replay_rows_before_viewport(paint) < self.next_row
+        {
+            return false;
+        }
+        let shared = self
+            .next_row
+            .min(self.state.previous_logical_origin)
+            .min(self.state.previous_history.rows())
+            .min(paint.history_prefix_rows)
+            .min(paint.history.rows());
+        if shared_history_prefix(&self.state.previous_history, paint.history, shared) != shared {
+            return false;
+        }
+        let previous = replay_history_rows(
+            &self.state.previous_history,
+            self.state.previous_logical_origin,
+        )
+        .chain(self.state.previous_painted_rows.iter());
+        let current =
+            replay_history_rows(paint.history, paint.history_prefix_rows).chain(lines.iter());
+        previous
+            .zip(current)
+            .skip(shared)
+            .take(self.next_row - shared)
+            .all(|(old, new)| old == new)
+    }
+
+    fn update(
+        &mut self,
+        lines: Vec<StyledLine>,
+        paint: PaintContext<'_>,
+        overlays: &[Overlay<'_>],
+    ) -> Vec<usize> {
+        let previous = &self.state.previous_painted_rows
+            [self.state.previous_painted_rows.len() - paint.height..];
+        let current = &lines[lines.len() - paint.height..];
+        let changed_rows = previous
+            .iter()
+            .zip(current)
+            .enumerate()
+            .filter_map(|(row, (old, new))| (old != new).then_some(row))
+            .collect();
+        record_full_render(&mut self.state, lines.len(), paint, lines.len());
+        self.state.hardware_cursor_row = viewport_cursor_row(
+            paint.cursor.row,
+            self.state.previous_viewport_top,
+            paint.height,
+        );
+        self.state.previous_logical_origin = paint.history_prefix_rows;
+        self.state.previous_painted_origin = paint.history_prefix_rows;
+        self.state.previous_logical_row_heights = vec![1; lines.len()];
+        self.state.previous_painted_rows = lines;
+        self.state.previous_history = paint.history.clone();
+        self.state.previous_has_overlays = !overlays.is_empty();
+        self.cursor = paint.cursor;
+        self.show_cursor = paint.show_cursor;
+        changed_rows
+    }
+
+    fn advance(
+        &mut self,
+        output: &mut impl Write,
+        changed_rows: &[usize],
+        theme: &Theme,
+    ) -> anyhow::Result<RenderProgress> {
+        let paint = self.paint_context(theme);
+        let lines = &self.state.previous_painted_rows;
+        let total = replay_rows_before_viewport(paint);
+        let mut frame = Vec::new();
+        queue!(frame, BeginSynchronizedUpdate, Hide)?;
+        let visible = &lines[lines.len() - paint.height..];
+        for &row in changed_rows {
+            queue!(frame, crossterm::cursor::MoveTo(0, row as u16))?;
+            write_lines(&mut frame, visible, row, row, paint.width, theme, None)?;
+        }
+        let mut suffix = Vec::new();
+        queue!(
+            suffix,
+            Print("\r\n"),
+            Print(RESET_SCROLL_REGION),
+            crossterm::cursor::MoveTo(0, 0)
+        )?;
+        write_lines(
+            &mut suffix,
+            visible,
+            0,
+            REPLAY_REGION_ROWS - 1,
+            paint.width,
+            theme,
+            None,
+        )?;
+        write_replay_cursor(&mut suffix, paint)?;
+        queue!(suffix, EndSynchronizedUpdate)?;
+        queue!(
+            frame,
+            Print(SET_REPLAY_REGION),
+            crossterm::cursor::MoveTo(0, 0)
+        )?;
+        let mut next = self.next_row;
+        for line in replay_history_rows(paint.history, paint.history_prefix_rows)
+            .chain(lines.iter())
+            .skip(next)
+            .take((total - next).min(HISTORY_REPLAY_BATCH_ROWS))
+        {
+            let mut row = Vec::new();
+            write_lines(
+                &mut row,
+                std::slice::from_ref(line),
+                0,
+                0,
+                paint.width,
+                theme,
+                None,
+            )?;
+            queue!(row, Print("\r\n"))?;
+            if frame.len() + row.len() + suffix.len() > REPLAY_BATCH_BYTES {
+                break;
+            }
+            frame.extend(row);
+            next += 1;
+        }
+        if next == self.next_row && next < total {
+            // An atomic row or refreshed viewport can exceed the cooperative allowance.
+            return self.finish_synchronously(output, theme);
+        }
+        if next == self.next_row {
+            frame.clear();
+            queue!(frame, BeginSynchronizedUpdate, Hide)?;
+            write_replay_viewport(&mut frame, lines, paint)?;
+            queue!(frame, EndSynchronizedUpdate)?;
+        } else {
+            frame.extend(suffix);
+        }
+        output.write_all(&frame)?;
+        output.flush()?;
+        self.next_row = next;
+        Ok(if next == total {
+            RenderProgress::Complete
+        } else {
+            RenderProgress::Pending
+        })
+    }
+
+    fn paint_context<'a>(&'a self, theme: &'a Theme) -> PaintContext<'a> {
+        PaintContext {
+            width: self.state.previous_width,
+            height: self.state.previous_height as usize,
+            cursor: self.cursor,
+            show_cursor: self.show_cursor,
+            theme,
+            image_protocol: None,
+            content_len: self.state.previous_painted_rows.len(),
+            history: &self.state.previous_history,
+            history_prefix_rows: self.state.previous_logical_origin,
+        }
+    }
+
+    fn finish_synchronously(
+        &mut self,
+        output: &mut impl Write,
+        theme: &Theme,
+    ) -> anyhow::Result<RenderProgress> {
+        let mut candidate = self.state.clone();
+        queue!(output, BeginSynchronizedUpdate, Print(RESET_SCROLL_REGION))?;
+        full_render(
+            output,
+            &mut candidate,
+            &self.state.previous_painted_rows,
+            self.paint_context(theme),
+            true,
+        )?;
+        queue!(output, EndSynchronizedUpdate)?;
+        output.flush()?;
+        self.state = candidate;
+        Ok(RenderProgress::Complete)
+    }
+}
+
+fn replay_rows_before_viewport(paint: PaintContext<'_>) -> usize {
+    paint.history_prefix_rows.min(paint.history.rows())
+        + paint.content_len.saturating_sub(paint.height)
+}
+
+fn replay_history_rows(
+    history: &HistorySnapshot,
+    rows: usize,
+) -> impl Iterator<Item = &StyledLine> {
+    history
+        .chunks()
+        .iter()
+        .flat_map(|chunk| chunk.iter())
+        .take(rows)
+}
+
+fn replay_text_only(line: &StyledLine) -> bool {
+    line.image.is_none() && line.image_owner.is_none()
+}
+
+fn write_replay_preview(
+    output: &mut impl Write,
+    lines: &[StyledLine],
+    paint: PaintContext<'_>,
+) -> anyhow::Result<()> {
+    queue!(
+        output,
+        Hide,
+        Print(RESET_SCROLL_REGION),
+        Clear(ClearType::All),
+        crossterm::cursor::MoveTo(0, 0),
+        Clear(ClearType::Purge)
+    )?;
+    write_replay_viewport(output, lines, paint)
+}
+
+fn write_replay_viewport(
+    output: &mut impl Write,
+    lines: &[StyledLine],
+    paint: PaintContext<'_>,
+) -> anyhow::Result<()> {
+    queue!(output, crossterm::cursor::MoveTo(0, 0))?;
+    let visible = &lines[lines.len() - paint.height..];
+    write_lines(
+        output,
+        visible,
+        0,
+        visible.len() - 1,
+        paint.width,
+        paint.theme,
+        None,
+    )?;
+    write_replay_cursor(output, paint)
+}
+
+fn write_replay_cursor(output: &mut impl Write, paint: PaintContext<'_>) -> anyhow::Result<()> {
+    let top = paint.content_len - paint.height;
+    let row = viewport_cursor_row(paint.cursor.row, top, paint.height) - top;
+    queue!(
+        output,
+        crossterm::cursor::MoveTo(paint.cursor.col, row as u16)
+    )?;
+    if paint.show_cursor {
+        queue!(output, Show)?;
+    } else {
+        queue!(output, Hide)?;
+    }
     Ok(())
+}
+
+fn replace_history_frame(
+    stdout: &mut impl Write,
+    state: &mut RenderState,
+    lines: &[StyledLine],
+    paint: PaintContext<'_>,
+    mode: RenderMode,
+) -> anyhow::Result<RenderProgress> {
+    if mode == RenderMode::Cooperative && HistoryReplay::supported(state, lines, paint) {
+        write_replay_preview(stdout, lines, paint)?;
+        record_full_render(state, lines.len(), paint, lines.len());
+        state.hardware_cursor_row =
+            viewport_cursor_row(paint.cursor.row, state.previous_viewport_top, paint.height);
+        return Ok(RenderProgress::Pending);
+    }
+    full_render(stdout, state, lines, paint, true)?;
+    Ok(RenderProgress::Complete)
 }
 
 fn full_render(
@@ -1033,7 +1684,6 @@ fn full_render(
         show_cursor,
         theme,
         image_protocol,
-        content_len,
         ..
     } = paint;
     // Do not make the current viewport wait behind a full scrollback replay.
@@ -1059,8 +1709,6 @@ fn full_render(
     }
 
     write_history_prefix(stdout, paint)?;
-    let buffer_length = height.max(lines.len());
-    let viewport_top = buffer_length.saturating_sub(height);
     let render_start = 0;
     let render_lines = &lines[render_start..];
     if !render_lines.is_empty() {
@@ -1075,18 +1723,28 @@ fn full_render(
         )?;
     }
 
-    state.previous_content_len = content_len;
-    state.previous_width = width;
-    state.previous_height = height as u16;
-    state.max_lines_rendered = if clear {
+    let max_lines = if clear {
         lines.len()
     } else {
         state.max_lines_rendered.max(lines.len())
     };
-    state.previous_viewport_top = viewport_top;
-    state.hardware_cursor_row = render_start.saturating_add(render_lines.len().saturating_sub(1));
+    record_full_render(state, lines.len(), paint, max_lines);
     position_cursor(stdout, state, cursor, show_cursor)?;
     Ok(())
+}
+
+fn record_full_render(
+    state: &mut RenderState,
+    rows: usize,
+    paint: PaintContext<'_>,
+    max_lines: usize,
+) {
+    state.previous_content_len = paint.content_len;
+    state.previous_width = paint.width;
+    state.previous_height = paint.height as u16;
+    state.max_lines_rendered = max_lines;
+    state.previous_viewport_top = rows.saturating_sub(paint.height);
+    state.hardware_cursor_row = rows.saturating_sub(1);
 }
 
 fn render_visible_preview(
@@ -1117,10 +1775,21 @@ fn render_visible_preview(
 }
 
 fn write_history_prefix(stdout: &mut impl Write, paint: PaintContext<'_>) -> anyhow::Result<()> {
-    let mut remaining = paint.history_prefix_rows;
+    write_history_range(stdout, paint, 0, paint.history_prefix_rows)?;
+    Ok(())
+}
+
+fn write_history_range(
+    stdout: &mut impl Write,
+    paint: PaintContext<'_>,
+    mut start: usize,
+    mut end: usize,
+) -> anyhow::Result<usize> {
+    let mut painted_rows = 0;
     for chunk in paint.history.chunks() {
-        let count = remaining.min(chunk.len());
-        for batch in chunk[..count].chunks(HISTORY_REPLAY_BATCH_ROWS) {
+        let count = end.min(chunk.len());
+        let from = start.min(count);
+        for batch in chunk[from..count].chunks(HISTORY_REPLAY_BATCH_ROWS) {
             let (lines, _, _) = prepare_owned_image_lines(
                 batch.to_vec(),
                 paint.width,
@@ -1137,13 +1806,15 @@ fn write_history_prefix(stdout: &mut impl Write, paint: PaintContext<'_>) -> any
                 paint.image_protocol,
             )?;
             queue!(stdout, Print("\r\n"))?;
+            painted_rows += lines.len();
         }
-        remaining -= count;
-        if remaining == 0 {
+        start = start.saturating_sub(chunk.len());
+        end -= count;
+        if end == 0 {
             break;
         }
     }
-    Ok(())
+    Ok(painted_rows)
 }
 
 fn expand_changed_range_for_images(
@@ -1175,42 +1846,7 @@ fn history_prefix_changed(
     current_history: &HistorySnapshot,
     rows: usize,
 ) -> bool {
-    let mut remaining = rows;
-    for (previous, current) in previous_history
-        .chunks()
-        .iter()
-        .zip(current_history.chunks())
-    {
-        if remaining == 0 {
-            return false;
-        }
-        if previous.len() != current.len() {
-            return history_prefix_rows_differ(previous_history, current_history, rows);
-        }
-        let count = remaining.min(current.len());
-        if !std::sync::Arc::ptr_eq(previous, current) && previous[..count] != current[..count] {
-            return true;
-        }
-        remaining -= count;
-    }
-    remaining > 0
-}
-
-fn history_prefix_rows_differ(
-    previous: &HistorySnapshot,
-    current: &HistorySnapshot,
-    rows: usize,
-) -> bool {
-    previous
-        .chunks()
-        .iter()
-        .flat_map(|chunk| chunk.iter())
-        .take(rows)
-        .ne(current
-            .chunks()
-            .iter()
-            .flat_map(|chunk| chunk.iter())
-            .take(rows))
+    shared_history_prefix(previous_history, current_history, rows) != rows
 }
 
 fn changed_range(previous: &[StyledLine], lines: &[StyledLine]) -> (Option<usize>, Option<usize>) {
@@ -1242,18 +1878,21 @@ fn move_to_row(
     Ok(())
 }
 
+fn viewport_cursor_row(row: usize, top: usize, height: usize) -> usize {
+    row.clamp(top, top.saturating_add(height.saturating_sub(1)))
+}
+
 fn position_cursor(
     stdout: &mut impl Write,
     state: &mut RenderState,
     cursor: Cursor,
     show: bool,
 ) -> anyhow::Result<()> {
-    let viewport_bottom = state
-        .previous_viewport_top
-        .saturating_add((state.previous_height as usize).saturating_sub(1));
-    let cursor_row = cursor
-        .row
-        .clamp(state.previous_viewport_top, viewport_bottom);
+    let cursor_row = viewport_cursor_row(
+        cursor.row,
+        state.previous_viewport_top,
+        usize::from(state.previous_height),
+    );
     move_to_row(
         stdout,
         state.hardware_cursor_row,
@@ -1481,6 +2120,7 @@ mod render_state_tests {
             paint,
             false,
             HistoryChange::Unchanged,
+            RenderMode::Synchronous,
         )
         .unwrap();
         assert!(output.ends_with(b"\x1b[?25l"));
@@ -1493,6 +2133,7 @@ mod render_state_tests {
             paint,
             false,
             HistoryChange::Unchanged,
+            RenderMode::Synchronous,
         )
         .unwrap();
         assert!(output.ends_with(b"\x1b[?25l"));
@@ -1563,6 +2204,7 @@ mod render_state_tests {
             paint,
             false,
             HistoryChange::Invalidated,
+            RenderMode::Synchronous,
         )
         .unwrap();
         queue!(output, EndSynchronizedUpdate).unwrap();
@@ -1595,6 +2237,498 @@ mod terminal_tests {
     const SCROLLBACK_CAPACITY: usize = 1_000;
     const PURGE_SCROLLBACK: &str = "\x1b[3J";
 
+    fn replacement_fixture(rows: usize, width: u16, height: usize) -> (TuiRenderer, Frame) {
+        let history = HistorySnapshot::new(
+            vec![
+                (0..rows)
+                    .map(|row| {
+                        StyledLine::rich_segments([
+                            StyledSegment::new(format!("history-{row:04} "), ThemeColor::Success)
+                                .with_link_uri(Some("https://example.com/history".to_string())),
+                            StyledSegment::new("中文 e\u{301}", ThemeColor::Default),
+                        ])
+                    })
+                    .collect::<Vec<_>>()
+                    .into(),
+            ],
+            Vec::new(),
+        );
+        let mut tail = history.tail(48.min(rows));
+        let logical_origin = rows - tail.len();
+        let editor_row = tail.len();
+        tail.extend(["editor", "footer"].map(|text| StyledLine::new(text, ThemeColor::Default)));
+        let mut renderer = TuiRenderer::default().with_image_protocol(None);
+        renderer.state.previous_width = width;
+        renderer.state.previous_height = height as u16;
+        renderer.state.previous_painted_rows = lines(1);
+        renderer.state.previous_logical_origin = 1;
+        renderer.set_history(history);
+        renderer.invalidate_history();
+        (
+            renderer,
+            Frame {
+                lines: tail,
+                cursor: Some(Cursor {
+                    row: editor_row,
+                    col: 3,
+                }),
+                logical_origin,
+            },
+        )
+    }
+
+    #[test]
+    fn region_replay_preserves_live_viewport_and_resumes_normal_append() {
+        for (width, height) in [(31, 4), (79, 8), (119, 40)] {
+            let (mut renderer, mut frame) = replacement_fixture(769, width, height);
+            let mut reference = renderer.clone();
+            let mut output = Vec::new();
+            assert_eq!(
+                renderer
+                    .paint_frame_step(
+                        &mut output,
+                        frame.clone(),
+                        &[],
+                        width,
+                        height,
+                        RenderMode::Cooperative
+                    )
+                    .unwrap(),
+                RenderProgress::Pending
+            );
+            assert_eq!(renderer.state.previous_painted_rows.len(), 1);
+            assert_eq!(renderer.state.previous_history.rows(), 0);
+            assert!(!String::from_utf8_lossy(&output).contains("history-0000"));
+            assert!(String::from_utf8_lossy(&output).contains("editor"));
+            let mut emitted = Vec::new();
+            let mut collect_batch = |bytes: &[u8]| {
+                assert!(bytes.len() <= REPLAY_BATCH_BYTES);
+                let text = String::from_utf8_lossy(bytes);
+                let Some((_, region)) = text.split_once(SET_REPLAY_REGION) else {
+                    return;
+                };
+                let (region, _) = region.split_once(RESET_SCROLL_REGION).unwrap();
+                let rows = region
+                    .match_indices("history-")
+                    .map(|(start, _)| {
+                        region[start + "history-".len()..][..4]
+                            .parse::<usize>()
+                            .unwrap()
+                    })
+                    .collect::<Vec<_>>();
+                assert!(rows.len() <= HISTORY_REPLAY_BATCH_ROWS);
+                emitted.extend(rows);
+            };
+            assert!(output.ends_with(b"\x1b[?2026l"));
+            let mut parser = vt100::Parser::new(height as u16, width + 1, SCROLLBACK_CAPACITY);
+            parser.process(&output);
+            output.clear();
+            assert_eq!(
+                renderer.continue_to(&mut output).unwrap(),
+                RenderProgress::Pending
+            );
+            assert!(output.len() <= REPLAY_BATCH_BYTES);
+            assert!(
+                output
+                    .windows(SET_REPLAY_REGION.len())
+                    .any(|bytes| bytes == SET_REPLAY_REGION.as_bytes())
+            );
+            assert!(!String::from_utf8_lossy(&output).contains("editor"));
+            assert!(!String::from_utf8_lossy(&output).contains("footer"));
+            collect_batch(&output);
+            parser.process(&output);
+            let editor_row = frame.lines.len() - 2;
+            frame.lines[editor_row].text = "editor-中文".to_string();
+            output.clear();
+            assert_eq!(
+                renderer
+                    .paint_frame_step(
+                        &mut output,
+                        frame.clone(),
+                        &[],
+                        width,
+                        height,
+                        RenderMode::Cooperative
+                    )
+                    .unwrap(),
+                RenderProgress::Pending
+            );
+            collect_batch(&output);
+            parser.process(&output);
+            assert!(parser.screen().contents().contains("editor-中文"));
+            assert_eq!(parser.screen().cursor_position(), ((height - 2) as u16, 3));
+            let mut wrapped = frame.clone();
+            wrapped.lines.insert(
+                editor_row + 1,
+                StyledLine::new("wrapped-editor", ThemeColor::Default),
+            );
+            wrapped.cursor = Some(Cursor {
+                row: editor_row + 1,
+                col: 3,
+            });
+            for edited in [wrapped, frame.clone()] {
+                output.clear();
+                assert_eq!(
+                    renderer
+                        .paint_frame_step(
+                            &mut output,
+                            edited,
+                            &[],
+                            width,
+                            height,
+                            RenderMode::Cooperative
+                        )
+                        .unwrap(),
+                    RenderProgress::Pending
+                );
+                assert!(!String::from_utf8_lossy(&output).contains(PURGE_SCROLLBACK));
+                collect_batch(&output);
+                parser.process(&output);
+            }
+            let mut calls = 0;
+            while renderer.pending_replay.is_some() {
+                assert_eq!(renderer.state.previous_history.rows(), 0);
+                output.clear();
+                renderer.continue_to(&mut output).unwrap();
+                assert!(output.len() <= REPLAY_BATCH_BYTES);
+                assert!(output.ends_with(b"\x1b[?2026l"));
+                assert!(!String::from_utf8_lossy(&output).contains("editor"));
+                collect_batch(&output);
+                parser.process(&output);
+                calls += 1;
+                assert!(calls < 100);
+            }
+            assert_eq!(renderer.state.previous_history.rows(), 769);
+            // vt100 models the viewport but does not save partial-region scrollback.
+            assert_eq!(emitted, (0..769 + 2 - height).collect::<Vec<_>>());
+            let mut expected = Vec::new();
+            reference
+                .paint_frame_step(
+                    &mut expected,
+                    frame.clone(),
+                    &[],
+                    width,
+                    height,
+                    RenderMode::Synchronous,
+                )
+                .unwrap();
+            let mut expected_parser =
+                vt100::Parser::new(height as u16, width + 1, SCROLLBACK_CAPACITY);
+            expected_parser.process(&expected);
+            assert_eq!(
+                parser.screen().contents_formatted(),
+                expected_parser.screen().contents_formatted()
+            );
+            output.clear();
+            assert_eq!(
+                renderer
+                    .paint_frame_step(
+                        &mut output,
+                        frame,
+                        &[],
+                        width,
+                        height,
+                        RenderMode::Cooperative
+                    )
+                    .unwrap(),
+                RenderProgress::Complete
+            );
+            assert!(!String::from_utf8_lossy(&output).contains(PURGE_SCROLLBACK));
+            assert!(!String::from_utf8_lossy(&output).contains(SET_REPLAY_REGION));
+            let (mut appended_reference, appended) = replacement_fixture(770, width, height);
+            renderer.set_history(appended_reference.history.clone());
+            output.clear();
+            assert_eq!(
+                renderer
+                    .paint_frame_step(
+                        &mut output,
+                        appended.clone(),
+                        &[],
+                        width,
+                        height,
+                        RenderMode::Cooperative
+                    )
+                    .unwrap(),
+                RenderProgress::Complete
+            );
+            assert!(!String::from_utf8_lossy(&output).contains(PURGE_SCROLLBACK));
+            parser.process(&output);
+            let mut appended_expected = Vec::new();
+            appended_reference
+                .paint_frame_step(
+                    &mut appended_expected,
+                    appended,
+                    &[],
+                    width,
+                    height,
+                    RenderMode::Synchronous,
+                )
+                .unwrap();
+            let mut appended_parser =
+                vt100::Parser::new(height as u16, width + 1, SCROLLBACK_CAPACITY);
+            appended_parser.process(&appended_expected);
+            assert_eq!(
+                parser.screen().contents_formatted(),
+                appended_parser.screen().contents_formatted()
+            );
+        }
+    }
+
+    #[test]
+    fn replay_finishes_without_purging_when_origin_exceeds_available_history() {
+        let (mut renderer, mut frame) = replacement_fixture(97, 79, 8);
+        // The bounded paint tail can drop live rows not present in retained history.
+        frame.logical_origin = 120;
+        frame.lines = lines(12);
+        frame.cursor = Some(Cursor { row: 11, col: 3 });
+        let mut preview = Vec::new();
+        let mut progress = renderer
+            .paint_frame_step(&mut preview, frame, &[], 79, 8, RenderMode::Cooperative)
+            .unwrap();
+        assert_eq!(progress, RenderProgress::Pending);
+        for _ in 0..4 {
+            let mut batch = Vec::new();
+            progress = renderer.continue_to(&mut batch).unwrap();
+            assert!(!String::from_utf8_lossy(&batch).contains(PURGE_SCROLLBACK));
+            if progress == RenderProgress::Complete {
+                break;
+            }
+        }
+        assert_eq!(progress, RenderProgress::Complete);
+    }
+
+    #[test]
+    fn oversized_atomic_row_uses_synchronous_replacement_without_partial_region() {
+        let (mut renderer, mut frame) = replacement_fixture(97, 79, 8);
+        let line = StyledLine::rich_segments([StyledSegment::new("linked", ThemeColor::Default)
+            .with_link_uri(Some(format!(
+                "https://example.com/{}",
+                "x".repeat(REPLAY_BATCH_BYTES)
+            )))]);
+        let history = HistorySnapshot::new(vec![vec![line; 97].into()], Vec::new());
+        frame.lines = history.tail(48);
+        frame
+            .lines
+            .extend(["editor", "footer"].map(|text| StyledLine::new(text, ThemeColor::Default)));
+        renderer.set_history(history);
+        assert_eq!(
+            renderer
+                .paint_frame_step(&mut Vec::new(), frame, &[], 79, 8, RenderMode::Cooperative)
+                .unwrap(),
+            RenderProgress::Pending
+        );
+        let mut output = Vec::new();
+        assert_eq!(
+            renderer.continue_to(&mut output).unwrap(),
+            RenderProgress::Complete
+        );
+        assert!(!String::from_utf8_lossy(&output).contains(SET_REPLAY_REGION));
+        assert_eq!(renderer.state.previous_history.rows(), 97);
+    }
+
+    struct CutOutput {
+        remaining: usize,
+        flush_error: bool,
+        accepted: Vec<u8>,
+    }
+
+    impl Write for CutOutput {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.remaining == 0 {
+                return Err(io::Error::other("injected write failure"));
+            }
+            let written = bytes.len().min(self.remaining);
+            self.accepted.extend_from_slice(&bytes[..written]);
+            self.remaining -= written;
+            Ok(written)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            if self.flush_error {
+                Err(io::Error::other("injected flush failure"))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[test]
+    fn failed_or_resized_replay_restarts_without_committing_partial_history() {
+        for (remaining, flush_error) in [
+            (1, false),
+            (40, false),
+            (83, false),
+            (121, false),
+            (4000, false),
+            (usize::MAX, true),
+        ] {
+            let (mut renderer, frame) = replacement_fixture(257, 79, 8);
+            let mut reference = renderer.clone();
+            let mut stream = Vec::new();
+            renderer
+                .paint_frame_step(
+                    &mut stream,
+                    frame.clone(),
+                    &[],
+                    79,
+                    8,
+                    RenderMode::Cooperative,
+                )
+                .unwrap();
+            let mut failure = CutOutput {
+                remaining,
+                flush_error,
+                accepted: Vec::new(),
+            };
+            assert!(renderer.continue_to(&mut failure).is_err());
+            stream.extend_from_slice(&failure.accepted);
+            assert!(renderer.pending_replay.is_none());
+            assert_eq!(renderer.state.previous_history.rows(), 0);
+            let mut output = Vec::new();
+            assert_eq!(
+                renderer
+                    .paint_frame_step(
+                        &mut output,
+                        frame.clone(),
+                        &[],
+                        79,
+                        8,
+                        RenderMode::Cooperative
+                    )
+                    .unwrap(),
+                RenderProgress::Pending
+            );
+            assert!(String::from_utf8_lossy(&output).contains(PURGE_SCROLLBACK));
+            stream.extend_from_slice(&output);
+            while renderer.pending_replay.is_some() {
+                output.clear();
+                renderer.continue_to(&mut output).unwrap();
+                stream.extend_from_slice(&output);
+            }
+            assert_eq!(renderer.state.previous_history.rows(), 257);
+            let mut expected = Vec::new();
+            reference
+                .paint_frame_step(&mut expected, frame, &[], 79, 8, RenderMode::Synchronous)
+                .unwrap();
+            let mut recovered = vt100::Parser::new(8, 80, SCROLLBACK_CAPACITY);
+            let mut clean = vt100::Parser::new(8, 80, SCROLLBACK_CAPACITY);
+            recovered.process(&stream);
+            clean.process(&expected);
+            assert_eq!(
+                recovered.screen().state_formatted(),
+                clean.screen().state_formatted()
+            );
+        }
+        let (mut renderer, frame) = replacement_fixture(257, 79, 8);
+        renderer
+            .paint_frame_step(
+                &mut Vec::new(),
+                frame.clone(),
+                &[],
+                79,
+                8,
+                RenderMode::Cooperative,
+            )
+            .unwrap();
+        renderer.continue_to(&mut Vec::new()).unwrap();
+        let mut output = Vec::new();
+        assert_eq!(
+            renderer
+                .paint_frame_step(
+                    &mut output,
+                    frame.clone(),
+                    &[],
+                    39,
+                    4,
+                    RenderMode::Cooperative
+                )
+                .unwrap(),
+            RenderProgress::Pending
+        );
+        assert!(String::from_utf8_lossy(&output).contains(PURGE_SCROLLBACK));
+        assert_eq!(renderer.pending_replay.as_ref().unwrap().next_row, 0);
+        let history = HistorySnapshot::new(
+            vec![vec![StyledLine::new("different history", ThemeColor::Default); 257].into()],
+            Vec::new(),
+        );
+        renderer.set_history(history);
+        renderer.continue_to(&mut Vec::new()).unwrap();
+        output.clear();
+        assert_eq!(
+            renderer
+                .paint_frame_step(&mut output, frame, &[], 39, 4, RenderMode::Cooperative)
+                .unwrap(),
+            RenderProgress::Pending
+        );
+        assert!(String::from_utf8_lossy(&output).contains(PURGE_SCROLLBACK));
+    }
+
+    #[test]
+    fn finish_leaves_the_shell_below_the_frame() {
+        for mode in [RenderMode::Synchronous, RenderMode::Cooperative] {
+            let (width, height) = (79, 8);
+            let (mut renderer, mut frame) = replacement_fixture(257, width, height);
+            frame.cursor = Some(Cursor {
+                row: frame.lines.len() - 1,
+                col: 0,
+            });
+            let mut terminal = TestTerminal::new(width + 1, height as u16);
+            let mut output = Vec::new();
+            renderer
+                .paint_frame_step(&mut output, frame, &[], width, height, mode)
+                .unwrap();
+            terminal.process(&output);
+            assert_eq!(terminal.parser.screen().cursor_position(), (7, 0));
+            output.clear();
+            renderer.finish_to(&mut output).unwrap();
+            terminal.process(&output);
+            terminal.process(b"shell-prompt");
+            let rows = terminal.buffer();
+            let footer = rows
+                .iter()
+                .position(|row| row.trim_end() == "footer")
+                .unwrap();
+            assert_eq!(
+                rows.get(footer + 1).map(String::as_str),
+                Some("shell-prompt"),
+                "{mode:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn interrupted_finish_does_not_promote_partial_history() {
+        let (mut renderer, frame) = replacement_fixture(257, 79, 8);
+        renderer
+            .paint_frame_step(
+                &mut Vec::new(),
+                frame.clone(),
+                &[],
+                79,
+                8,
+                RenderMode::Cooperative,
+            )
+            .unwrap();
+        assert!(
+            renderer
+                .finish_to(&mut CutOutput {
+                    remaining: usize::MAX,
+                    flush_error: true,
+                    accepted: Vec::new()
+                })
+                .is_err()
+        );
+        assert_eq!(renderer.state.previous_history.rows(), 0);
+        assert!(renderer.pending_replay.is_none());
+        let mut output = Vec::new();
+        assert_eq!(
+            renderer
+                .paint_frame_step(&mut output, frame, &[], 79, 8, RenderMode::Cooperative)
+                .unwrap(),
+            RenderProgress::Pending
+        );
+        assert!(String::from_utf8_lossy(&output).contains(PURGE_SCROLLBACK));
+    }
+
     struct TestTerminal {
         parser: vt100::Parser,
         state: RenderState,
@@ -1620,8 +2754,17 @@ mod terminal_tests {
         }
 
         fn paint(&mut self, lines: &[StyledLine], change: HistoryChange) -> Vec<u8> {
-            let (height, width) = self.parser.screen().size();
             let prefix = self.history.rows().saturating_sub(lines.len());
+            self.paint_at(lines, prefix, change)
+        }
+
+        fn paint_at(
+            &mut self,
+            lines: &[StyledLine],
+            prefix: usize,
+            change: HistoryChange,
+        ) -> Vec<u8> {
+            let (height, width) = self.parser.screen().size();
             let paint = PaintContext {
                 width: width - 1,
                 height: height as usize,
@@ -1637,20 +2780,21 @@ mod terminal_tests {
                 history_prefix_rows: prefix,
             };
             let mut output = Vec::new();
-            render_diff(
+            render_frame(
                 &mut output,
                 &mut self.state,
                 lines,
                 paint,
                 self.has_overlays,
                 change,
+                RenderMode::Synchronous,
             )
             .unwrap();
             self.process(&output);
             self.state.previous_painted_rows = lines.to_vec();
             self.state.previous_history = self.history.clone();
             self.state.previous_logical_origin = prefix;
-            self.state.previous_painted_origin = prefix;
+            self.state.previous_logical_row_heights = vec![1; lines.len()];
             output
         }
 
@@ -1887,7 +3031,6 @@ mod terminal_tests {
         let before = terminal.buffer();
         let appended = lines(44);
         terminal.history = HistorySnapshot::new(vec![appended.clone().into()], Vec::new());
-        assert!(!terminal.state.align_painted_origin(36));
         let output = terminal.paint(&appended[36..], HistoryChange::Invalidated);
         assert!(
             !String::from_utf8(output)
@@ -1898,6 +3041,113 @@ mod terminal_tests {
         expected.extend(appended[40..].iter().map(|line| line.text.clone()));
         assert_eq!(terminal.buffer(), expected);
         terminal.assert_viewport(&appended[36..]);
+    }
+
+    #[test]
+    fn large_history_append_preserves_scrollback_and_replaces_only_chrome() {
+        for appended_rows in [16, 128, 500] {
+            let mut terminal = TestTerminal::new(40, 8);
+            let previous = lines(40);
+            terminal.history = HistorySnapshot::new(vec![previous.clone().into()], Vec::new());
+            let chrome = |draft: &str| {
+                [draft, "footer"].map(|text| StyledLine::new(text, ThemeColor::Default))
+            };
+            let mut frame = previous[32..].to_vec();
+            frame.extend(chrome("old draft"));
+            terminal.paint_at(&frame, 32, HistoryChange::Unchanged);
+            let before = terminal.buffer();
+            let appended = lines(40 + appended_rows);
+            terminal.history = HistorySnapshot::new(vec![appended.clone().into()], Vec::new());
+            let origin = appended.len() - 8;
+            let mut frame = appended[origin..].to_vec();
+            frame.extend(chrome("new draft"));
+            let output = terminal.paint_at(&frame, origin, HistoryChange::Unchanged);
+            assert!(
+                !String::from_utf8(output)
+                    .unwrap()
+                    .contains(PURGE_SCROLLBACK)
+            );
+            let mut expected = before[..before.len() - 2].to_vec();
+            expected.extend(appended[40..].iter().map(|line| line.text.clone()));
+            expected.extend(["new draft".to_string(), "footer".to_string()]);
+            assert_eq!(terminal.buffer(), expected);
+            let viewport = terminal.parser.screen().contents();
+            let output = terminal.paint_at(&frame, origin, HistoryChange::Unchanged);
+            assert!(
+                !String::from_utf8(output)
+                    .unwrap()
+                    .contains(PURGE_SCROLLBACK)
+            );
+            assert_eq!(terminal.parser.screen().contents(), viewport);
+            assert_eq!(terminal.buffer(), expected);
+        }
+    }
+
+    #[test]
+    fn large_append_reconciles_visible_mutations_but_replaces_unreachable_changes() {
+        for changed_row in [0, 32, 36, 39] {
+            let mut terminal = TestTerminal::new(40, 8);
+            let previous = lines(40);
+            terminal.history = HistorySnapshot::new(vec![previous.clone().into()], Vec::new());
+            let editor = StyledLine::new("draft", ThemeColor::Default);
+            let mut frame = previous[32..].to_vec();
+            frame.push(editor.clone());
+            terminal.paint_at(&frame, 32, HistoryChange::Unchanged);
+            let before = terminal.buffer();
+            let mut updated = lines(100);
+            updated[changed_row].text = "changed".into();
+            terminal.history = HistorySnapshot::new(
+                vec![updated[..48].to_vec().into(), updated[48..].to_vec().into()],
+                Vec::new(),
+            );
+            let mut frame = updated[92..].to_vec();
+            frame.push(editor);
+            let output = terminal.paint_at(&frame, 92, HistoryChange::Invalidated);
+            let replaced = changed_row < 33;
+            assert_eq!(
+                String::from_utf8(output)
+                    .unwrap()
+                    .contains(PURGE_SCROLLBACK),
+                replaced
+            );
+            let mut expected = if replaced {
+                updated
+                    .iter()
+                    .map(|line| line.text.clone())
+                    .collect::<Vec<_>>()
+            } else {
+                let mut expected = before[..before.len() - 1].to_vec();
+                let anchor = expected.len() - previous.len();
+                expected[anchor + changed_row] = "changed".into();
+                expected.extend(updated[40..].iter().map(|line| line.text.clone()));
+                expected
+            };
+            expected.push("draft".into());
+            assert_eq!(terminal.buffer(), expected);
+        }
+    }
+
+    #[test]
+    fn append_after_overlay_removes_transient_rows_from_history() {
+        let mut terminal = TestTerminal::new(40, 8);
+        let previous = lines(40);
+        terminal.history = HistorySnapshot::new(vec![previous.clone().into()], Vec::new());
+        terminal.paint_at(&previous[32..], 32, HistoryChange::Unchanged);
+        let mut overlay = previous[32..].to_vec();
+        overlay[2].text = "transient panel".into();
+        terminal.has_overlays = true;
+        terminal.paint_at(&overlay, 32, HistoryChange::Unchanged);
+        let appended = lines(100);
+        terminal.history = HistorySnapshot::new(vec![appended.clone().into()], Vec::new());
+        terminal.has_overlays = false;
+        terminal.paint_at(&appended[92..], 92, HistoryChange::Unchanged);
+        assert_eq!(
+            terminal.buffer(),
+            appended
+                .iter()
+                .map(|line| line.text.clone())
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]
@@ -2060,6 +3310,31 @@ mod image_tests {
         )
         .unwrap();
         StyledLine::image(image)
+    }
+
+    #[test]
+    fn image_replacement_keeps_the_synchronous_path() {
+        let mut renderer = TuiRenderer::default().with_image_protocol(Some(ImageProtocol::Kitty));
+        renderer.recovery_needed = true;
+        let mut output = Vec::new();
+        let progress = renderer
+            .paint_frame_step(
+                &mut output,
+                Frame {
+                    lines: vec![image_line(), StyledLine::new("editor", ThemeColor::Default)],
+                    cursor: Some(Cursor { row: 1, col: 0 }),
+                    logical_origin: 0,
+                },
+                &[],
+                60,
+                8,
+                RenderMode::Cooperative,
+            )
+            .unwrap();
+        assert_eq!(progress, RenderProgress::Complete);
+        assert!(renderer.pending_replay.is_none());
+        assert!(String::from_utf8_lossy(&output).contains("\x1b_Ga=T"));
+        assert!(!String::from_utf8_lossy(&output).contains(SET_REPLAY_REGION));
     }
 
     #[test]

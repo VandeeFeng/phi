@@ -706,6 +706,47 @@ impl AgentInstanceState {
         Ok(())
     }
 
+    pub(crate) fn withdraw_submissions(
+        &mut self,
+        ids: &[crate::core::turn::SubmissionId],
+    ) -> anyhow::Result<(
+        Vec<crate::core::turn::SubmissionId>,
+        Vec<crate::PhiEventEnvelope>,
+    )> {
+        let mut withdrawn_ids = match &self.main_run {
+            Some(run) => run.withdraw_submissions(ids)?,
+            None => Vec::new(),
+        };
+        let mut collect_withdrawn_id = |prompt: &PreparedTurnPrompt| {
+            let Some(id) = prompt.submission_id.as_ref().filter(|id| ids.contains(id)) else {
+                return false;
+            };
+            withdrawn_ids.push(id.clone());
+            true
+        };
+        self.queued_steer_submissions
+            .retain(|submission| !collect_withdrawn_id(&submission.prompt));
+        self.follow_up_submissions.retain(|submission| {
+            submission.message.is_some() || !collect_withdrawn_id(&submission.prompt)
+        });
+        self.pending_submissions
+            .retain(|id| !withdrawn_ids.contains(id));
+        let events = self.project_phi_events(envelope_core_events(
+            &CoreEventScope {
+                session_id: Some(self.transcript.id.clone()),
+                ..Default::default()
+            },
+            withdrawn_ids
+                .iter()
+                .map(|id| CoreEvent::SubmissionDiscarded {
+                    submission_id: id.clone(),
+                    reason: crate::core::turn::SubmissionDiscardReason::Withdrawn,
+                })
+                .collect(),
+        ));
+        Ok((withdrawn_ids, events))
+    }
+
     pub(crate) fn pending_submission_ids(&self) -> Vec<crate::core::turn::SubmissionId> {
         self.pending_submissions.iter().cloned().collect()
     }
@@ -862,6 +903,40 @@ mod tests {
             }
             state.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn withdrawal_clears_closed_mailbox_backlog() {
+        let mut state = test_client().await;
+        let _events = state.install_test_main_run("active");
+        state
+            .main_run
+            .as_mut()
+            .unwrap()
+            .close_and_take_pending_steering()
+            .await
+            .unwrap();
+        let SubmissionDisposition::Queued { submission_id, .. } = state
+            .submit_input(
+                turn_prompt("still queued"),
+                SubmissionIntent::Dispatch(SubmissionDispatch::Steer),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected queued input")
+        };
+        assert_eq!(state.queued_steer_submissions.len(), 1);
+        let (withdrawn_ids, events) = state
+            .withdraw_submissions(std::slice::from_ref(&submission_id))
+            .unwrap();
+        assert_eq!(withdrawn_ids, vec![submission_id]);
+        assert_eq!(events.len(), 1);
+        assert!(state.queued_steer_submissions.is_empty());
+        assert!(state.pending_submission_ids().is_empty());
+        assert!(state.main_run.is_some());
+        assert!(!state.transcript.has_user_message());
+        state.abort();
     }
 
     #[tokio::test]

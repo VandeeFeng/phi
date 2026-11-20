@@ -696,6 +696,7 @@ mod tests {
         for reason in [
             SubmissionDiscardReason::Cancelled,
             SubmissionDiscardReason::DispatchFailed,
+            SubmissionDiscardReason::Withdrawn,
         ] {
             let event = PhiEvent::SubmissionDiscarded {
                 submission_id: "queued-input".into(),

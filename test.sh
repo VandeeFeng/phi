@@ -11,7 +11,7 @@ usage() {
          '  sdk: SDK harness regressions (Manager and Instance)' \
          '  repeat: repeat runtime and SDK harness suites (TEST_REPEAT_ROUNDS=5)' \
          '  focus: run a named test filter in an existing workspace crate' \
-         'defaults: 2 build jobs, 4 test threads, no debug info, 6G memory cap' \
+         'defaults: 4 build jobs, 8 test threads, no debug info, 8G memory cap' \
          'override with CARGO_BUILD_JOBS, RUST_TEST_THREADS and TEST_MEMORY_MAX' \
          'compile/test jobs require memory isolation; separate Cargo suites do not overlap' \
          'logs remain in /tmp; isolated test Session/config/temp directories are deleted'
@@ -30,11 +30,11 @@ case "$mode" in
 esac
 rounds=${TEST_REPEAT_ROUNDS:-5}
 [[ "$rounds" =~ ^[1-9][0-9]*$ ]] || { printf 'invalid TEST_REPEAT_ROUNDS\n' >&2; exit 2; }
-export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2}
-export RUST_TEST_THREADS=${RUST_TEST_THREADS:-4}
+export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-4}
+export RUST_TEST_THREADS=${RUST_TEST_THREADS:-8}
 export CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-0}
 export CARGO_PROFILE_TEST_DEBUG=${CARGO_PROFILE_TEST_DEBUG:-0}
-memory_max=${TEST_MEMORY_MAX:-6G}
+memory_max=${TEST_MEMORY_MAX:-8G}
 command -v systemd-run >/dev/null && systemctl --user is-active --quiet default.target || {
     printf 'a user systemd manager is required for memory-isolated validation\n' >&2
     exit 1

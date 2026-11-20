@@ -103,7 +103,7 @@ pub(crate) struct QueuedSubmissionView {
     pub(crate) prompt: String,
     // Compact editor representation used only for queue chrome.
     pub(crate) display: String,
-    // Original expanded prompt restored when its queued submission is cancelled.
+    // Original expanded prompt restored when cancelled or withdrawn for editing.
     pub(crate) editor_prompt: String,
     pub(crate) dispatch: phi_sdk::turn::SubmissionDispatch,
 }
@@ -120,6 +120,7 @@ pub(crate) struct UiState {
     pub(crate) active_menu: Option<MenuKind>,
     pub(super) conversation: ConversationView,
     pub(super) painted_conversation: Option<ConversationSource>,
+    pub(super) pending_paint: Option<super::render::PaintReceipt>,
     pub(crate) editor: EditorState,
     pub(crate) mcp_status: Option<String>,
     pub(super) tasks: TaskPanel,
@@ -204,19 +205,44 @@ impl UiState {
 
     pub(crate) fn project_run_cancelled(&mut self) {
         self.conversation.project_run_cancelled();
-        self.restore_queued_submissions();
-    }
-
-    fn restore_queued_submissions(&mut self) {
-        let mut queued = self
+        let prompts = self
             .queued_submissions
             .drain(..)
             .map(|input| input.editor_prompt)
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        if queued.is_empty() {
+            .collect();
+        self.prepend_prompts_to_editor(prompts);
+    }
+
+    pub(super) fn queued_in_dispatch_order(&self) -> impl Iterator<Item = &QueuedSubmissionView> {
+        use phi_sdk::turn::SubmissionDispatch;
+        [SubmissionDispatch::Steer, SubmissionDispatch::FollowUp]
+            .into_iter()
+            .flat_map(|dispatch| {
+                self.queued_submissions
+                    .iter()
+                    .filter(move |input| input.dispatch == dispatch)
+            })
+    }
+
+    pub(super) fn restore_withdrawn_to_editor(
+        &mut self,
+        withdrawn_ids: &[phi_sdk::turn::SubmissionId],
+    ) {
+        let prompts = self
+            .queued_in_dispatch_order()
+            .filter(|input| withdrawn_ids.contains(&input.submission_id))
+            .map(|input| input.editor_prompt.clone())
+            .collect();
+        self.queued_submissions
+            .retain(|input| !withdrawn_ids.contains(&input.submission_id));
+        self.prepend_prompts_to_editor(prompts);
+    }
+
+    fn prepend_prompts_to_editor(&mut self, prompts: Vec<String>) {
+        if prompts.is_empty() {
             return;
         }
+        let mut queued = prompts.join("\n\n");
         let draft = self.editor.text();
         if !draft.is_empty() {
             queued.push_str("\n\n");
@@ -255,6 +281,7 @@ impl Default for UiState {
             active_menu: None,
             conversation: ConversationView::default(),
             painted_conversation: None,
+            pending_paint: None,
             editor: EditorState::default(),
             mcp_status: None,
             tasks: TaskPanel::default(),
@@ -319,6 +346,64 @@ pub(super) fn push_user_message(state: &mut UiState, prompt: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    proptest::proptest! {
+        #[test]
+        fn queue_restoration_preserves_originals_and_drafts(
+            inputs in proptest::collection::vec((proptest::bool::ANY, proptest::bool::ANY), 0..20),
+            draft in proptest::sample::select(vec!["", "  ", "\n", " \n ", "current\ndraft"]),
+        ) {
+            use phi_sdk::turn::SubmissionDispatch;
+            let mut state = UiState::default();
+            state.conversation.project_main_run_started();
+            state.editor.replace_text(draft);
+            let mut withdrawn_ids = Vec::new();
+            for (index, (steer, withdraw)) in inputs.iter().enumerate() {
+                let id = index.to_string();
+                if *withdraw { withdrawn_ids.push(id.clone()); }
+                state.queued_submissions.push_back(QueuedSubmissionView {
+                    submission_id: id,
+                    prompt: format!("expanded {index}"),
+                    display: format!("compact {index}"),
+                    editor_prompt: format!("original {index}\ncontent"),
+                    dispatch: if *steer { SubmissionDispatch::Steer } else { SubmissionDispatch::FollowUp },
+                });
+            }
+            let mut expected = Vec::new();
+            for steer in [true, false] {
+                for (index, (is_steer, withdraw)) in inputs.iter().enumerate() {
+                    if *is_steer == steer && *withdraw { expected.push(format!("original {index}\ncontent")); }
+                }
+            }
+            let expected_text = if expected.is_empty() { draft.to_string() } else {
+                if !draft.is_empty() { expected.push(draft.into()); }
+                expected.join("\n\n")
+            };
+            state.restore_withdrawn_to_editor(&withdrawn_ids);
+            proptest::prop_assert_eq!(state.editor.text(), expected_text.as_str());
+            let remaining_ids = inputs.iter().enumerate()
+                .filter(|(_, (_, withdraw))| !withdraw)
+                .map(|(index, _)| index.to_string())
+                .collect::<Vec<_>>();
+            proptest::prop_assert_eq!(
+                state.queued_submissions.iter().map(|input| input.submission_id.clone()).collect::<Vec<_>>(),
+                remaining_ids,
+            );
+            proptest::prop_assert!(state.conversation.run_active_projection());
+            proptest::prop_assert!(state.conversation.blocks.is_empty());
+            state.restore_withdrawn_to_editor(&withdrawn_ids);
+            proptest::prop_assert_eq!(state.editor.text(), expected_text.as_str());
+            let mut cancelled = inputs.iter().enumerate()
+                .filter(|(_, (_, withdraw))| !withdraw)
+                .map(|(index, _)| format!("original {index}\ncontent"))
+                .collect::<Vec<_>>();
+            if !expected_text.is_empty() { cancelled.push(expected_text); }
+            state.project_run_cancelled();
+            proptest::prop_assert!(state.queued_submissions.is_empty());
+            proptest::prop_assert_eq!(state.editor.text(), cancelled.join("\n\n"));
+            proptest::prop_assert!(!state.conversation.run_active_projection());
+        }
+    }
 
     #[test]
     fn outcome_delivery_is_not_displayed_but_parent_response_is() {
@@ -422,7 +507,7 @@ mod tests {
     }
 
     #[test]
-    fn usage_view_initializes_from_history_and_accumulates_live_usage() {
+    fn usage_stats_refresh_together_from_canonical_history() {
         let mut session = crate::session::new(
             "openai-codex",
             "gpt-test",
@@ -449,18 +534,68 @@ mod tests {
             "stop".into(),
         );
         let mut view = ConversationView::with_resources(&session, HashMap::new());
-        view.record_usage(&phi_sdk::PhiUsage {
-            input_tokens: 50,
-            output_tokens: 10,
-            cache_read: 2,
-            cost: 0.25,
-            ..Default::default()
-        });
-
+        let initial = view.usage;
+        assert_eq!(
+            initial.context_tokens,
+            session.transcript.estimated_context_tokens()
+        );
+        assert_eq!(initial.context_window, 128_000);
+        assert!(!view.refresh_usage(&session, &session.transcript));
+        let branch = session.transcript.leaf_id.clone().unwrap();
+        session.append_assistant_message(
+            None,
+            None,
+            vec![ContentBlock::Text {
+                text: "next".into(),
+            }],
+            "openai-codex".into(),
+            phi_sdk::providers::ProviderApi::OpenAiCodexResponses,
+            "gpt-test".into(),
+            phi_sdk::transcript::Usage {
+                input: 50,
+                output: 10,
+                cache_read: 2,
+                cost: 0.25,
+                ..Default::default()
+            },
+            "stop".into(),
+        );
+        assert!(view.refresh_usage(&session, &session.transcript));
+        assert_eq!(
+            view.usage.context_tokens,
+            session.transcript.estimated_context_tokens()
+        );
         assert_eq!(view.usage.input, 150);
         assert_eq!(view.usage.output, 30);
         assert_eq!(view.usage.cache_read, 7);
         assert_eq!(view.usage.cost, 0.25);
+        let appended = view.usage;
+        assert!(!view.refresh_usage(&session, &session.transcript));
+        assert_eq!(view.usage, appended);
+
+        session.transcript.select_branch(Some(&branch)).unwrap();
+        assert!(view.refresh_usage(&session, &session.transcript));
+        assert_eq!(view.usage.context_tokens, initial.context_tokens);
+        assert_eq!(view.usage.input, appended.input);
+        assert_eq!(view.usage.cost, appended.cost);
+
+        session.model = "other-model".into();
+        session.context_window = 64_000;
+        assert!(view.refresh_usage(&session, &session.transcript));
+        assert_eq!(view.usage.context_window, 64_000);
+        assert_eq!(view.usage.context_tokens, initial.context_tokens);
+
+        let mut replacement =
+            crate::session::new("local", "test", 1_000, &std::env::current_dir().unwrap());
+        replacement.append_user_message("new session");
+        assert!(view.refresh_usage(&replacement, &replacement.transcript));
+        assert_eq!(view.usage.input, 0);
+        assert_eq!(view.usage.cost, 0.0);
+        assert_eq!(view.usage.context_window, 1_000);
+        assert_eq!(
+            view.usage.context_tokens,
+            replacement.transcript.estimated_context_tokens()
+        );
     }
 
     #[test]

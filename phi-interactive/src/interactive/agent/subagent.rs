@@ -72,6 +72,15 @@ struct ChildObservation {
     changes: AgentChanges,
 }
 
+struct ChildRead {
+    links: Vec<SubagentChildLink>,
+    attachments: Vec<AgentAttachment>,
+    views: Vec<(
+        SubagentChildLink,
+        anyhow::Result<crate::runtime::SubagentView>,
+    )>,
+}
+
 #[derive(Default)]
 pub(crate) struct SubagentProjection {
     runs: Vec<SubagentRun>,
@@ -80,9 +89,23 @@ pub(crate) struct SubagentProjection {
     parent_id: Option<AgentInstanceId>,
     registration: Option<phi_sdk::agent_manager::AgentRegistrationId>,
     changes: Option<AgentChanges>,
+    pending: Option<tokio::task::JoinHandle<anyhow::Result<ChildRead>>>,
+}
+
+impl Drop for SubagentProjection {
+    fn drop(&mut self) {
+        self.cancel_read();
+    }
 }
 
 impl SubagentProjection {
+    fn cancel_read(&mut self) {
+        if let Some(task) = self.pending.take() {
+            task.abort();
+        }
+        self.changes = None;
+    }
+
     pub(crate) async fn poll(
         &mut self,
         main: &AgentAttachment,
@@ -95,9 +118,72 @@ impl SubagentProjection {
         }
         let registration = main.registration_id()?;
         if self.registration != registration {
+            self.cancel_read();
             self.attachments.clear();
-            self.changes = None;
             self.registration = registration;
+        }
+        if let Some(task) = &self.pending {
+            if !task.is_finished() {
+                return Ok(false);
+            }
+            let result = self.pending.take().unwrap().await;
+            let read = match result {
+                Ok(Ok(read)) => read,
+                Ok(Err(error)) => {
+                    self.changes = None;
+                    return Err(error);
+                }
+                Err(error) => {
+                    self.changes = None;
+                    return Err(error.into());
+                }
+            };
+            self.attachments.retain(|owner| {
+                read.attachments
+                    .iter()
+                    .any(|current| current.id() == owner.attachment.id())
+            });
+            for attachment in read.attachments {
+                if !self
+                    .attachments
+                    .iter()
+                    .any(|owner| owner.attachment.id() == attachment.id())
+                {
+                    self.attachments.push(ChildObservation {
+                        changes: attachment.subscribe_snapshot_changes(),
+                        attachment,
+                    });
+                }
+            }
+            let mut changed = false;
+            for link in read.links {
+                changed |= self.project_summary(state, link);
+            }
+            for (link, result) in read.views {
+                if !self.needs_view(state, &link) {
+                    continue;
+                }
+                match result {
+                    Ok(view) => {
+                        if let Some(run) = self
+                            .runs
+                            .iter_mut()
+                            .find(|run| run.link.child_agent_id == link.child_agent_id)
+                        {
+                            run.headers_requested = true;
+                        }
+                        changed |= self.project_view(state, link, view);
+                    }
+                    Err(error) => {
+                        state.notify(
+                            NotifyKind::Warning,
+                            format!("failed to load subagent {}: {error}", link.child_agent_id),
+                        );
+                        changed = true;
+                    }
+                }
+            }
+            return Ok(changed);
         }
         let initial = self.changes.is_none();
         let changes = self.changes.get_or_insert_with(|| main.subscribe_changes());
@@ -118,56 +204,58 @@ impl SubagentProjection {
         if !changed && !detail_requested {
             return Ok(false);
         }
-        let links = match main.subagents().await {
-            Ok(links) => links,
-            Err(error) => {
-                self.changes = None;
-                return Err(error);
-            }
-        };
-        self.attach_live_children(main, &links).await;
-        Ok(self.poll_views(main, state, links).await)
-    }
-
-    async fn poll_views(
-        &mut self,
-        main: &AgentAttachment,
-        state: &mut UiState,
-        links: Vec<SubagentChildLink>,
-    ) -> bool {
-        let mut changed = false;
-        for link in links {
-            changed |= self.project_summary(state, link.clone());
-            if self.needs_view(state, &link) {
-                changed |= self.load_view(main, state, link).await;
-            }
-        }
-        changed
-    }
-
-    async fn load_view(
-        &mut self,
-        main: &AgentAttachment,
-        state: &mut UiState,
-        link: SubagentChildLink,
-    ) -> bool {
-        if let Some(run) = self
+        let requested = self
             .runs
-            .iter_mut()
-            .find(|run| run.link.child_agent_id == link.child_agent_id)
-        {
-            run.headers_requested = true;
-        }
-        match main.subagent_view(&link.child_agent_id).await {
-            Ok(view) => self.project_view(state, link, view),
-            Err(error) => {
-                state.notify(
-                    NotifyKind::Warning,
-                    format!("failed to load subagent {}: {error}", link.child_agent_id),
-                );
-                true
+            .iter()
+            .filter(|run| self.needs_view(state, &run.link))
+            .map(|run| run.link.child_agent_id.clone())
+            .collect::<std::collections::HashSet<_>>();
+        let known = self
+            .runs
+            .iter()
+            .map(|run| run.link.child_agent_id.clone())
+            .collect::<std::collections::HashSet<_>>();
+        let attachments = self
+            .attachments
+            .iter()
+            .map(|owner| owner.attachment.clone())
+            .collect();
+        let main = main.clone();
+        self.pending = Some(tokio::spawn(async move {
+            let links = main.subagents().await?;
+            let attachments = read_child_attachments(&main, &links, attachments).await;
+            let mut views = Vec::new();
+            for link in &links {
+                let new_foreground = !known.contains(&link.child_agent_id)
+                    && link.mode == Some(phi_sdk::agent_manager::DelegationMode::Foreground)
+                    && link.outcome == SubagentOutcome::Running;
+                if requested.contains(&link.child_agent_id) || new_foreground {
+                    views.push((link.clone(), main.subagent_view(&link.child_agent_id).await));
+                }
             }
+            Ok(ChildRead {
+                links,
+                attachments,
+                views,
+            })
+        }));
+        Ok(false)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn settle(
+        &mut self,
+        main: &AgentAttachment,
+        state: &mut UiState,
+    ) -> anyhow::Result<bool> {
+        let changed = self.poll(main, state).await?;
+        if let Some(task) = &mut self.pending {
+            while !task.is_finished() {
+                tokio::task::yield_now().await;
+            }
+            return Ok(changed | self.poll(main, state).await?);
         }
+        Ok(changed)
     }
 
     fn needs_view(&self, state: &UiState, link: &SubagentChildLink) -> bool {
@@ -226,6 +314,7 @@ impl SubagentProjection {
     }
 
     fn project_summary(&mut self, state: &mut UiState, link: SubagentChildLink) -> bool {
+        let revision = state.conversation.projection_revision;
         if link.admission == phi_sdk::agents::SubagentAdmission::Pending {
             return false;
         }
@@ -269,7 +358,7 @@ impl SubagentProjection {
         }
         run.link = link;
         project_status(state, run);
-        true
+        state.conversation.projection_revision != revision
     }
 
     fn restore_projection(&mut self, state: &mut UiState) {
@@ -283,47 +372,12 @@ impl SubagentProjection {
 
     fn reset_for(&mut self, id: &AgentInstanceId) {
         if self.parent_id.as_ref() != Some(id) {
+            self.cancel_read();
             self.runs.clear();
             self.attachments.clear();
             self.selected = None;
             self.parent_id = Some(id.clone());
-            self.changes = None;
         }
-    }
-
-    async fn attach_live_children(&mut self, main: &AgentAttachment, links: &[SubagentChildLink]) {
-        let mut pending =
-            live_child_links(main.clone(), links).collect::<std::collections::VecDeque<_>>();
-        let mut visited = std::collections::HashSet::new();
-        while let Some((parent, instance_id, id)) = pending.pop_front() {
-            if !visited.insert(id.clone()) {
-                continue;
-            }
-            let attachment = match self.attachments.iter().find(|owner| {
-                owner.attachment.id() == &id
-                    && owner.attachment.snapshot().status
-                        != phi_sdk::agent_instance::AgentInstanceStatus::Stopped
-            }) {
-                Some(owner) => owner.attachment.clone(),
-                None => {
-                    let Ok(owner) = parent.child_attachment(&instance_id).await else {
-                        continue;
-                    };
-                    self.attachments.push(ChildObservation {
-                        changes: owner.subscribe_snapshot_changes(),
-                        attachment: owner.clone(),
-                    });
-                    owner
-                }
-            };
-            if let Ok(children) = attachment.subagents().await {
-                pending.extend(live_child_links(attachment.clone(), &children));
-            }
-        }
-        self.attachments.retain(|owner| {
-            owner.attachment.snapshot().status
-                != phi_sdk::agent_instance::AgentInstanceStatus::Stopped
-        });
     }
 
     fn project_session(
@@ -397,6 +451,7 @@ impl SubagentProjection {
         main: &AgentAttachment,
     ) -> anyhow::Result<bool> {
         let view = main.subagent_view(&id).await?;
+        self.cancel_read();
         let Some(run) = self
             .runs
             .iter_mut()
@@ -416,6 +471,7 @@ impl SubagentProjection {
     }
 
     pub(crate) fn switch_to_main(&mut self) {
+        self.cancel_read();
         self.selected = None;
         for run in &mut self.runs {
             run.detail = None;
@@ -493,7 +549,7 @@ impl SubagentProjection {
     }
 
     pub(crate) fn input_timeout(&self, state: &UiState, now: Instant) -> Duration {
-        if state.runtime.render_due() {
+        if state.runtime.render_due() || state.runtime.render_pending() {
             return Duration::ZERO;
         }
         let conversation = self
@@ -516,6 +572,42 @@ impl SubagentProjection {
 
 fn main_render_target<'a>(state: &'a mut UiState, session: &'a Session) -> RenderTarget<'a> {
     RenderTarget::Main { state, session }
+}
+
+async fn read_child_attachments(
+    main: &AgentAttachment,
+    links: &[SubagentChildLink],
+    mut attachments: Vec<AgentAttachment>,
+) -> Vec<AgentAttachment> {
+    let mut pending =
+        live_child_links(main.clone(), links).collect::<std::collections::VecDeque<_>>();
+    let mut visited = std::collections::HashSet::new();
+    while let Some((parent, instance_id, id)) = pending.pop_front() {
+        if !visited.insert(id.clone()) {
+            continue;
+        }
+        let attachment = match attachments.iter().find(|owner| {
+            owner.id() == &id
+                && owner.snapshot().status != phi_sdk::agent_instance::AgentInstanceStatus::Stopped
+        }) {
+            Some(owner) => owner.clone(),
+            None => {
+                let Ok(owner) = parent.child_attachment(&instance_id).await else {
+                    continue;
+                };
+                attachments.push(owner.clone());
+                owner
+            }
+        };
+        if let Ok(children) = attachment.subagents().await {
+            pending.extend(live_child_links(attachment, &children));
+        }
+    }
+    attachments.retain(|owner| {
+        visited.contains(owner.id())
+            && owner.snapshot().status != phi_sdk::agent_instance::AgentInstanceStatus::Stopped
+    });
+    attachments
 }
 
 fn live_child_links(
@@ -544,8 +636,9 @@ fn refresh_trace(state: &mut UiState, run: &mut SubagentRun, child: &Session) ->
         return false;
     }
     run.revision = Some(revision);
+    let projection_revision = state.conversation.projection_revision;
     project_child_headers(state, block, child);
-    true
+    state.conversation.projection_revision != projection_revision
 }
 
 fn trace_expanded(state: &UiState, block: Option<BlockId>) -> bool {
@@ -561,6 +654,11 @@ fn refresh_detail(
     let working = run.is_working();
     let mut changed = true;
     if let Some((session, detail)) = &mut run.detail {
+        let footer_changed = session.name != child.name
+            || session.provider != child.provider
+            || session.model != child.model
+            || session.context_window != child.context_window
+            || session.total_estimated_tokens != child.total_estimated_tokens;
         let previous = (
             detail.source().clone(),
             detail.projection_revision,
@@ -568,13 +666,14 @@ fn refresh_detail(
             detail.run_active_projection(),
         );
         detail.observe_child(&child, live, working)?;
-        changed = previous
-            != (
-                detail.source().clone(),
-                detail.projection_revision,
-                detail.usage,
-                detail.run_active_projection(),
-            );
+        changed = footer_changed
+            || previous
+                != (
+                    detail.source().clone(),
+                    detail.projection_revision,
+                    detail.usage,
+                    detail.run_active_projection(),
+                );
         crate::interactive::release_transcript_snapshot(&mut child);
         *session = child;
     } else {
@@ -704,6 +803,60 @@ mod tests {
     use super::*;
 
     use phi_sdk::transcript::{SharedText, Usage};
+
+    #[test]
+    fn child_text_without_header_changes_does_not_invalidate_parent() {
+        let parent = crate::session::new("local", "test", 1_000, &std::env::current_dir().unwrap());
+        let (link, mut child) = child_fixture(&parent);
+        let mut state = UiState::default();
+        let mut projection = SubagentProjection::default();
+        projection.project_summary(&mut state, link.clone());
+        projection.project_session(&mut state, link.clone(), &child);
+        let revision = state.conversation.projection_revision;
+
+        child.append_user_message("child-only content");
+
+        assert!(!projection.project_session(&mut state, link, &child));
+        assert_eq!(state.conversation.projection_revision, revision);
+    }
+
+    #[test]
+    fn background_metadata_updates_without_parent_repaint() {
+        let parent = crate::session::new("local", "test", 1_000, &std::env::current_dir().unwrap());
+        let (mut link, _) = child_fixture(&parent);
+        link.mode = Some(phi_sdk::agent_manager::DelegationMode::Background);
+        let mut state = UiState::default();
+        let mut projection = SubagentProjection::default();
+        projection.project_summary(&mut state, link.clone());
+        let revision = state.conversation.projection_revision;
+        link.alias = Some("renamed worker".into());
+
+        assert!(!projection.project_summary(&mut state, link));
+        assert_eq!(
+            state.subagent_views[0].alias.as_deref(),
+            Some("renamed worker")
+        );
+        assert_eq!(state.conversation.projection_revision, revision);
+    }
+
+    #[tokio::test]
+    async fn child_reads_are_cancelled_on_root_change_and_drop() {
+        for replace_root in [false, true] {
+            let mut projection = SubagentProjection::default();
+            projection.parent_id = Some(AgentInstanceId::new("old-root"));
+            let task = tokio::spawn(std::future::pending::<anyhow::Result<ChildRead>>());
+            let cancellation = task.abort_handle();
+            projection.pending = Some(task);
+            tokio::task::yield_now().await;
+            assert!(!cancellation.is_finished());
+            if replace_root {
+                projection.reset_for(&AgentInstanceId::new("new-root"));
+            }
+            drop(projection);
+            tokio::task::yield_now().await;
+            assert!(cancellation.is_finished());
+        }
+    }
 
     #[test]
     fn terminal_wait_uses_render_and_clock_deadlines() {
@@ -1964,7 +2117,12 @@ mod tests {
                     if tool_call_id.as_str() == "agent-call"
             )));
         }
-        projection.poll(&attachment, &mut state).await.unwrap();
+        assert!(
+            futures_util::FutureExt::now_or_never(projection.poll(&attachment, &mut state))
+                .expect("child reads must not suspend the UI turn")
+                .is_ok()
+        );
+        projection.settle(&attachment, &mut state).await.unwrap();
         if phase == PermissionPhase::InitialBackground {
             let link = attachment
                 .subagents()
@@ -1985,11 +2143,34 @@ mod tests {
                     .all(|block| !block.agent_container && block.parent_id.is_none())
             );
             assert!(state.conversation.blocks.iter().any(|block| matches!(&block.block.body, phi_tui::BlockBody::Notify(notice) if notice.message.ends_with("running in background"))));
+            let mut stale_view = attachment
+                .subagent_view(&link.child_agent_id)
+                .await
+                .unwrap();
+            stale_view.compact_enabled = Some(!stale_view.compact_enabled.unwrap_or(false));
+            let stale_link = link.clone();
+            let stale_read = tokio::spawn(async move {
+                Ok(ChildRead {
+                    links: vec![stale_link.clone()],
+                    attachments: Vec::new(),
+                    views: vec![(stale_link, Ok(stale_view))],
+                })
+            });
+            while !stale_read.is_finished() {
+                tokio::task::yield_now().await;
+            }
+            projection.pending = Some(stale_read);
             assert!(
                 projection
                     .open(link.child_agent_id.clone(), &attachment)
                     .await
                     .unwrap()
+            );
+            let compact_enabled = projection.runs[0].compact_enabled;
+            projection.poll(&attachment, &mut state).await.unwrap();
+            assert_eq!(
+                projection.runs[0].compact_enabled, compact_enabled,
+                "an older passive read must not overwrite a freshly opened view"
             );
             assert!(projection.runs[0].detail.is_some());
             assert!(projection.runs[0].block.is_none());
@@ -2094,7 +2275,7 @@ mod tests {
             assert!(matches!((&restored.block.body, &tool.block.body),
                 (phi_tui::BlockBody::Output(restored), phi_tui::BlockBody::Output(live))
                     if **restored == **live));
-            projection.poll(&attachment, &mut state).await.unwrap();
+            projection.settle(&attachment, &mut state).await.unwrap();
             if phase == PermissionPhase::InitialForeground {
                 assert_eq!(state.subagent_views[0].status, SubagentStatus::Running);
                 assert!(!child.instance().snapshot().pending_interactions.is_empty());
@@ -2216,6 +2397,32 @@ mod tests {
         assert_eq!(detail.blocks[0].id, id);
         assert_eq!(detail.blocks.len(), 2);
         assert!(session.entries.is_empty());
+    }
+
+    #[test]
+    fn selected_child_metadata_changes_invalidate_footer_without_rebuilding_history() {
+        let updates: [fn(&mut Session); 5] = [
+            |session| session.name.push_str(" renamed"),
+            |session| session.provider = "updated-provider".into(),
+            |session| session.model = "updated-model".into(),
+            |session| session.context_window += 1,
+            |session| session.total_estimated_tokens += 1,
+        ];
+        for update in updates {
+            let parent =
+                crate::session::new("local", "test", 1_000, &std::env::current_dir().unwrap());
+            let (link, mut child) = child_fixture(&parent);
+            let mut state = UiState::default();
+            let mut run = SubagentRun::new(&mut state, link);
+            refresh_detail(&mut run, child.clone(), None).unwrap();
+            let revision = run.detail.as_ref().unwrap().1.projection_revision;
+
+            update(&mut child);
+
+            assert!(refresh_detail(&mut run, child.clone(), None).unwrap());
+            assert_eq!(run.detail.as_ref().unwrap().1.projection_revision, revision);
+            assert!(!refresh_detail(&mut run, child, None).unwrap());
+        }
     }
 
     #[test]

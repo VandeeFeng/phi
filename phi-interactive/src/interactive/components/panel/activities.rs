@@ -489,6 +489,13 @@ type TaskRead = tokio::task::JoinHandle<(
     anyhow::Result<Option<TaskListView>>,
 )>;
 
+struct ActivityRead {
+    activities: AgentActivities,
+    children: Vec<AgentAttachment>,
+    selector: Option<(String, Vec<BashExecution>)>,
+    detail: Option<(BashView, String)>,
+}
+
 #[derive(Default)]
 pub(in crate::interactive) struct TaskRefresh {
     registration: Option<AgentRegistrationId>,
@@ -499,10 +506,15 @@ pub(in crate::interactive) struct TaskRefresh {
     changes: Option<AgentChanges>,
     children: Vec<(AgentAttachment, AgentChanges)>,
     observed_children: Vec<SubagentView>,
+    activity_read: Option<tokio::task::JoinHandle<anyhow::Result<ActivityRead>>>,
+    activity_requested: bool,
 }
 
 impl Drop for TaskRefresh {
     fn drop(&mut self) {
+        if let Some(task) = self.activity_read.take() {
+            task.abort();
+        }
         if let Some(task) = self.pending.take() {
             task.abort();
         }
@@ -519,6 +531,10 @@ impl TaskRefresh {
         let registration = attachment.registration_id().ok().flatten();
         let mut changed = false;
         if self.registration != registration {
+            if let Some(task) = self.activity_read.take() {
+                task.abort();
+            }
+            self.activity_requested = true;
             if let Some(task) = self.pending.take() {
                 task.abort();
             }
@@ -544,33 +560,41 @@ impl TaskRefresh {
             activity_changed |= changes.changed();
         }
         activity_changed |= self.observed_children != state.subagent_views;
-        if activity_changed {
-            self.observed_children.clone_from(&state.subagent_views);
-            match attachment.activities().await {
-                Ok(activities) => {
-                    let agents = &activities.agents;
+        self.activity_requested |= activity_changed;
+        self.observed_children.clone_from(&state.subagent_views);
+        if self
+            .activity_read
+            .as_ref()
+            .is_some_and(|task| task.is_finished())
+        {
+            let result = self.activity_read.take().unwrap().await;
+            match result.unwrap_or_else(|error| Err(error.into())) {
+                Ok(read) => {
                     self.children.retain(|(owner, _)| {
-                        owner.snapshot().status
-                            != phi_sdk::agent_instance::AgentInstanceStatus::Stopped
-                            && agents
-                                .iter()
-                                .any(|agent| agent.child_agent_id == owner.id().as_str())
+                        read.children
+                            .iter()
+                            .any(|current| current.id() == owner.id())
                     });
-                    for agent in agents {
+                    for owner in read.children {
                         if !self
                             .children
                             .iter()
-                            .any(|(owner, _)| owner.id().as_str() == agent.child_agent_id)
-                            && let Ok(owner) =
-                                attachment.child_attachment(&agent.child_agent_id).await
+                            .any(|(current, _)| current.id() == owner.id())
                         {
                             self.children
                                 .push((owner.clone(), owner.subscribe_changes()));
                         }
                     }
-                    changed |= refresh_views(attachment, state, activities).await;
+                    changed |= project_activities(state, read.activities);
+                    if let Some((owner, commands)) = read.selector {
+                        changed |= project_bash_selector(state, &owner, commands);
+                    }
+                    if let Some((command, output)) = read.detail {
+                        changed |= project_bash_detail(state, command, output);
+                    }
                 }
                 Err(error) => {
+                    self.activity_requested = true;
                     state.notify(
                         NotifyKind::Warning,
                         format!("Cannot observe Agent activities: {error}"),
@@ -578,6 +602,59 @@ impl TaskRefresh {
                     changed = true;
                 }
             }
+        }
+        if self.activity_requested && self.activity_read.is_none() {
+            self.activity_requested = false;
+            let root = attachment.clone();
+            let mut children = self
+                .children
+                .iter()
+                .map(|(owner, _)| owner.clone())
+                .collect::<Vec<_>>();
+            let selector = state
+                .bash_selector
+                .and_then(|handle| state.runtime.widget(handle))
+                .map(|selector| selector.owner.clone());
+            let detail = bash_detail_target(state);
+            self.activity_read = Some(tokio::spawn(async move {
+                let activities = root.activities().await?;
+                children.retain(|owner| {
+                    owner.snapshot().status != phi_sdk::agent_instance::AgentInstanceStatus::Stopped
+                        && activities
+                            .agents
+                            .iter()
+                            .any(|agent| agent.child_agent_id == owner.id().as_str())
+                });
+                for agent in &activities.agents {
+                    if !children
+                        .iter()
+                        .any(|owner| owner.id().as_str() == agent.child_agent_id)
+                        && let Ok(owner) = root.child_attachment(&agent.child_agent_id).await
+                    {
+                        children.push(owner);
+                    }
+                }
+                let selector = if let Some(owner) = selector {
+                    let commands = match owner_attachment(&root, &owner).await {
+                        Ok(attachment) => foreground_commands(&attachment),
+                        Err(_) => Vec::new(),
+                    };
+                    Some((owner, commands))
+                } else {
+                    None
+                };
+                let detail = if let Some((owner, id)) = detail {
+                    read_bash_detail(&root, &owner, &id).await
+                } else {
+                    None
+                };
+                Ok(ActivityRead {
+                    activities,
+                    children,
+                    selector,
+                    detail,
+                })
+            }));
         }
         if let Some(result) = self
             .task_changes
@@ -615,7 +692,7 @@ impl TaskRefresh {
             if updated {
                 sync_tasks(state);
             }
-            changed |= updated;
+            changed |= updated && (visibility == TaskVisibility::Visible || tasks_open(state));
         }
         let owners = state
             .activity_agents
@@ -631,7 +708,7 @@ impl TaskRefresh {
             retain_tasks(state);
             state.tasks.owners = owners;
             sync_tasks(state);
-            changed = true;
+            changed |= tasks_open(state);
         }
         let panel_open = tasks_open(state);
         if panel_open && !self.panel_open {
@@ -656,20 +733,36 @@ impl TaskRefresh {
         }
         changed
     }
+
+    #[cfg(test)]
+    pub(in crate::interactive) async fn settle(
+        &mut self,
+        attachment: &AgentAttachment,
+        state: &mut UiState,
+        visibility: TaskVisibility,
+    ) -> bool {
+        let changed = self.poll(attachment, state, visibility).await;
+        if let Some(task) = &self.activity_read {
+            while !task.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        }
+        changed | self.poll(attachment, state, visibility).await
+    }
 }
 
-fn sync_activities(state: &mut UiState) {
+fn sync_activities(state: &mut UiState) -> bool {
     let Some(handle) = state.active_overlay else {
-        return;
+        return false;
     };
     let Some(ActiveOverlay::Tasks(panel)) = state.runtime.widget(handle) else {
-        return;
+        return false;
     };
     if panel
         .activities
         .matches(&state.activity_agents, &state.bash_views)
     {
-        return;
+        return false;
     }
     let agents = state.activity_agents.clone();
     let commands = state.bash_views.clone();
@@ -678,6 +771,7 @@ fn sync_activities(state: &mut UiState) {
             panel.activities.sync(agents, commands);
         }
     });
+    true
 }
 
 pub(in crate::interactive) fn toggle_tasks(state: &mut UiState) {
@@ -1159,11 +1253,7 @@ pub(in crate::interactive) async fn refresh(root: &AgentAttachment, state: &mut 
     }
 }
 
-async fn refresh_views(
-    root: &AgentAttachment,
-    state: &mut UiState,
-    activities: AgentActivities,
-) -> bool {
+fn project_activities(state: &mut UiState, activities: AgentActivities) -> bool {
     let agents = project_agents(state, &activities.agents);
     let commands = activities
         .bash_executions
@@ -1173,48 +1263,81 @@ async fn refresh_views(
             execution,
         })
         .collect();
-    let mut changed = commands != state.bash_views || agents != state.activity_agents;
-    if changed {
+    let mut changed = false;
+    if commands != state.bash_views || agents != state.activity_agents {
         state.bash_views = commands;
         state.activity_agents = agents;
-        sync_activities(state);
+        changed = sync_activities(state);
     }
-    changed |= refresh_bash_selector(root, state).await;
-    let detail = state
+    changed
+}
+
+fn bash_detail_target(state: &UiState) -> Option<(String, String)> {
+    state
         .active_overlay
         .and_then(|handle| match state.runtime.widget(handle) {
             Some(ActiveOverlay::BashDetails(panel)) => Some((
-                handle,
                 panel.command.owner.clone(),
                 panel.command.execution.id.clone(),
             )),
             _ => None,
-        });
-    if let Some((handle, owner, id)) = detail
-        && let Ok(attachment) = owner_attachment(root, &owner).await
-        && let Ok(output) = attachment.read_bash_output(&id).await
+        })
+}
+
+fn project_bash_detail(state: &mut UiState, command: BashView, output: String) -> bool {
+    let Some(handle) = state.active_overlay else {
+        return false;
+    };
+    let Some(ActiveOverlay::BashDetails(panel)) = state.runtime.widget(handle) else {
+        return false;
+    };
+    if panel.command.owner != command.owner
+        || panel.command.execution.id != command.execution.id
+        || panel.command == command && panel.output == output
     {
-        let view = attachment
-            .snapshot()
-            .bash_executions
-            .into_iter()
-            .find(|execution| execution.id == id)
-            .map(|execution| BashView { owner, execution });
-        let detail_changed = matches!(state.runtime.widget(handle),
-            Some(ActiveOverlay::BashDetails(panel)) if panel.output != output
-                || view.as_ref().is_some_and(|view| panel.command != *view));
-        if !detail_changed {
-            return changed;
+        return false;
+    }
+    state.runtime.update_widget(handle, |overlay| {
+        if let ActiveOverlay::BashDetails(panel) = overlay {
+            panel.command = command;
+            panel.output = output;
         }
-        state.runtime.update_widget(handle, |overlay| {
-            if let ActiveOverlay::BashDetails(panel) = overlay {
-                panel.output = output;
-                if let Some(view) = view {
-                    panel.command = view;
-                }
-            }
-        });
-        return true;
+    });
+    true
+}
+
+async fn read_bash_detail(
+    root: &AgentAttachment,
+    owner: &str,
+    id: &str,
+) -> Option<(BashView, String)> {
+    let attachment = owner_attachment(root, owner).await.ok()?;
+    let output = attachment.read_bash_output(id).await.ok()?;
+    let execution = attachment
+        .snapshot()
+        .bash_executions
+        .into_iter()
+        .find(|execution| execution.id == id)?;
+    Some((
+        BashView {
+            owner: owner.into(),
+            execution,
+        },
+        output,
+    ))
+}
+
+async fn refresh_views(
+    root: &AgentAttachment,
+    state: &mut UiState,
+    activities: AgentActivities,
+) -> bool {
+    let mut changed = project_activities(state, activities);
+    changed |= refresh_bash_selector(root, state).await;
+    if let Some((owner, id)) = bash_detail_target(state)
+        && let Some((command, output)) = read_bash_detail(root, &owner, &id).await
+    {
+        changed |= project_bash_detail(state, command, output);
     }
     changed
 }
@@ -1343,14 +1466,27 @@ async fn refresh_bash_selector(root: &AgentAttachment, state: &mut UiState) -> b
         return true;
     };
     let owner = selector.owner.clone();
-    let selected = selector
-        .commands
-        .get(selector.menu.selected)
-        .map(|execution| execution.id.clone());
     let commands = match owner_attachment(root, &owner).await {
         Ok(attachment) => foreground_commands(&attachment),
         Err(_) => Vec::new(),
     };
+    project_bash_selector(state, &owner, commands)
+}
+
+fn project_bash_selector(state: &mut UiState, owner: &str, commands: Vec<BashExecution>) -> bool {
+    let Some(handle) = state.bash_selector else {
+        return false;
+    };
+    let Some(selector) = state.runtime.widget(handle) else {
+        return false;
+    };
+    if selector.owner != owner {
+        return false;
+    }
+    let selected = selector
+        .commands
+        .get(selector.menu.selected)
+        .map(|execution| execution.id.clone());
     let Some(index) = commands
         .iter()
         .position(|execution| Some(&execution.id) == selected.as_ref())
@@ -1408,6 +1544,55 @@ mod tests {
                 menu: SelectMenuState::default(),
             },
             MountOptions::input(InputContext::custom("bash_selector")).focused(),
+        ));
+    }
+
+    #[test]
+    fn activity_observation_invalidates_only_visible_components() {
+        let mut state = UiState::default();
+        state.editor.replace_text("retained draft");
+        let mut command = command("background", BashMode::Background);
+        let activities = |command: &BashView| AgentActivities {
+            agents: Vec::new(),
+            bash_executions: vec![(
+                AgentInstanceId::new(&command.owner),
+                command.execution.clone(),
+            )],
+        };
+        let revision = state.runtime.render_revision();
+        assert!(!project_activities(&mut state, activities(&command)));
+        assert_eq!(state.bash_views, [command.clone()]);
+        assert_eq!(state.runtime.render_revision(), revision);
+        assert!(!project_activities(&mut state, activities(&command)));
+
+        crate::interactive::overlays::open_tasks(&mut state);
+        command.execution.status = BashStatus::Completed;
+        assert!(project_activities(&mut state, activities(&command)));
+        assert!(!project_activities(&mut state, activities(&command)));
+        assert_eq!(state.editor.text(), "retained draft");
+    }
+
+    #[test]
+    fn stale_bash_reads_do_not_update_a_different_detail_view() {
+        let mut state = UiState::default();
+        let old = command("old-command", BashMode::Background);
+        let current = command("current-command", BashMode::Background);
+        crate::interactive::overlays::open_bash_output(
+            &mut state,
+            BashDetails::new(current.clone(), "current output".into()),
+        );
+        let revision = state.runtime.render_revision();
+        assert!(!project_bash_detail(&mut state, old, "stale output".into()));
+        assert_eq!(state.runtime.render_revision(), revision);
+        assert!(!project_bash_detail(
+            &mut state,
+            current.clone(),
+            "current output".into()
+        ));
+        assert!(project_bash_detail(
+            &mut state,
+            current,
+            "new output".into()
         ));
     }
 
@@ -1937,7 +2122,8 @@ mod tests {
             state.subagent_views = attachment.subagents().await.unwrap().iter().map(|child| SubagentView {
                 id: child.child_agent_id.clone(), name: child.display_name(), alias: child.alias.clone(), mode: child.mode, status: SubagentStatus::Running,
             }).collect();
-            refresh(&attachment, &mut state).await;
+            assert!(!refresh(&attachment, &mut state).await,
+                "hidden activity changes must not request a paint");
             let mut agent_ids: Vec<_> = state.activity_agents.iter().map(|agent| agent.id.as_str()).collect();
             agent_ids.sort();
             let mut expected_agents = vec![ordinary.instance_id().as_str(), foreground.instance_id().as_str()];
@@ -1959,9 +2145,9 @@ mod tests {
             let history = attachment.subagent_view(worker.instance_id().as_str()).await.unwrap();
             let history = serde_json::to_string(&history.session.transcript).unwrap();
             let mut task_refresh = TaskRefresh::default();
-            task_refresh.poll(&attachment, &mut state, TaskVisibility::Hidden).await;
+            task_refresh.settle(&attachment, &mut state, TaskVisibility::Hidden).await;
             state.subagent_views.iter_mut().find(|agent| agent.id == ordinary.instance_id().as_str()).unwrap().status = SubagentStatus::Failed;
-            assert!(task_refresh.poll(&attachment, &mut state, TaskVisibility::Hidden).await);
+            assert!(!task_refresh.settle(&attachment, &mut state, TaskVisibility::Hidden).await);
             assert_eq!(state.activity_agents.iter().find(|agent| agent.id == ordinary.instance_id().as_str()).unwrap().status, SubagentStatus::Failed);
             let command = state.bash_views.iter().find(|command| command.owner == attachment.id().as_str()).unwrap().clone();
             let output = attachment.read_bash_output(&command.execution.id).await.unwrap();
@@ -1994,7 +2180,7 @@ mod tests {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             }).await.unwrap();
-            task_refresh.poll(&attachment, &mut state, TaskVisibility::Hidden).await;
+            task_refresh.settle(&attachment, &mut state, TaskVisibility::Hidden).await;
             let ended_commands = attachment.activities().await.unwrap().bash_executions;
             let ended_views = state.bash_views.clone();
             let stopped_details = state.active_overlay.is_some_and(|handle| {
@@ -2007,7 +2193,7 @@ mod tests {
             let resumed = sessions.resume_session(outgoing.attachment.id(), crate::runtime::SavedSessionLocator::Id(&session_id)).await.unwrap();
             let mut restored_state = UiState::default();
             let mut projection = crate::interactive::agent::SubagentProjection::default();
-            projection.poll(&resumed.attachment, &mut restored_state).await.unwrap();
+            projection.settle(&resumed.attachment, &mut restored_state).await.unwrap();
             refresh(&resumed.attachment, &mut restored_state).await;
             assert!(restored_state.activity_agents.is_empty());
             assert_eq!(resumed.attachment.subagent_view(ordinary.instance_id().as_str()).await.unwrap().session.id.as_str(), ordinary.instance_id().as_str());

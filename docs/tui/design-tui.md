@@ -86,11 +86,13 @@ footer
 
 Transcript blocks form scrollback-like content, including retained historical notifications. Status combines transient component states and the running indicator. Editor and menu form the input region. Status, editor, menus, footer, dialogs, and overlays are transient chrome. Editor and menu cursors are block-local; CodingFrame translates them after composing preceding regions.
 
+`CodingFrame::compose` requires transcript rows already fitted to the supplied width, as returned by `TranscriptTail`. It fits only chrome and concatenates the transcript without another width/grapheme pass. Block rendering normalizes rows before caching, including narrow-width and expanded Prompt Markdown paths; cache hits and resize obey the same contract.
+
 Overlays resolve terminal-relative geometry, margins, clipping, and cursor visibility before painting. They do not become part of durable transcript content.
 
 ## Render scheduling and painting
 
-Render requests coalesce by revision and priority. Interactive and immediate updates may bypass normal frame delay; animation/background updates may be throttled. Failed paint attempts requeue the consumed priority.
+Render requests coalesce by revision and priority. Interactive and Immediate requests have zero timer delay; Normal uses the configured minimum interval, and Animation/Background use twice that interval. Consumed widget input requests Interactive painting. Failed paint attempts requeue the consumed priority, retaining immediate eligibility. This schedules the next paint; it cannot preempt synchronous layout or output already in progress.
 
 `TuiRenderer` owns:
 
@@ -114,7 +116,7 @@ history_revision -> invalidate_history -> advisory HistoryChange
   -> differential update or history replacement
 ```
 
-History invalidation requests reconciliation, not clearing. Renderer compares retained prefixes against the last successful shared snapshot. Existing scrollback alone does not require replacement: reachable tail changes use differential painting; changed prefixes, unreachable changes and discontinuous history origins require replacement. Snapshot and application history revision are acknowledged only after successful paint; failures retain retry intent. Session switches request reconciliation without application-level clearing.
+History invalidation requests reconciliation, not clearing. Renderer compares retained prefixes against the last successful shared snapshot. Existing scrollback or a forward jump beyond the previous paint tail alone does not require replacement. Reachable changes use differential painting; large appends can overwrite old chrome and emit only the missing history range plus the current tail/chrome. Unreachable changes or unreconcilable origins fall back to replacement. Geometry, overlays and shrink policy constrain this path; details belong to [append reconciliation](design-tui-performance.md#terminal-renderer-and-acknowledged-replacement). Snapshot and application history revision are acknowledged only after successful paint; failures retain retry intent. Session switches request reconciliation without application-level clearing.
 
 ### Scrollback replacement invariant
 
@@ -126,13 +128,15 @@ clear viewport -> move cursor home -> purge scrollback -> write retained frame
 
 First paint writes retained history without clearing. Later width or height changes replace the frame. `PHI_CLEAR_ON_SHRINK` defaults off; when enabled, content below the maximum rendered row count triggers replacement only without overlays. Safe deletion uses cursor movement and line clearing, not scrolling. Differential paints never purge; replacement purges all native scrollback, including shell output, to prevent stale or duplicate rows.
 
-The history window is byte-budgeted by expanded footprint, independent of paint-tail height. Ctrl+O changes presentation within that range. Retained prefixes are written on first paint and replacement, not differential updates; retirement follows successful paint. Long replacements preview the viewport before synchronous history replay. See [performance contracts](design-tui-performance.md#terminal-renderer-and-acknowledged-replacement) and [Renderer](../../phi-tui/src/render/renderer.rs).
+The history window is byte-budgeted by expanded footprint, independent of paint-tail height. Ctrl+O changes presentation within that range. Complete retained prefixes are written on first paint and replacement; differential history advancement writes only the new/changed reachable range. Retirement follows successful paint. Long text-only replacements preview the viewport, then replay cooperatively through a top two-row scrolling region. TuiRuntime exposes pending/completed paint progress; the application resumes batches between input handling without acknowledging partial history. Images, insufficient geometry and oversized atomic output retain synchronous fallback. See [performance contracts](design-tui-performance.md#terminal-renderer-and-acknowledged-replacement) and [Renderer](../../phi-tui/src/render/renderer.rs).
 
 ## Terminal lifecycle
 
 `TerminalGuard` owns terminal mode setup/cleanup through RAII, including partial startup failure. Keyboard protocol changes are balanced and limited to consumed events. Applications choose when to stop input reporting; shutdown may retain input and raw mode for explicit escalation. The interactive application's wait/warn/force-exit policy belongs to its [event loop](../design-interactive.md#interactive-event-loop). Final cleanup discards pending TUI input before restoring raw mode. Platform/protocol details belong to [terminal guard](../../phi-tui/src/terminal/guard.rs).
 
-Crossterm events normalize into the small `KeyInput` vocabulary before runtime or widget routing. This keeps reusable widgets independent from raw terminal event details. `poll_key_input_with_timeout` and `TuiRuntime::poll_event_with_timeout` accept caller-supplied wait durations; zero is nonblocking, and convenience methods use 50ms. Wake cadence and async orchestration remain application-owned.
+Crossterm events normalize into the small `KeyInput` vocabulary before runtime or widget routing. `KeyInput::from(Event)` shares the synchronous helpers' normalization, including release filtering. `TuiRuntime::accept_event` accepts externally sourced `RuntimeEvent`s: resize requests Immediate painting, focus updates runtime state, and keys remain undispatched until application routing.
+
+Synchronous consumers can use `poll_key_input_with_timeout` and `TuiRuntime::poll_event_with_timeout`; zero is nonblocking, and convenience methods use 50ms. Async consumers own their event source and deadlines; the application uses [Crossterm EventStream](../design-interactive.md#interactive-event-loop) without adding an async runtime to `phi-tui`. Stream and synchronous poll/read consumption must never overlap.
 
 ## Reusable state boundaries
 
@@ -153,7 +157,7 @@ Crossterm events normalize into the small `KeyInput` vocabulary before runtime o
 
 The TUI `Transcript` is a collection of display `TranscriptBlock`s, not the SDK transcript. Blocks own semantic body variants, status, indentation, expansion behavior, separate `title`/`input` fields, and optional styled title-suffix/footer presentation. Output headers render title and input inline, preserving layouts such as `Read {README.md}`. Collapsible blocks preview long input in three visual rows; input and body share expansion, including when the body is empty. `title_suffix` uses Dim styling, appended when it fits or wrapped below otherwise. Applications attach domain identity, assign presentation meaning and project events into this model.
 
-`TrackedBlock` encapsulates mutable display content with automatic layout revision and source epoch updates. Append-only text preserves its source epoch; body replacement advances it, while title/input/status/footer/indent updates invalidate layout only. Expansion intent remains a separate presentation input. Read-only access cannot bypass tracked mutation. It supplies the existing borrowed `TranscriptBlockView` to `TranscriptTail`; it is not a second transcript collection or rendering protocol. Callers retain identity allocation, collection-wide projection invalidation, grouping, domain routing and retirement decisions. Direct `TranscriptBlockView` consumers can still provide their own clocks.
+`TrackedBlock` encapsulates mutable display content with automatic layout revision and source epoch updates. Append-only text preserves its source epoch. Body replacement advances it and invalidates layout, except exact byte-identical Text-to-Text replacement: the new storage is always adopted while both clocks remain unchanged. This lets live text adopt shared committed storage without resetting unchanged Markdown layout. Equal-length changed text and body-kind changes still invalidate; title/input/status/footer/indent updates invalidate layout only. Expansion intent remains a separate presentation input. Read-only access cannot bypass tracked mutation. It supplies the existing borrowed `TranscriptBlockView` to `TranscriptTail`; it is not a second transcript collection or rendering protocol. Callers retain identity allocation, collection-wide projection invalidation, grouping, domain routing and retirement decisions. Direct `TranscriptBlockView` consumers can still provide their own clocks.
 
 Bodies retain distinct semantics for log, tool output, diff, thinking, prompt disclosure, notifications and images. `OutputSections` preserves caller-supplied section text and optional character-preview limits: collapsed summaries use the original source, while expansion previews bounded sections without counting omitted lines. Expansion is presentation, never source deletion or execution state. TranscriptGroup is the message-level visual unit; transcript composition owns outer spacing, while blocks own internal wrapping/indentation. Concrete status, disclosure and group styles belong to [display transcript](../../phi-tui/src/widgets/transcript.rs), not SDK history.
 

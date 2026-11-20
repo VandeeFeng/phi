@@ -1,6 +1,88 @@
 use super::*;
 
 #[tokio::test]
+async fn withdrawal_excludes_agent_messages_in_both_queues() {
+    use crate::agent_manager::AgentMessageDelivery;
+    for queue_follow_up in [false, true] {
+        let root = std::path::Path::new("/tmp")
+            .join(format!("phi-message-withdrawal-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let instance = instance_for_provider(&root, listener.local_addr().unwrap(), false).await;
+        let sender = instance
+            .manager
+            .insert(instance.phi.agent_instance_builder().build().await.unwrap())
+            .unwrap();
+        let (requests, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let server = tokio::spawn(mock_provider_with_reply(listener, requests, |_| async {
+            std::future::pending::<serde_json::Value>().await
+        }));
+        instance
+            .submit(TurnPrompt {
+                prompt: "active work".into(),
+                source: UserPromptSubmitSource::Sdk,
+                injected_context: Vec::new(),
+                images: Vec::new(),
+                tool_policy: Default::default(),
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), received.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if queue_follow_up {
+            instance
+                .dispatch(
+                    TurnPrompt {
+                        prompt: "user follow-up".into(),
+                        source: UserPromptSubmitSource::Sdk,
+                        injected_context: Vec::new(),
+                        images: Vec::new(),
+                        tool_policy: Default::default(),
+                    },
+                    SubmissionDispatch::FollowUp,
+                )
+                .await
+                .unwrap();
+        }
+        let mut receipt = instance
+            .manager
+            .send_message(sender.id(), instance.id(), "peer message")
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while receipt.delivery() == AgentMessageDelivery::Queued {
+                receipt.changed().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(receipt.delivery(), AgentMessageDelivery::Admitted);
+        let id = receipt.message().id.as_str().to_owned();
+        assert!(
+            instance
+                .withdraw_submissions(vec![id.clone()])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(receipt.delivery(), AgentMessageDelivery::Admitted);
+        assert!(
+            instance
+                .view()
+                .await
+                .unwrap()
+                .pending_submission_ids
+                .contains(&id)
+        );
+        instance.manager.shutdown().await.unwrap();
+        server.abort();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[tokio::test]
 async fn peer_messages_join_active_turn_at_safe_points() {
     use crate::agent_manager::AgentMessageDelivery;
     let root =

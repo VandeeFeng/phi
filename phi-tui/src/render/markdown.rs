@@ -4,6 +4,8 @@ use std::collections::VecDeque;
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd};
 use unicode_segmentation::UnicodeSegmentation;
 
+use super::history::resident_lines_bytes;
+use crate::HistoryFootprint;
 use crate::terminal::hyperlinks_supported;
 use crate::text::{display_width, wrap};
 use crate::{StyledLine, StyledSegment, ThemeColor};
@@ -34,7 +36,7 @@ pub(crate) struct IncrementalMarkdownState {
     stable_offset: usize,
     stable_rows: usize,
     stable_tail: Vec<StyledLine>,
-    row_capacity: usize,
+    stable_footprint: HistoryFootprint,
     last_text_len: usize,
     last_row_budget: usize,
     last_tail: MarkdownTail,
@@ -47,13 +49,15 @@ impl IncrementalMarkdownState {
         width: u16,
         color: ThemeColor,
         row_budget: usize,
+        finalize: impl Fn(StyledLine, usize) -> StyledLine,
+        measure: impl Fn(&StyledLine) -> HistoryFootprint,
     ) -> MarkdownTail {
         let row_budget = row_budget.max(1);
-        if self.stable_offset > text.len() || row_budget > self.row_capacity {
+        if self.stable_offset > text.len() || row_budget > self.last_row_budget {
             *self = Self::default();
         }
         if text.len() == self.last_text_len && row_budget <= self.last_row_budget {
-            return retain_markdown_tail(self.last_tail.clone(), row_budget);
+            return retain_markdown_tail(self.last_tail.clone(), row_budget, &measure);
         }
         let pending_source = &text[self.stable_offset..];
         let mut pending = render_markdown_tail(pending_source.trim(), width, color, row_budget);
@@ -63,30 +67,47 @@ impl IncrementalMarkdownState {
         } else if !pending.reference_sensitive
             && let Some(boundary) = pending.last_top_level_block_start
         {
-            self.extend_prefix(&pending_source[..boundary], width, color, row_budget);
+            self.extend_prefix(
+                &pending_source[..boundary],
+                width,
+                color,
+                row_budget,
+                &finalize,
+                &measure,
+            );
             self.stable_offset += boundary;
             pending =
                 render_markdown_tail(pending_source[boundary..].trim(), width, color, row_budget);
         }
-        self.row_capacity = self.row_capacity.max(row_budget);
         let has_mutable_tail = !text[self.stable_offset..].trim().is_empty();
-        let tail = self.combine_tail(pending, has_mutable_tail, row_budget);
+        let tail = self.combine_tail(pending, has_mutable_tail, row_budget, &finalize, &measure);
         self.last_text_len = text.len();
         self.last_row_budget = row_budget;
         self.last_tail = tail.clone();
         tail
     }
 
-    fn extend_prefix(&mut self, text: &str, width: u16, color: ThemeColor, row_budget: usize) {
-        let rendered = render_markdown(text.trim(), width, color);
+    fn extend_prefix(
+        &mut self,
+        text: &str,
+        width: u16,
+        color: ThemeColor,
+        row_budget: usize,
+        finalize: &impl Fn(StyledLine, usize) -> StyledLine,
+        measure: &impl Fn(&StyledLine) -> HistoryFootprint,
+    ) {
+        let mut rendered = render_markdown(text.trim(), width, color);
         if !self.stable_tail.is_empty() && !rendered.is_empty() {
-            self.stable_tail
-                .push(StyledLine::new(String::new(), ThemeColor::Default));
+            rendered.insert(0, StyledLine::new(String::new(), ThemeColor::Default));
+        }
+        for line in rendered {
+            let line = finalize(line, self.stable_rows);
+            self.stable_footprint = self.stable_footprint.add(measure(&line));
+            self.stable_tail.push(line);
             self.stable_rows += 1;
         }
-        self.stable_rows += rendered.len();
-        self.stable_tail.extend(rendered);
-        retain_last_rows(&mut self.stable_tail, row_budget);
+        let removed = retain_last_rows(&mut self.stable_tail, row_budget, measure);
+        self.stable_footprint = self.stable_footprint.subtract(removed);
     }
 
     fn combine_tail(
@@ -94,36 +115,62 @@ impl IncrementalMarkdownState {
         mut tail: MarkdownTail,
         has_mutable_tail: bool,
         row_budget: usize,
+        finalize: &impl Fn(StyledLine, usize) -> StyledLine,
+        measure: &impl Fn(&StyledLine) -> HistoryFootprint,
     ) -> MarkdownTail {
         let separator_rows = usize::from(self.stable_rows > 0 && has_mutable_tail);
         let total_rows = self.stable_rows + separator_rows + tail.omitted_rows + tail.lines.len();
         let mut lines = self.stable_tail.clone();
+        let mut footprint = self.stable_footprint;
         if separator_rows > 0 {
-            lines.push(StyledLine::new(String::new(), ThemeColor::Default));
+            let line = finalize(
+                StyledLine::new(String::new(), ThemeColor::Default),
+                self.stable_rows,
+            );
+            footprint = footprint.add(measure(&line));
+            lines.push(line);
         }
-        lines.append(&mut tail.lines);
-        retain_last_rows(&mut lines, row_budget);
+        let pending_start = self.stable_rows + separator_rows + tail.omitted_rows;
+        for (index, line) in tail.lines.drain(..).enumerate() {
+            let line = finalize(line, pending_start + index);
+            footprint = footprint.add(measure(&line));
+            lines.push(line);
+        }
+        footprint = footprint.subtract(retain_last_rows(&mut lines, row_budget, measure));
+        footprint.resident_bytes = resident_lines_bytes(&lines);
         MarkdownTail {
             omitted_rows: total_rows.saturating_sub(lines.len()),
             lines,
+            footprint,
             ..MarkdownTail::default()
         }
     }
 }
 
-fn retain_last_rows(lines: &mut Vec<StyledLine>, row_budget: usize) {
+fn retain_last_rows(
+    lines: &mut Vec<StyledLine>,
+    row_budget: usize,
+    measure: &impl Fn(&StyledLine) -> HistoryFootprint,
+) -> HistoryFootprint {
     let excess = lines.len().saturating_sub(row_budget);
-    if excess > 0 {
-        lines.drain(..excess);
-    }
+    lines
+        .drain(..excess)
+        .fold(HistoryFootprint::default(), |total, line| {
+            total.add(measure(&line))
+        })
 }
 
-fn retain_markdown_tail(mut tail: MarkdownTail, row_budget: usize) -> MarkdownTail {
+fn retain_markdown_tail(
+    mut tail: MarkdownTail,
+    row_budget: usize,
+    measure: &impl Fn(&StyledLine) -> HistoryFootprint,
+) -> MarkdownTail {
     let excess = tail.lines.len().saturating_sub(row_budget);
-    if excess > 0 {
-        tail.lines.drain(..excess);
-        tail.omitted_rows = tail.omitted_rows.saturating_add(excess);
-    }
+    tail.footprint =
+        tail.footprint
+            .subtract(retain_last_rows(&mut tail.lines, row_budget, measure));
+    tail.footprint.resident_bytes = resident_lines_bytes(&tail.lines);
+    tail.omitted_rows = tail.omitted_rows.saturating_add(excess);
     tail
 }
 
@@ -131,6 +178,7 @@ fn retain_markdown_tail(mut tail: MarkdownTail, row_budget: usize) -> MarkdownTa
 pub(crate) struct MarkdownTail {
     pub lines: Vec<StyledLine>,
     pub omitted_rows: usize,
+    pub footprint: HistoryFootprint,
     last_top_level_block_start: Option<usize>,
     reference_sensitive: bool,
 }
@@ -262,6 +310,7 @@ impl MarkdownRenderer {
             omitted_rows: self.omitted_rows,
             last_top_level_block_start: (block_count > 1).then_some(last_block_start),
             reference_sensitive,
+            ..MarkdownTail::default()
         }
     }
 
@@ -612,8 +661,9 @@ impl MarkdownRenderer {
 
         let prefix = self.quote_prefix();
         let continuation = self.list_continuation_indent();
-        let plain = self
-            .paragraph
+        let paragraph = std::mem::take(&mut self.paragraph);
+        let mut styled_runs = StyledRuns::new(&paragraph);
+        let plain = paragraph
             .iter()
             .map(|run| run.text.as_str())
             .collect::<String>();
@@ -631,31 +681,19 @@ impl MarkdownRenderer {
             } else {
                 format!("{prefix}{continuation}")
             };
-            self.push_line(self.styled_wrapped_line(&line_prefix, &line, start..end));
+            let mut styled = styled_runs.line(start..end, self.color);
+            if styled.text.is_empty() {
+                styled = StyledLine::new(line, self.color);
+            }
+            if !line_prefix.is_empty() {
+                styled = styled.prepend_segment(&line_prefix, ThemeColor::MdQuoteBorder);
+            }
+            self.push_line(styled);
             cursor = end;
         }
-        self.paragraph.clear();
         if spacing {
             self.push_blank();
         }
-    }
-
-    fn styled_wrapped_line(
-        &self,
-        prefix: &str,
-        line: &str,
-        range: std::ops::Range<usize>,
-    ) -> StyledLine {
-        let styled = styled_run_range(&self.paragraph, range, self.color);
-        let mut styled = if styled.text.is_empty() {
-            StyledLine::new(line.to_string(), self.color)
-        } else {
-            styled
-        };
-        if !prefix.is_empty() {
-            styled = styled.prepend_segment(prefix, ThemeColor::MdQuoteBorder);
-        }
-        styled
     }
 
     fn push_rule(&mut self) {
@@ -772,6 +810,7 @@ fn table_row_lines(row: &[TableCell], widths: &[usize], cell_color: ThemeColor) 
 fn table_cell_lines(cell: &TableCell, width: usize, cell_color: ThemeColor) -> Vec<StyledLine> {
     let text = cell.text();
     let mut cursor = 0;
+    let mut styled_runs = StyledRuns::new(&cell.runs);
     wrap(&text, width)
         .into_iter()
         .map(|line| {
@@ -781,7 +820,7 @@ fn table_cell_lines(cell: &TableCell, width: usize, cell_color: ThemeColor) -> V
                 .unwrap_or(cursor);
             let end = start + line.len();
             cursor = end;
-            let mut styled = styled_run_range(&cell.runs, start..end, cell_color);
+            let mut styled = styled_runs.line(start..end, cell_color);
             let padding = " ".repeat(width.saturating_sub(display_width(&styled.text)));
             if !padding.is_empty() {
                 styled.text.push_str(&padding);
@@ -833,32 +872,54 @@ fn styled_run(
     run
 }
 
-fn styled_run_range(
-    runs: &[Run],
-    range: std::ops::Range<usize>,
-    default_color: ThemeColor,
-) -> StyledLine {
-    let mut offset = 0;
-    let segments = runs
-        .iter()
-        .filter_map(|run| {
-            let run_start = offset;
-            offset += run.text.len();
-            let text = slice_run_for_range(&run.text, run_start, &range);
-            (!text.is_empty()).then(|| {
-                StyledSegment::new(text, run.color)
-                    .with_bold(run.bold)
-                    .with_italic(run.italic)
-                    .with_underline(run.underline)
-                    .with_strikethrough(run.strikethrough)
-                    .with_link_uri(run.link_uri.clone())
+struct StyledRuns<'a> {
+    remaining: &'a [Run],
+    offset: usize,
+}
+
+impl<'a> StyledRuns<'a> {
+    fn new(runs: &'a [Run]) -> Self {
+        Self {
+            remaining: runs,
+            offset: 0,
+        }
+    }
+
+    fn line(&mut self, range: std::ops::Range<usize>, color: ThemeColor) -> StyledLine {
+        while let Some(run) = self.remaining.first()
+            && self.offset + run.text.len() <= range.start
+        {
+            self.offset += run.text.len();
+            self.remaining = &self.remaining[1..];
+        }
+        let mut offset = self.offset;
+        let segments = self
+            .remaining
+            .iter()
+            .map_while(|run| {
+                if offset >= range.end {
+                    return None;
+                }
+                let text = slice_run_for_range(&run.text, offset, &range);
+                offset += run.text.len();
+                Some((run, text))
             })
-        })
-        .collect::<Vec<_>>();
-    if segments.is_empty() {
-        StyledLine::new("", default_color)
-    } else {
-        StyledLine::rich_segments(segments)
+            .filter_map(|(run, text)| {
+                (!text.is_empty()).then(|| {
+                    StyledSegment::new(text, run.color)
+                        .with_bold(run.bold)
+                        .with_italic(run.italic)
+                        .with_underline(run.underline)
+                        .with_strikethrough(run.strikethrough)
+                        .with_link_uri(run.link_uri.clone())
+                })
+            })
+            .collect::<Vec<_>>();
+        if segments.is_empty() {
+            StyledLine::new("", color)
+        } else {
+            StyledLine::rich_segments(segments)
+        }
     }
 }
 
@@ -903,6 +964,50 @@ fn slice_run_graphemes(text: &str, run_start: usize, range: &std::ops::Range<usi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn styled_ranges_preserve_fragmented_unicode_and_links() {
+        let runs = (0..100)
+            .map(|index| Run {
+                text: ["word ", "界", "e\u{301}", "👩‍💻", "", " "][index % 6].into(),
+                color: ThemeColor::Text,
+                bold: index % 2 == 0,
+                italic: index % 3 == 0,
+                underline: index % 4 == 0,
+                strikethrough: index % 5 == 0,
+                link_uri: Some(format!("https://example.com/{index}")),
+            })
+            .collect::<Vec<_>>();
+        let text = runs.iter().map(|run| run.text.as_str()).collect::<String>();
+        for width in [1, 4, 12, 80] {
+            let mut styled_runs = StyledRuns::new(&runs);
+            let mut cursor = 0;
+            for line in wrap(&text, width) {
+                let start = cursor + text[cursor..].find(&line).unwrap();
+                let end = start + line.len();
+                let mut offset = 0;
+                let expected = runs
+                    .iter()
+                    .filter_map(|run| {
+                        let text = slice_run_for_range(&run.text, offset, &(start..end));
+                        offset += run.text.len();
+                        (!text.is_empty()).then(|| {
+                            StyledSegment::new(text, run.color)
+                                .with_bold(run.bold)
+                                .with_italic(run.italic)
+                                .with_underline(run.underline)
+                                .with_strikethrough(run.strikethrough)
+                                .with_link_uri(run.link_uri.clone())
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                let actual = styled_runs.line(start..end, ThemeColor::Default);
+                assert_eq!(actual.text, line);
+                assert_eq!(actual.segments, expected);
+                cursor = end;
+            }
+        }
+    }
 
     #[test]
     fn preserves_hyperlinks_across_wrapped_text_and_tables() {
@@ -1004,7 +1109,7 @@ mod tests {
                 source.push_str("\n\n");
             }
             source.push_str(&format!("paragraph {index}"));
-            let streamed = state.render_tail(&source, 40, ThemeColor::Default, 5);
+            let streamed = streamed_tail(&mut state, &source, 40, 5);
             let full = render_markdown_tail(&source, 40, ThemeColor::Default, 5);
             assert_eq!(line_texts(&streamed.lines), line_texts(&full.lines));
             assert_eq!(streamed.omitted_rows, full.omitted_rows);
@@ -1030,10 +1135,10 @@ mod tests {
         let second = "intro\n\nnext\n\nread [the docs][docs]";
         let final_source = "intro\n\nnext\n\nread [the docs][docs]\n\n[docs]: https://example.com";
 
-        state.render_tail(first, 80, ThemeColor::Default, 40);
+        streamed_tail(&mut state, first, 80, 40);
         assert!(state.stable_offset > 0);
         for source in [second, final_source] {
-            let streamed = state.render_tail(source, 80, ThemeColor::Default, 40);
+            let streamed = streamed_tail(&mut state, source, 80, 40);
             let full = render_markdown_tail(source, 80, ThemeColor::Default, 40);
             assert_eq!(line_texts(&streamed.lines), line_texts(&full.lines));
             assert_eq!(state.stable_offset, 0);
@@ -1050,10 +1155,64 @@ mod tests {
         assert!(!options.contains(Options::ENABLE_FOOTNOTES));
     }
 
+    #[test]
+    fn append_reuses_finalized_and_measured_stable_rows() {
+        let mut state = IncrementalMarkdownState::default();
+        let stable_finalizations = std::cell::Cell::new(0);
+        let stable_measurements = std::cell::Cell::new(0);
+        for source in ["one\n\ntwo", "one\n\ntwo extended", "one\n\ntwo extended"] {
+            let rendered = state.render_tail(
+                source,
+                80,
+                ThemeColor::Default,
+                40,
+                |line, row| {
+                    if line.text == "one" {
+                        stable_finalizations.set(stable_finalizations.get() + 1);
+                    }
+                    line.prepend_segment(format!("{row}:"), ThemeColor::Default)
+                        .fit(80)
+                },
+                |line| {
+                    if line.text.starts_with("0:one") {
+                        stable_measurements.set(stable_measurements.get() + 1);
+                    }
+                    crate::render::line_footprint(line, 80)
+                },
+            );
+            assert!(rendered.lines[0].text.starts_with("0:one"));
+            let measured = rendered
+                .lines
+                .iter()
+                .fold(HistoryFootprint::default(), |total, line| {
+                    total.add(crate::render::line_footprint(line, 80))
+                });
+            assert_eq!(rendered.footprint, measured);
+        }
+        assert_eq!(stable_finalizations.get(), 1);
+        assert_eq!(stable_measurements.get(), 1);
+    }
+
+    fn streamed_tail(
+        state: &mut IncrementalMarkdownState,
+        source: &str,
+        width: u16,
+        row_budget: usize,
+    ) -> MarkdownTail {
+        state.render_tail(
+            source,
+            width,
+            ThemeColor::Default,
+            row_budget,
+            |line, _| line,
+            |line| crate::render::line_footprint(line, width),
+        )
+    }
+
     fn assert_streamed_matches_full(snapshots: &[&str]) {
         let mut state = IncrementalMarkdownState::default();
         for source in snapshots {
-            let streamed = state.render_tail(source, 80, ThemeColor::Default, 200);
+            let streamed = streamed_tail(&mut state, source, 80, 200);
             let full = render_markdown_tail(source, 80, ThemeColor::Default, 200);
             assert_eq!(line_texts(&streamed.lines), line_texts(&full.lines));
             assert_eq!(streamed.omitted_rows, full.omitted_rows);

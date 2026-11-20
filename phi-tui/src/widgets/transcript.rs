@@ -602,11 +602,20 @@ impl TranscriptTail {
             };
         }
         let body_width = block_body_width(width);
-        let markdown =
-            layout
-                .markdown
-                .render_tail(text.trim(), body_width, ThemeColor::Default, row_budget);
-        render_assistant_markdown(markdown, width, flow, row_budget)
+        let indent = block_indent();
+        let markdown = layout.markdown.render_tail(
+            text.trim(),
+            body_width,
+            ThemeColor::Default,
+            row_budget,
+            |line, row| finalize_assistant_line(line, width, flow, row, &indent),
+            |line| line_footprint(line, width),
+        );
+        BlockRender {
+            lines: markdown.lines,
+            omitted_rows: markdown.omitted_rows,
+            measured_footprint: Some(markdown.footprint),
+        }
     }
 
     fn history_replaced(&self, next: &[BlockRows], paint_rows: usize) -> bool {
@@ -806,14 +815,20 @@ fn block_separator(width: u16) -> StyledLine {
     StyledLine::new(String::new(), ThemeColor::Default).fit(width)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct BlockRender {
     lines: Vec<StyledLine>,
     omitted_rows: usize,
+    measured_footprint: Option<HistoryFootprint>,
 }
 
 impl BlockRender {
     fn footprint(&self, width: u16) -> HistoryFootprint {
+        if let Some(mut footprint) = self.measured_footprint {
+            // Cloning cached rows can change their allocation capacities.
+            footprint.resident_bytes = crate::render::resident_lines_bytes(&self.lines);
+            return footprint;
+        }
         self.lines
             .iter()
             .fold(HistoryFootprint::default(), |total, line| {
@@ -860,6 +875,7 @@ impl TailBuffer {
         BlockRender {
             omitted_rows: self.total_rows.saturating_sub(lines.len()),
             lines,
+            ..BlockRender::default()
         }
     }
 }
@@ -868,7 +884,7 @@ fn retain_block_tail(lines: Vec<StyledLine>, row_budget: usize) -> BlockRender {
     retain_render_tail(
         BlockRender {
             lines,
-            omitted_rows: 0,
+            ..BlockRender::default()
         },
         row_budget,
     )
@@ -878,6 +894,7 @@ fn retain_render_tail(mut rendered: BlockRender, row_budget: usize) -> BlockRend
     let dropped = rendered.lines.len().saturating_sub(row_budget);
     if dropped > 0 {
         rendered.lines = rendered.lines.split_off(dropped);
+        rendered.measured_footprint = None;
         rendered.omitted_rows = rendered.omitted_rows.saturating_add(dropped);
     }
     rendered
@@ -992,6 +1009,12 @@ fn render_block_expansion(
         rendered
     };
     if prefix.is_empty() {
+        let mut rendered = rendered;
+        if inner_width != width {
+            for line in &mut rendered.lines {
+                line.fit_mut(width);
+            }
+        }
         return rendered;
     }
     BlockRender {
@@ -1004,6 +1027,7 @@ fn render_block_expansion(
             })
             .collect(),
         omitted_rows: rendered.omitted_rows,
+        ..BlockRender::default()
     }
 }
 
@@ -1022,6 +1046,7 @@ fn render_styled(lines: &[StyledLine], width: u16, row_budget: usize) -> BlockRe
     BlockRender {
         omitted_rows: total_rows.saturating_sub(lines.len()),
         lines,
+        ..BlockRender::default()
     }
 }
 
@@ -1113,17 +1138,28 @@ fn render_assistant_markdown(
     let omitted_rows = total_rows.saturating_sub(row_budget);
     let mut lines = Vec::new();
     lines.extend(markdown.lines.into_iter().enumerate().map(|(index, line)| {
-        let prefix = if index == 0 && flow == PartFlow::Start && omitted_rows == 0 {
-            BLOCK_PREFIX
-        } else {
-            indent.as_str()
-        };
-        line.prepend_segment(prefix, ThemeColor::Default).fit(width)
+        finalize_assistant_line(line, width, flow, omitted_rows + index, &indent)
     }));
     BlockRender {
         lines,
         omitted_rows,
+        ..BlockRender::default()
     }
+}
+
+fn finalize_assistant_line(
+    line: StyledLine,
+    width: u16,
+    flow: PartFlow,
+    row: usize,
+    indent: &str,
+) -> StyledLine {
+    let prefix = if row == 0 && flow == PartFlow::Start {
+        BLOCK_PREFIX
+    } else {
+        indent
+    };
+    line.prepend_segment(prefix, ThemeColor::Default).fit(width)
 }
 
 fn render_text(
@@ -1212,7 +1248,7 @@ fn render_collapsed_text(
                 StyledLine::new(format!("{prefix}{row}"), block_color(role)).fit(width)
             })
             .collect(),
-        omitted_rows: 0,
+        ..BlockRender::default()
     };
     let omitted_rows = total_rows.saturating_sub(preview_rows);
     if omitted_rows > 0 {
@@ -1297,7 +1333,7 @@ fn render_prompt(
     if expanded && !text.trim().is_empty() {
         let markdown = render_markdown_tail(text.trim(), width, ThemeColor::Dim, row_budget);
         retained.omit_rows(markdown.omitted_rows);
-        retained.extend(markdown.lines);
+        retained.extend(markdown.lines.into_iter().map(|line| line.fit(width)));
     }
     retained.finish()
 }
@@ -1808,6 +1844,59 @@ mod tests {
     }
 
     #[test]
+    fn materialized_rows_stay_fitted_across_cache_hits_and_resize() {
+        for body in [
+            BlockBody::Text("**history** 中文 e\u{301}".into()),
+            BlockBody::Prompt("prompt 中文".into()),
+            BlockBody::Log("first line\nsecond line".into()),
+            BlockBody::Styled(vec![StyledLine::rich_segments([
+                crate::StyledSegment::new("styled 中文", ThemeColor::Success)
+                    .with_link_uri(Some("https://example.com".into())),
+            ])]),
+            BlockBody::Diff(DiffView::from_prefixed_text("+added 中文\n-removed")),
+        ] {
+            for (indent, role) in [
+                (0, BlockRole::Event),
+                (1, BlockRole::Event),
+                (0, BlockRole::Assistant),
+                (1, BlockRole::Assistant),
+            ] {
+                let block = TranscriptBlock {
+                    body: body.clone(),
+                    indent,
+                    ..TranscriptBlock::text("")
+                };
+                let mut tail = TranscriptTail::default();
+                for width in [80, 4, 24, 0, 8, 80] {
+                    let request = TranscriptRenderRequest {
+                        width,
+                        row_budget: 128,
+                        projection_revision: 0,
+                        theme_revision: 0,
+                        expansion_key_hint: Some("ctrl+o"),
+                        text_expansion_row_limit: None,
+                    };
+                    let fresh = tail.materialize(
+                        std::iter::once(TranscriptBlockView {
+                            role,
+                            ..transcript_item(1, &block)
+                        }),
+                        request,
+                    );
+                    let cached = tail.materialize(
+                        std::iter::once_with(|| panic!("cache hit consumed blocks")),
+                        request,
+                    );
+                    assert_eq!(cached.lines, fresh.lines);
+                    for line in &cached.lines {
+                        assert_eq!(*line, line.clone().fit(width), "width {width}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn transcript_tail_reuses_unchanged_projection_and_invalidates_changed_block() {
         let mut blocks = vec![styled_block("one")];
         let mut tail = TranscriptTail::default();
@@ -1996,6 +2085,101 @@ mod tests {
         assert_eq!(appended.history_revision, evicted.history_revision);
         assert_eq!(appended.lines.len(), request.row_budget);
         assert!(budget.fits(appended.footprint));
+    }
+
+    #[test]
+    fn incremental_assistant_rows_and_reservations_match_full_rendering() {
+        let mut snapshots = Vec::new();
+        let mut source = String::new();
+        for paragraph in [
+            "中文 **e\u{301}** 👩‍💻 [link](https://example.com)",
+            "> quoted text\n> next line",
+            "- first\n- second",
+            "```rust\nvalue[index]\n```",
+            "| A | B |\n| - | - |\n| 中文 | e\u{301} |",
+            "read [the docs][docs]",
+            "[docs]: https://example.com",
+        ] {
+            if !source.is_empty() {
+                source.push_str("\n\n");
+            }
+            source.push_str(paragraph);
+            snapshots.push(source.clone());
+        }
+        for width in [0, 4, 40, 120] {
+            for starts_group in [false, true] {
+                let mut tail = TranscriptTail::default();
+                let mut revision = 0;
+                for (epoch, sources) in [(0, &snapshots), (1, &snapshots)] {
+                    for source in sources {
+                        let block = TranscriptBlock::text(source.as_str());
+                        let view = TranscriptBlockView {
+                            id: 1,
+                            layout_revision: revision,
+                            content_epoch: epoch,
+                            role: BlockRole::Assistant,
+                            starts_group,
+                            block: &block,
+                        };
+                        for row_budget in [8, 2, 128, 8] {
+                            let actual = tail.render_incremental_markdown(
+                                view, source, width, epoch, row_budget,
+                            );
+                            let expected = render_assistant(source, width, view.flow(), row_budget);
+                            assert_eq!(
+                                actual.lines, expected.lines,
+                                "width={width}, rows={row_budget}"
+                            );
+                            assert_eq!(actual.omitted_rows, expected.omitted_rows);
+                            let measured = actual
+                                .lines
+                                .iter()
+                                .fold(HistoryFootprint::default(), |total, line| {
+                                    total.add(line_footprint(line, width))
+                                });
+                            assert_eq!(actual.footprint(width), measured);
+                            assert_eq!(
+                                actual.footprint(width).terminal_bytes,
+                                expected.footprint(width).terminal_bytes
+                            );
+                        }
+                        revision += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn finalized_markdown_resets_on_layout_context_changes() {
+        let source = "中文 **e\u{301}**\n\nsecond paragraph\n\ntail";
+        let block = TranscriptBlock::text(source);
+        let mut tail = TranscriptTail::default();
+        for (width, theme, starts_group) in [
+            (120, 0, true),
+            (120, 0, false),
+            (40, 0, false),
+            (40, 1, false),
+            (40, 1, true),
+            (120, 1, true),
+        ] {
+            let view = TranscriptBlockView {
+                id: 1,
+                layout_revision: 0,
+                content_epoch: 0,
+                role: BlockRole::Assistant,
+                starts_group,
+                block: &block,
+            };
+            let actual = tail.render_incremental_markdown(view, source, width, theme, 128);
+            let expected = render_assistant(source, width, view.flow(), 128);
+            assert_eq!(actual.lines, expected.lines);
+            assert_eq!(actual.omitted_rows, expected.omitted_rows);
+            assert_eq!(
+                actual.footprint(width).terminal_bytes,
+                expected.footprint(width).terminal_bytes
+            );
+        }
     }
 
     #[test]

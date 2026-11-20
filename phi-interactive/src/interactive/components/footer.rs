@@ -3,7 +3,7 @@ use phi_tui::{
     home_to_tilde, model_with_thinking_level, path_with_git_branch,
 };
 
-use super::conversation::UsageView;
+use super::conversation::UsageStats;
 use crate::session::Session;
 
 const FOOTER_MIN_HEIGHT: usize = 3;
@@ -11,7 +11,7 @@ const FOOTER_MIN_HEIGHT: usize = 3;
 pub(in crate::interactive) struct SessionFooter<'a> {
     pub(in crate::interactive) session: &'a Session,
     pub(in crate::interactive) git_branch: Option<&'a str>,
-    pub(in crate::interactive) usage: &'a UsageView,
+    pub(in crate::interactive) usage: &'a UsageStats,
     pub(in crate::interactive) compact_enabled: Option<bool>,
     pub(in crate::interactive) thinking_level: Option<&'a str>,
     pub(in crate::interactive) mcp_status: Option<&'a str>,
@@ -94,7 +94,7 @@ fn footer_left(session: &Session, git_branch: Option<&str>) -> String {
 
 fn footer_metrics(
     session: &Session,
-    usage: &UsageView,
+    usage: &UsageStats,
     compact_enabled: Option<bool>,
 ) -> StyledLine {
     const CONTEXT_WARNING_PERCENT: f64 = 70.0;
@@ -106,10 +106,10 @@ fn footer_metrics(
     } else {
         ""
     };
-    let context = if session.context_window == 0 {
+    let context = if usage.context_window == 0 {
         format!("?/?{auto}")
     } else {
-        let percent = session.total_estimated_tokens as f64 * 100.0 / session.context_window as f64;
+        let percent = usage.context_tokens as f64 * 100.0 / usage.context_window as f64;
         context_color = if percent > CONTEXT_ERROR_PERCENT {
             ThemeColor::Error
         } else if percent > CONTEXT_WARNING_PERCENT {
@@ -119,7 +119,7 @@ fn footer_metrics(
         };
         format!(
             "{percent:.1}%/{}{auto}",
-            format_tokens(session.context_window)
+            format_tokens(usage.context_window)
         )
     };
     let tokens = if usage.input > 0 || usage.output > 0 {
@@ -190,11 +190,12 @@ mod tests {
 
     #[test]
     fn footer_context_colors_follow_usage_thresholds() {
-        let mut session =
+        let session =
             crate::session::new("test", "test", 100_000, &std::env::current_dir().unwrap());
-        let usage = UsageView {
+        let mut usage = UsageStats {
             input: 1_000,
-            ..UsageView::default()
+            context_window: 100_000,
+            ..UsageStats::default()
         };
         for (tokens, color) in [
             (0, ThemeColor::Dim),
@@ -204,7 +205,7 @@ mod tests {
             (90_001, ThemeColor::Error),
             (110_000, ThemeColor::Error),
         ] {
-            session.total_estimated_tokens = tokens;
+            usage.context_tokens = tokens;
             let metrics = footer_metrics(&session, &usage, Some(true));
             let footer = Footer {
                 lines: footer_lines("path", &metrics, "model", None),
@@ -217,7 +218,7 @@ mod tests {
                 assert!(segments[1].text().contains('%'));
             }
         }
-        session.context_window = 0;
+        usage.context_window = 0;
         let metrics = footer_metrics(&session, &usage, None);
         assert!(metrics.text.ends_with("?/?"));
         assert!(
@@ -232,7 +233,7 @@ mod tests {
     fn footer_auto_label_uses_only_committed_runtime_fact() {
         let session =
             crate::session::new("test", "test", 128_000, &std::env::current_dir().unwrap());
-        let usage = UsageView::default();
+        let usage = UsageStats::default();
         assert!(
             footer_metrics(&session, &usage, Some(true))
                 .text
@@ -252,11 +253,13 @@ mod tests {
         let mut session =
             crate::session::new("test", "test", 128_000, &std::env::current_dir().unwrap());
         session.name = "named session".into();
-        let usage = UsageView {
+        let usage = UsageStats {
             input: 1_000,
             output: 500,
             cache_read: 200,
             cost: 0.125,
+            context_window: 128_000,
+            ..UsageStats::default()
         };
         let theme = Theme::default();
         for width in [0, 1, 16, 80, 160] {

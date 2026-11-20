@@ -156,6 +156,13 @@ impl EventPipeline {
         self.runner.reserve_steer()
     }
 
+    pub(crate) fn withdraw_submissions(
+        &self,
+        ids: &[crate::core::turn::SubmissionId],
+    ) -> anyhow::Result<Vec<crate::core::turn::SubmissionId>> {
+        self.runner.steering.remove_queued_inputs(ids)
+    }
+
     pub(crate) async fn close_and_take_pending_steering(
         &self,
     ) -> anyhow::Result<Vec<crate::harness::agentic_loop::AgentSteerSubmission>> {
