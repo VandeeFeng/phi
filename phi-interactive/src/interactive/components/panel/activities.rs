@@ -10,6 +10,7 @@ use phi_tui::{
     Panel, RenderArea, RenderContext, SelectMenuState, StyledLine, Theme, ThemeColor, Widget, text,
 };
 
+use crate::interactive::components::format::bash_execution_label;
 use crate::interactive::components::input::UiAction;
 use crate::interactive::overlays::ActiveOverlay;
 use crate::interactive::state::{SubagentStatus, SubagentView, UiState};
@@ -1084,11 +1085,11 @@ impl ActivityPanel {
                         format!(
                             " [bash] {} · {} · {} · {}",
                             single_line(&command.execution.command),
+                            bash_execution_label(
+                                command.execution.mode,
+                                command.execution.completion
+                            ),
                             command.owner,
-                            match command.execution.mode {
-                                BashMode::Foreground => "foreground",
-                                BashMode::Background => "background",
-                            },
                             status_label(command.execution.status)
                         ),
                         ThemeColor::Default,
@@ -1528,6 +1529,7 @@ mod tests {
                 tool_call_id: format!("call-{id}"),
                 command: format!("command {id}"),
                 mode,
+                completion: Default::default(),
                 status: BashStatus::Running,
                 output_path: std::path::PathBuf::from("/tmp").join(id),
                 exit_code: None,
@@ -2030,7 +2032,7 @@ mod tests {
                             std::future::pending::<()>().await;
                         }
                         let mut tool_calls = vec![serde_json::json!({"index":0,"id":"background-bash","type":"function",
-                            "function":{"name":"Bash","arguments":serde_json::json!({"command":BACKGROUND_COMMAND,"run_in_background":true}).to_string()}})];
+                            "function":{"name":"Bash","arguments":serde_json::json!({"command":BACKGROUND_COMMAND,"background":true}).to_string()}})];
                         if request.to_string().contains(BACKGROUND_CHILD_PROMPT) {
                             tool_calls.push(serde_json::json!({"index":1,"id":"foreground-bash","type":"function",
                                 "function":{"name":"Bash","arguments":serde_json::json!({"command":BACKGROUND_COMMAND}).to_string()}}));
@@ -2043,7 +2045,7 @@ mod tests {
                                 (4, "exit 8", BashMode::Background),
                             ] {
                                 tool_calls.push(serde_json::json!({"index":index,"id":format!("terminal-bash-{index}"),"type":"function",
-                                    "function":{"name":"Bash","arguments":serde_json::json!({"command":command,"run_in_background":mode == BashMode::Background}).to_string()}}));
+                                    "function":{"name":"Bash","arguments":serde_json::json!({"command":command,"background":mode == BashMode::Background}).to_string()}}));
                             }
                         }
                         let reply = serde_json::json!({"id":"completion","model":"test","choices":[{
@@ -2433,6 +2435,33 @@ mod tests {
                         .iter()
                         .all(|line| text::display_width(&line.text) <= usize::from(width))
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn command_rows_include_background_completion_policy() {
+        use phi_sdk::agent_instance::BashCompletion;
+
+        for mode in [BashMode::Foreground, BashMode::Background] {
+            for completion in [BashCompletion::Passive, BashCompletion::Resume] {
+                let mut command = command("test", mode);
+                command.execution.command = "cargo test".into();
+                command.execution.completion = completion;
+                let panel = ActivityPanel::new(Vec::new(), vec![command]);
+                let lines = panel.render_lines(120, 1);
+                let expected = match (mode, completion) {
+                    (BashMode::Foreground, _) => "foreground",
+                    (BashMode::Background, BashCompletion::Passive) => "background-passive",
+                    (BashMode::Background, BashCompletion::Resume) => "background-resume",
+                };
+                assert_eq!(lines.len(), 1);
+                assert!(
+                    lines[0]
+                        .text
+                        .contains(&format!("cargo test · {expected} · master · running"))
+                );
+                assert!(lines[0].text.contains("[-]"));
             }
         }
     }

@@ -530,7 +530,7 @@ fn background_bash(process: &mut RpcProcess, provider: &Provider) -> PathBuf {
         "printf ready; deadline=$((SECONDS + {})); while ! test -f release; do (( SECONDS < deadline )) || exit 124; sleep 0.05; done; printf done > completed",
         PROCESS_TIMEOUT.as_secs(),
     );
-    provider.tool("Bash", json!({"command":command, "run_in_background":true}));
+    provider.tool("Bash", json!({"command":command, "background":true}));
     let question = process.until("question");
     process.send(json!({"type":"answer","question_id":question["question_id"],"response":{"kind":"permission","decision":"allow_once"}}));
     process.until("question_closed");

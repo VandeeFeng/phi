@@ -595,6 +595,7 @@ async fn request_compaction_uses_selected_model_and_commits_only_complete_summar
                     &mut transcript,
                     &crate::hooks::HookRegistry::new(),
                     |_| Some(Box::pin(async { Ok(super::CompletionDecision::Finish) })),
+                    |_| {},
                 );
                 pipeline.drain(&mut transcript).await;
                 tokio::time::sleep(Duration::from_millis(1)).await;

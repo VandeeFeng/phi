@@ -255,6 +255,7 @@ impl EventPipeline {
             CompletionEvent,
         )
             -> Option<BoxFuture<'static, anyhow::Result<CompletionDecision>>>,
+        before_context: impl FnOnce(&mut Transcript),
     ) {
         if matches!(
             &self.round_work,
@@ -340,6 +341,7 @@ impl EventPipeline {
                     return;
                 }
                 self.stop_requested = false;
+                before_context(transcript);
                 let transcript = transcript.clone();
                 let compaction = self.compaction.clone();
                 self.round_work = Some(RoundWork::Context {
@@ -566,11 +568,16 @@ mod pipeline_tests {
             reply,
         ));
 
-        pipeline.progress_round(&mut transcript, &HookRegistry::new(), |event| {
-            assert_eq!(event.response, "candidate");
-            assert_eq!(event.continuations, 0);
-            None
-        });
+        pipeline.progress_round(
+            &mut transcript,
+            &HookRegistry::new(),
+            |event| {
+                assert_eq!(event.response, "candidate");
+                assert_eq!(event.continuations, 0);
+                None
+            },
+            |_| {},
+        );
         assert!(matches!(
             result.try_recv(),
             Err(oneshot::error::TryRecvError::Empty)
@@ -578,15 +585,20 @@ mod pipeline_tests {
 
         let (entered, started) = oneshot::channel();
         let (cancelled, cancellation) = oneshot::channel::<()>();
-        pipeline.progress_round(&mut transcript, &HookRegistry::new(), |event| {
-            assert_eq!(event.response, "candidate");
-            Some(Box::pin(async move {
-                let _ = entered.send(());
-                let decision = std::future::pending().await;
-                let _ = cancelled.send(());
-                decision
-            }))
-        });
+        pipeline.progress_round(
+            &mut transcript,
+            &HookRegistry::new(),
+            |event| {
+                assert_eq!(event.response, "candidate");
+                Some(Box::pin(async move {
+                    let _ = entered.send(());
+                    let decision = std::future::pending().await;
+                    let _ = cancelled.send(());
+                    decision
+                }))
+            },
+            |_| {},
+        );
         tokio::time::timeout(std::time::Duration::from_secs(1), started)
             .await
             .unwrap()

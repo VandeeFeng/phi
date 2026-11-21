@@ -26,6 +26,14 @@ pub enum BashMode {
     Background,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BashCompletion {
+    Passive,
+    #[default]
+    Resume,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BashStatus {
@@ -42,6 +50,8 @@ pub struct BashExecution {
     pub tool_call_id: String,
     pub command: String,
     pub mode: BashMode,
+    #[serde(default)]
+    pub completion: BashCompletion,
     pub status: BashStatus,
     pub output_path: PathBuf,
     pub exit_code: Option<i32>,
@@ -53,6 +63,7 @@ pub(crate) struct BashRequest {
     pub(crate) description: String,
     pub(crate) scope: CoreEventScope,
     pub(crate) mode: BashMode,
+    pub(crate) completion: BashCompletion,
     pub(crate) timeout: Option<Duration>,
     pub(crate) lifetime: BashLifetime,
     pub(crate) reply: oneshot::Sender<Result<BashReply, String>>,
@@ -143,6 +154,7 @@ pub(crate) struct BashExecutions {
     sender: mpsc::UnboundedSender<WorkerMessage>,
     receiver: mpsc::UnboundedReceiver<WorkerMessage>,
     outcomes: VecDeque<BashOutcome>,
+    feedback_batch: VecDeque<BashOutcome>,
 }
 
 impl Default for BashExecutions {
@@ -154,6 +166,7 @@ impl Default for BashExecutions {
             sender,
             receiver,
             outcomes: VecDeque::new(),
+            feedback_batch: VecDeque::new(),
         }
     }
 }
@@ -185,7 +198,7 @@ impl BashExecutions {
             .filter(|entry| entry.view.status == BashStatus::Running)
             .count()
             >= ACTIVE_EXECUTION_LIMIT
-            || self.outcomes.len() >= RECENT_EXECUTION_LIMIT
+            || self.outcomes.len() + self.feedback_batch.len() >= RECENT_EXECUTION_LIMIT
         {
             let _ = request
                 .reply
@@ -235,6 +248,7 @@ impl BashExecutions {
                 tool_call_id: tool_call_id.to_string(),
                 command: request.description,
                 mode: request.mode,
+                completion: request.completion,
                 status: BashStatus::Running,
                 output_path: path,
                 exit_code: None,
@@ -276,13 +290,40 @@ impl BashExecutions {
     }
 
     pub(crate) fn pending(&self) -> bool {
-        self.has_running() || !self.outcomes.is_empty()
+        self.has_running() || !self.outcomes.is_empty() || !self.feedback_batch.is_empty()
     }
 
+    pub(crate) fn prepare_feedback_batch(&mut self) -> &VecDeque<BashOutcome> {
+        if self.feedback_batch.is_empty() {
+            self.feedback_batch = std::mem::take(&mut self.outcomes);
+        }
+        &self.feedback_batch
+    }
+
+    pub(crate) fn take_feedback_batch(&mut self) -> VecDeque<BashOutcome> {
+        std::mem::take(&mut self.feedback_batch)
+    }
+
+    pub(crate) fn take_outcomes(&mut self) -> VecDeque<BashOutcome> {
+        let mut outcomes = self.take_feedback_batch();
+        outcomes.append(&mut self.outcomes);
+        outcomes
+    }
+
+    pub(crate) fn take_passive_outcomes(&mut self) -> VecDeque<BashOutcome> {
+        let (passive, pending) = std::mem::take(&mut self.outcomes)
+            .into_iter()
+            .partition(|outcome| outcome.execution.completion == BashCompletion::Passive);
+        self.outcomes = pending;
+        passive
+    }
+
+    #[cfg(test)]
     pub(crate) fn next_outcome(&self) -> Option<&BashOutcome> {
         self.outcomes.front()
     }
 
+    #[cfg(test)]
     pub(crate) fn take_outcome(&mut self) -> Option<BashOutcome> {
         self.outcomes.pop_front()
     }
@@ -319,6 +360,7 @@ impl BashExecutions {
 
     pub(crate) fn discard_outcomes(&mut self) {
         self.outcomes.clear();
+        self.feedback_batch.clear();
     }
 
     pub(crate) fn take_control_outcomes(&mut self) -> VecDeque<BashOutcome> {
@@ -373,7 +415,7 @@ impl BashExecutions {
             }
         }
         self.poll();
-        std::mem::take(&mut self.outcomes)
+        self.take_outcomes()
     }
 
     pub(crate) fn poll(&mut self) {
@@ -562,6 +604,7 @@ mod tests {
                     ..Default::default()
                 },
                 mode,
+                completion: BashCompletion::Resume,
                 timeout: None,
                 lifetime: BashLifetime::Interactive,
                 reply,
@@ -599,6 +642,62 @@ mod tests {
         }
     }
 
+    proptest::proptest! {
+        #[test]
+        fn feedback_batches_preserve_outcomes(
+            batch_size in 1usize..16,
+            arrivals in proptest::collection::vec(proptest::bool::ANY, 0..16),
+        ) {
+            let outcome = |index: usize, completion| BashOutcome {
+                execution: BashExecution {
+                    id: index.to_string(),
+                    turn_id: "turn".into(),
+                    tool_call_id: index.to_string(),
+                    command: "true".into(),
+                    mode: BashMode::Background,
+                    completion,
+                    status: BashStatus::Completed,
+                    output_path: "/tmp/phi-batch-output.log".into(),
+                    exit_code: Some(0),
+                    error: None,
+                },
+                output: index.to_string(),
+                stop_reason: None,
+            };
+            let ids = |outcomes: &VecDeque<BashOutcome>| {
+                outcomes.iter().map(|outcome| outcome.execution.id.clone()).collect::<Vec<_>>()
+            };
+            let mut executions = BashExecutions::default();
+            executions.outcomes.extend(
+                (0..batch_size).map(|index| outcome(index, BashCompletion::Resume))
+            );
+            let prepared = ids(executions.prepare_feedback_batch());
+            for (index, passive) in arrivals.iter().enumerate() {
+                executions.outcomes.push_back(outcome(
+                    batch_size + index,
+                    if *passive { BashCompletion::Passive } else { BashCompletion::Resume },
+                ));
+                proptest::prop_assert_eq!(&ids(executions.prepare_feedback_batch()), &prepared);
+            }
+            let passive = executions.take_passive_outcomes();
+            proptest::prop_assert!(passive.iter().all(|outcome| outcome.execution.completion == BashCompletion::Passive));
+            proptest::prop_assert_eq!(ids(executions.prepare_feedback_batch()), prepared);
+            proptest::prop_assert!(executions.pending());
+            let mut delivered = ids(&executions.take_outcomes());
+            let expected = (0..batch_size).chain(
+                arrivals.iter().enumerate().filter(|(_, passive)| !**passive)
+                    .map(|(index, _)| batch_size + index)
+            ).map(|index| index.to_string()).collect::<Vec<_>>();
+            proptest::prop_assert_eq!(&delivered, &expected);
+            delivered.extend(ids(&passive));
+            delivered.sort();
+            let mut all = (0..batch_size + arrivals.len()).map(|index| index.to_string()).collect::<Vec<_>>();
+            all.sort();
+            proptest::prop_assert_eq!(delivered, all);
+            proptest::prop_assert!(!executions.pending());
+        }
+    }
+
     const GATED_COMMAND: &str = "printf ready; deadline=$((SECONDS + 5)); while ! test -f release; do (( SECONDS < deadline )) || exit 124; sleep 0.05; done; printf done";
 
     #[tokio::test]
@@ -625,6 +724,7 @@ mod tests {
                         tool_call_id: "call".into(),
                         command: "command".into(),
                         mode: BashMode::Background,
+                        completion: BashCompletion::Resume,
                         status: initial_status,
                         output_path: "/tmp/phi-terminal-change.log".into(),
                         exit_code: None,

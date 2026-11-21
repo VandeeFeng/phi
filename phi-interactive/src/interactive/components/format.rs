@@ -1,5 +1,6 @@
 use phi_tui::{BlockBody, DiffLine, DiffLineKind, DiffView, OutputSection};
 
+use phi_sdk::agent_instance::{BashCompletion, BashMode};
 use phi_sdk::tools::{ToolDiffChange, ToolDiffChangeKind, ToolDiffDetails, ToolDisplay};
 use phi_sdk::transcript::{ContentBlock, UserContentBlock};
 
@@ -103,14 +104,37 @@ pub(in crate::interactive) fn format_tool_display(name: &str, args: &str) -> Too
     let title_suffix = value
         .as_ref()
         .filter(|_| name.eq_ignore_ascii_case("bash"))
-        .and_then(|value| value.get("timeout"))
-        .and_then(|timeout| timeout.as_u64())
-        .map(|timeout| format!(" (timeout {timeout}s)"));
+        .and_then(|value| {
+            let mut suffix = String::new();
+            if value.get("background").and_then(|value| value.as_bool()) == Some(true) {
+                let completion = value
+                    .get("completion")
+                    .and_then(|value| serde_json::from_value(value.clone()).ok())
+                    .unwrap_or_default();
+                suffix.push_str(" · ");
+                suffix.push_str(bash_execution_label(BashMode::Background, completion));
+            }
+            if let Some(timeout) = value.get("timeout").and_then(|timeout| timeout.as_u64()) {
+                suffix.push_str(&format!(" (timeout {timeout}s)"));
+            }
+            (!suffix.is_empty()).then_some(suffix)
+        });
     ToolDisplay {
         title: Some(title.to_string()),
         input: Some(input),
         title_suffix,
         ..ToolDisplay::default()
+    }
+}
+
+pub(in crate::interactive) fn bash_execution_label(
+    mode: BashMode,
+    completion: BashCompletion,
+) -> &'static str {
+    match (mode, completion) {
+        (BashMode::Foreground, _) => "foreground",
+        (BashMode::Background, BashCompletion::Passive) => "background-passive",
+        (BashMode::Background, BashCompletion::Resume) => "background-resume",
     }
 }
 
@@ -230,6 +254,41 @@ mod tests {
             "MCP server: search"
         );
         assert_eq!(display.input.as_deref(), Some(r#"{"query":"docs"}"#));
+    }
+
+    #[test]
+    fn bash_completion_labels_follow_execution_mode() {
+        for name in ["Bash", "bash"] {
+            for (options, expected) in [
+                (serde_json::json!({}), None),
+                (
+                    serde_json::json!({"background": false, "completion": "passive"}),
+                    None,
+                ),
+                (
+                    serde_json::json!({"background": true}),
+                    Some(" · background-resume"),
+                ),
+                (
+                    serde_json::json!({"background": true, "completion": "resume"}),
+                    Some(" · background-resume"),
+                ),
+                (
+                    serde_json::json!({"background": true, "completion": "passive"}),
+                    Some(" · background-passive"),
+                ),
+                (
+                    serde_json::json!({"background": true, "completion": "passive", "timeout": 20}),
+                    Some(" · background-passive (timeout 20s)"),
+                ),
+            ] {
+                let mut args = options;
+                args["command"] = serde_json::json!("cargo test");
+                let display = format_tool_display(name, &args.to_string());
+                assert_eq!(display.input.as_deref(), Some("{cargo test}"));
+                assert_eq!(display.title_suffix.as_deref(), expected);
+            }
+        }
     }
 
     #[test]

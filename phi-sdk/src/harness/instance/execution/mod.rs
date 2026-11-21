@@ -369,6 +369,12 @@ impl AgentInstanceState {
                     &mut self.transcript,
                     &self.generation.hooks,
                     check_completion,
+                    |transcript| {
+                        bash::commit_bash_outcomes(
+                            transcript,
+                            self.bash_executions.take_outcomes(),
+                        );
+                    },
                 );
                 active.drain(&mut self.transcript).await
             }

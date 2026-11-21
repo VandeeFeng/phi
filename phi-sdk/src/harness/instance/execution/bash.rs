@@ -1,7 +1,7 @@
 use super::*;
 use crate::agent::tools::BashTool;
 use crate::harness::instance::bash::{
-    BashExecution, BashLifetime, BashMode, BashOutcome, BashStatus, BashStopReason,
+    BashCompletion, BashExecution, BashLifetime, BashMode, BashOutcome, BashStatus, BashStopReason,
 };
 use rig::tool::Tool;
 
@@ -14,6 +14,8 @@ enum BashReceipt {
     BackgroundStarted {
         execution_id: String,
         output_path: std::path::PathBuf,
+        #[serde(default)]
+        completion: BashCompletion,
     },
 }
 
@@ -47,6 +49,7 @@ impl AgentInstanceState {
                 && let Ok(BashReceipt::BackgroundStarted {
                     execution_id,
                     output_path,
+                    completion,
                 }) = serde_json::from_str(text)
             {
                 executions.entry(execution_id.clone()).or_insert_with(|| {
@@ -58,6 +61,7 @@ impl AgentInstanceState {
                             tool_call_id: tool_call_id.to_string(),
                             command: String::new(),
                             mode: BashMode::Background,
+                            completion,
                             status: BashStatus::Running,
                             output_path,
                             exit_code: None,
@@ -108,16 +112,8 @@ impl AgentInstanceState {
                 }),
             );
             self.transcript.append_agent_message(&prompt);
-            self.record_bash_feedback(&execution.id);
+            record_bash_feedback(&mut self.transcript, &execution.id);
         }
-    }
-
-    fn record_bash_feedback(&mut self, id: &str) {
-        self.transcript
-            .append_entry(crate::transcript::TranscriptEntryKind::Event {
-                name: BASH_FEEDBACK_EVENT.into(),
-                data: serde_json::json!({ "execution_id": id }),
-            });
     }
 
     fn record_bash_changes(&mut self) {
@@ -208,32 +204,68 @@ impl AgentInstanceState {
         self.record_bash_changes();
         let outcomes = self.bash_executions.take_control_outcomes();
         self.commit_bash_control_outcomes(outcomes);
+        if self.can_start_main() {
+            let passive = self.bash_executions.take_passive_outcomes();
+            commit_bash_outcomes(&mut self.transcript, passive);
+        }
     }
 
     fn commit_bash_control_outcomes(&mut self, outcomes: std::collections::VecDeque<BashOutcome>) {
-        for outcome in outcomes {
-            if matches!(outcome.stop_reason, Some(BashStopReason::UserCancelled)) {
-                self.transcript
-                    .append_agent_message(&bash_outcome_prompt(&outcome));
-                self.record_bash_feedback(&outcome.execution.id);
-            }
-        }
+        commit_bash_outcomes(
+            &mut self.transcript,
+            outcomes
+                .into_iter()
+                .filter(|outcome| {
+                    matches!(outcome.stop_reason, Some(BashStopReason::UserCancelled))
+                })
+                .collect(),
+        );
     }
 
     pub(super) fn start_next_bash_outcome(&mut self) -> Result<bool, PhiTurnError> {
         self.record_bash_control_outcomes();
-        let Some(outcome) = self.bash_executions.next_outcome() else {
+        let batch = self.bash_executions.prepare_feedback_batch();
+        if batch.is_empty() {
             return Ok(false);
-        };
-        let id = outcome.execution.id.clone();
-        let Poll::Ready(result) = self.start_internal_turn(bash_outcome_prompt(outcome)) else {
+        }
+        let prompt = bash_outcomes_prompt(batch);
+        let Poll::Ready(result) = self.start_internal_turn(prompt) else {
             return Ok(true);
         };
-        self.record_bash_feedback(&id);
-        self.bash_executions.take_outcome();
+        for outcome in self.bash_executions.take_feedback_batch() {
+            record_bash_feedback(&mut self.transcript, &outcome.execution.id);
+        }
         result?;
         Ok(true)
     }
+}
+
+pub(super) fn commit_bash_outcomes(
+    transcript: &mut Transcript,
+    outcomes: std::collections::VecDeque<BashOutcome>,
+) {
+    if outcomes.is_empty() {
+        return;
+    }
+    transcript.append_agent_message(&bash_outcomes_prompt(&outcomes));
+    for outcome in outcomes {
+        record_bash_feedback(transcript, &outcome.execution.id);
+    }
+}
+
+fn record_bash_feedback(transcript: &mut Transcript, id: &str) {
+    transcript.append_entry(crate::transcript::TranscriptEntryKind::Event {
+        name: BASH_FEEDBACK_EVENT.into(),
+        data: serde_json::json!({ "execution_id": id }),
+    });
+}
+
+fn bash_outcomes_prompt(outcomes: &std::collections::VecDeque<BashOutcome>) -> String {
+    outcomes
+        .iter()
+        .map(bash_outcome_prompt)
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 fn bash_outcome_prompt(outcome: &BashOutcome) -> String {
@@ -241,6 +273,9 @@ fn bash_outcome_prompt(outcome: &BashOutcome) -> String {
         Some(BashStopReason::UserCancelled) => CANCELLED_EXECUTION_GUIDANCE,
         Some(BashStopReason::OwnerEnded | BashStopReason::AgentStopped) => {
             "The owning run or Agent was stopped. Do not restart this work without a new user request."
+        }
+        _ if outcome.execution.completion == BashCompletion::Passive => {
+            "Passive result for reference, not a new task or a request to resume work. Use it only when relevant to the current request; do not automatically retry or recreate this execution."
         }
         _ if outcome.execution.status != BashStatus::Completed => {
             "This execution failed or was unexpectedly interrupted; it was not explicitly cancelled by the user. Recover the interrupted work if it is still required: inspect the error, output and current state, then safely resume or retry. Avoid duplicating side effects; do not blindly rerun a non-idempotent command or bypass permissions or execution limits."
@@ -255,6 +290,7 @@ fn bash_outcome_prompt(outcome: &BashOutcome) -> String {
             "execution_id": outcome.execution.id,
             "tool_call_id": outcome.execution.tool_call_id,
             "status": outcome.execution.status,
+            "completion": outcome.execution.completion,
             "stop_reason": outcome.stop_reason,
             "command": outcome.execution.command,
             "output_path": outcome.execution.output_path,
@@ -306,6 +342,7 @@ mod tests {
                 ..Default::default()
             },
             mode: BashMode::Background,
+            completion: BashCompletion::Resume,
             timeout: None,
             lifetime: BashLifetime::Interactive,
             reply,
@@ -403,6 +440,7 @@ mod tests {
                     ..Default::default()
                 },
                 mode: BashMode::Background,
+                completion: BashCompletion::Resume,
                 timeout: None,
                 lifetime: BashLifetime::Interactive,
                 reply,

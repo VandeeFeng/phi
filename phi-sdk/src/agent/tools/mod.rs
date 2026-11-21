@@ -97,10 +97,13 @@ pub struct EditArgs {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BashArgs {
     pub command: String,
     pub timeout: Option<u64>,
-    pub run_in_background: Option<bool>,
+    pub background: Option<bool>,
+    #[serde(default)]
+    pub completion: crate::harness::instance::bash::BashCompletion,
 }
 
 #[derive(Clone, Copy, Deserialize, PartialEq)]

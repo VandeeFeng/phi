@@ -135,7 +135,8 @@ Execution facts, model context and model wakeup are independent decisions. An ev
 | Workflow launch / background Agent creation acceptance | Canonical ToolResult; not a terminal execution result | Successful sole/all-terminating batch ends the launching turn without an extra provider request; queued Steers take precedence |
 | Permission request/answer | Interaction protocol, not a new task prompt; denial or failure returns through the original ToolResult | Settle the existing call |
 | Foreground Bash/Agent completion, failure or cancellation | Existing ToolResult | Continue the current turn; no extra feedback turn |
-| Background Bash or initial background subagent completion, unexpected failure, timeout or interruption | Terminal result with provenance and relevant recovery context | Queue a later turn, never inject into an active turn |
+| Initial background subagent completion, unexpected failure, timeout or interruption | Terminal result with provenance and relevant recovery context | Queue a later turn, never inject into an active turn |
+| Background Bash terminal result | Completion-policy-specific context; see [Bash completion feedback](#bash-completion-feedback) | Normal provider-request boundary or policy-controlled later turn; never Steer injection |
 | Explicit user cancellation of background work | Passive canonical Agent feedback | No wakeup or automatic recovery turn |
 | Lifecycle cleanup | Retain terminal observations; no recovery prompt | None |
 | Undelivered background Bash history from a previous runtime | Passive context; a historical running receipt is not evidence of a live execution | None; do not wait for the old runtime's completion notice |
@@ -148,7 +149,7 @@ Execution facts, model context and model wakeup are independent decisions. An ev
 
 Model inputs still pass their owning admission/preparation paths, including hooks for internal reports and Agent messages. Terminal internal feedback preparation/start failure retires that attempt rather than rerunning hooks on every pump. `phi_sdk.internal_feedback_failed` retains original feedback and diagnostics as a Transcript event, excluded from provider history; Bash/Workflow delivery markers settle their respective queues without rewriting execution outcomes. The actor reports the error through its existing failure observation and can reach quiescence, which does not imply success. Preparation failure does not commit contributed context, but any one-shot Hook handler that already started remains consumed. User-cancellation suspension below overrides automatic activation, including reports and exit notices that would normally wake a recipient. Task state remains authoritative recorded work, not a request to generate status-sync messages.
 
-Passive context can be visible on an active turn's next normal provider request; it does not require another human message and never initiates a request itself. Eligible initial background results wait behind the active turn and queued Steer/Follow-up submissions. Already finished turns are never rewritten. Background startup receipts and published outcomes remain immutable. Lifecycle cleanup is not normal completion and need not originate from a user action.
+Background terminal results do not inject into active turns by default. Passive context can be visible on an active turn's next normal provider request; it does not require another human message and never initiates a request itself. Eligible initial background subagent results wait behind the active turn and queued Steer/Follow-up submissions. Bash has the narrow request-boundary exception below. Already finished turns are never rewritten. Background startup receipts and published outcomes remain immutable. Lifecycle cleanup is not normal completion and need not originate from a user action.
 
 Automatic feedback identifies its harness origin; ordinary messages identify Agent authorship. Initial background subagent outcomes, later reports, exit notices, cancellation and restored-runtime feedback explicitly distinguish themselves from human input or approval. Canonical Agent entries become provider user-role messages; Internal submission metadata is not model-visible provenance or a permission grant. Factual results need source/outcome semantics, not an unconditional instruction to resume work.
 
@@ -161,6 +162,20 @@ Ordinary messages are for actionable follow-up work, questions, blockers, findin
 - A successfully started direct non-Internal user/host submission restores automatic activation. Rejected, intercepted or Internal requests do not. Runtime replacement retains suspension; the immutable initial cancellation result is not replaced. This is a live-instance admission policy, not proof of human consent from source metadata.
 - Cancelling a Bash execution does not suspend its owning Agent. Aborting an ordinary turn is interruption, not cancellation of the broader goal or automatic-activation suspension.
 - Model guidance forbids autonomously retrying or recreating cancelled work through another command, Agent or the model's own actions. Resume that work only on newer user direction; ask if intent is unclear. Other requested work and the broader goal remain valid. There is no semantic equivalent-work detector or blanket ban on future tool calls; prompts do not enforce deduplication, permissions or scheduling.
+
+#### Bash completion feedback
+
+Bash separates execution mode (`background: false|true`) from completion policy (`completion: resume|passive`, default `resume`). Foreground completion returns through its existing ToolResult. Explicit background startup, manual handoff and foreground-timeout handoff retain the chosen completion policy.
+
+Bash is a narrow exception to deferred background-result delivery: terminal results already available at a normal provider-request boundary join that request's canonical context, for either completion policy. This does not interrupt an in-flight request, inject a Steer, create another request or rewrite a completed turn. Results arriving after the boundary wait for a later boundary or idle handling.
+
+When no turn is active:
+
+- `passive` commits the result as context without waking the Agent, including on failure.
+- `resume` batches available results into a later internal turn, behind queued Steer/Follow-up submissions. The batch remains fixed during asynchronous prompt preparation; later arrivals belong to a subsequent batch.
+- Explicit user cancellation remains passive regardless of completion policy; lifecycle cleanup never starts recovery. User-cancellation suspension still overrides automatic activation.
+
+This exception belongs to Bash result delivery, not general background Agent feedback or ordinary coordination-message scheduling.
 
 Implementation: [submission and message admission](../phi-sdk/src/harness/instance/execution/submission.rs), [Instance activation policy](../phi-sdk/src/harness/instance/execution/mod.rs), [initial cancellation observation](../phi-sdk/src/harness/instance/actor.rs), [Bash feedback](../phi-sdk/src/harness/instance/execution/bash.rs), and [child outcomes](../phi-sdk/src/harness/instance/execution/delegation.rs).
 

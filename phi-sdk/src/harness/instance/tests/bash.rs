@@ -42,6 +42,7 @@ async fn restored_bash_history_is_passive_and_idempotent() {
                 tool_call_id: "old-call".into(),
                 command: "printf result".into(),
                 mode: BashMode::Background,
+                completion: Default::default(),
                 status,
                 output_path: "/tmp/phi-recovery-output.log".into(),
                 exit_code: (status == BashStatus::Completed).then_some(0),
@@ -241,7 +242,7 @@ async fn bash_lifetime_follows_resolved_subagent_mode() {
             let (delta, reason) = if request["model"] == "child" && !tool_called {
                 (
                     json!({"tool_calls": [{"index": 0, "id": "background-bash", "type": "function", "function": {
-                        "name": "Bash", "arguments": json!({"command": "printf ready; deadline=$((SECONDS + 5)); while ! test -f release; do (( SECONDS < deadline )) || exit 124; sleep 0.05; done", "run_in_background": true}).to_string()
+                        "name": "Bash", "arguments": json!({"command": "printf ready; deadline=$((SECONDS + 5)); while ! test -f release; do (( SECONDS < deadline )) || exit 124; sleep 0.05; done", "background": true}).to_string()
                     }}]}),
                     "tool_calls",
                 )
@@ -309,161 +310,276 @@ async fn bash_lifetime_follows_resolved_subagent_mode() {
 }
 
 #[tokio::test]
-async fn bash_handoff_commits_receipt_then_internal_completion() {
-    let root =
-        std::path::PathBuf::from("/tmp").join(format!("phi-managed-bash-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir(&root).unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let instance = instance_for_provider(&root, listener.local_addr().unwrap(), false).await;
-    let (requests, mut received) = mpsc::unbounded_channel();
-    let server = tokio::spawn(mock_provider(listener, requests, |request| {
-        let tool_called = request["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|message| message["role"] == "tool");
-        let feedback = request.to_string().contains("Bash execution outcome.");
-        let (delta, reason) = if !tool_called {
-            (
-                json!({"tool_calls": [{"index": 0, "id": "slow-bash", "type": "function", "function": {
-                    "name": "Bash", "arguments": json!({"command": "printf ready; deadline=$((SECONDS + 5)); while ! test -f release; do (( SECONDS < deadline )) || exit 124; sleep 0.05; done; printf done"}).to_string()
-                }}]}),
-                "tool_calls",
-            )
-        } else {
-            (
-                json!({"content": if feedback { "handled completion" } else { "continuing independently" }}),
-                "stop",
-            )
-        };
-        json!({"id": "bash-test", "model": "test", "choices": [{"delta": delta, "finish_reason": reason}]})
-    }));
-    instance
-        .submit(TurnPrompt {
-            tool_policy: Default::default(),
-            prompt: "run the command".into(),
-            source: UserPromptSubmitSource::Sdk,
-            injected_context: Vec::new(),
-            images: Vec::new(),
-        })
-        .await
-        .unwrap();
-    let execution = tokio::time::timeout(Duration::from_secs(5), async {
-        let mut snapshots = instance.subscribe_snapshots();
-        loop {
-            let snapshot = snapshots.snapshot();
-            if let Some(execution) = snapshot.bash_executions.first() {
-                break execution.clone();
-            }
-            snapshots.changed().await.unwrap();
-        }
-    })
-    .await
-    .unwrap();
-    assert_eq!(execution.mode, BashMode::Foreground);
-    assert_eq!(execution.status, BashStatus::Running);
-    let background = instance.background_bash(&execution.id).await.unwrap();
-    assert_eq!(background.id, execution.id);
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !received
-            .recv()
-            .await
-            .unwrap()
-            .to_string()
-            .contains("background_started")
-        {}
-    })
-    .await
-    .unwrap();
-    let view = instance.view().await.unwrap();
-    let receipt_count = view.transcript.entries.iter().filter(|entry| {
-        matches!(&entry.kind, crate::transcript::TranscriptEntryKind::Message { message: crate::transcript::AgentMessage::ToolResult { content, .. } }
-            if serde_json::to_string(content).unwrap().contains("background_started"))
-    }).count();
-    assert_eq!(receipt_count, 1);
-    assert_eq!(
-        bash_lifecycle(&view.transcript, &execution.id),
-        vec![BashStatus::Running]
-    );
-    let interrupted_history = view.transcript.clone();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while instance.read_bash_output(&execution.id).await.unwrap() != "ready" {
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
-    })
-    .await
-    .unwrap();
-    assert!(
-        tokio::time::timeout(
-            Duration::from_millis(50),
-            instance.wait_for_quiescence(None)
-        )
-        .await
-        .is_err()
-    );
-    std::fs::write(root.join("release"), "").unwrap();
-    let view = tokio::time::timeout(Duration::from_secs(5), instance.wait_for_quiescence(None))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        view.snapshot.bash_executions[0].status,
-        BashStatus::Completed
-    );
-    assert_eq!(view.snapshot.bash_executions[0].exit_code, Some(0));
-    assert_eq!(
-        instance.read_bash_output(&execution.id).await.unwrap(),
-        "readydone"
-    );
-    let history = serde_json::to_string(&view.transcript).unwrap();
-    assert!(history.contains("Automated harness notification, not human input or approval"));
-    assert!(history.contains("handled completion"));
-    assert_eq!(
-        bash_lifecycle(&view.transcript, &execution.id),
-        vec![BashStatus::Running, BashStatus::Completed]
-    );
-    assert_eq!(history.matches("phi_sdk.bash_feedback").count(), 1);
-    while received.try_recv().is_ok() {}
-    let restored = AgentInstance::spawn(
+async fn idle_bash_delivery_follows_completion_policy() {
+    for (background, completion, exit_code) in [
+        (true, "passive", 0),
+        (true, "passive", 7),
+        (true, "resume", 0),
+        (true, "resume", 7),
+        (false, "passive", 0),
+        (false, "passive", 7),
+        (false, "resume", 0),
+        (false, "resume", 7),
+    ] {
+        let root = std::path::PathBuf::from("/tmp")
+            .join(format!("phi-bash-delivery-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let instance = instance_for_provider(&root, listener.local_addr().unwrap(), false).await;
+        let (requests, mut received) = mpsc::unbounded_channel();
+        let server = tokio::spawn(mock_provider(listener, requests, move |request| {
+            let tool_called = request["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|message| message["role"] == "tool");
+            let (delta, reason) = if !tool_called {
+                (
+                    json!({"tool_calls": [{"index": 0, "id": "delivery-bash", "type": "function", "function": {
+                        "name": "Bash", "arguments": json!({
+                            "command": format!("printf ready; deadline=$((SECONDS + 10)); while ! test -f release; do (( SECONDS < deadline )) || exit 124; sleep 0.01; done; printf done; exit {exit_code}"),
+                            "background": background, "completion": completion
+                        }).to_string()
+                    }}]}),
+                    "tool_calls",
+                )
+            } else {
+                (json!({"content": "finished response"}), "stop")
+            };
+            json!({"id": "delivery-test", "model": "test", "choices": [{"delta": delta, "finish_reason": reason}]})
+        }));
         instance
-            .phi
-            .agent_instance_builder()
-            .working_dir(root.clone())
-            .transcript(interrupted_history)
-            .build()
+            .submit(TurnPrompt {
+                prompt: "run an independent check".into(),
+                source: UserPromptSubmitSource::Sdk,
+                injected_context: Vec::new(),
+                images: Vec::new(),
+                tool_policy: Default::default(),
+            })
             .await
-            .unwrap(),
-    );
-    assert_eq!(restored.snapshot().status, AgentInstanceStatus::Idle);
-    assert!(restored.snapshot().bash_executions.is_empty());
-    assert!(received.try_recv().is_err());
-    restored
-        .submit(TurnPrompt {
-            prompt: "continue after resume".into(),
-            source: UserPromptSubmitSource::Sdk,
-            injected_context: Vec::new(),
-            images: Vec::new(),
-            tool_policy: Default::default(),
+            .unwrap();
+        let execution = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut snapshots = instance.subscribe_snapshots();
+            loop {
+                if let Some(execution) = snapshots.snapshot().bash_executions.first() {
+                    break execution.clone();
+                }
+                snapshots.changed().await.unwrap();
+            }
         })
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), restored.wait_for_quiescence(None))
+        if !background {
+            assert_eq!(execution.mode, BashMode::Foreground);
+            let handed_off = instance.background_bash(&execution.id).await.unwrap();
+            assert_eq!(handed_off.id, execution.id);
+            assert_eq!(handed_off.completion, execution.completion);
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let view = instance.view().await.unwrap();
+                if view.snapshot.active_turn_id.is_none()
+                    && serde_json::to_string(&view.transcript)
+                        .unwrap()
+                        .contains("finished response")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
         .await
-        .unwrap()
         .unwrap();
-    let request = received.try_recv().unwrap().to_string();
-    assert!(request.contains("terminal outcome is unknown"));
-    assert!(request.contains("not human input or approval"));
-    assert!(received.try_recv().is_err());
-    assert!(restored.snapshot().bash_executions.is_empty());
-    restored.stop().await.unwrap();
-    tokio::time::timeout(Duration::from_secs(5), instance.manager.shutdown())
+        let before = instance.transcript().await.unwrap();
+        assert_eq!(
+            bash_lifecycle(&before, &execution.id),
+            vec![BashStatus::Running]
+        );
+        assert_eq!(
+            serde_json::to_string(&before)
+                .unwrap()
+                .matches("background_started")
+                .count(),
+            1
+        );
+        while received.try_recv().is_ok() {}
+        std::fs::write(root.join("release"), "").unwrap();
+        let view = tokio::time::timeout(Duration::from_secs(5), instance.wait_for_quiescence(None))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            view.snapshot.bash_executions[0].status,
+            if exit_code == 0 {
+                BashStatus::Completed
+            } else {
+                BashStatus::Failed
+            }
+        );
+        let requests = std::iter::from_fn(|| received.try_recv().ok()).collect::<Vec<_>>();
+        assert_eq!(requests.len(), usize::from(completion == "resume"));
+        if let Some(request) = requests.first() {
+            assert!(request.to_string().contains("readydone"));
+        }
+        let history = serde_json::to_string(&view.transcript).unwrap();
+        assert!(history.contains("readydone"));
+        assert!(history.contains("not human input or approval"));
+        assert_eq!(
+            instance.read_bash_output(&execution.id).await.unwrap(),
+            "readydone"
+        );
+        assert_eq!(history.matches("phi_sdk.bash_feedback").count(), 1);
+        assert_eq!(
+            bash_lifecycle(&view.transcript, &execution.id),
+            vec![BashStatus::Running, view.snapshot.bash_executions[0].status]
+        );
+        instance
+            .submit(TurnPrompt {
+                prompt: "what was the result?".into(),
+                source: UserPromptSubmitSource::Sdk,
+                injected_context: Vec::new(),
+                images: Vec::new(),
+                tool_policy: Default::default(),
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), instance.wait_for_quiescence(None))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            received
+                .recv()
+                .await
+                .unwrap()
+                .to_string()
+                .contains("readydone")
+        );
+        instance.stop().await.unwrap();
+        server.abort();
+        std::fs::remove_file(&view.snapshot.bash_executions[0].output_path).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn bash_results_join_active_turn_at_request_boundary() {
+    for completion in ["passive", "resume"] {
+        let root = std::path::PathBuf::from("/tmp")
+            .join(format!("phi-bash-boundary-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let instance = instance_for_provider(&root, listener.local_addr().unwrap(), false).await;
+        let (requests, mut received) = mpsc::unbounded_channel();
+        let server = tokio::spawn(mock_provider(listener, requests, move |request| {
+            let messages = request["messages"].to_string();
+            let (delta, reason) = if !messages.contains("background_started") {
+                let calls = [0, 7].into_iter().enumerate().map(|(index, exit_code)| {
+                    json!({"index": index, "id": format!("background-{index}"), "type": "function", "function": {
+                        "name": "Bash", "arguments": json!({
+                            "command": format!("deadline=$((SECONDS + 10)); while ! test -f release_background; do (( SECONDS < deadline )) || exit 124; sleep 0.01; done; printf result-{index}; exit {exit_code}"),
+                            "background": true, "completion": completion
+                        }).to_string()
+                    }})
+                }).collect::<Vec<_>>();
+                (json!({"tool_calls": calls}), "tool_calls")
+            } else if !messages.contains("foreground-wait") {
+                (
+                    json!({"tool_calls": [{"index": 0, "id": "foreground-wait", "type": "function", "function": {
+                        "name": "Bash", "arguments": json!({
+                            "command": "deadline=$((SECONDS + 10)); while ! test -f release_foreground; do (( SECONDS < deadline )) || exit 124; sleep 0.01; done; printf foreground-done",
+                            "background": false, "completion": completion
+                        }).to_string()
+                    }}]}),
+                    "tool_calls",
+                )
+            } else {
+                (json!({"content": "all results handled"}), "stop")
+            };
+            json!({"id": "boundary-test", "model": "test", "choices": [{"delta": delta, "finish_reason": reason}]})
+        }));
+        instance
+            .submit(TurnPrompt {
+                prompt: "run parallel checks and summarize".into(),
+                source: UserPromptSubmitSource::Sdk,
+                injected_context: Vec::new(),
+                images: Vec::new(),
+                tool_policy: Default::default(),
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut snapshots = instance.subscribe_snapshots();
+            loop {
+                if snapshots
+                    .snapshot()
+                    .bash_executions
+                    .iter()
+                    .any(|execution| {
+                        execution.mode == BashMode::Foreground
+                            && execution.status == BashStatus::Running
+                    })
+                {
+                    break;
+                }
+                snapshots.changed().await.unwrap();
+            }
+        })
         .await
-        .unwrap()
         .unwrap();
-    server.abort();
-    std::fs::remove_file(execution.output_path).unwrap();
-    std::fs::remove_dir_all(root).unwrap();
+        std::fs::write(root.join("release_background"), "").unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut snapshots = instance.subscribe_snapshots();
+            loop {
+                if snapshots
+                    .snapshot()
+                    .bash_executions
+                    .iter()
+                    .filter(|execution| {
+                        execution.mode == BashMode::Background
+                            && execution.status != BashStatus::Running
+                    })
+                    .count()
+                    == 2
+                {
+                    break;
+                }
+                snapshots.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        let before = instance.transcript().await.unwrap();
+        assert!(
+            !serde_json::to_string(&before)
+                .unwrap()
+                .contains("Bash execution outcome.")
+        );
+        std::fs::write(root.join("release_foreground"), "").unwrap();
+        let view = tokio::time::timeout(Duration::from_secs(5), instance.wait_for_quiescence(None))
+            .await
+            .unwrap()
+            .unwrap();
+        let requests = std::iter::from_fn(|| received.try_recv().ok()).collect::<Vec<_>>();
+        assert_eq!(
+            requests.len(),
+            3,
+            "{completion}: background results started extra rounds"
+        );
+        let final_request = requests.last().unwrap().to_string();
+        assert!(final_request.contains("result-0"));
+        assert!(final_request.contains("result-1"));
+        assert!(final_request.contains("Bash execution outcome."));
+        let history = serde_json::to_string(&view.transcript).unwrap();
+        assert_eq!(history.matches("phi_sdk.bash_feedback").count(), 2);
+        assert_eq!(history.matches("Bash execution outcome.").count(), 2);
+        instance.stop().await.unwrap();
+        server.abort();
+        for execution in view.snapshot.bash_executions {
+            std::fs::remove_file(execution.output_path).unwrap();
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
 
 #[tokio::test]
@@ -484,7 +600,7 @@ async fn bash_cancellation_is_passive() {
             let (delta, reason) = if !tool_called {
                 (
                     json!({"tool_calls": [{"index": 0, "id": "recoverable-bash", "type": "function", "function": {
-                        "name": "Bash", "arguments": json!({"command": "printf ready; deadline=$((SECONDS + 5)); while ! test -f release; do (( SECONDS < deadline )) || exit 124; sleep 0.05; done; kill -TERM $$", "run_in_background": true}).to_string()
+                        "name": "Bash", "arguments": json!({"command": "printf ready; deadline=$((SECONDS + 5)); while ! test -f release; do (( SECONDS < deadline )) || exit 124; sleep 0.05; done; kill -TERM $$", "background": true}).to_string()
                     }}]}),
                     "tool_calls",
                 )
@@ -543,10 +659,8 @@ async fn bash_cancellation_is_passive() {
                 .unwrap()
         };
         let history = serde_json::to_string(&view.transcript).unwrap();
-        let mut request_count = 0;
-        while received.try_recv().is_ok() {
-            request_count += 1;
-        }
+        let requests = std::iter::from_fn(|| received.try_recv().ok()).collect::<Vec<_>>();
+        let request_count = requests.len();
         if termination == "agent_stopped" {
             assert_eq!(request_count, 2);
             assert_eq!(
@@ -599,9 +713,12 @@ async fn bash_cancellation_is_passive() {
             assert_eq!(view.snapshot.bash_executions[0].status, BashStatus::Failed);
             assert!(history.contains("Recover the interrupted work"));
             assert!(!history.contains("Do not automatically retry or recreate"));
-            assert_eq!(
-                request_count, 3,
-                "unexpected failure must still notify the model"
+            assert!((2..=3).contains(&request_count));
+            assert!(
+                requests
+                    .iter()
+                    .any(|request| request.to_string().contains("Bash execution outcome.")),
+                "unexpected failure must reach the active or resumed turn"
             );
         }
         tokio::time::timeout(Duration::from_secs(5), instance.manager.shutdown())

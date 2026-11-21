@@ -51,7 +51,7 @@ impl Tool for BashTool {
     type Output = String;
 
     fn description(&self) -> String {
-        "Execute a bash command in the current working directory. Returns combined stdout and stderr, limited to the last 2000 lines or 50KB. Larger output is saved to a temporary file for paged reads. Optionally provide a timeout in seconds. Set run_in_background to return an execution ID and output path immediately; completion is delivered automatically. Do not poll or sleep while waiting for background completion."
+        "Execute a bash command in the current working directory. Returns combined stdout and stderr, limited to the last 2000 lines or 50KB. Larger output is saved to a temporary file for paged reads. Optionally provide a timeout in seconds. Set background to true to return an execution ID and output path immediately; false (default) waits in the foreground. Set completion to resume (default) when the task requires further work after the result, or passive for independent work that must not wake the Agent. Both retain the result for subsequent model requests. Do not poll or sleep while waiting for background completion."
             .to_string()
     }
 
@@ -61,7 +61,8 @@ impl Tool for BashTool {
             "properties": {
                 "command": { "type": "string", "description": "Bash command to execute" },
                 "timeout": { "type": "integer", "description": "Foreground wait in seconds (optional). On expiry the command moves to the background, except sleep commands which stop. For an explicitly background command in an unattended run, sets its runtime limit (default 1800, maximum 7200 seconds).", "minimum": 1 },
-                "run_in_background": { "type": "boolean", "description": "Start as a managed background command; default false" }
+                "background": { "type": "boolean", "description": "True starts a managed background command; false (default) waits in the foreground" },
+                "completion": { "type": "string", "enum": ["passive", "resume"], "description": "Background result handling, including a foreground command moved to the background: resume (default) continues the task, passive retains the result without waking the Agent. Choose based on whether the current task needs more work after the result. Explicit cancellation never resumes work." }
             },
             "required": ["command"]
         })
@@ -86,28 +87,35 @@ impl Tool for BashTool {
                     command,
                     description: args.command,
                     scope,
-                    mode: if args.run_in_background.unwrap_or(false) {
+                    mode: if args.background.unwrap_or(false) {
                         BashMode::Background
                     } else {
                         BashMode::Foreground
                     },
+                    completion: args.completion,
                     timeout: args.timeout.map(Duration::from_secs),
                     lifetime: BashLifetime::Unattended,
                     reply,
                 })
                 .map_err(|_| ToolError::Msg("Bash dispatcher is unavailable".into()))?;
-            match result.await.map_err(|_| ToolError::Msg("Bash result channel closed".into()))?
-                .map_err(ToolError::Msg)? {
+            match result
+                .await
+                .map_err(|_| ToolError::Msg("Bash result channel closed".into()))?
+                .map_err(ToolError::Msg)?
+            {
                 BashReply::Finished(text, output) => (text, output),
-                BashReply::Background(execution) => return Ok(serde_json::json!({
-                    "status": "background_started",
-                    "execution_id": execution.id,
-                    "output_path": execution.output_path,
-                    "message": "Command continues in the background. Its terminal outcome will arrive automatically."
-                }).to_string()),
+                BashReply::Background(execution) => {
+                    return Ok(serde_json::json!({
+                        "status": "background_started",
+                        "execution_id": execution.id,
+                        "output_path": execution.output_path,
+                        "completion": execution.completion,
+                    })
+                    .to_string());
+                }
             }
         } else {
-            if args.run_in_background.unwrap_or(false) {
+            if args.background.unwrap_or(false) {
                 return Err(ToolError::Msg(
                     "Background Bash requires an AgentInstance".into(),
                 ));
@@ -482,6 +490,43 @@ mod tests {
     use crate::permission::PermissionConfig;
     use crate::permission::checker::PermissionChecker;
 
+    #[test]
+    fn bash_arguments_separate_execution_and_completion_policy() {
+        use crate::harness::instance::bash::BashCompletion;
+
+        let tool = BashTool::new(None, Sandbox::new(false, "/tmp").unwrap());
+        let parameters = tool.parameters();
+        assert!(parameters["properties"].get("run_in_background").is_none());
+        assert!(parameters["properties"].get("background").is_some());
+        assert_eq!(
+            parameters["properties"]["completion"]["enum"],
+            serde_json::json!(["passive", "resume"])
+        );
+        let defaults: BashArgs =
+            serde_json::from_value(serde_json::json!({"command": "true"})).unwrap();
+        assert!(!defaults.background.unwrap_or(false));
+        assert_eq!(defaults.completion, BashCompletion::Resume);
+        for background in [false, true] {
+            for (completion, expected) in [
+                ("passive", BashCompletion::Passive),
+                ("resume", BashCompletion::Resume),
+            ] {
+                let args: BashArgs = serde_json::from_value(serde_json::json!({
+                    "command": "true", "background": background, "completion": completion,
+                }))
+                .unwrap();
+                assert_eq!(args.background, Some(background));
+                assert_eq!(args.completion, expected);
+            }
+        }
+        for invalid in [
+            serde_json::json!({"command": "true", "run_in_background": true}),
+            serde_json::json!({"command": "true", "completion": "notify"}),
+        ] {
+            assert!(serde_json::from_value::<BashArgs>(invalid).is_err());
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn interleaved_pipes_preserve_split_utf8() {
@@ -590,7 +635,8 @@ mod tests {
             BashArgs {
                 command: "echo rewritten".to_string(),
                 timeout: None,
-                run_in_background: None,
+                background: None,
+                completion: Default::default(),
             },
         );
         let error = crate::core::interaction::with_original_bash_command(
@@ -607,7 +653,8 @@ mod tests {
                 BashArgs {
                     command: "echo blocked".to_string(),
                     timeout: None,
-                    run_in_background: None,
+                    background: None,
+                    completion: Default::default(),
                 },
             )
             .await

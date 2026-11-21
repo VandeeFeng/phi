@@ -841,11 +841,16 @@ mod tests {
     ) -> ToolBatchItem {
         tokio::time::timeout(std::time::Duration::from_secs(30), async {
             loop {
-                pipeline.progress_round(transcript, &crate::hooks::HookRegistry::new(), |_| {
-                    Some(Box::pin(async {
-                        Ok(super::super::CompletionDecision::Finish)
-                    }))
-                });
+                pipeline.progress_round(
+                    transcript,
+                    &crate::hooks::HookRegistry::new(),
+                    |_| {
+                        Some(Box::pin(async {
+                            Ok(super::super::CompletionDecision::Finish)
+                        }))
+                    },
+                    |_| {},
+                );
                 pipeline.drain(transcript).await;
                 if let Ok(item) = result.try_recv() {
                     pipeline.drain(transcript).await;
@@ -1787,7 +1792,7 @@ return 'safe';
         let mut transcript = Transcript::new();
         tokio::time::timeout(std::time::Duration::from_secs(30), async {
             loop {
-                pipeline.progress_round(&mut transcript, &crate::hooks::HookRegistry::new(), |_| Some(Box::pin(async { Ok(super::super::CompletionDecision::Finish) })));
+                pipeline.progress_round(&mut transcript, &crate::hooks::HookRegistry::new(), |_| Some(Box::pin(async { Ok(super::super::CompletionDecision::Finish) })), |_| {});
                 pipeline.drain(&mut transcript).await;
                 tokio::select! { _ = ready.notified() => break, _ = tokio::time::sleep(std::time::Duration::from_millis(1)) => {} }
             }
