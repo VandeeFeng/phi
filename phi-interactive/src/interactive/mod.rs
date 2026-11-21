@@ -65,9 +65,21 @@ use render::{render_current_target, render_frame, render_if_due};
 use state::{UiState, state_from_session};
 use terminal_input::next_terminal_event;
 
+const PHI_TITLE: &str = "φ";
 const SAVE_STATUS_INTERVAL: Duration = Duration::from_millis(100);
 const SHUTDOWN_HOOK_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const INTERRUPTED_EXIT_CODE: i32 = 130;
+
+fn session_terminal_title(session: &Session) -> String {
+    let working_dir = std::path::Path::new(&session.working_dir);
+    let directory_name = working_dir.file_name().unwrap_or(working_dir.as_os_str());
+    let directory_name = directory_name.to_string_lossy();
+    if session.name.is_empty() {
+        format!("{PHI_TITLE} - {directory_name}")
+    } else {
+        format!("{PHI_TITLE} - {} - {directory_name}", session.name)
+    }
+}
 
 enum InputBarrier {
     NewPrompt,
@@ -232,7 +244,9 @@ async fn run(
             subagents.render_target(&mut state, session),
         )
         .await;
+    let mut terminal_title = session_terminal_title(session);
     let mut terminal_guard = TerminalGuard::enter()?;
+    terminal_guard.set_title(&terminal_title)?;
     let mut terminal_events = EventStream::new();
     render_current_target(
         &mut renderer,
@@ -268,6 +282,11 @@ async fn run(
     }
 
     'interactive: loop {
+        let updated_title = session_terminal_title(session);
+        if updated_title != terminal_title {
+            terminal_guard.set_title(&updated_title)?;
+            terminal_title = updated_title;
+        }
         let mut needs_render = false;
         if let Some(authentication) = &mut components.authentication {
             needs_render |= authentication.poll(&mut state).await;
@@ -1137,6 +1156,17 @@ pub(crate) async fn verify_gateway_commands(mut attachment: AgentAttachment) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_title_tracks_session_name_and_directory() {
+        let mut session =
+            crate::session::new("test", "model", 1_000, std::path::Path::new("/tmp/phi"));
+        assert_eq!(session_terminal_title(&session), "φ - phi");
+        session.name = "review".into();
+        assert_eq!(session_terminal_title(&session), "φ - review - phi");
+        session.working_dir = "/tmp/other".into();
+        assert_eq!(session_terminal_title(&session), "φ - review - other");
+    }
 
     #[tokio::test]
     async fn queued_enter_does_not_reach_an_unpainted_prompt() {

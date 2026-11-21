@@ -7,10 +7,11 @@ use crossterm::event::{
 };
 use crossterm::execute;
 use crossterm::style::Print;
-use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
+use crossterm::terminal::{SetTitle, disable_raw_mode, enable_raw_mode};
 
 pub struct TerminalGuard {
     input: InputModes,
+    title_pushed: bool,
 }
 
 #[derive(Default)]
@@ -24,9 +25,19 @@ impl TerminalGuard {
         enable_raw_mode()?;
         let mut guard = Self {
             input: InputModes::default(),
+            title_pushed: false,
         };
         guard.input.enable(&mut io::stdout())?;
         Ok(guard)
+    }
+
+    pub fn set_title(&mut self, title: &str) -> anyhow::Result<()> {
+        if !self.title_pushed {
+            execute!(io::stdout(), Print("\x1b[22;0t"))?;
+            self.title_pushed = true;
+        }
+        execute!(io::stdout(), SetTitle(title))?;
+        Ok(())
     }
 
     /// Restores input reporting while keeping raw mode active until final cleanup.
@@ -40,6 +51,9 @@ impl Drop for TerminalGuard {
     fn drop(&mut self) {
         let _ = self.stop_input();
         let _ = execute!(io::stdout(), Show);
+        if self.title_pushed {
+            let _ = execute!(io::stdout(), Print("\x1b[23;0t"));
+        }
         // Buffered protocol bytes belong to the TUI, not the shell that follows it.
         let _ = super::event::discard_pending_input();
         let _ = disable_raw_mode();
