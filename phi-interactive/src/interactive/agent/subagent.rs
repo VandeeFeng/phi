@@ -2234,16 +2234,14 @@ mod tests {
         if foreground {
             state.conversation.restore_live_run(&attachment.snapshot());
             let mut events = attachment.subscribe();
-            let expected_output = if phase == PermissionPhase::InitialForeground {
+            if phase == PermissionPhase::InitialForeground {
                 attachment.abort().await.unwrap();
-                "agent tool call interrupted; subagent is still running"
             } else {
                 projection
                     .cancel(creation.instance_id().as_str(), &attachment)
                     .await
                     .unwrap();
-                "subagent cancelled"
-            };
+            }
             tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
                     super::super::agent::drain_agent_events(
@@ -2268,13 +2266,22 @@ mod tests {
                 .find(|block| block.tool_call_id.as_deref() == Some("agent-call"))
                 .unwrap();
             assert_eq!(tool.block.status, BlockStatus::Error);
-            assert!(matches!(&tool.block.body, phi_tui::BlockBody::Output(text)
-            if text.starts_with(expected_output)
-                && text.contains(if phase == PermissionPhase::InitialForeground {
-                    "Observe the existing execution"
-                } else {
-                    "Do not automatically retry or recreate"
-                })));
+            let phi_tui::BlockBody::Output(text) = &tool.block.body else {
+                panic!("expected Agent tool output");
+            };
+            if phase == PermissionPhase::InitialForeground {
+                assert!(text.starts_with("agent tool call interrupted; subagent is still running"));
+            } else {
+                let result: serde_json::Value = serde_json::from_str(text).unwrap();
+                assert_eq!(result["instance_id"], creation.instance_id().as_str());
+                assert_eq!(result["mode"], "foreground");
+                assert_eq!(
+                    result["outcome"],
+                    serde_json::json!({
+                        "cancelled": {"reason": "user_requested"}
+                    })
+                );
+            }
             parent_view.set_transcript(attachment.transcript().await.unwrap());
             let mut resumed = UiState::default();
             resumed.rebuild_history(&parent_view);

@@ -135,7 +135,7 @@ Execution facts, model context and model wakeup are independent decisions. An ev
 | Workflow launch / background Agent creation acceptance | Canonical ToolResult; not a terminal execution result | Successful sole/all-terminating batch ends the launching turn without an extra provider request; queued Steers take precedence |
 | Permission request/answer | Interaction protocol, not a new task prompt; denial or failure returns through the original ToolResult | Settle the existing call |
 | Foreground Bash/Agent completion, failure or cancellation | Existing ToolResult | Continue the current turn; no extra feedback turn |
-| Initial background subagent completion, unexpected failure, timeout or interruption | Terminal result with provenance and relevant recovery context | Queue a later turn, never inject into an active turn |
+| Initial background subagent completion, unexpected failure, timeout or interruption | Terminal result with provenance and outcome facts | Queue a later turn, never inject into an active turn |
 | Background Bash terminal result | Completion-policy-specific context; see [Bash completion feedback](#bash-completion-feedback) | Normal provider-request boundary or policy-controlled later turn; never Steer injection |
 | Explicit user cancellation of background work | Passive canonical Agent feedback | No wakeup or automatic recovery turn |
 | Lifecycle cleanup | Retain terminal observations; no recovery prompt | None |
@@ -155,13 +155,13 @@ Automatic feedback identifies its harness origin; ordinary messages identify Age
 
 Ordinary messages are for actionable follow-up work, questions, blockers, findings or changed direction. Callers must not use them for routine status updates already covered by structured observations. The harness does not semantically classify or filter status chatter sent as Ordinary; misuse can still start or extend execution.
 
-**Cancellation enforcement and guidance are distinct:**
+**Cancellation enforcement belongs to the runtime:**
 
 - Typed termination reasons determine delivery; intentional cancellation and lifecycle cleanup do not schedule recovery or replay.
 - When a retained child observes user cancellation of its initial execution, Instance suspends automatic activation. Pending/incoming ordinary Agent messages are rejected before prompt preparation; background terminal results and structured automatic reports remain passive context. Internal direct submissions cannot resume it.
 - A successfully started direct non-Internal user/host submission restores automatic activation. Rejected, intercepted or Internal requests do not. Runtime replacement retains suspension; the immutable initial cancellation result is not replaced. This is a live-instance admission policy, not proof of human consent from source metadata.
 - Cancelling a Bash execution does not suspend its owning Agent. Aborting an ordinary turn is interruption, not cancellation of the broader goal or automatic-activation suspension.
-- Model guidance forbids autonomously retrying or recreating cancelled work through another command, Agent or the model's own actions. Resume that work only on newer user direction; ask if intent is unclear. Other requested work and the broader goal remain valid. There is no semantic equivalent-work detector or blanket ban on future tool calls; prompts do not enforce deduplication, permissions or scheduling.
+- Terminal feedback reports outcomes and includes cancellation or stop reasons when available, without prescribing recovery, retries or continued work. Historical Bash recovery reports whether a terminal state was recorded and makes clear that the current runtime does not own the execution. A stopped Workflow can report its status without a stop reason. There is no semantic equivalent-work detector or blanket ban on future tool calls; runtime cancellation does not prevent a model from requesting equivalent work.
 
 #### Bash completion feedback
 

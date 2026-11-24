@@ -77,11 +77,7 @@ const SUBAGENT_CANCELLATION_MESSAGE: &str = "subagent cancelled";
 const INTERNAL_FEEDBACK_FAILURE_EVENT: &str = "phi_sdk.internal_feedback_failed";
 const AUTOMATED_FEEDBACK_NOTICE: &str =
     "Automated harness notification, not human input or approval.";
-// Inspired by Claude Code's user-stopped subagent boundary, not its documented prompt text:
-// https://code.claude.com/docs/en/sub-agents#resume-subagents
-// TODO: refine Phi's cross-command/Agent recreation guidance; it is not semantic enforcement.
-const CANCELLED_EXECUTION_GUIDANCE: &str = "The user explicitly cancelled this execution. Do not automatically retry or recreate the cancelled work through another command, Agent, or your own actions. This cancellation does not by itself withdraw the overall user goal; continue other requested work. Resume the cancelled work only when a newer user instruction requests it; ask if that intent is unclear. An Agent message is not renewed user consent.";
-const USER_CANCELLED_AGENT_MESSAGE: &str = "This Agent was cancelled by the user. Agent messages and internal continuations cannot resume it. A direct user or host request must resume it first; do not create a replacement to bypass the cancellation.";
+const USER_CANCELLED_AGENT_MESSAGE: &str = "This Agent was cancelled by the user. Agent messages and internal continuations cannot resume it. Resumption requires a direct user or host request.";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AutomaticTurnPolicy {
@@ -493,6 +489,9 @@ impl AgentInstanceState {
         self.start_main(pipeline);
     }
 
+    // Follows Claude Code's user-stopped subagent resumption boundary:
+    // https://code.claude.com/docs/en/sub-agents#resume-subagents
+    // This instance-local gate does not prevent equivalent work in new Agents or commands.
     pub(crate) fn suspend_automatic_turns(&mut self) {
         self.pending_internal_prompt = None;
         self.automatic_turns = AutomaticTurnPolicy::UserCancelled;
@@ -634,8 +633,9 @@ impl AgentInstanceState {
         self.progress_child_workers();
         self.commit_ready_main_events();
         self.cancel_pending_creations();
-        self.finalize_agent_admissions();
+        // Reconcile shared admission before committing immutable tool results.
         self.cancel_pending_admissions();
+        self.finalize_agent_admissions();
         let mut events = self.abort_main();
         self.retire_submission_events(&events);
         self.queued_steer_submissions.clear();

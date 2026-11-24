@@ -91,12 +91,12 @@ impl AgentInstanceState {
         unresolved.sort_by_key(|(position, _)| *position);
         for (_, execution) in unresolved {
             let state = if execution.status == BashStatus::Running {
-                "Its terminal outcome is unknown to this runtime; a historical launch receipt is not evidence that it is still running. Check any recorded results before retrying."
+                "Its terminal outcome is unknown to this runtime; a historical launch receipt is not evidence that it is still running."
             } else {
                 "Its terminal state was recorded, but its result was not delivered to the model."
             };
             let prompt = format!(
-                "{AUTOMATED_FEEDBACK_NOTICE}\n\nBackground Bash execution from a previous Agent runtime. {state} This execution is not managed by the current runtime. Do not wait for another completion notification or automatically recreate it. Check the output and side effects before deciding whether any work remains.\n\n{}",
+                "{AUTOMATED_FEEDBACK_NOTICE}\n\nBackground Bash execution from a previous Agent runtime. {state} This execution is not managed by the current runtime.\n\n{}",
                 serde_json::json!({
                     "execution_id": execution.id,
                     "tool_call_id": execution.tool_call_id,
@@ -269,23 +269,8 @@ fn bash_outcomes_prompt(outcomes: &std::collections::VecDeque<BashOutcome>) -> S
 }
 
 fn bash_outcome_prompt(outcome: &BashOutcome) -> String {
-    let guidance = match outcome.stop_reason {
-        Some(BashStopReason::UserCancelled) => CANCELLED_EXECUTION_GUIDANCE,
-        Some(BashStopReason::OwnerEnded | BashStopReason::AgentStopped) => {
-            "The owning run or Agent was stopped. Do not restart this work without a new user request."
-        }
-        _ if outcome.execution.completion == BashCompletion::Passive => {
-            "Passive result for reference, not a new task or a request to resume work. Use it only when relevant to the current request; do not automatically retry or recreate this execution."
-        }
-        _ if outcome.execution.status != BashStatus::Completed => {
-            "This execution failed or was unexpectedly interrupted; it was not explicitly cancelled by the user. Recover the interrupted work if it is still required: inspect the error, output and current state, then safely resume or retry. Avoid duplicating side effects; do not blindly rerun a non-idempotent command or bypass permissions or execution limits."
-        }
-        _ => {
-            "The execution completed. Use its result to continue the task; do not rerun completed work."
-        }
-    };
     format!(
-        "{AUTOMATED_FEEDBACK_NOTICE}\n\nBash execution outcome. {guidance}\n\n{}",
+        "{AUTOMATED_FEEDBACK_NOTICE}\n\nBash execution outcome.\n\n{}",
         serde_json::json!({
             "execution_id": outcome.execution.id,
             "tool_call_id": outcome.execution.tool_call_id,

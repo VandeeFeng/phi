@@ -103,7 +103,7 @@ async fn restored_bash_history_is_passive_and_idempotent() {
             if !delivered {
                 assert!(feedback[0].contains("not human input or approval"));
                 assert!(feedback[0].contains("old-execution"));
-                assert!(feedback[0].contains("Check the output and side effects"));
+                assert!(feedback[0].contains("not managed by the current runtime"));
                 assert_eq!(
                     feedback[0].contains("terminal outcome is unknown"),
                     status == BashStatus::Running
@@ -682,10 +682,7 @@ async fn bash_cancellation_is_passive() {
         } else if termination == "user_cancelled" {
             assert_eq!(view.snapshot.bash_executions[0].status, BashStatus::Stopped);
             assert!(history.contains("user_cancelled"));
-            assert!(history.contains("Do not automatically retry or recreate"));
-            assert!(history.contains("does not by itself withdraw the overall user goal"));
             assert!(history.contains("not human input or approval"));
-            assert!(!history.contains("Recover the interrupted work"));
             assert_eq!(
                 request_count, 2,
                 "user cancellation must not wake the model"
@@ -706,13 +703,10 @@ async fn bash_cancellation_is_passive() {
                 .unwrap();
             let request = received.try_recv().unwrap().to_string();
             assert!(request.contains("user_cancelled"));
-            assert!(request.contains("Do not automatically retry or recreate"));
             assert!(received.try_recv().is_err());
             assert_eq!(instance.snapshot().bash_executions.len(), 1);
         } else {
             assert_eq!(view.snapshot.bash_executions[0].status, BashStatus::Failed);
-            assert!(history.contains("Recover the interrupted work"));
-            assert!(!history.contains("Do not automatically retry or recreate"));
             assert!((2..=3).contains(&request_count));
             assert!(
                 requests

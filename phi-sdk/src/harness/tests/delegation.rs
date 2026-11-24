@@ -1012,17 +1012,33 @@ async fn directed_modes_preserve_delivery_and_turn_scope() {
                 crate::transcript::TranscriptEntryKind::Message {
                     message:
                         crate::transcript::AgentMessage::ToolResult {
-                            tool_name, content, ..
+                            tool_name,
+                            content,
+                            is_error,
+                            ..
                         },
-                } if tool_name == "Agent" => Some(serde_json::to_string(content).unwrap()),
+                } if tool_name == "Agent" => {
+                    assert!(!is_error);
+                    let [crate::transcript::ContentBlock::Text { text, .. }] = content.as_slice()
+                    else {
+                        panic!("expected Agent tool output");
+                    };
+                    Some(serde_json::from_str::<Value>(text).unwrap())
+                }
                 _ => None,
             })
             .collect::<Vec<_>>();
         assert_eq!(output.len(), 1);
         let output = &output[0];
         if expected == Foreground {
-            assert!(output.contains("child-result"));
-            assert!(!output.contains("async_launched"));
+            assert_eq!(
+                output,
+                &json!({
+                    "instance_id": status.creation.instance_id().as_str(),
+                    "mode": "foreground",
+                    "outcome": {"completed": {"output": "child-result"}},
+                })
+            );
             assert_eq!(
                 transcript
                     .entries
@@ -1046,7 +1062,9 @@ async fn directed_modes_preserve_delivery_and_turn_scope() {
                     ))
                 )));
         } else {
-            assert!(output.contains("async_launched"));
+            assert_eq!(output["status"], "async_launched");
+            assert_eq!(output["agentId"], status.creation.instance_id().as_str());
+            assert!(output.get("outcome").is_none());
             assert!(
                 !serde_json::to_string(&transcript)
                     .unwrap()
@@ -1576,8 +1594,6 @@ async fn cancelling_parent_preserves_child_and_settles_foreground_tool() {
         panic!("expected interrupted foreground result")
     };
     assert!(text.starts_with("agent tool call interrupted; subagent is still running"));
-    assert!(text.contains("Observe the existing execution"));
-    assert!(!text.contains("only if the user requests"));
     instance.stop().await.unwrap();
     server.abort();
     std::fs::remove_dir_all(root).unwrap();

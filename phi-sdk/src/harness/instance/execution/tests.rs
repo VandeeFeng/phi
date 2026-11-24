@@ -268,22 +268,22 @@ async fn pending_admission_abort_preserves_termination_source() {
             observed.completion.cancel_with_reason(reason);
         }
         state.abort();
-        let history = serde_json::to_string(&state.transcript).unwrap();
-        assert!(history.contains("admission was interrupted"));
+        let reason = reason.unwrap_or(CancellationReason::Interrupted);
+        let observed = state.child_observations.values().next().unwrap();
+        let (output, is_error) = settled_tool_result(&state, "pending-call");
+        assert!(is_error);
+        let result: serde_json::Value = serde_json::from_str(output).unwrap();
         assert_eq!(
-            history.contains("Do not automatically retry or recreate"),
-            reason == Some(CancellationReason::UserRequested)
+            result["instance_id"],
+            observed.status.creation.instance_id().as_str()
         );
         assert_eq!(
-            history.contains("safely resume or retry"),
-            matches!(reason, None | Some(CancellationReason::Interrupted))
+            result["outcome"],
+            serde_json::json!({"cancelled": {"reason": reason}})
         );
-        let completion = &state.child_observations.values().next().unwrap().completion;
+        let completion = &observed.completion;
         assert!(completion.is_cancelled());
-        assert_eq!(
-            completion.cancellation_reason(),
-            reason.unwrap_or(CancellationReason::Interrupted)
-        );
+        assert_eq!(completion.cancellation_reason(), reason);
     }
 }
 
@@ -428,20 +428,21 @@ async fn outcomes_wait_for_parent_and_accepted_user_input_and_deliver_once() {
     }
     let messages = agent_messages(&state);
     assert_eq!(messages.len(), 3);
-    for (message, child) in messages.iter().zip(&children) {
+    let outcomes = [
+        serde_json::json!({"completed": {"output": "final-answer"}}),
+        serde_json::json!({"failed": {"kind": "internal", "message": "child-failed"}}),
+        serde_json::json!({"cancelled": {"reason": "interrupted"}}),
+    ];
+    for ((message, child), outcome) in messages.iter().zip(&children).zip(outcomes) {
         let (_, result) = message.rsplit_once('\n').unwrap();
         let result: serde_json::Value = serde_json::from_str(result).unwrap();
         assert_eq!(result["instance_id"], child.instance_id().as_str());
         assert_eq!(result["role"], child.definition());
         assert_eq!(result["prompt"], child.prompt());
-        assert!(!message.contains("taskId"));
+        assert_eq!(result["mode"], "background");
+        assert_eq!(result["outcome"], outcome);
+        assert!(result.get("taskId").is_none());
     }
-    assert!(messages[0].contains("final-answer"));
-    assert!(messages[1].contains("child-failed"));
-    assert!(messages[2].contains("interrupted"));
-    assert!(messages[2].contains("safely resume or retry"));
-    assert!(!messages[0].contains(CANCELLED_EXECUTION_GUIDANCE));
-    assert!(!messages[1].contains(CANCELLED_EXECUTION_GUIDANCE));
     assert_eq!(
         calls.load(std::sync::atomic::Ordering::SeqCst),
         children.len() + 1
@@ -457,6 +458,92 @@ async fn outcomes_wait_for_parent_and_accepted_user_input_and_deliver_once() {
         TranscriptEntryKind::Event { name, .. } if name.starts_with("phi_sdk.subagent_outcome_")
     )));
     state.abort();
+}
+
+#[tokio::test]
+async fn foreground_tool_reports_terminal_outcomes() {
+    use crate::CancellationReason::{AgentStopped, Interrupted, UserRequested};
+    use crate::agent::tools::AgentToolOutput;
+    use crate::harness::manager::preparation::DelegationMode;
+    use serde_json::json;
+
+    for (outcome, expected) in [
+        (Ok(String::new()), json!({"completed": {"output": ""}})),
+        (
+            Err(PhiFailure::new(
+                PhiFailureKind::ProviderUnavailable,
+                "unavailable",
+                Some(503),
+            )),
+            json!({"failed": {"kind": "provider_unavailable", "message": "unavailable", "provider_status": 503}}),
+        ),
+        (
+            Err(PhiFailure::new(PhiFailureKind::Internal, "failed", None)),
+            json!({"failed": {"kind": "internal", "message": "failed"}}),
+        ),
+        (
+            Err(PhiFailure::cancelled(UserRequested, "cancelled")),
+            json!({"cancelled": {"reason": "user_requested"}}),
+        ),
+        (
+            Err(PhiFailure::cancelled(Interrupted, "interrupted")),
+            json!({"cancelled": {"reason": "interrupted"}}),
+        ),
+        (
+            Err(PhiFailure::cancelled(AgentStopped, "stopped")),
+            json!({"cancelled": {"reason": "agent_stopped"}}),
+        ),
+        (
+            Err(PhiFailure::new(
+                PhiFailureKind::Cancelled,
+                "legacy cancellation",
+                None,
+            )),
+            json!({"cancelled": {"reason": null}}),
+        ),
+    ] {
+        let mut state = test_client().await;
+        let child = AgentCreation::new(
+            AgentInstanceId::new(state.transcript.id.as_str()),
+            &AgentSpawnRequest::new("reviewer", "inspect").mode(DelegationMode::Foreground),
+            state.working_dir().to_path_buf(),
+            None,
+        );
+        state.child_observations.insert(
+            child.instance_id().clone(),
+            ChildObservation {
+                status: SubagentStatus {
+                    creation: child.clone(),
+                    parent_tool_call_id: None,
+                    admission: SubagentAdmission::Accepted,
+                    outcome: None,
+                },
+                completion: Default::default(),
+            },
+        );
+        let (reply, response) = tokio::sync::oneshot::channel();
+        state
+            .agent_tool_replies
+            .insert(child.instance_id().clone(), reply);
+        complete_child(&mut state, &child, outcome.clone());
+        let output = match response.await.unwrap() {
+            Ok(AgentToolOutput::Response(output)) => {
+                assert!(outcome.is_ok());
+                output
+            }
+            Err(output) => {
+                assert!(outcome.is_err());
+                output
+            }
+            other => panic!("unexpected Agent result: {other:?}"),
+        };
+        let foreground: serde_json::Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(foreground["instance_id"], child.instance_id().as_str());
+        assert_eq!(foreground["mode"], "foreground");
+        assert_eq!(foreground["outcome"], expected);
+        assert!(state.admitted_subagent_outcomes.is_empty());
+        assert!(agent_messages(&state).is_empty());
+    }
 }
 
 #[tokio::test]
@@ -520,179 +607,186 @@ async fn child_control_cancellation_is_passive() {
         state.dispatch_next_queued_turn(&mut Vec::new()).unwrap();
         assert!(state.can_start_main());
         if reason == crate::CancellationReason::UserRequested {
+            let messages = agent_messages(&state);
+            let (_, result) = messages[0].rsplit_once('\n').unwrap();
+            let report: serde_json::Value = serde_json::from_str(result).unwrap();
+            assert_eq!(report["mode"], "background");
+            assert_eq!(
+                report["outcome"],
+                serde_json::json!({"cancelled": {"reason": "user_requested"}})
+            );
             let history = serde_json::to_string(&state.transcript).unwrap();
             let restored: Transcript = serde_json::from_str(&history).unwrap();
             let provider_context = crate::context::convert_history(&restored).unwrap();
             let context = serde_json::to_string(&provider_context).unwrap();
             assert!(context.contains("user_requested"));
-            assert!(context.contains("Do not automatically retry or recreate"));
-            assert!(context.contains("does not by itself withdraw the overall user goal"));
         }
     }
 }
 
 #[tokio::test]
 async fn abort_distinguishes_foreground_wait_from_child_outcome() {
-    use crate::harness::manager::preparation::DelegationMode;
+    use crate::harness::manager::preparation::DelegationMode::{Background, Foreground};
+    use serde_json::json;
 
-    for mode in [DelegationMode::Foreground, DelegationMode::Background] {
-        for outcome in [
+    let reason = crate::CancellationReason::UserRequested;
+    let cancelled = || Err(PhiFailure::cancelled(reason, "subagent cancelled"));
+    use SubagentAdmission::{Accepted, Pending};
+
+    for (mode, observed_admission, outcome, cancel_requested, expected_error, expected_outcome) in [
+        (Foreground, Accepted, None, false, true, None),
+        (Foreground, Accepted, None, true, true, None),
+        (Foreground, Pending, None, false, true, None),
+        (Background, Pending, None, false, false, None),
+        (
+            Foreground,
+            Accepted,
+            Some(Ok("child finished".into())),
+            false,
+            false,
+            Some(json!({"completed": {"output": "child finished"}})),
+        ),
+        (
+            Foreground,
+            Accepted,
+            Some(cancelled()),
+            true,
+            true,
+            Some(json!({"cancelled": {"reason": "user_requested"}})),
+        ),
+        (Background, Accepted, Some(cancelled()), true, false, None),
+    ] {
+        let mut state = test_client().await;
+        state.transcript.append_assistant_message(
+            Default::default(),
             None,
-            Some(Ok("child finished".to_string())),
-            Some(Err(PhiFailure::cancelled(
-                crate::CancellationReason::UserRequested,
-                "subagent cancelled",
-            ))),
-            Some(Err(PhiFailure::cancelled(
-                crate::CancellationReason::Interrupted,
-                "subagent interrupted",
-            ))),
-            Some(Err(PhiFailure::cancelled(
-                crate::CancellationReason::AgentStopped,
-                "Agent stopped",
-            ))),
-            Some(Err(PhiFailure::new(
-                PhiFailureKind::Cancelled,
-                "legacy cancellation",
-                None,
-            ))),
-            Some(Err(PhiFailure::new(
-                PhiFailureKind::Internal,
-                "unexpected child failure",
-                None,
-            ))),
-        ] {
-            let mut state = test_client().await;
-            state.transcript.append_assistant_message(
-                Default::default(),
-                None,
-                vec![ContentBlock::ToolCall {
-                    metadata: None,
-                    invalid_arguments: None,
-                    id: "agent-call".into(),
-                    provider_call_id: None,
-                    provider_item_id: None,
-                    name: "Agent".into(),
-                    args: serde_json::json!({"role": "reviewer", "prompt": "inspect"}),
-                }],
-                "test".into(),
-                crate::provider::ProviderApi::OpenAiCompletions,
-                "test".into(),
-                Default::default(),
-                "tool_call".into(),
-            );
-            let child = AgentCreation::new(
-                AgentInstanceId::new(state.transcript.id.as_str()),
-                &AgentSpawnRequest::new("reviewer", "inspect").mode(mode),
-                std::env::temp_dir(),
-                None,
-            )
-            .with_tool_call(Some("agent-call".into()));
-            state.child_observations.insert(
+            vec![ContentBlock::ToolCall {
+                metadata: None,
+                invalid_arguments: None,
+                id: "agent-call".into(),
+                provider_call_id: None,
+                provider_item_id: None,
+                name: "Agent".into(),
+                args: serde_json::json!({"role": "reviewer", "prompt": "inspect"}),
+            }],
+            "test".into(),
+            crate::provider::ProviderApi::OpenAiCompletions,
+            "test".into(),
+            Default::default(),
+            "tool_call".into(),
+        );
+        let child = AgentCreation::new(
+            AgentInstanceId::new(state.transcript.id.as_str()),
+            &AgentSpawnRequest::new("reviewer", "inspect").mode(mode),
+            std::env::temp_dir(),
+            None,
+        )
+        .with_tool_call(Some("agent-call".into()));
+        state.child_observations.insert(
+            child.instance_id().clone(),
+            ChildObservation {
+                status: SubagentStatus {
+                    creation: child.clone(),
+                    parent_tool_call_id: Some("agent-call".into()),
+                    admission: observed_admission,
+                    outcome: outcome.clone(),
+                },
+                completion: Default::default(),
+            },
+        );
+        let completion = state.child_observations[child.instance_id()]
+            .completion
+            .clone();
+        completion.accept();
+        if observed_admission == Pending {
+            // Manager accepted, but the worker has not sent the admission notification yet.
+            state.child_workers.insert(
                 child.instance_id().clone(),
-                ChildObservation {
-                    status: SubagentStatus {
-                        creation: child.clone(),
-                        parent_tool_call_id: Some("agent-call".into()),
-                        admission: SubagentAdmission::Accepted,
-                        outcome: outcome.clone(),
-                    },
-                    completion: Default::default(),
+                ChildWorker {
+                    creation: child.clone(),
+                    handle: tokio::spawn(std::future::pending()),
+                    cancellation: tokio::sync::watch::channel(false).0,
                 },
             );
-            state.abort();
-            let results = state
-                .transcript
-                .entries
-                .iter()
-                .filter_map(|entry| match &entry.kind {
-                    TranscriptEntryKind::Message {
-                        message:
-                            AgentMessage::ToolResult {
-                                tool_call_id,
-                                content,
-                                is_error,
-                                ..
-                            },
-                    } if tool_call_id == "agent-call" => Some((content, *is_error)),
-                    _ => None,
-                })
-                .collect::<Vec<_>>();
-            assert_eq!(results.len(), 1);
-            let ContentBlock::Text { text, .. } = &results[0].0[0] else {
-                panic!("expected tool result text");
-            };
-            if mode == DelegationMode::Background {
-                assert!(!results[0].1);
-                assert!(text.contains("async_launched"));
-            } else {
-                match &outcome {
-                    None => {
-                        assert!(results[0].1);
-                        assert!(
-                            text.starts_with(
-                                "agent tool call interrupted; subagent is still running"
-                            )
-                        );
-                        assert!(text.contains("Observe the existing execution"));
-                        assert!(!text.contains("only if the user requests"));
-                    }
-                    Some(Ok(_)) => assert!(!results[0].1),
-                    Some(Err(failure)) => {
-                        assert!(results[0].1);
-                        assert!(text.starts_with(&failure.message));
-                        assert_eq!(
-                            text.contains("Do not automatically retry or recreate"),
-                            failure.is_user_cancelled()
-                        );
-                        if failure.kind == PhiFailureKind::Cancelled {
-                            assert_eq!(
-                                text.contains("safely resume or retry"),
-                                matches!(
-                                    failure.cancellation_reason,
-                                    None | Some(crate::CancellationReason::Interrupted)
-                                )
-                            );
-                        }
-                    }
-                }
-            }
-            assert_eq!(
-                state
-                    .child_observations
-                    .values()
-                    .next()
-                    .unwrap()
-                    .status
-                    .outcome,
-                outcome
-            );
-            let settled = serde_json::to_value(&state.transcript.entries).unwrap();
-            if outcome.is_none() {
-                complete_child(
-                    &mut state,
-                    &child,
-                    Err(PhiFailure::new(
-                        PhiFailureKind::Cancelled,
-                        "cancelled",
-                        None,
-                    )),
-                );
-            }
-            state.abort();
-            assert_eq!(
-                serde_json::to_value(&state.transcript.entries).unwrap(),
-                settled
-            );
-            assert_eq!(
-                state
-                    .subagent_status(child.instance_id())
-                    .unwrap()
-                    .admission,
-                SubagentAdmission::Accepted
-            );
         }
+        if cancel_requested {
+            completion.cancel_with_reason(reason);
+        }
+        state.abort();
+        assert_eq!(completion.is_cancelled(), cancel_requested);
+        let (output, is_error) = settled_tool_result(&state, "agent-call");
+        assert_eq!(is_error, expected_error);
+        match expected_outcome {
+            Some(expected) => {
+                let result: serde_json::Value = serde_json::from_str(output).unwrap();
+                assert_eq!(result["instance_id"], child.instance_id().as_str());
+                assert_eq!(result["mode"], "foreground");
+                assert_eq!(result["outcome"], expected);
+            }
+            None if mode == Background => {
+                let receipt: serde_json::Value = serde_json::from_str(output).unwrap();
+                assert_eq!(receipt["status"], "async_launched");
+                assert_eq!(receipt["agentId"], child.instance_id().as_str());
+                assert!(receipt.get("outcome").is_none());
+            }
+            None if cancel_requested => assert_eq!(
+                output,
+                "agent tool call interrupted; subagent cancellation was requested, but its terminal outcome is not yet known."
+            ),
+            None => assert!(
+                output.starts_with("agent tool call interrupted; subagent is still running")
+            ),
+        }
+        let status = state.subagent_status(child.instance_id()).unwrap();
+        assert_eq!(status.admission, SubagentAdmission::Accepted);
+        assert_eq!(status.outcome, outcome);
+        // A later child outcome and another abort cannot rewrite the settled call.
+        let settled = (output.to_owned(), is_error);
+        if let Some(worker) = state.child_workers.remove(child.instance_id()) {
+            assert!(!*worker.cancellation.borrow());
+            worker.handle.abort();
+        }
+        if outcome.is_none() {
+            let later = if cancel_requested {
+                cancelled()
+            } else {
+                Ok("child finished later".into())
+            };
+            complete_child(&mut state, &child, later);
+        }
+        state.abort();
+        assert_eq!(
+            settled_tool_result(&state, "agent-call"),
+            (settled.0.as_str(), settled.1)
+        );
     }
+}
+
+fn settled_tool_result<'a>(state: &'a AgentInstanceState, call_id: &str) -> (&'a str, bool) {
+    let mut results = state
+        .transcript
+        .entries
+        .iter()
+        .filter_map(|entry| match &entry.kind {
+            TranscriptEntryKind::Message {
+                message:
+                    AgentMessage::ToolResult {
+                        tool_call_id,
+                        content,
+                        is_error,
+                        ..
+                    },
+            } if tool_call_id == call_id => {
+                let [ContentBlock::Text { text, .. }] = content.as_slice() else {
+                    panic!("expected one tool result text block");
+                };
+                Some((text.as_str(), *is_error))
+            }
+            _ => None,
+        });
+    let result = results.next().expect("tool result");
+    assert!(results.next().is_none(), "tool result committed twice");
+    result
 }
 
 fn test_model_catalog() -> Arc<crate::models::ModelCatalog> {
