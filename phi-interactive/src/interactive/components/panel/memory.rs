@@ -563,7 +563,7 @@ fn hint_line(review: &MemoryReviewState, width: usize, theme: &Theme) -> StyledL
     if review.confirming_delete {
         return StyledLine::new(
             center(
-                "Delete anchor? press enter to confirm · esc to cancel",
+                "Delete anchor? press enter to confirm · ESC to cancel",
                 width,
             ),
             ThemeColor::Error,

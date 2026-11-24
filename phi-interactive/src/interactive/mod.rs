@@ -533,10 +533,11 @@ async fn run(
                 UiAction::ToggleAllBlocksExpanded => {
                     needs_render |= state.conversation.toggle_all_collapsible_blocks();
                 }
-                UiAction::BackgroundRunningBash => {
+                UiAction::BackgroundRunningBash(completion) => {
                     activities::open_current_bash(
                         &agent_instance,
                         agent_instance.id().as_str(),
+                        completion,
                         &mut state,
                     )
                     .await;
@@ -546,8 +547,19 @@ async fn run(
                     state.close_bash_selector();
                     needs_render = true;
                 }
-                UiAction::BackgroundBash { owner, id } => {
-                    activities::background_bash(&agent_instance, &owner, &id, &mut state).await;
+                UiAction::BackgroundBash {
+                    owner,
+                    id,
+                    completion,
+                } => {
+                    activities::background_bash(
+                        &agent_instance,
+                        &owner,
+                        &id,
+                        completion,
+                        &mut state,
+                    )
+                    .await;
                     needs_render = true;
                 }
                 UiAction::StopBash { owner, id } => {
@@ -2234,7 +2246,7 @@ mod tests {
 
     #[tokio::test]
     async fn parallel_bash_panel_handoff() {
-        use phi_sdk::agent_instance::{BashMode, BashStatus};
+        use phi_sdk::agent_instance::{BashCompletion, BashMode, BashStatus};
 
         const GATED_OUTPUT: &str = "sleep 0.01; printf ready; while [ ! -f release ]; do sleep 0.01; done; printf next; sleep 60";
 
@@ -2253,7 +2265,7 @@ mod tests {
             let reply = serde_json::json!({"id":"completion","model":"test","choices":[{
                 "delta":{"tool_calls":([0, 1].map(|index| serde_json::json!({
                     "index":index,"id":format!("bash-{index}"),"type":"function",
-                    "function":{"name":"Bash","arguments":serde_json::json!({"command": if index == 0 { GATED_OUTPUT } else { "sleep 60" }}).to_string()}
+                    "function":{"name":"Bash","arguments":serde_json::json!({"command": if index == 0 { GATED_OUTPUT } else { "sleep 60" }, "completion": "passive"}).to_string()}
                 }))) },
                 "finish_reason":"tool_calls"
             }]});
@@ -2281,22 +2293,19 @@ mod tests {
                 .iter()
                 .all(|execution| execution.mode == BashMode::Foreground)
         );
-        assert_eq!(
-            ui.state.runtime.dispatch_key(KeyInput::Ctrl('b')),
-            phi_tui::InputOutcome::Action(UiAction::BackgroundRunningBash)
-        );
         ui.state.editor.replace_text("retained Bash draft");
-        activities::open_current_bash(&ui.attachment, ui.attachment.id().as_str(), &mut ui.state)
-            .await;
-        assert_eq!(
-            ui.state.runtime.dispatch_key(KeyInput::Esc),
-            phi_tui::InputOutcome::Action(UiAction::CloseBashSelector)
-        );
-        ui.state.close_bash_selector();
-        assert_eq!(ui.state.editor.text(), "retained Bash draft");
-        assert_eq!(ui.attachment.snapshot().bash_executions, before);
-        activities::open_current_bash(&ui.attachment, ui.attachment.id().as_str(), &mut ui.state)
-            .await;
+        let phi_tui::InputOutcome::Action(UiAction::BackgroundRunningBash(completion)) =
+            ui.state.runtime.dispatch_key(KeyInput::Ctrl('B'))
+        else {
+            panic!("expected Bash handoff shortcut");
+        };
+        activities::open_current_bash(
+            &ui.attachment,
+            ui.attachment.id().as_str(),
+            completion,
+            &mut ui.state,
+        )
+        .await;
         assert_eq!(ui.attachment.snapshot().bash_executions, before);
         assert!(ui.state.active_overlay.is_none());
         assert_eq!(
@@ -2315,17 +2324,20 @@ mod tests {
         assert!(
             lines
                 .iter()
-                .any(|line| line.text.contains("Background Bash"))
+                .any(|line| line.text.contains("Background Bash · resume"))
         );
-        assert!(lines.iter().any(|line| line.text.contains("sleep 60")));
         ui.state.runtime.dispatch_key(KeyInput::Down);
-        let phi_tui::InputOutcome::Action(UiAction::BackgroundBash { owner, id }) =
-            ui.state.runtime.dispatch_key(KeyInput::Enter)
+        let phi_tui::InputOutcome::Action(UiAction::BackgroundBash {
+            owner,
+            id,
+            completion,
+        }) = ui.state.runtime.dispatch_key(KeyInput::Enter)
         else {
             panic!("expected selected Bash handoff");
         };
         assert_eq!(id, before[1].id);
-        activities::background_bash(&ui.attachment, &owner, &id, &mut ui.state).await;
+        assert_eq!(completion, BashCompletion::Resume);
+        activities::background_bash(&ui.attachment, &owner, &id, completion, &mut ui.state).await;
         assert_eq!(ui.state.bash_views.len(), 2);
         assert!(ui.state.active_overlay.is_none());
         assert!(
@@ -2337,6 +2349,9 @@ mod tests {
         assert_eq!(after.len(), 2);
         for execution in &after {
             assert_eq!(execution.status, BashStatus::Running);
+            if execution.id == id {
+                assert_eq!(execution.completion, BashCompletion::Resume);
+            }
             assert_eq!(
                 execution.mode,
                 if execution.id == id {
@@ -2410,8 +2425,13 @@ mod tests {
                 .any(|execution| { execution.id == id && execution.status == BashStatus::Stopped })
         );
         let remaining = before.iter().find(|execution| execution.id != id).unwrap();
-        activities::open_current_bash(&ui.attachment, ui.attachment.id().as_str(), &mut ui.state)
-            .await;
+        activities::open_current_bash(
+            &ui.attachment,
+            ui.attachment.id().as_str(),
+            phi_sdk::agent_instance::BashCompletion::Passive,
+            &mut ui.state,
+        )
+        .await;
         assert!(ui.state.bash_selector.is_some());
         activities::stop_bash(&ui.attachment, &owner, &remaining.id, &mut ui.state).await;
         tokio::time::timeout(Duration::from_secs(5), async {

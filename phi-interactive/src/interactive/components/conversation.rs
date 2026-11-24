@@ -488,7 +488,7 @@ impl ConversationView {
                             .saturating_sub(started.elapsed());
                         (!remaining.is_zero()).then(|| {
                             format!(
-                                "Retrying ({}/{}) in {}s... (esc to cancel)",
+                                "Retrying ({}/{}) in {}s... (ESC to cancel)",
                                 recovery.attempt,
                                 recovery.max_attempts,
                                 remaining.as_millis().div_ceil(1000),
@@ -1188,7 +1188,7 @@ mod tests {
         assert!(
             view.run_status_view().render(100)[1]
                 .text
-                .contains("Retrying (1/3) in 309s... (esc to cancel)")
+                .contains("Retrying (1/3) in 309s... (ESC to cancel)")
         );
         view.provider_recovery.as_mut().unwrap().1 =
             Instant::now() - std::time::Duration::from_secs(310);

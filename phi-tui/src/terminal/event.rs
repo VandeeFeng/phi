@@ -99,6 +99,11 @@ fn normalize_event(event: Event) -> KeyInput {
         if c == 'j' {
             return KeyInput::ShiftEnter;
         }
+        let c = if key.modifiers.contains(KeyModifiers::SHIFT) {
+            c.to_ascii_uppercase()
+        } else {
+            c
+        };
         return KeyInput::Ctrl(c);
     }
 
@@ -204,6 +209,17 @@ mod tests {
             (
                 Event::Key(KeyEvent::new(KeyCode::Char('界'), KeyModifiers::NONE)),
                 KeyInput::Char('界'),
+            ),
+            (
+                Event::Key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL)),
+                KeyInput::Ctrl('b'),
+            ),
+            (
+                Event::Key(KeyEvent::new(
+                    KeyCode::Char('b'),
+                    KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+                )),
+                KeyInput::Ctrl('B'),
             ),
             (
                 Event::Key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL)),

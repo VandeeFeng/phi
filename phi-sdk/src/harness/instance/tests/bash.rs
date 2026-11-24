@@ -1,5 +1,5 @@
 use super::*;
-use crate::agent_instance::{BashMode, BashStatus};
+use crate::agent_instance::{BashCompletion, BashMode, BashStatus};
 use crate::core::lifecycle::UserPromptSubmitSource;
 use crate::harness::tests::support::{instance_for_provider, mock_provider};
 use serde_json::json;
@@ -311,16 +311,16 @@ async fn bash_lifetime_follows_resolved_subagent_mode() {
 
 #[tokio::test]
 async fn idle_bash_delivery_follows_completion_policy() {
-    for (background, completion, exit_code) in [
-        (true, "passive", 0),
-        (true, "passive", 7),
-        (true, "resume", 0),
-        (true, "resume", 7),
-        (false, "passive", 0),
-        (false, "passive", 7),
-        (false, "resume", 0),
-        (false, "resume", 7),
+    use crate::transcript::{AgentMessage, ContentBlock, TranscriptEntryKind};
+    use BashCompletion::{Passive, Resume};
+
+    for (handoff, requested, exit_code) in [
+        (None, Passive, 0),
+        (None, Resume, 7),
+        (Some(Passive), Resume, 7),
+        (Some(Resume), Passive, 0),
     ] {
+        let background = handoff.is_none();
         let root = std::path::PathBuf::from("/tmp")
             .join(format!("phi-bash-delivery-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&root).unwrap();
@@ -338,7 +338,7 @@ async fn idle_bash_delivery_follows_completion_policy() {
                     json!({"tool_calls": [{"index": 0, "id": "delivery-bash", "type": "function", "function": {
                         "name": "Bash", "arguments": json!({
                             "command": format!("printf ready; deadline=$((SECONDS + 10)); while ! test -f release; do (( SECONDS < deadline )) || exit 124; sleep 0.01; done; printf done; exit {exit_code}"),
-                            "background": background, "completion": completion
+                            "background": background, "completion": requested
                         }).to_string()
                     }}]}),
                     "tool_calls",
@@ -369,11 +369,16 @@ async fn idle_bash_delivery_follows_completion_policy() {
         })
         .await
         .unwrap();
-        if !background {
+        assert_eq!(execution.completion, requested);
+        let completion = handoff.unwrap_or(requested);
+        if let Some(selected) = handoff {
             assert_eq!(execution.mode, BashMode::Foreground);
-            let handed_off = instance.background_bash(&execution.id).await.unwrap();
+            let handed_off = instance
+                .background_bash_with_completion(&execution.id, selected)
+                .await
+                .unwrap();
             assert_eq!(handed_off.id, execution.id);
-            assert_eq!(handed_off.completion, execution.completion);
+            assert_eq!(handed_off.completion, selected);
         }
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
@@ -381,7 +386,11 @@ async fn idle_bash_delivery_follows_completion_policy() {
                 if view.snapshot.active_turn_id.is_none()
                     && serde_json::to_string(&view.transcript)
                         .unwrap()
-                        .contains("finished response")
+                        .contains(if background {
+                            "finished response"
+                        } else {
+                            "background_started"
+                        })
                 {
                     break;
                 }
@@ -395,14 +404,32 @@ async fn idle_bash_delivery_follows_completion_policy() {
             bash_lifecycle(&before, &execution.id),
             vec![BashStatus::Running]
         );
-        assert_eq!(
-            serde_json::to_string(&before)
-                .unwrap()
-                .matches("background_started")
-                .count(),
-            1
-        );
-        while received.try_recv().is_ok() {}
+        let receipts = before
+            .current_branch()
+            .into_iter()
+            .filter_map(|entry| match &entry.kind {
+                TranscriptEntryKind::Message {
+                    message:
+                        AgentMessage::ToolResult {
+                            tool_name, content, ..
+                        },
+                } if tool_name == "Bash" => match content.as_slice() {
+                    [ContentBlock::Text { text, .. }] => {
+                        serde_json::from_str::<serde_json::Value>(text).ok()
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let [receipt] = receipts.as_slice() else {
+            panic!("expected one Bash receipt, got {receipts:?}");
+        };
+        assert_eq!(receipt["status"], "background_started");
+        assert_eq!(receipt["execution_id"], execution.id);
+        assert_eq!(receipt["completion"], json!(completion));
+        let launch_requests = std::iter::from_fn(|| received.try_recv().ok()).count();
+        assert_eq!(launch_requests, if background { 2 } else { 1 });
         std::fs::write(root.join("release"), "").unwrap();
         let view = tokio::time::timeout(Duration::from_secs(5), instance.wait_for_quiescence(None))
             .await
@@ -417,7 +444,7 @@ async fn idle_bash_delivery_follows_completion_policy() {
             }
         );
         let requests = std::iter::from_fn(|| received.try_recv().ok()).collect::<Vec<_>>();
-        assert_eq!(requests.len(), usize::from(completion == "resume"));
+        assert_eq!(requests.len(), usize::from(completion == Resume));
         if let Some(request) = requests.first() {
             assert!(request.to_string().contains("readydone"));
         }

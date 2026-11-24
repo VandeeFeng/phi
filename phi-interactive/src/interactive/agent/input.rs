@@ -24,9 +24,9 @@ pub(in crate::interactive) async fn handle_active_subagent_input(
     {
         return Ok(None);
     }
-    if subagents.active_subagent().is_none() {
+    let Some(owner) = subagents.active_subagent() else {
         return Ok(None);
-    }
+    };
     state.input_surface.activate(
         &mut state.runtime,
         InputSurfaceKind::Subagent,
@@ -43,17 +43,13 @@ pub(in crate::interactive) async fn handle_active_subagent_input(
         RuntimeEvent::Resize => return Ok(Some(ActiveSubagentAction::Render)),
         RuntimeEvent::Idle | RuntimeEvent::TerminalFocus(_) => None,
     };
+    if let Some(completion) = key.as_ref().and_then(activities::bash_handoff_key) {
+        activities::open_current_bash(agent_instance, owner, completion, state).await;
+        return Ok(Some(ActiveSubagentAction::Render));
+    }
     match key {
         Some(KeyInput::Ctrl('t')) => {
             activities::toggle_tasks(state);
-            Ok(Some(ActiveSubagentAction::Render))
-        }
-        Some(KeyInput::Ctrl('b')) => {
-            let owner = subagents
-                .active_subagent()
-                .expect("active subagent")
-                .to_owned();
-            activities::open_current_bash(agent_instance, &owner, state).await;
             Ok(Some(ActiveSubagentAction::Render))
         }
         _ => handle_subagent_key(key, subagents, agent_instance).await,

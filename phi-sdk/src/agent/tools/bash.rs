@@ -13,6 +13,7 @@ const EXIT_STDIO_GRACE: Duration = Duration::from_millis(100);
 const MAX_COMMAND_OUTPUT_BYTES: u64 = 5_000_000_000;
 
 use crate::agent::tools::{BashArgs, ToolError, check_bash_perm};
+use crate::harness::instance::bash::BashExecution;
 use crate::permission::runtime::PermissionRuntime;
 use crate::sandbox::Sandbox;
 
@@ -98,20 +99,18 @@ impl Tool for BashTool {
                     reply,
                 })
                 .map_err(|_| ToolError::Msg("Bash dispatcher is unavailable".into()))?;
-            match result
+            let reply = result
                 .await
                 .map_err(|_| ToolError::Msg("Bash result channel closed".into()))?
-                .map_err(ToolError::Msg)?
-            {
+                .map_err(ToolError::Msg)?;
+            match reply {
                 BashReply::Finished(text, output) => (text, output),
-                BashReply::Background(execution) => {
-                    return Ok(serde_json::json!({
-                        "status": "background_started",
-                        "execution_id": execution.id,
-                        "output_path": execution.output_path,
-                        "completion": execution.completion,
-                    })
-                    .to_string());
+                BashReply::Background(execution) => return Ok(background_receipt(execution)),
+                BashReply::ManualHandoff(execution) => {
+                    context
+                        .insert_result(crate::tools::ToolTurnEnd)
+                        .map_err(|error| ToolError::Msg(error.to_string()))?;
+                    return Ok(background_receipt(execution));
                 }
             }
         } else {
@@ -130,6 +129,16 @@ impl Tool for BashTool {
             .map_err(|error| ToolError::Msg(error.to_string()))?;
         Ok(text)
     }
+}
+
+fn background_receipt(execution: BashExecution) -> String {
+    serde_json::json!({
+        "status": "background_started",
+        "execution_id": execution.id,
+        "output_path": execution.output_path,
+        "completion": execution.completion,
+    })
+    .to_string()
 }
 
 async fn run_command(

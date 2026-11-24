@@ -397,7 +397,7 @@ fn project_permission_request(
         title,
         message: request.input.clone(),
         choice: Choice::new(["Allow once", "Always", "Deny"]),
-        help: String::from("←→ / tab navigate  enter select  esc cancel"),
+        help: String::from("←→ / tab navigate  enter select  ESC cancel"),
     };
     state.set_interaction(InteractionPrompt::Permission(confirm));
 }

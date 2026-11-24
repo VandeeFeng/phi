@@ -10,8 +10,8 @@ use super::conversation::{
     BlockId, ConversationView, LiveRunView, TOOL_TIMER_INTERVAL, ToolBlockMeta, ToolTimer, UiBlock,
 };
 use super::format::{
-    codemode_output_body, format_tool_display, format_tool_title, read_input_from_output,
-    tool_diff_view,
+    bash_execution_label, codemode_output_body, format_tool_display, format_tool_title,
+    read_input_from_output, tool_diff_view,
 };
 
 const TOOL_BODY_INDENT: &str = "   ";
@@ -707,6 +707,29 @@ impl ConversationView {
         is_error: bool,
         details: Option<&ToolResultDetails>,
     ) {
+        if !is_error
+            && details
+                .and_then(|details| details.output.as_ref())
+                .is_none()
+            && let Some(meta) = self.tool_block_meta.get(&block_id)
+            && meta.name.eq_ignore_ascii_case("bash")
+            && let Ok(args) = serde_json::from_str::<serde_json::Value>(&meta.args)
+            && args["background"].as_bool() != Some(true)
+            && let Ok(receipt) = serde_json::from_str::<serde_json::Value>(output)
+            && receipt["status"] == "background_started"
+            && receipt["execution_id"].is_string()
+            && let Ok(completion) = serde_json::from_value(receipt["completion"].clone())
+        {
+            let label =
+                bash_execution_label(phi_sdk::agent_instance::BashMode::Background, completion);
+            let suffix = format!(
+                " · {label}{}",
+                meta.display.title_suffix.as_deref().unwrap_or_default()
+            );
+            if let Some(block) = self.touch_block(block_id) {
+                block.block.set_title_suffix(Some(suffix));
+            }
+        }
         if let Some(diff) = details.and_then(|details| details.diff.as_ref()) {
             self.set_tool_diff(block_id, tool_diff_view(diff));
         } else {
@@ -1466,6 +1489,49 @@ mod tests {
                 state.block(id).unwrap().block.title_suffix.as_deref(),
                 Some(" (custom metadata)")
             );
+        }
+    }
+
+    #[test]
+    fn bash_background_receipt_updates_live_and_history_suffixes() {
+        let shell_output = ToolResultDetails {
+            output: Some(phi_sdk::tools::ToolOutputDetails {
+                total_bytes: 100,
+                total_lines: 1,
+                truncated: false,
+                full_output_path: None,
+                exit_code: 0,
+            }),
+            ..Default::default()
+        };
+        for (completion, details, suffix) in [
+            ("passive", None, " · background-passive (timeout 20s)"),
+            ("resume", None, " · background-resume (timeout 20s)"),
+            ("resume", Some(&shell_output), " (timeout 20s)"),
+        ] {
+            let mut state = ConversationView::default();
+            let args = r#"{"command":"printf ready","timeout":20}"#;
+            let live = state.project_tool_call_started(
+                "bash-live",
+                "Bash",
+                args,
+                format_tool_display("Bash", args),
+            );
+            let history = state.project_tool_block("Bash", args, None);
+            let receipt = serde_json::json!({
+                "status": "background_started",
+                "execution_id": "bash-execution",
+                "completion": completion,
+            })
+            .to_string();
+            assert!(state.project_tool_call_finished("bash-live", &receipt, false, details));
+            state.project_tool_result(history, &receipt, false, details);
+            for id in [live, history] {
+                assert_eq!(
+                    state.block(id).unwrap().block.title_suffix.as_deref(),
+                    Some(suffix)
+                );
+            }
         }
     }
 

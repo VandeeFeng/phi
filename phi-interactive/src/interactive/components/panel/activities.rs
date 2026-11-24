@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use futures_util::FutureExt;
-use phi_sdk::agent_instance::{BashExecution, BashMode, BashStatus};
+use phi_sdk::agent_instance::{BashCompletion, BashExecution, BashMode, BashStatus};
 use phi_sdk::agent_manager::AgentRegistrationId;
 use phi_sdk::tasks::{TaskItemView, TaskListView, TaskStatusView};
 use phi_tui::{
@@ -182,10 +182,10 @@ impl TasksOverlay {
         }
         let hint = match self.region {
             TaskRegion::Checklist => {
-                "tab / ← → switch tab · ↑↓ select · enter agent · ctrl+↑↓ details · esc close"
+                "tab / ← → switch tab · ↑↓ select · enter agent · ctrl+↑↓ details · ESC close"
             }
             TaskRegion::Activities => {
-                "tab / ← → switch tab · ↑↓ select · enter details · ctrl+d stop · esc close"
+                "tab / ← → switch tab · ↑↓ select · enter details · ctrl+d stop · ESC close"
             }
         };
         let panel_height = height.saturating_sub(5);
@@ -824,7 +824,19 @@ pub(in crate::interactive) struct BashView {
     pub(in crate::interactive) execution: BashExecution,
 }
 
+pub(in crate::interactive) const BASH_HANDOFF_KEYS: [(KeyInput, BashCompletion); 2] = [
+    (KeyInput::Ctrl('b'), BashCompletion::Passive),
+    (KeyInput::Ctrl('B'), BashCompletion::Resume),
+];
+
+pub(in crate::interactive) fn bash_handoff_key(key: &KeyInput) -> Option<BashCompletion> {
+    BASH_HANDOFF_KEYS
+        .iter()
+        .find_map(|(binding, completion)| (binding == key).then_some(*completion))
+}
+
 pub(in crate::interactive) struct BashSelector {
+    completion: BashCompletion,
     owner: String,
     commands: Vec<BashExecution>,
     menu: SelectMenuState,
@@ -842,7 +854,14 @@ impl Widget for BashSelector {
             width: width.saturating_sub(4).min(BASH_SELECTOR_MAX_WIDTH),
             ..context.area
         });
-        let mut lines = vec![StyledLine::new("Background Bash", ThemeColor::Title)];
+        let policy = match self.completion {
+            BashCompletion::Passive => "passive",
+            BashCompletion::Resume => "resume",
+        };
+        let mut lines = vec![StyledLine::segments([
+            ("Background Bash".to_owned(), ThemeColor::Title),
+            (format!(" · {policy}"), ThemeColor::Dim),
+        ])];
         let start = self
             .menu
             .selected
@@ -869,7 +888,7 @@ impl Widget for BashSelector {
                 }),
         );
         lines.push(StyledLine::new(
-            "↑↓ select · enter background · esc cancel",
+            "↑↓ select · ⏎  confirm · ESC cancel",
             ThemeColor::Dim,
         ));
         let max_height = lines.len() + 2;
@@ -895,6 +914,7 @@ impl Widget for BashSelector {
                     return InputOutcome::Action(UiAction::BackgroundBash {
                         owner: self.owner.clone(),
                         id: execution.id.clone(),
+                        completion: self.completion,
                     });
                 }
             }
@@ -1132,21 +1152,21 @@ impl BashDetails {
     }
 
     pub(in crate::interactive) fn handle_key(&mut self, key: KeyInput) -> UiAction {
+        if can_handoff(&self.command.execution)
+            && let Some(completion) = bash_handoff_key(&key)
+        {
+            return UiAction::BackgroundBash {
+                owner: self.command.owner.clone(),
+                id: self.command.execution.id.clone(),
+                completion,
+            };
+        }
         match key {
             KeyInput::Esc | KeyInput::Ctrl('c') | KeyInput::Ctrl('t') => {
                 return UiAction::CloseActiveOverlay;
             }
             KeyInput::Up => self.offset = self.offset.saturating_sub(1),
             KeyInput::Down => self.offset = self.offset.saturating_add(1),
-            KeyInput::Ctrl('b')
-                if self.command.execution.status == BashStatus::Running
-                    && self.command.execution.mode == BashMode::Foreground =>
-            {
-                return UiAction::BackgroundBash {
-                    owner: self.command.owner.clone(),
-                    id: self.command.execution.id.clone(),
-                };
-            }
             KeyInput::Ctrl('d') if self.command.execution.status == BashStatus::Running => {
                 return UiAction::StopBash {
                     owner: self.command.owner.clone(),
@@ -1185,13 +1205,15 @@ impl BashDetails {
                 .take(budget)
                 .map(|line| StyledLine::new(line, ThemeColor::Default)),
         );
-        let controls = match (execution.mode, execution.status) {
-            (BashMode::Foreground, BashStatus::Running) => " · ctrl+b background · ctrl+d stop",
-            (BashMode::Background, BashStatus::Running) => " · ctrl+d stop",
-            _ => "",
+        let controls = if can_handoff(execution) {
+            " · ctrl+b/B background · ctrl+d stop"
+        } else if execution.status == BashStatus::Running {
+            " · ctrl+d stop"
+        } else {
+            ""
         };
         lines.push(StyledLine::new(
-            format!("latest 50 KiB · ↑↓ scroll{controls} · esc close"),
+            format!("latest 50 KiB · ↑↓ scroll{controls} · ESC close"),
             ThemeColor::Dim,
         ));
         Panel {
@@ -1347,13 +1369,14 @@ pub(in crate::interactive) async fn background_bash(
     root: &AgentAttachment,
     owner: &str,
     id: &str,
+    completion: BashCompletion,
     state: &mut UiState,
 ) {
     state.close_bash_selector();
     let result = async {
         owner_attachment(root, owner)
             .await?
-            .background_bash(id)
+            .background_bash(id, completion)
             .await?;
         Ok::<_, anyhow::Error>(())
     }
@@ -1415,6 +1438,7 @@ pub(in crate::interactive) async fn open_bash_output(
 pub(in crate::interactive) async fn open_current_bash(
     root: &AgentAttachment,
     owner: &str,
+    completion: BashCompletion,
     state: &mut UiState,
 ) {
     if state.interaction.is_some() {
@@ -1430,6 +1454,7 @@ pub(in crate::interactive) async fn open_current_bash(
             state.bash_selector = Some(state.runtime.mount_widget(
                 BashSelector {
                     owner: owner.to_owned(),
+                    completion,
                     commands,
                     menu: SelectMenuState::default(),
                 },
@@ -1447,14 +1472,16 @@ pub(in crate::interactive) async fn open_current_bash(
     }
 }
 
+fn can_handoff(execution: &BashExecution) -> bool {
+    execution.mode == BashMode::Foreground && execution.status == BashStatus::Running
+}
+
 fn foreground_commands(attachment: &AgentAttachment) -> Vec<BashExecution> {
     attachment
         .snapshot()
         .bash_executions
         .into_iter()
-        .filter(|execution| {
-            execution.mode == BashMode::Foreground && execution.status == BashStatus::Running
-        })
+        .filter(can_handoff)
         .collect()
 }
 
@@ -1542,6 +1569,7 @@ mod tests {
         state.bash_selector = Some(state.runtime.mount_widget(
             BashSelector {
                 owner: "master".into(),
+                completion: BashCompletion::Passive,
                 commands,
                 menu: SelectMenuState::default(),
             },
@@ -1619,6 +1647,7 @@ mod tests {
             InputOutcome::Action(UiAction::BackgroundBash {
                 owner: "master".into(),
                 id: "second".into(),
+                completion: BashCompletion::Passive,
             })
         );
         let theme = Theme::default();
@@ -1733,6 +1762,7 @@ mod tests {
             InputOutcome::Action(UiAction::BackgroundBash {
                 owner: "master".into(),
                 id: "first".into(),
+                completion: BashCompletion::Passive,
             })
         );
     }
@@ -1822,17 +1852,23 @@ mod tests {
                 let mut details = BashDetails::new(bash, String::new());
                 let running = status == BashStatus::Running;
                 let can_background = running && mode == BashMode::Foreground;
-                assert_eq!(
-                    details.handle_key(KeyInput::Ctrl('b')),
-                    if can_background {
-                        UiAction::BackgroundBash {
-                            owner: "master".into(),
-                            id: "controls".into(),
+                for (key, completion) in [
+                    ('b', BashCompletion::Passive),
+                    ('B', BashCompletion::Resume),
+                ] {
+                    assert_eq!(
+                        details.handle_key(KeyInput::Ctrl(key)),
+                        if can_background {
+                            UiAction::BackgroundBash {
+                                owner: "master".into(),
+                                id: "controls".into(),
+                                completion,
+                            }
+                        } else {
+                            UiAction::None
                         }
-                    } else {
-                        UiAction::None
-                    }
-                );
+                    );
+                }
                 assert_eq!(
                     details.handle_key(KeyInput::Ctrl('d')),
                     if running {
@@ -2156,11 +2192,11 @@ mod tests {
             crate::interactive::overlays::open_bash_output(&mut state, BashDetails::new(command, output));
             assert!(!refresh(&attachment, &mut state).await);
             crate::interactive::overlays::close_active(&mut state);
-            open_current_bash(&attachment, ordinary.instance_id().as_str(), &mut state).await;
+            open_current_bash(&attachment, ordinary.instance_id().as_str(), BashCompletion::Passive, &mut state).await;
             let scoped_selector = state.active_overlay.is_none() && state.bash_selector.is_some();
             let scoped_handoff = state.runtime.dispatch_key(KeyInput::Enter);
             let foreground_command = child_owned_commands.iter().find(|execution| execution.mode == BashMode::Foreground).unwrap();
-            background_bash(&attachment, ordinary.instance_id().as_str(), &foreground_command.id, &mut state).await;
+            background_bash(&attachment, ordinary.instance_id().as_str(), &foreground_command.id, BashCompletion::Passive, &mut state).await;
             let scoped_backgrounded = state.bash_selector.is_none()
                 && child_attachment.snapshot().bash_executions.iter().any(|execution|
                     execution.id == foreground_command.id && execution.mode == BashMode::Background);
@@ -2226,7 +2262,7 @@ mod tests {
             assert!(scoped_selector);
             assert!(scoped_backgrounded);
             assert_eq!(scoped_handoff, phi_tui::InputOutcome::Action(UiAction::BackgroundBash {
-                owner: ordinary.instance_id().to_string(), id: foreground_command.id.clone(),
+                owner: ordinary.instance_id().to_string(), id: foreground_command.id.clone(), completion: BashCompletion::Passive,
             }));
             assert!(worker_commands.iter().any(|execution| execution.mode == BashMode::Background && execution.status == BashStatus::Running));
             assert!(history.contains(BACKGROUND_COMMAND));
@@ -2487,7 +2523,7 @@ mod tests {
         let lines = state.runtime.widget(handle).unwrap().render(&context);
         assert!(lines[1].text.contains("[agents & commands]"));
         assert!(lines[2].text.contains(
-            "tab / ← → switch tab · ↑↓ select · enter details · ctrl+d stop · esc close"
+            "tab / ← → switch tab · ↑↓ select · enter details · ctrl+d stop · ESC close"
         ));
         assert!(lines.iter().any(|line| line.text.contains("background")));
         state.bash_views[1].execution.status = BashStatus::Completed;

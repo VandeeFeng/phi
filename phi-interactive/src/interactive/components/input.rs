@@ -1,5 +1,7 @@
 use std::time::{Duration, Instant};
 
+use phi_sdk::agent_instance::BashCompletion;
+
 use phi_tui::{
     Cursor, Editor, EditorHistoryEntry, InputContext, InputOutcome, KeyBindingResolver, KeyInput,
     MountOptions, NotifyKind, PickerAction, RenderContext, RuntimeEvent, SelectItem, SelectMenu,
@@ -202,7 +204,7 @@ impl InputSurfaceHandle {
 }
 
 pub(crate) fn key_bindings() -> KeyBindingResolver<UiAction> {
-    KeyBindingResolver::new()
+    let bindings = KeyBindingResolver::new()
         .bind(
             InputContext::Editor,
             KeyInput::AltUp,
@@ -217,11 +219,6 @@ pub(crate) fn key_bindings() -> KeyBindingResolver<UiAction> {
             InputContext::custom("file_mentions"),
             KeyInput::AltUp,
             UiAction::EditQueuedMessages,
-        )
-        .bind(
-            InputContext::Global,
-            KeyInput::Ctrl('b'),
-            UiAction::BackgroundRunningBash,
         )
         .bind(
             InputContext::Global,
@@ -267,7 +264,16 @@ pub(crate) fn key_bindings() -> KeyBindingResolver<UiAction> {
             InputContext::Global,
             KeyInput::Ctrl('d'),
             UiAction::PermissionDeny,
-        )
+        );
+    super::panel::activities::BASH_HANDOFF_KEYS
+        .into_iter()
+        .fold(bindings, |bindings, (key, completion)| {
+            bindings.bind(
+                InputContext::Global,
+                key,
+                UiAction::BackgroundRunningBash(completion),
+            )
+        })
 }
 
 pub(crate) fn mount_input_surface(runtime: &mut TuiRuntime<UiAction>) -> InputSurfaceHandle {
@@ -309,11 +315,12 @@ pub(crate) enum UiAction {
     },
     ToggleAllBlocksExpanded,
     ToggleTasks,
-    BackgroundRunningBash,
+    BackgroundRunningBash(BashCompletion),
     CloseBashSelector,
     BackgroundBash {
         owner: String,
         id: String,
+        completion: BashCompletion,
     },
     StopBash {
         owner: String,
@@ -1344,10 +1351,15 @@ mod tests {
     #[test]
     fn bash_handoff_and_unified_tasks_have_distinct_bindings() {
         let mut state = UiState::default();
-        assert_eq!(
-            state.runtime.dispatch_key(KeyInput::Ctrl('b')),
-            InputOutcome::Action(UiAction::BackgroundRunningBash)
-        );
+        for (key, completion) in [
+            ('b', BashCompletion::Passive),
+            ('B', BashCompletion::Resume),
+        ] {
+            assert_eq!(
+                state.runtime.dispatch_key(KeyInput::Ctrl(key)),
+                InputOutcome::Action(UiAction::BackgroundRunningBash(completion))
+            );
+        }
         assert_eq!(
             state.runtime.dispatch_key(KeyInput::Ctrl('t')),
             InputOutcome::Action(UiAction::ToggleTasks)

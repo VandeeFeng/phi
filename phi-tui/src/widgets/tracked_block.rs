@@ -55,6 +55,11 @@ impl TrackedBlock {
         self.invalidate_layout();
     }
 
+    pub fn set_title_suffix(&mut self, suffix: Option<String>) {
+        self.block.title_suffix = suffix;
+        self.invalidate_layout();
+    }
+
     pub fn set_input(&mut self, input: Option<String>) {
         self.block.input = input;
         self.invalidate_layout();

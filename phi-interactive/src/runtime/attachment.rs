@@ -790,11 +790,15 @@ impl AgentAttachment {
         })
     }
 
-    pub(crate) async fn background_bash(&self, id: &str) -> Result<(), AgentInstanceError> {
+    pub(crate) async fn background_bash(
+        &self,
+        id: &str,
+        completion: phi_sdk::agent_instance::BashCompletion,
+    ) -> Result<(), AgentInstanceError> {
         self.session_binding()
             .map_err(operation_error)?
             .instance()
-            .background_bash(id)
+            .background_bash_with_completion(id, completion)
             .await?;
         Ok(())
     }

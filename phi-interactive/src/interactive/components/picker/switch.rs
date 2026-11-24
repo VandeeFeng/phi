@@ -177,7 +177,7 @@ impl SwitchPicker {
                 } else if value.starts_with("switch:delete:") {
                     if let Some(picker) = &mut state.picker {
                         picker.title =
-                            String::from("delete switch? enter confirm · esc/ctrl+c cancel");
+                            String::from("delete switch? enter confirm · ESC/ctrl+c cancel");
                     }
                     state.picker_confirming_delete = Some(value.to_owned());
                 } else {
@@ -436,7 +436,7 @@ fn start_add_switch(state: &mut UiState) {
         MenuKind::Switch,
         PickerState::with_kind(
             PickerKind::SwitchName,
-            "add switch · enter confirm · esc/ctrl+c cancel",
+            "add switch · enter confirm · ESC/ctrl+c cancel",
             vec![phi_tui::SelectItem::with_label("switch:name", "name: ", "")],
         ),
     );

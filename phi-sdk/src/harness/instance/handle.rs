@@ -351,8 +351,28 @@ impl AgentInstance {
         &self,
         execution_id: impl Into<String>,
     ) -> Result<super::bash::BashExecution, AgentInstanceError> {
+        self.handoff_bash(execution_id.into(), None).await
+    }
+
+    /// Move a foreground Bash to the background with an explicit completion policy.
+    /// The handoff receipt can end an all-terminating tool batch without a follow-up request.
+    pub async fn background_bash_with_completion(
+        &self,
+        execution_id: impl Into<String>,
+        completion: super::bash::BashCompletion,
+    ) -> Result<super::bash::BashExecution, AgentInstanceError> {
+        self.handoff_bash(execution_id.into(), Some(completion))
+            .await
+    }
+
+    async fn handoff_bash(
+        &self,
+        execution_id: String,
+        completion: Option<super::bash::BashCompletion>,
+    ) -> Result<super::bash::BashExecution, AgentInstanceError> {
         self.request(|reply| AgentInstanceCommand::BackgroundBash {
-            execution_id: execution_id.into(),
+            execution_id,
+            completion,
             reply,
         })
         .await?

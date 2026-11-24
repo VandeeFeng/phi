@@ -156,8 +156,12 @@ impl AgentInstanceState {
     pub(crate) fn background_bash(
         &mut self,
         id: &str,
+        completion: Option<BashCompletion>,
     ) -> Result<BashExecution, AgentInstanceError> {
-        let result = self.bash_executions.background(id).map_err(bash_error);
+        let result = self
+            .bash_executions
+            .background(id, completion)
+            .map_err(bash_error);
         self.record_bash_changes();
         result
     }

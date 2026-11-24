@@ -73,6 +73,7 @@ pub(crate) struct BashRequest {
 pub(crate) enum BashReply {
     Finished(String, ToolOutputDetails),
     Background(BashExecution),
+    ManualHandoff(BashExecution),
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -328,7 +329,11 @@ impl BashExecutions {
         self.outcomes.pop_front()
     }
 
-    pub(crate) fn background(&mut self, id: &str) -> Result<BashExecution, String> {
+    pub(crate) fn background(
+        &mut self,
+        id: &str,
+        completion: Option<BashCompletion>,
+    ) -> Result<BashExecution, String> {
         self.poll();
         let entry = self
             .executions
@@ -341,7 +346,7 @@ impl BashExecutions {
         if !entry.ready {
             return Err("Bash execution is still starting".into());
         }
-        acknowledge_background(entry)?;
+        acknowledge_background(entry, completion)?;
         Ok(entry.view.clone())
     }
 
@@ -428,7 +433,7 @@ impl BashExecutions {
                         entry.ready = true;
                         entry.deadline = entry.wait_limit.map(|limit| Instant::now() + limit);
                         if entry.view.mode == BashMode::Background {
-                            let _ = acknowledge_background(entry);
+                            let _ = acknowledge_background(entry, None);
                         }
                     }
                 }
@@ -489,7 +494,7 @@ impl BashExecutions {
             {
                 entry.deadline = None;
                 if entry.view.mode == BashMode::Foreground && entry.ready && entry.auto_background {
-                    let _ = acknowledge_background(entry);
+                    let _ = acknowledge_background(entry, None);
                 } else {
                     entry.cancel(BashStopReason::TimedOut);
                 }
@@ -507,15 +512,24 @@ impl BashExecutions {
     }
 }
 
-fn acknowledge_background(entry: &mut Execution) -> Result<(), String> {
+fn acknowledge_background(
+    entry: &mut Execution,
+    completion: Option<BashCompletion>,
+) -> Result<(), String> {
     if let Some(reply) = entry.reply.take() {
         let mut view = entry.view.clone();
         view.mode = BashMode::Background;
-        if reply.send(Ok(BashReply::Background(view))).is_err() {
+        view.completion = completion.unwrap_or(view.completion);
+        let result = if completion.is_some() {
+            BashReply::ManualHandoff(view.clone())
+        } else {
+            BashReply::Background(view.clone())
+        };
+        if reply.send(Ok(result)).is_err() {
             entry.cancel(BashStopReason::InvocationInterrupted);
             return Err("Bash invocation was interrupted".into());
         }
-        entry.view.mode = BashMode::Background;
+        entry.view = view;
         entry.acknowledged = true;
         entry.deadline = entry.background_limit.map(|limit| Instant::now() + limit);
     }
@@ -805,7 +819,7 @@ mod tests {
                 .unwrap(),
             "ready"
         );
-        let background = fixture.executions.background(&initial.id).unwrap();
+        let background = fixture.executions.background(&initial.id, None).unwrap();
         assert_eq!(background.id, initial.id);
         assert_eq!(background.output_path, initial.output_path);
         assert!(matches!(
@@ -875,7 +889,7 @@ mod tests {
         assert!(!details.truncated);
         let view = fixture.executions.snapshots().remove(0);
         assert_eq!(view.status, BashStatus::Failed);
-        assert!(fixture.executions.background(&view.id).is_err());
+        assert!(fixture.executions.background(&view.id, None).is_err());
         assert!(fixture.executions.take_outcome().is_none());
     }
 

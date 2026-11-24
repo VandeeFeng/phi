@@ -165,7 +165,7 @@ Ordinary messages are for actionable follow-up work, questions, blockers, findin
 
 #### Bash completion feedback
 
-Bash separates execution mode (`background: false|true`) from completion policy (`completion: resume|passive`, default `resume`). Foreground completion returns through its existing ToolResult. Explicit background startup, manual handoff and foreground-timeout handoff retain the chosen completion policy.
+Bash separates execution mode (`background: false|true`) from completion policy (`completion: resume|passive`, default `resume`). Foreground completion returns through its existing ToolResult. Explicit background startup and foreground-timeout handoff retain the tool's completion policy. Interactive manual handoff selects a policy explicitly: Ctrl+b uses passive and Ctrl+B uses resume. A successful manual handoff receipt can end an all-terminating tool batch without an acknowledgement-only model request; command completion still follows the selected policy.
 
 Bash is a narrow exception to deferred background-result delivery: terminal results already available at a normal provider-request boundary join that request's canonical context, for either completion policy. This does not interrupt an in-flight request, inject a Steer, create another request or rewrite a completed turn. Results arriving after the boundary wait for a later boundary or idle handling.
 

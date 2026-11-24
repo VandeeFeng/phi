@@ -72,7 +72,7 @@ impl InteractiveFeatures {
             | UiAction::SetSwitchAlias { .. } => false,
             UiAction::McpElicitationSubmit(_) | UiAction::McpElicitationOpenUrl(_) => self.mcp,
             UiAction::ToggleTasks
-            | UiAction::BackgroundRunningBash
+            | UiAction::BackgroundRunningBash(_)
             | UiAction::CloseBashSelector
             | UiAction::BackgroundBash { .. }
             | UiAction::StopBash { .. }
