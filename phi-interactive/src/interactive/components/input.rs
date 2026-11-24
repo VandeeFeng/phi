@@ -257,11 +257,6 @@ pub(crate) fn key_bindings() -> KeyBindingResolver<UiAction> {
         )
         .bind(
             InputContext::Global,
-            KeyInput::Ctrl('a'),
-            UiAction::PermissionAllowAlways,
-        )
-        .bind(
-            InputContext::Global,
             KeyInput::Ctrl('d'),
             UiAction::PermissionDeny,
         );
@@ -1998,6 +1993,26 @@ mod tests {
     }
 
     #[test]
+    fn control_line_edge_keys_edit_the_prompt() {
+        let mut state = UiState::default();
+        let agents = AgentCatalog::default();
+        let mut last_ctrl_c = None;
+        state.editor.set_text("first\nsecond");
+
+        for (key, cursor) in [('a', "first\n".len()), ('e', "first\nsecond".len())] {
+            let action = handle_terminal_event(
+                &mut state,
+                &mut last_ctrl_c,
+                &agents,
+                RuntimeEvent::Key(KeyInput::Ctrl(key)),
+            )
+            .unwrap();
+            assert_eq!(action, UiAction::None);
+            assert_eq!(state.editor.cursor(), cursor);
+        }
+    }
+
+    #[test]
     fn mounted_input_surface_owns_dynamic_context_and_priority() {
         let mut state = UiState::default();
         assert_eq!(state.runtime.input_context(), InputContext::Editor);
@@ -2050,10 +2065,12 @@ mod tests {
             state.runtime.dispatch_key(KeyInput::Ctrl('o')),
             InputOutcome::Consumed
         );
-        assert_eq!(
-            state.runtime.dispatch_key(KeyInput::Ctrl('y')),
-            InputOutcome::Consumed
-        );
+        for key in ['y', 'a'] {
+            assert_eq!(
+                state.runtime.dispatch_key(KeyInput::Ctrl(key)),
+                InputOutcome::Consumed
+            );
+        }
         state.runtime.dispatch_key(KeyInput::Left);
         assert_eq!(
             state.runtime.dispatch_key(KeyInput::Enter),

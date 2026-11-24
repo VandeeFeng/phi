@@ -111,6 +111,8 @@ impl EditorState {
             KeyInput::Backspace => self.backspace(),
             KeyInput::Left => self.move_left(),
             KeyInput::Right => self.move_right(),
+            KeyInput::Home | KeyInput::Ctrl('a') => self.move_to_line_start(),
+            KeyInput::End | KeyInput::Ctrl('e') => self.move_to_line_end(),
             _ => return None,
         }
         Some(if self.text.len() != previous.0 {
@@ -243,6 +245,21 @@ impl EditorState {
             self.cursor = crate::next_grapheme_boundary(&self.text, self.cursor);
             self.reset_vertical_navigation();
         }
+    }
+
+    fn move_to_line_start(&mut self) {
+        self.cursor = self.text[..self.cursor]
+            .rfind('\n')
+            .map_or(0, |end| end + 1);
+        self.reset_vertical_navigation();
+    }
+
+    fn move_to_line_end(&mut self) {
+        let remaining = &self.text[self.cursor..];
+        self.cursor += remaining.find('\n').map_or(remaining.len(), |end| {
+            remaining[..end].strip_suffix('\r').map_or(end, str::len)
+        });
+        self.reset_vertical_navigation();
     }
 
     pub fn move_up(&mut self) {
@@ -592,6 +609,38 @@ mod tests {
             editor.handle_input(&KeyInput::Paste(String::new())),
             Some(EditorChange::Unchanged)
         );
+    }
+
+    #[test]
+    fn line_edge_keys_cross_visual_wraps_without_crossing_newlines() {
+        let mut editor = EditorState::default();
+        editor.set_width(4);
+        let first_line = "first\n";
+        let middle_line = "界ab界cd";
+        editor.set_text(format!("{first_line}{middle_line}\nlast"));
+        editor.move_cursor_up();
+        assert!(editor.cursor() > first_line.len());
+        assert_eq!(
+            editor.handle_input(&KeyInput::Ctrl('a')),
+            Some(EditorChange::Cursor)
+        );
+        assert_eq!(editor.cursor(), first_line.len());
+        assert_eq!(editor.cursor_row(), None);
+        assert_eq!(
+            editor.handle_input(&KeyInput::Ctrl('e')),
+            Some(EditorChange::Cursor)
+        );
+        assert_eq!(editor.cursor(), first_line.len() + middle_line.len());
+        assert_eq!(
+            editor.handle_input(&KeyInput::End),
+            Some(EditorChange::Unchanged)
+        );
+        assert_eq!(
+            editor.handle_input(&KeyInput::Home),
+            Some(EditorChange::Cursor)
+        );
+        assert_eq!(editor.cursor(), first_line.len());
+        assert_eq!(editor.text(), format!("{first_line}{middle_line}\nlast"));
     }
 
     #[test]

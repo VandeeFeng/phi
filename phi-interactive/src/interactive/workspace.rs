@@ -108,6 +108,7 @@ mod tests {
         let mut parent = crate::session::new("local", "test", 128_000, &directory);
         let mut child = crate::session::new("local", "test", 128_000, &child_directory);
         child.bind_test_parent(&parent);
+        child.thinking_level = Some("low".into());
         child.append_user_message("saved child");
         crate::session::storage::save_session(&child).unwrap();
         parent.children.push(
@@ -154,10 +155,34 @@ mod tests {
         );
         let mut refresh = WorkspaceRefresh::default();
         let mut state = UiState::default();
+        state.active_thinking_level = Some("high".into());
+        let child = attachment
+            .subagent_view("saved-child")
+            .await
+            .unwrap()
+            .session;
         let mut conversation =
             super::super::components::conversation::ConversationView::child_from_session(
                 &child, None,
             );
+        let frame = super::super::render::build_ui_frame(
+            &mut super::super::render::RenderTarget::Subagent {
+                conversation: &mut conversation,
+                session: &child,
+                compact_enabled: None,
+                terminal: &mut state,
+            },
+            phi_tui::RenderArea::width(100),
+            &phi_tui::Theme::default(),
+        )
+        .frame;
+        assert!(
+            frame
+                .lines
+                .iter()
+                .any(|line| line.text.contains("(local) test • low"))
+        );
+
         for (attachment, session) in [
             (&attachment, &child),
             (&attachment, &parent),

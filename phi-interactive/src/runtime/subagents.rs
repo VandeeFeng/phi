@@ -164,6 +164,7 @@ impl ChildAssociation {
             "prepared child does not match creation"
         );
         session.bind_creation(&creation, &self.parent.session().await)?;
+        session.thinking_level = runtime.thinking_level.clone();
         let mut cancellation = self.cancellation.clone();
         let child = self
             .sessions
@@ -647,7 +648,7 @@ mod tests {
         .unwrap();
         std::fs::write(
             root.join(".phi/settings.json"),
-            r#"{"defaultProvider":"local","defaultModel":"test","agent":{"background":true},"memory":{"enabled":false},"extensions":["!*.lua"]}"#,
+            r#"{"defaultProvider":"local","defaultModel":"test","defaultThinkingLevel":"low","agent":{"background":true},"memory":{"enabled":false},"extensions":["!*.lua"]}"#,
         )
         .unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -936,6 +937,9 @@ mod tests {
             let lock = crate::session::storage::lock_session_path(path).unwrap();
             drop(lock);
             let saved = crate::session::storage::load_session(path.to_str().unwrap()).unwrap();
+            if path == &child_path {
+                assert_eq!(saved.thinking_level.as_deref(), Some("low"));
+            }
             let canonical = if path == &parent_path {
                 parent.instance().transcript().await.unwrap()
             } else {

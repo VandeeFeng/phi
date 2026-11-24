@@ -22,6 +22,8 @@ pub enum KeyInput {
     Down,
     Left,
     Right,
+    Home,
+    End,
     CtrlUp,
     CtrlDown,
     CtrlLeft,
@@ -117,6 +119,8 @@ fn normalize_event(event: Event) -> KeyInput {
         KeyCode::Down => KeyInput::Down,
         KeyCode::Left => KeyInput::Left,
         KeyCode::Right => KeyInput::Right,
+        KeyCode::Home if key.modifiers.is_empty() => KeyInput::Home,
+        KeyCode::End if key.modifiers.is_empty() => KeyInput::End,
         KeyCode::Esc => KeyInput::Esc,
         KeyCode::Tab => KeyInput::Tab,
         KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => KeyInput::ShiftEnter,
@@ -151,6 +155,8 @@ impl FromStr for KeyInput {
             "down" => Self::Down,
             "left" => Self::Left,
             "right" => Self::Right,
+            "home" => Self::Home,
+            "end" => Self::End,
             "ctrl+up" => Self::CtrlUp,
             "ctrl+down" => Self::CtrlDown,
             "ctrl+left" => Self::CtrlLeft,
@@ -258,6 +264,14 @@ mod tests {
                 KeyInput::Right,
             ),
             (
+                Event::Key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE)),
+                KeyInput::Home,
+            ),
+            (
+                Event::Key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE)),
+                KeyInput::End,
+            ),
+            (
                 Event::Key(KeyEvent::new_with_kind(
                     KeyCode::Char('a'),
                     KeyModifiers::NONE,
@@ -300,6 +314,8 @@ mod tests {
             "ctrl+right".parse::<KeyInput>().unwrap(),
             KeyInput::CtrlRight
         );
+        assert_eq!("home".parse::<KeyInput>().unwrap(), KeyInput::Home);
+        assert_eq!("end".parse::<KeyInput>().unwrap(), KeyInput::End);
         assert!("ctrl+enter".parse::<KeyInput>().is_err());
     }
 }

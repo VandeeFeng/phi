@@ -1982,6 +1982,7 @@ mod tests {
         let mut config = Settings::default();
         config.default_provider = Some("local".into());
         config.default_model = Some("test".into());
+        config.default_thinking_level = Some("low".into());
         config.memory = Some(serde_json::from_value(json!({"enabled":false})).unwrap());
         config.permission = Some(json!({"bash":"ask","tools":{"agent":"allow"}}));
         let resources = RuntimeResources::new_for(
@@ -2222,6 +2223,28 @@ mod tests {
                 projection.active_subagent(),
                 Some(creation.instance_id().as_str())
             );
+        }
+        if phase == PermissionPhase::InitialForeground {
+            state.active_thinking_level = Some("high".into());
+            let frame = crate::interactive::render::build_ui_frame(
+                &mut projection.render_target(&mut state, &parent_view),
+                phi_tui::RenderArea {
+                    width: 100,
+                    height: Some(24),
+                },
+                &phi_tui::Theme::default(),
+            )
+            .frame;
+            assert!(
+                frame.lines.iter().any(|line| line.text.contains(" • low")),
+                "{:?}",
+                frame
+                    .lines
+                    .iter()
+                    .map(|line| &line.text)
+                    .collect::<Vec<_>>()
+            );
+            assert!(!frame.lines.iter().any(|line| line.text.contains("• high")));
         }
         let (_, interactions) = projection
             .interaction_owner(&attachment, None)

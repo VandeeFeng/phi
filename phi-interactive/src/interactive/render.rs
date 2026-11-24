@@ -301,7 +301,7 @@ fn build_child_ui_frame(
         git_branch,
         usage: &conversation.usage,
         compact_enabled,
-        thinking_level: None,
+        thinking_level: session.thinking_level.as_deref(),
         mcp_status: None,
     }
     .render(&RenderContext::width(width, theme));

@@ -365,6 +365,7 @@ fn session_from_jsonl(reader: impl BufRead) -> anyhow::Result<Session> {
         name: metadata.name,
         context_window: metadata.context_window,
         model: metadata.model,
+        thinking_level: metadata.thinking_level,
         current_switch: metadata.current_switch,
         provider: metadata.provider,
         working_dir: metadata.working_dir,
@@ -397,6 +398,8 @@ pub(super) struct SessionMetadata {
     pub(super) total_estimated_tokens: u64,
     pub(super) context_window: u64,
     pub(super) model: CompactString,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    thinking_level: Option<String>,
     #[serde(default = "crate::session::default_switch")]
     pub(super) current_switch: CompactString,
     pub(super) provider: CompactString,
@@ -444,6 +447,7 @@ impl SessionMetadata {
             total_estimated_tokens: transcript.estimated_context_tokens(),
             context_window: session.context_window,
             model: session.model.clone(),
+            thinking_level: session.thinking_level.clone(),
             current_switch: session.current_switch.clone(),
             provider: session.provider.clone(),
             working_dir: session.working_dir.clone(),

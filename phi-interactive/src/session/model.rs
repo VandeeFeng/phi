@@ -19,6 +19,8 @@ pub struct Session {
     pub name: CompactString,
     pub context_window: u64,
     pub model: CompactString,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) thinking_level: Option<String>,
     #[serde(default = "default_switch")]
     pub current_switch: CompactString,
     pub provider: CompactString,
@@ -365,6 +367,7 @@ pub(crate) fn new(
         name: CompactString::new(""),
         context_window,
         model: CompactString::new(model),
+        thinking_level: None,
         current_switch: default_switch(),
         provider: CompactString::new(provider),
         working_dir: CompactString::new(working_dir.to_string_lossy()),
