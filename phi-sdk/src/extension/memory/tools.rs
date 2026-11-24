@@ -10,11 +10,10 @@ use super::tape::types::{AnchorRange, DateRange, TapeScope, TapeSessionScanOptio
 use super::tape::{TapeAnchor, TapeAnchorMeta, TapeAnchorType, TapeQuery, TapeService};
 use super::types::MemorySettings;
 use crate::agent::tools::ToolError;
-use crate::core::event::ToolDisplay;
 use crate::permission::runtime::PermissionRuntime;
 use crate::tools::{
-    ToolAuthorization, ToolDisplayFormatter, ToolMetadata, ToolOwner, ToolRegistration,
-    ToolResultFinalizeContext, ToolResultFinalizer, canonical_tool_name,
+    ToolAuthorization, ToolDisplay, ToolDisplayFormatter, ToolMetadata, ToolOwner,
+    ToolRegistration, ToolResultFinalizeContext, ToolResultFinalizer, canonical_tool_name,
 };
 use compact_str::CompactString;
 use rig::tool::Tool;

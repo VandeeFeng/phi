@@ -1,5 +1,29 @@
-use crate::core::event::ToolDisplay;
 use std::sync::Arc;
+
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ToolDisplay {
+    /// Tool label shown before the result is available.
+    pub title: Option<String>,
+    /// Optional presentation of the invocation input, separate from its label and result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<String>,
+    /// Optional metadata displayed after the title and input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_suffix: Option<String>,
+    /// Whether the result block should be expanded by default.
+    pub expand: bool,
+    /// Optional display content prepended to the raw tool output.
+    pub content: Option<String>,
+}
+
+impl ToolDisplay {
+    pub fn title(title: impl Into<String>) -> Self {
+        Self {
+            title: Some(title.into()),
+            ..Self::default()
+        }
+    }
+}
 
 pub trait ToolDisplayFormatter: Send + Sync {
     fn format_tool_display(&self, name: &str, args: &str) -> anyhow::Result<Option<ToolDisplay>>;
@@ -84,6 +108,31 @@ where
 #[cfg(test)]
 mod display_tests {
     use super::*;
+
+    proptest::proptest! {
+        #[test]
+        fn tool_display_preserves_input_and_suffix(input in ".*", suffix in ".*") {
+            let display = ToolDisplay {
+                title: Some("label".into()),
+                input: Some(input),
+                title_suffix: Some(suffix),
+                ..ToolDisplay::default()
+            };
+            let encoded = serde_json::to_value(&display).unwrap();
+            let restored: ToolDisplay = serde_json::from_value(encoded).unwrap();
+            proptest::prop_assert_eq!(restored, display);
+        }
+    }
+
+    #[test]
+    fn legacy_tool_display_without_input_remains_valid() {
+        let display: ToolDisplay = serde_json::from_value(serde_json::json!({
+            "title": "custom title", "expand": false, "content": null
+        }))
+        .unwrap();
+        assert_eq!(display.input, None);
+        assert_eq!(display.title_suffix, None);
+    }
 
     #[test]
     fn continues_after_formatter_failure() {

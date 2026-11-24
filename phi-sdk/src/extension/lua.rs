@@ -368,7 +368,7 @@ impl LuaRuntime {
         &self,
         name: &str,
         args: &str,
-    ) -> mlua::Result<Option<crate::core::event::ToolDisplay>> {
+    ) -> mlua::Result<Option<crate::tools::ToolDisplay>> {
         let Some(handler) = self.tool_displays.get(name) else {
             return Ok(None);
         };
@@ -378,10 +378,10 @@ impl LuaRuntime {
         let ctx = create_context(&self.lua, self.pending_notifications.clone())?;
         let value: Value = handler.call((json_to_lua(&self.lua, &input)?, ctx))?;
         match value {
-            Value::String(title) => Ok(Some(crate::core::event::ToolDisplay::title(
+            Value::String(title) => Ok(Some(crate::tools::ToolDisplay::title(
                 title.to_str()?.to_string(),
             ))),
-            Value::Table(table) => Ok(Some(crate::core::event::ToolDisplay {
+            Value::Table(table) => Ok(Some(crate::tools::ToolDisplay {
                 title: table.get::<Option<String>>("title")?,
                 input: table.get::<Option<String>>("input")?,
                 title_suffix: table.get::<Option<String>>("title_suffix")?,

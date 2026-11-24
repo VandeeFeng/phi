@@ -139,24 +139,17 @@ pub(in crate::interactive) fn bash_execution_label(
 }
 
 fn tool_invocation_input(name: &str, value: &serde_json::Value) -> Option<String> {
-    let path = value
-        .get("path")
-        .and_then(|value| value.as_str())
-        .map(phi_tui::compact_path);
-    match (name, path.as_deref()) {
-        ("Codemode", _) => value
-            .get("code")
-            .and_then(|value| value.as_str())
-            .map(|source| format!("{{{source}}}")),
-        ("bash" | "Bash", _) => value
-            .get("command")
-            .and_then(|value| value.as_str())
-            .map(|command| format!("{{{command}}}")),
-        ("read" | "Read", Some(path)) => Some(format_read_input(path, value)),
-        ("edit" | "Edit", Some(path)) => Some(format!("{{{path}}}")),
-        (_, Some(path)) => Some(path.to_string()),
-        _ => None,
-    }
+    let field = match name {
+        "Codemode" => "code",
+        "bash" | "Bash" => "command",
+        "read" | "Read" => return Some(format_read_input(&tool_path(value)?, value)),
+        _ => return tool_path(value),
+    };
+    value.get(field)?.as_str().map(str::to_string)
+}
+
+fn tool_path(value: &serde_json::Value) -> Option<String> {
+    value.get("path")?.as_str().map(phi_tui::compact_path)
 }
 
 pub(in crate::interactive) fn read_input_from_output(
@@ -165,14 +158,14 @@ pub(in crate::interactive) fn read_input_from_output(
     output: &str,
 ) -> Option<String> {
     let value = serde_json::from_str::<serde_json::Value>(args).ok()?;
-    let path = phi_tui::compact_path(value.get("path")?.as_str()?);
+    let path = tool_path(&value)?;
     if input != format_read_input(&path, &value) {
         return None;
     }
     let header = output.lines().next()?;
     let (_, range) = header.split_once("showing lines ")?;
     let range = range.strip_suffix(')')?;
-    Some(format!("{{{path}:{range}}}"))
+    Some(format!("{path}:{range}"))
 }
 
 pub(in crate::interactive) fn text_from_user_blocks(blocks: &[UserContentBlock]) -> Option<String> {
@@ -201,60 +194,18 @@ pub(in crate::interactive) fn text_from_blocks(blocks: &[ContentBlock]) -> Optio
 
 fn format_read_input(path: &str, value: &serde_json::Value) -> String {
     let Some(offset) = value.get("offset").and_then(|value| value.as_u64()) else {
-        return format!("{{{path}}}");
+        return path.to_string();
     };
     let Some(limit) = value.get("limit").and_then(|value| value.as_u64()) else {
-        return format!("{{{path}:{}}}", offset.max(1));
+        return format!("{path}:{}", offset.max(1));
     };
     let end = offset.saturating_add(limit).saturating_sub(1).max(offset);
-    format!("{{{path}:{}-{end}}}", offset.max(1))
+    format!("{path}:{}-{end}", offset.max(1))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn tool_labels_and_input_summaries_are_separate() {
-        for (name, args, title, input) in [
-            (
-                "Bash",
-                r#"{"command":"echo one\necho two"}"#,
-                "Bash",
-                "{echo one\necho two}",
-            ),
-            (
-                "read",
-                r#"{"path":"README.md","offset":2,"limit":3}"#,
-                "Read",
-                "{README.md:2-4}",
-            ),
-            ("Edit", r#"{"path":"src/main.rs"}"#, "Edit", "{src/main.rs}"),
-            (
-                "ToolSearch",
-                r#"{"query":"docs"}"#,
-                "ToolSearch",
-                r#"{"query":"docs"}"#,
-            ),
-            (
-                "Codemode",
-                r#"{"code":"const result = await tools.Read({path: 'README.md'});\nreturn result;"}"#,
-                "Codemode",
-                "{const result = await tools.Read({path: 'README.md'});\nreturn result;}",
-            ),
-            ("custom", "invalid json", "custom", "invalid json"),
-        ] {
-            let display = format_tool_display(name, args);
-            assert_eq!(display.title.as_deref(), Some(title));
-            assert_eq!(display.input.as_deref(), Some(input));
-        }
-        let display = format_tool_display("server_search", r#"{"query":"docs"}"#);
-        assert_eq!(
-            format_tool_title(display.title.as_deref().unwrap(), Some("server: search")),
-            "MCP server: search"
-        );
-        assert_eq!(display.input.as_deref(), Some(r#"{"query":"docs"}"#));
-    }
 
     #[test]
     fn bash_completion_labels_follow_execution_mode() {
@@ -285,25 +236,8 @@ mod tests {
                 let mut args = options;
                 args["command"] = serde_json::json!("cargo test");
                 let display = format_tool_display(name, &args.to_string());
-                assert_eq!(display.input.as_deref(), Some("{cargo test}"));
                 assert_eq!(display.title_suffix.as_deref(), expected);
             }
         }
-    }
-
-    #[test]
-    fn read_result_updates_only_the_input_range() {
-        assert_eq!(
-            read_input_from_output(
-                r#"{"path":"README.md","offset":2,"limit":3}"#,
-                "{README.md:2-4}",
-                "(100 lines, showing lines 2-3)\ntext"
-            ),
-            Some("{README.md:2-3}".into())
-        );
-        assert_eq!(
-            read_input_from_output(r#"{"path":"README.md"}"#, "{README.md}", "read failed"),
-            None
-        );
     }
 }

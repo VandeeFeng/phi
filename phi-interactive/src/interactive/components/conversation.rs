@@ -1310,6 +1310,10 @@ mod tests {
         let nested_id = child.blocks[1].id;
         for view in [&replay, &child] {
             assert_eq!(view.blocks.len(), 2);
+            assert_eq!(
+                view.blocks[0].block.input.as_deref(),
+                Some("{return await tools.Read({path: 'README.md'});}")
+            );
             assert_eq!(view.blocks[1].block.status, BlockStatus::Running);
             assert_eq!(
                 view.blocks[1].block.input.as_deref(),

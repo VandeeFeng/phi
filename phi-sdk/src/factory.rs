@@ -1,6 +1,6 @@
 use crate::agent::custom::{AgentCatalogError, AgentDefinitionOrigin, AgentValidationReason};
 use crate::agent::options::AgentOptions;
-use crate::core::event::{PhiFailure, ToolDisplay};
+use crate::core::event::PhiFailure;
 use crate::core::lifecycle::*;
 use crate::harness::instance::builder::{AgentInstanceBuildError, AgentInstanceOptions};
 use crate::harness::instance::execution;
@@ -12,7 +12,7 @@ use crate::permission::PermissionConfig;
 use crate::permission::checker::PermissionChecker;
 use crate::permission::runtime::PermissionRuntime;
 use crate::sandbox::Sandbox;
-use crate::tools::{ToolDeclaration, ToolDisplayFormatter, ToolDisplayRegistry};
+use crate::tools::{ToolDeclaration, ToolDisplay, ToolDisplayFormatter, ToolDisplayRegistry};
 use crate::transcript::Transcript;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};

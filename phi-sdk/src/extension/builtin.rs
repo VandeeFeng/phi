@@ -1,10 +1,9 @@
 use super::memory::MemoryHooks;
 use crate::agent::options::AgentOptions;
 use crate::config::RuntimeConfig;
-use crate::core::event::ToolDisplay;
 use crate::hooks::Hook;
 use crate::permission::runtime::PermissionRuntime;
-use crate::tools::{ToolDisplayFormatter, ToolRegistration};
+use crate::tools::{ToolDisplay, ToolDisplayFormatter, ToolRegistration};
 
 use super::mcp::McpClientManager;
 

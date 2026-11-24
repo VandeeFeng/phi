@@ -892,7 +892,7 @@ pub struct LiveToolSnapshot {
     pub id: String,
     pub name: String,
     pub args: serde_json::Value,
-    pub display: Option<crate::core::event::ToolDisplay>,
+    pub display: Option<crate::tools::ToolDisplay>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<chrono::DateTime<chrono::Utc>>,
 }

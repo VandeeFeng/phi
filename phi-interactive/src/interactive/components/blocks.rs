@@ -25,13 +25,26 @@ fn elapsed_label(started_at: Instant, now: Instant) -> String {
     )
 }
 
+fn project_tool_input(name: &str, input: &str) -> String {
+    if input.is_empty() {
+        return String::new();
+    }
+    let input = format!("{{{input}}}");
+    if name == "Codemode" {
+        input
+    } else {
+        phi_tui::abbreviate_home_paths(&input)
+    }
+}
+
 fn subagent_header(name: &str, args: &serde_json::Value) -> TranscriptBlock {
     let display = format_tool_display(name, &args.to_string());
     TranscriptBlock {
         title: display.title.unwrap_or_else(|| name.into()),
         input: display
             .input
-            .map(|input| phi_tui::abbreviate_home_paths(&input)),
+            .as_deref()
+            .map(|input| project_tool_input(name, input)),
         body: BlockBody::Output("".into()),
         status: BlockStatus::Running,
         expansion: BlockExpansion::Fixed,
@@ -667,11 +680,10 @@ impl ConversationView {
             display.title_suffix = display.title_suffix.or(fallback.title_suffix);
         }
         let title = format_tool_title(display.title.as_deref().unwrap_or(&name), mcp_display_name);
-        let input = if name == "Codemode" {
-            display.input.clone()
-        } else {
-            display.input.as_deref().map(phi_tui::abbreviate_home_paths)
-        };
+        let input = display
+            .input
+            .as_deref()
+            .map(|input| project_tool_input(&name, input));
         let title_suffix = display.title_suffix.clone();
         let view = ToolBlockMeta {
             name: name.clone(),
@@ -955,7 +967,7 @@ impl ConversationView {
             if let Some(input) = read_input {
                 block
                     .block
-                    .set_input(Some(phi_tui::abbreviate_home_paths(&input)));
+                    .set_input(Some(project_tool_input("Read", &input)));
             }
             let body = if is_codemode {
                 codemode_output_body(&output)
@@ -1263,6 +1275,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn codemode_source_is_verbatim_in_tool_headers() {
+        let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+        else {
+            return;
+        };
+        let home = home.to_string_lossy();
+        if home.is_empty() || home == "/" {
+            return;
+        }
+        let source = format!(
+            "return {{path: {}}};",
+            serde_json::json!(format!("{home}/file"))
+        );
+        let args = serde_json::json!({"code": source});
+        let mut view = ConversationView::default();
+        let direct = view.project_tool_block("Codemode", args.to_string(), None);
+        let parent = view.project_subagent_container(None, "[agent] child".into());
+        assert!(view.project_subagent_tool_started(parent, "script", "Codemode", &args));
+        let child = view.nested_tool_block(parent, "script").unwrap();
+        let expected = format!("{{{source}}}");
+        for id in [direct, child] {
+            assert_eq!(
+                view.block(id).unwrap().block.input.as_deref(),
+                Some(expected.as_str())
+            );
+        }
+    }
+
+    #[test]
     fn new_diff_expands_after_codemode_was_collapsed() {
         let mut state = ConversationView::default();
         let parent = state.project_tool_call_started(
@@ -1441,10 +1482,9 @@ mod tests {
         ));
         assert_eq!(state.blocks.len(), 4);
         let completed_id = state.nested_tool_block(parent, &completed.id).unwrap();
-        assert_eq!(
-            state.block(completed_id).unwrap().block.status,
-            BlockStatus::Success
-        );
+        let completed_block = &state.block(completed_id).unwrap().block;
+        assert_eq!(completed_block.status, BlockStatus::Success);
+        assert_eq!(completed_block.input.as_deref(), Some("{README.md}"));
         assert_eq!(
             state.block(pending_id).unwrap().block.status,
             BlockStatus::Idle
@@ -1479,52 +1519,55 @@ mod tests {
     }
 
     #[test]
-    fn live_and_history_keep_tool_input_separate_from_results() {
-        let mut state = ConversationView::default();
-        let args = r#"{"path":"README.md","offset":2,"limit":3}"#;
-        let formatter = tool_display_formatter;
-        let history = state.project_tool_block("Read", args, Some(&formatter));
-        let display = formatter
-            .format_tool_display("Read", args)
-            .unwrap()
-            .unwrap();
-        let live = state.project_tool_call_started("read-live", "Read", args, display);
-        for id in [history, live] {
-            assert_eq!(state.block(id).unwrap().block.title, "Read");
-            assert_eq!(
-                state.block(id).unwrap().block.input.as_deref(),
-                Some("{README.md:2-4}")
-            );
-            state.set_tool_output(id, "(100 lines, showing lines 2-3)\ntext");
-            assert_eq!(state.block(id).unwrap().block.title, "Read");
-            assert_eq!(
-                state.block(id).unwrap().block.input.as_deref(),
-                Some("{README.md:2-3}")
-            );
+    fn read_headers_show_actual_ranges_without_overwriting_custom_input() {
+        let args = r#"{"path":"notes:1-4","offset":2,"limit":3}"#;
+        let range_result = "(100 lines, showing lines 2-3)\ntext";
+        for (name, custom, output, is_error, before, after) in [
+            (
+                "read",
+                None,
+                range_result,
+                false,
+                "{notes:1-4:2-4}",
+                "{notes:1-4:2-3}",
+            ),
+            (
+                "Read",
+                None,
+                "read failed",
+                true,
+                "{notes:1-4:2-4}",
+                "{notes:1-4:2-4}",
+            ),
+            (
+                "Read",
+                Some("{custom summary}"),
+                range_result,
+                false,
+                "{{custom summary}}",
+                "{{custom summary}}",
+            ),
+        ] {
+            let mut view = ConversationView::default();
+            let mut display = format_tool_display(name, args);
+            if let Some(input) = custom {
+                display.input = Some(input.into());
+            }
+            let formatter = |_: &str, _: &str| Ok(Some(display.clone()));
+            let history = view.project_tool_block(name, args, Some(&formatter));
+            let live = view.project_tool_call_started("read-live", name, args, display.clone());
+            for id in [history, live] {
+                assert_eq!(view.block(id).unwrap().block.input.as_deref(), Some(before));
+            }
+            assert!(view.project_tool_call_finished("read-live", output, is_error, None));
+            view.project_tool_result(history, output, is_error, None);
+            for id in [history, live] {
+                let block = &view.block(id).unwrap().block;
+                assert_eq!(block.title, "Read");
+                assert_eq!(block.input.as_deref(), Some(after));
+                assert!(matches!(&block.body, BlockBody::Output(text) if text == output));
+            }
         }
-    }
-
-    #[test]
-    fn read_ranges_preserve_custom_input_and_colons_in_paths() {
-        let mut state = ConversationView::default();
-        let output = "(100 lines, showing lines 2-3)\ntext";
-        for input in ["custom summary", "{custom summary}"] {
-            let display = ToolDisplay {
-                title: Some("Read".into()),
-                input: Some(input.into()),
-                ..ToolDisplay::default()
-            };
-            let id =
-                state.project_tool_call_started(input, "Read", r#"{"path":"README.md"}"#, display);
-            state.set_tool_output(id, output);
-            assert_eq!(state.block(id).unwrap().block.input.as_deref(), Some(input));
-        }
-        let id = state.project_tool_block("Read", r#"{"path":"notes:1-4"}"#, None);
-        state.set_tool_output(id, output);
-        assert_eq!(
-            state.block(id).unwrap().block.input.as_deref(),
-            Some("{notes:1-4:2-3}")
-        );
     }
 
     #[test]
@@ -1589,28 +1632,30 @@ mod tests {
     }
 
     #[test]
-    fn custom_displays_control_input_without_parsing_titles() {
-        let mut state = ConversationView::default();
-        for (display, expected_input) in [
-            (ToolDisplay::title("custom label {not input}"), None),
-            (
-                ToolDisplay {
-                    title: Some("custom label".into()),
-                    input: Some("custom input".into()),
-                    title_suffix: Some(" (metadata)".into()),
-                    content: Some("result prefix".into()),
-                    ..ToolDisplay::default()
-                },
-                Some("custom input"),
-            ),
+    fn custom_displays_keep_header_and_result_fields_separate() {
+        let title = "custom label {not input}";
+        for (input, expected) in [
+            (None, None),
+            (Some(""), Some("")),
+            (Some("{custom}\nnext line"), Some("{{custom}\nnext line}")),
         ] {
-            let title = display.title.clone().unwrap();
-            let id = state.project_tool_call_started(&title, "custom", "{}", display);
-            state.set_tool_output(id, "result");
-            let block = &state.block(id).unwrap().block;
-            assert_eq!(block.title, title);
-            assert_eq!(block.input.as_deref(), expected_input);
-            if expected_input.is_some() {
+            let mut state = ConversationView::default();
+            let display = ToolDisplay {
+                title: Some(title.into()),
+                input: input.map(str::to_string),
+                title_suffix: Some(" (metadata)".into()),
+                content: Some("result prefix".into()),
+                ..ToolDisplay::default()
+            };
+            let formatter = |_: &str, _: &str| Ok(Some(display.clone()));
+            let history = state.project_tool_block("custom", "{}", Some(&formatter));
+            let live = state.project_tool_call_started("live", "custom", "{}", display.clone());
+            assert!(state.project_tool_call_finished("live", "result", false, None));
+            state.project_tool_result(history, "result", false, None);
+            for id in [history, live] {
+                let block = &state.block(id).unwrap().block;
+                assert_eq!(block.title, title);
+                assert_eq!(block.input.as_deref(), expected);
                 assert_eq!(block.title_suffix.as_deref(), Some(" (metadata)"));
                 assert!(
                     matches!(&block.body, BlockBody::Output(text) if text == "result prefix\nresult")
@@ -1629,24 +1674,28 @@ mod tests {
         let formatter = tool_display_formatter;
 
         let id = state.project_tool_block("exa_web_search_exa", "{}", Some(&formatter));
-
+        let invalid = state.project_tool_block("exa_web_search_exa", "invalid json", None);
         assert_eq!(
             state.block(id).unwrap().block.title,
             "MCP exa: web_search_exa"
         );
-        assert_eq!(state.block(id).unwrap().block.input.as_deref(), Some("{}"));
-        state.install_tool_titles(std::collections::HashMap::from([(
-            "exa_web_search_exa".into(),
-            "exa: renamed_search".into(),
-        )]));
-        assert_eq!(
-            state.block(id).unwrap().block.title,
-            "MCP exa: renamed_search"
-        );
-        assert_eq!(state.block(id).unwrap().block.input.as_deref(), Some("{}"));
-        state.install_tool_titles(std::collections::HashMap::new());
-        assert_eq!(state.block(id).unwrap().block.title, "exa_web_search_exa");
-        assert_eq!(state.block(id).unwrap().block.input.as_deref(), Some("{}"));
+        for (titles, title) in [
+            (
+                std::collections::HashMap::from([(
+                    "exa_web_search_exa".into(),
+                    "exa: renamed_search".into(),
+                )]),
+                "MCP exa: renamed_search",
+            ),
+            (std::collections::HashMap::new(), "exa_web_search_exa"),
+        ] {
+            state.install_tool_titles(titles);
+            for (id, input) in [(id, "{{}}"), (invalid, "{invalid json}")] {
+                let block = &state.block(id).unwrap().block;
+                assert_eq!(block.title, title);
+                assert_eq!(block.input.as_deref(), Some(input));
+            }
+        }
     }
 
     #[test]

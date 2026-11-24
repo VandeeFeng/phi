@@ -1,4 +1,3 @@
-use crate::core::event::ToolDisplay;
 use crate::core::lifecycle::{
     LifecycleEvent, LifecycleEventKind, ResourcesDiscoverReason, SessionTreeReason,
     TaskCompletedEvent, TaskCreatedEvent, TaskGateOutcome, TeammateIdleEvent, TeammateIdleOutcome,
@@ -7,7 +6,9 @@ use crate::hooks::{
     HookControl, HookError, HookHandler, HookHandlerFuture, HookResponse, TaskGateFuture,
     TeammateIdleFuture,
 };
-use crate::tools::{ToolAuthority, ToolDisplayFormatter, ToolMetadata, ToolRegistration};
+use crate::tools::{
+    ToolAuthority, ToolDisplay, ToolDisplayFormatter, ToolMetadata, ToolRegistration,
+};
 pub use process::{
     ExtensionHookPolicy, ExtensionProcessFuture, ExtensionProcessOutput, ExtensionProcessPolicy,
     ExtensionProcessRequest, ExtensionProcessRunner, ExtensionRuntimeServices,
