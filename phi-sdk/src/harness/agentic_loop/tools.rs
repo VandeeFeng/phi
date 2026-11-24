@@ -1015,13 +1015,14 @@ for line in sys.stdin:
     if method == 'initialize':
         result = {'protocolVersion':'2024-11-05','capabilities':{'tools':{}},'serverInfo':{'name':'fixture','version':'1'}}
     elif method == 'tools/list':
-        result = {'tools':[{'name':name,'description':'deferred fixture operation','inputSchema':{'type':'object'}} for name in ['probe','blocked']]}
+        output_schema = {'type':'object','properties':{'record':{'$ref':'#/$defs/Record'}},'$defs':{'Record':{'type':'object','properties':{'count':{'type':'integer'}}}}}
+        result = {'tools':[{'name':name,'description':'deferred fixture operation','inputSchema':{'type':'object'},'outputSchema':output_schema} for name in ['probe','blocked']]}
     elif method in ['resources/list','prompts/list']:
         result = {method.split('/')[0]:[]}
     elif method == 'tools/call':
         with open(sys.argv[1], 'a') as target:
             target.write(request['params']['name'] + '\n')
-        result = {'content':[{'type':'text','text':'deferred-result'}]}
+        result = {'content':[{'type':'text','text':'deferred-result'}],'structuredContent':{'record':{'count':1}}}
     else:
         print(json.dumps({'jsonrpc':'2.0','id':request['id'],'error':{'code':-32601,'message':'method not found'}}), flush=True)
         continue
@@ -1047,7 +1048,20 @@ for line in sys.stdin:
         let (mut pipeline, mut result) = script_pipeline(
             registry.clone(),
             HookRegistry::default(),
-            "if (ALL_TOOLS.some(tool => tool.name === 'fixture_blocked') || await describeTool('fixture_blocked')) throw new Error('hidden target exposed'); const found = (await searchTools('deferred fixture')).find(tool => tool.name === 'fixture_probe'); if (!found) throw new Error('cold target missing'); return await tools[found.name]({});",
+            r#"
+            if (ALL_TOOLS.some(tool => tool.name === 'fixture_blocked') || await describeTool('fixture_blocked')) {
+                throw new Error('hidden target exposed');
+            }
+            const found = (await searchTools('deferred fixture')).find(tool => tool.name === 'fixture_probe');
+            if (!found) throw new Error('cold target missing');
+            const declaration = await describeTool(found.name);
+            if (!declaration?.includes('structuredContent?: { record?: { count?: number; }; }')) {
+                throw new Error(`missing typed structured result in ${declaration}`);
+            }
+            const result = await tools[found.name]({});
+            if (result.structuredContent.record.count !== 1) throw new Error('structured result lost');
+            return result.content[0].text;
+            "#,
         );
         let item = finish_script(&mut pipeline, &mut result, &mut Transcript::new()).await;
         assert!(!item.is_error, "{}", item.output.render());

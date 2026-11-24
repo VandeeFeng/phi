@@ -55,6 +55,7 @@ pub(crate) struct ExtensionToolRegistration {
     pub(crate) capability: String,
     pub(crate) authority: Arc<dyn ToolAuthority>,
     pub(crate) override_existing: bool,
+    pub(crate) script_output_schema: Option<serde_json::Value>,
 }
 
 impl ExtensionToolRegistration {
@@ -77,6 +78,7 @@ impl ExtensionToolRegistration {
             capability,
             authority,
             override_existing: false,
+            script_output_schema: None,
         }
     }
 }

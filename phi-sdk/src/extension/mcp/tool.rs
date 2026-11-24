@@ -2,6 +2,7 @@ use super::McpClientManager;
 use crate::permission::runtime::PermissionRuntime;
 use crate::tools::canonical_tool_name;
 use rig::tool::{DynamicTool, ToolExecutionError, ToolOutput};
+use serde_json::{Value, json};
 use std::fmt;
 
 #[derive(Debug)]
@@ -58,6 +59,91 @@ impl McpRegisteredTool {
                 })
             },
         )
+    }
+}
+
+const STRUCTURED_CONTENT: &str = "structuredContent";
+
+pub(super) fn script_result_schema(output_schema: Option<&rmcp::model::JsonObject>) -> Value {
+    let mut structured_schema = output_schema
+        .cloned()
+        .map_or_else(|| json!({}), Value::Object);
+    // Embedding the server schema changes the root of its local pointers.
+    relocate_local_refs(
+        &mut structured_schema,
+        &format!("#/properties/{STRUCTURED_CONTENT}"),
+    );
+    json!({
+        "type": "object",
+        "required": ["content"],
+        "properties": {
+            "content": {"type": "array", "items": {
+                "type": "object",
+                "required": ["type"],
+                "properties": {
+                    "type": {"enum": ["text", "image", "audio", "resource_link", "resource"]},
+                    "text": {"type": "string"},
+                    "data": {"type": "string"},
+                    "mimeType": {"type": "string"}
+                },
+                "additionalProperties": true
+            }},
+            STRUCTURED_CONTENT: structured_schema,
+            "isError": {"type": "boolean"},
+            "_meta": {"type": "object"}
+        },
+        "additionalProperties": true
+    })
+}
+
+fn relocate_local_refs(schema: &mut Value, prefix: &str) {
+    match schema {
+        Value::Array(schemas) => {
+            for schema in schemas {
+                relocate_local_refs(schema, prefix);
+            }
+        }
+        Value::Object(keywords) => {
+            for (keyword, value) in keywords {
+                match keyword.as_str() {
+                    "$ref" => {
+                        if let Some(pointer) = value
+                            .as_str()
+                            .and_then(|reference| reference.strip_prefix('#'))
+                            && (pointer.is_empty() || pointer.starts_with('/'))
+                        {
+                            *value = Value::String(format!("{prefix}{pointer}"));
+                        }
+                    }
+                    "properties" | "patternProperties" | "$defs" | "definitions"
+                    | "dependentSchemas" | "dependencies" => {
+                        if let Some(schemas) = value.as_object_mut() {
+                            for schema in schemas.values_mut() {
+                                relocate_local_refs(schema, prefix);
+                            }
+                        }
+                    }
+                    "allOf"
+                    | "anyOf"
+                    | "oneOf"
+                    | "not"
+                    | "if"
+                    | "then"
+                    | "else"
+                    | "items"
+                    | "prefixItems"
+                    | "additionalItems"
+                    | "contains"
+                    | "additionalProperties"
+                    | "propertyNames"
+                    | "unevaluatedProperties"
+                    | "unevaluatedItems"
+                    | "contentSchema" => relocate_local_refs(value, prefix),
+                    _ => (),
+                }
+            }
+        }
+        _ => (),
     }
 }
 
@@ -246,6 +332,34 @@ mod tests {
     use super::super::config::McpServerConfig;
     use crate::permission::PermissionConfig;
     use crate::permission::checker::PermissionChecker;
+
+    #[test]
+    fn script_schema_relocates_only_local_refs() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "$ref": {"$ref": "#/$defs/Item~1Key"},
+                "recursive": {"$ref": "#"},
+                "remote": {"$ref": "other.json#/$defs/Item"},
+                "literal": {"const": {"$ref": "#"}}
+            },
+            "$defs": {"Item/Key": {"type": "string"}}
+        });
+        let output = script_result_schema(schema.as_object());
+        assert_eq!(
+            output["properties"][STRUCTURED_CONTENT]["properties"],
+            json!({
+                "$ref": {"$ref": "#/properties/structuredContent/$defs/Item~1Key"},
+                "recursive": {"$ref": "#/properties/structuredContent"},
+                "remote": {"$ref": "other.json#/$defs/Item"},
+                "literal": {"const": {"$ref": "#"}}
+            })
+        );
+
+        let without_schema = script_result_schema(None);
+        let declaration = phi_codemode::render_tool_output_type(Some(&without_schema));
+        assert!(declaration.contains("structuredContent?: unknown"));
+    }
 
     #[test]
     fn projects_structured_and_non_text_results_safely() {

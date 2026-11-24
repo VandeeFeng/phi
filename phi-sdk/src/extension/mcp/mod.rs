@@ -182,6 +182,11 @@ pub enum McpConnectionState {
     Connecting,
 }
 
+struct McpToolMetadata {
+    snapshot: McpToolSnapshot,
+    output_schema: Option<Arc<rmcp::model::JsonObject>>,
+}
+
 #[derive(Clone)]
 struct McpToolSpec {
     server_name: String,
@@ -190,6 +195,7 @@ struct McpToolSpec {
     display_name: String,
     description: String,
     input_schema: serde_json::Value,
+    output_schema: Option<Arc<rmcp::model::JsonObject>>,
     exposure: ToolExposure,
 }
 
@@ -197,6 +203,7 @@ struct McpToolSpec {
 struct McpCapabilityContract {
     description: String,
     input_schema: serde_json::Value,
+    output_schema: Option<Arc<rmcp::model::JsonObject>>,
 }
 
 const MCP_CAPABILITY_SEPARATOR: char = '\0';
@@ -250,22 +257,30 @@ fn snapshot_tools(
     config: &McpServerConfig,
     settings: &McpSettings,
     snapshot: McpMetadataSnapshot,
-) -> Vec<McpToolSnapshot> {
-    let mut tools = snapshot.tools;
-    tools.extend(resource_tools_from_resources(snapshot.resources));
-    tools
-        .into_iter()
+) -> Vec<McpToolMetadata> {
+    snapshot
+        .into_tools()
         .map(|tool| {
             let name = tool.name.to_string();
-            McpToolSnapshot {
-                exposure: config.tool_exposure(settings, &name),
-                description: tool.description.unwrap_or_default().to_string(),
-                input_schema: serde_json::to_value(&tool.input_schema)
-                    .unwrap_or_else(|_| serde_json::json!({ "type": "object" })),
-                name,
+            McpToolMetadata {
+                snapshot: McpToolSnapshot {
+                    exposure: config.tool_exposure(settings, &name),
+                    description: tool.description.unwrap_or_default().to_string(),
+                    input_schema: serde_json::Value::Object((*tool.input_schema).clone()),
+                    name,
+                },
+                output_schema: tool.output_schema,
             }
         })
         .collect()
+}
+
+impl McpMetadataSnapshot {
+    fn into_tools(self) -> impl Iterator<Item = rmcp::model::Tool> {
+        self.tools
+            .into_iter()
+            .chain(resource_tools_from_resources(self.resources))
+    }
 }
 
 fn resource_tools_from_resources(resources: Vec<rmcp::model::Resource>) -> Vec<rmcp::model::Tool> {
@@ -615,6 +630,8 @@ impl McpClientManager {
                         .with_authorization(ToolAuthorization::McpOperation),
                 );
                 registration.namespace = Some(namespace);
+                registration.script_output_schema =
+                    Some(tool::script_result_schema(tool.output_schema.as_deref()));
                 registration
             })
             .collect()
@@ -661,7 +678,12 @@ impl McpClientManager {
                 RuntimeMetadataSource::Connection(_) => McpMetadataSource::Connection,
             });
             let tools = snapshot
-                .map(|snapshot| snapshot_tools(config, &self.inner.settings, snapshot))
+                .map(|snapshot| {
+                    snapshot_tools(config, &self.inner.settings, snapshot)
+                        .into_iter()
+                        .map(|tool| tool.snapshot)
+                        .collect()
+                })
                 .unwrap_or_default();
             if let Some(status) = statuses.get(name) {
                 servers.push(McpServerSnapshot {
@@ -1031,21 +1053,12 @@ impl McpClientManager {
         &self,
         server_name: &str,
     ) -> anyhow::Result<Vec<rmcp::model::Tool>> {
-        let snapshot = self.metadata_for_server(server_name).await?;
-        Ok(self.available_tools_from_snapshot(server_name, snapshot))
-    }
-
-    fn available_tools_from_snapshot(
-        &self,
-        server_name: &str,
-        snapshot: McpMetadataSnapshot,
-    ) -> Vec<rmcp::model::Tool> {
-        let mut tools = snapshot.tools;
-        tools.extend(resource_tools_from_resources(snapshot.resources));
-        tools
-            .into_iter()
+        Ok(self
+            .metadata_for_server(server_name)
+            .await?
+            .into_tools()
             .filter(|tool| self.is_tool_enabled(server_name, &tool.name))
-            .collect()
+            .collect())
     }
 
     async fn metadata_for_server(&self, server_name: &str) -> anyhow::Result<McpMetadataSnapshot> {
@@ -1389,7 +1402,7 @@ impl McpClientManager {
         }
     }
 
-    async fn available_tool_snapshots(&self) -> Vec<(String, McpToolSnapshot)> {
+    async fn available_tool_metadata(&self) -> Vec<(String, McpToolMetadata)> {
         let mut tools = Vec::new();
         for (server, config) in &self.inner.configs {
             let Ok(Some(snapshot)) = self.current_metadata_for_server(server).await else {
@@ -1398,22 +1411,23 @@ impl McpClientManager {
             tools.extend(
                 snapshot_tools(config, &self.inner.settings, snapshot)
                     .into_iter()
-                    .filter(|tool| tool.exposure != ToolExposure::Hidden)
+                    .filter(|tool| tool.snapshot.exposure != ToolExposure::Hidden)
                     .map(|tool| (server.clone(), tool)),
             );
         }
         tools
     }
 
-    fn update_capabilities(&self, tools: &[(String, McpToolSnapshot)]) -> bool {
+    fn update_capabilities(&self, tools: &[(String, McpToolMetadata)]) -> bool {
         let capabilities = tools
             .iter()
             .map(|(server, tool)| {
                 (
-                    mcp_tool_capability(server, &tool.name),
+                    mcp_tool_capability(server, &tool.snapshot.name),
                     McpCapabilityContract {
-                        description: tool.description.clone(),
-                        input_schema: tool.input_schema.clone(),
+                        description: tool.snapshot.description.clone(),
+                        input_schema: tool.snapshot.input_schema.clone(),
+                        output_schema: tool.output_schema.clone(),
                     },
                 )
             })
@@ -1427,15 +1441,16 @@ impl McpClientManager {
     }
 
     async fn refresh_capabilities(&self) -> bool {
-        self.update_capabilities(&self.available_tool_snapshots().await)
+        self.update_capabilities(&self.available_tool_metadata().await)
     }
 
     async fn tool_specs(&self) -> Vec<McpToolSpec> {
-        let snapshots = self.available_tool_snapshots().await;
-        self.update_capabilities(&snapshots);
+        let metadata = self.available_tool_metadata().await;
+        self.update_capabilities(&metadata);
         let mut tools = Vec::new();
         let mut names = builtin_tool_names();
-        for (server, tool) in snapshots {
+        for (server, metadata) in metadata {
+            let tool = metadata.snapshot;
             let registered_name =
                 config::format_tool_name(&tool.name, &server, self.inner.settings.tool_prefix);
             if !names.insert(registered_name.to_ascii_lowercase()) {
@@ -1454,6 +1469,7 @@ impl McpClientManager {
                 exposure: tool.exposure,
                 description: tool.description,
                 input_schema: tool.input_schema,
+                output_schema: metadata.output_schema,
             });
         }
         tools
@@ -1929,6 +1945,7 @@ mod tests {
             McpCapabilityContract {
                 description: String::new(),
                 input_schema: serde_json::json!({}),
+                output_schema: None,
             },
         );
         assert!(manager.is_available(&capability));

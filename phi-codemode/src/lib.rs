@@ -7,8 +7,8 @@ mod source;
 mod types;
 
 pub use declarations::{
-    DEFAULT_SCHEMA_MAX_CHARS, MCP_TYPESCRIPT_PREAMBLE, render_declarations,
-    render_tool_output_type, render_tool_signature, schema_to_type, to_codemode_identifier,
+    DEFAULT_SCHEMA_MAX_CHARS, render_declarations, render_tool_output_type, render_tool_signature,
+    schema_to_type, to_codemode_identifier,
 };
 pub use sandbox::CodemodeSandbox;
 pub use source::{
@@ -306,6 +306,21 @@ mod tests {
             .execute("store('runs', 9); return 1n;", ExecuteOptions::default())
             .await;
         assert_eq!(error(&serialization).kind, ErrorKind::Script);
+
+        let nonfinite = sandbox
+            .execute(
+                "console.log(NaN, Infinity); throw -Infinity;",
+                ExecuteOptions::default(),
+            )
+            .await;
+        assert_eq!(error(&nonfinite).message, "-Infinity");
+        assert_eq!(
+            nonfinite.output,
+            [OutputItem::Text {
+                text: "NaN Infinity".into(),
+                console: true
+            }]
+        );
     }
 
     #[tokio::test]

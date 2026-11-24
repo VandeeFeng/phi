@@ -34,6 +34,13 @@ pub fn parse_codemode_source(input: &str) -> Result<ParsedSource, SourceError> {
     if input.trim().is_empty() {
         return Err(fail("expected non-empty JavaScript source"));
     }
+    if input
+        .lines()
+        .skip(1)
+        .any(|line| line.trim_start().starts_with(CODEMODE_OPTIONS_PREFIX))
+    {
+        return Err(fail("@options must appear on the first line"));
+    }
     let newline = input.find('\n');
     let first = input[..newline.unwrap_or(input.len())]
         .trim_end_matches('\r')
@@ -126,6 +133,22 @@ mod tests {
         ] {
             assert!(parse_codemode_source(source).is_err(), "{source}");
         }
+    }
+
+    #[test]
+    fn misplaced_options_fail() {
+        for source in [
+            "\n// @options: {\"timeout_ms\":10}\nreturn 1",
+            "// @options: {}\nreturn 1\r\n  // @options: {}",
+        ] {
+            assert!(
+                parse_codemode_source(source)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("first line")
+            );
+        }
+        assert!(parse_codemode_source("return '// @options: {}'").is_ok());
     }
 
     proptest! {

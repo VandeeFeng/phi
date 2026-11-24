@@ -5,7 +5,6 @@ use serde_json::{Value, json};
 use crate::types::{CodemodeTool, ToolDefinition};
 
 pub const DEFAULT_SCHEMA_MAX_CHARS: usize = 16_000;
-pub const MCP_TYPESCRIPT_PREAMBLE: &str = include_str!("mcp-types.d.ts");
 const MAX_REF_EXPANSIONS: usize = 32;
 const MAX_SCHEMA_NODES: usize = 4096;
 const MAX_SCHEMA_DEPTH: usize = 64;
@@ -68,29 +67,21 @@ fn render_schema(schema: Option<&Value>) -> String {
         .unwrap_or_else(|| "unknown".into())
 }
 
-pub fn render_tool_signature(tool: &ToolDefinition) -> String {
+fn render_call_signature(tool: &ToolDefinition) -> String {
     let input = render_schema(tool.input_schema.as_ref());
+    let output = render_tool_output_type(tool.output_schema.as_ref());
+    format!("(args: {input}): Promise<{output}>")
+}
+
+pub fn render_tool_signature(tool: &ToolDefinition) -> String {
     format!(
-        "{}(args: {input}): Promise<{}>;",
+        "{}{};",
         to_codemode_identifier(&tool.name),
-        render_tool_output_type(tool.output_schema.as_ref())
+        render_call_signature(tool)
     )
 }
 
 pub fn render_tool_output_type(schema: Option<&Value>) -> String {
-    let properties = &schema.unwrap_or(&Value::Null)["properties"];
-    if properties["content"]["type"] == "array"
-        && properties["content"]["items"]["type"] == "object"
-        && properties["isError"]["type"] == "boolean"
-        && properties["_meta"]["type"] == "object"
-    {
-        let structured = render_schema(properties.get("structuredContent"));
-        return if structured == "unknown" {
-            "CallToolResult".into()
-        } else {
-            format!("CallToolResult<{structured}>")
-        };
-    }
     render_schema(schema)
 }
 
@@ -116,11 +107,10 @@ pub fn render_declarations(tools: &[CodemodeTool], globals: &[CodemodeTool]) -> 
     let mut namespaces: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     for global in globals {
         let definition = global.definition();
-        let signature = global.signature.clone().unwrap_or_else(|| {
-            let input = render_schema(definition.input_schema.as_ref());
-            let output = render_schema(definition.output_schema.as_ref());
-            format!("(args: {input}): Promise<{output}>")
-        });
+        let signature = global
+            .signature
+            .clone()
+            .unwrap_or_else(|| render_call_signature(definition));
         if let Some((namespace, member)) = definition.name.split_once('.') {
             namespaces.entry(namespace).or_default().push(format!(
                 "{}  {member}{signature};",
@@ -411,6 +401,14 @@ mod tests {
             ToolDefinition {
                 name: "my-tool".into(),
                 description: "bad */ text".into(),
+                output_schema: Some(json!({
+                    "type": "object",
+                    "properties": {
+                        "content": {"type": "array", "items": {"type": "object"}},
+                        "isError": {"type": "boolean"},
+                        "_meta": {"type": "object"}
+                    }
+                })),
                 ..Default::default()
             },
             |_, _| async { Ok(None) },
@@ -436,21 +434,12 @@ mod tests {
         assert_eq!(
             declaration,
             concat!(
-                "declare const tools: {\n  /** bad *\\/ text */\n  my_tool(args: unknown): Promise<unknown>;\n};\n\n",
+                "declare const tools: {\n  /** bad *\\/ text */\n",
+                "  my_tool(args: unknown): Promise<{ _meta?: { [key: string]: unknown; }; ",
+                "content?: Array<{ [key: string]: unknown; }>; isError?: boolean; }>;\n};\n\n",
                 "declare function searchTools(query: string): Promise<string[]>;\n\n",
                 "declare const models: {\n  list(args: string): Promise<Array<string>>;\n};"
             )
-        );
-        let mut schema = json!({"properties": {
-            "content": {"type": "array", "items": {"type": "object"}},
-            "isError": {"type": "boolean"},
-            "_meta": {"type": "object"}
-        }});
-        assert_eq!(render_tool_output_type(Some(&schema)), "CallToolResult");
-        schema["properties"]["structuredContent"] = json!({"type": "string"});
-        assert_eq!(
-            render_tool_output_type(Some(&schema)),
-            "CallToolResult<string>"
         );
     }
 

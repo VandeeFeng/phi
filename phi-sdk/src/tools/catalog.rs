@@ -359,6 +359,7 @@ impl From<crate::extension::ExtensionToolRegistration> for ToolRegistration {
             resolved = resolved.with_namespace(namespace);
         }
         resolved.override_existing = registration.override_existing;
+        resolved.script_output_schema = registration.script_output_schema;
         resolved
     }
 }
@@ -772,6 +773,17 @@ impl ToolRegistry {
         Ok(projected)
     }
 
+    fn normalize_search_name(name: &str) -> String {
+        name.trim()
+            .chars()
+            .map(|character| match character {
+                'A'..='Z' => character.to_ascii_lowercase(),
+                'a'..='z' | '0'..='9' | '_' | '$' => character,
+                _ => '_',
+            })
+            .collect()
+    }
+
     pub(crate) fn search_tools(
         &self,
         tools: &[phi_codemode::ToolDefinition],
@@ -789,6 +801,23 @@ impl ToolRegistry {
                 })
             })
             .collect::<Vec<_>>();
+        let exact_query = Self::normalize_search_name(query);
+        let exact_suffix = format!("__{exact_query}");
+        let exact = candidates
+            .iter()
+            .copied()
+            .filter(|tool| {
+                if exact_query.is_empty() {
+                    return false;
+                }
+                let name = Self::normalize_search_name(&tool.name);
+                name == exact_query || name.ends_with(&exact_suffix)
+            })
+            .take(limit)
+            .collect::<Vec<_>>();
+        if exact.len() == limit || candidates.is_empty() {
+            return exact.into_iter().cloned().collect();
+        }
         let documents = candidates
             .iter()
             .map(|tool| {
@@ -805,9 +834,6 @@ impl ToolRegistry {
                 bm25::Document::new(tool.name.clone(), text)
             })
             .collect::<Vec<_>>();
-        if documents.is_empty() {
-            return Vec::new();
-        }
         let mut cache = self
             .search_cache
             .lock()
@@ -823,16 +849,23 @@ impl ToolRegistry {
                 cache.insert(ToolSearchIndex { documents, engine })
             }
         };
-        index
+        let fallback = index
             .engine
             .search(query, limit.min(candidates.len()))
             .into_iter()
+            .filter(|found| !exact.iter().any(|tool| tool.name == found.document.id))
             .filter_map(|found| {
                 candidates
                     .iter()
+                    .copied()
                     .find(|tool| tool.name == found.document.id)
-                    .map(|tool| (*tool).clone())
-            })
+            });
+        exact
+            .iter()
+            .copied()
+            .chain(fallback)
+            .take(limit)
+            .cloned()
             .collect()
     }
 
@@ -1721,6 +1754,32 @@ mod runtime_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn tool_search_name_and_multilingual_ranking() {
+        let registry = test_registry(vec![
+            tool_definition(
+                "peekaboo_app",
+                "Manage applications and windows on the desktop",
+            ),
+            tool_definition("manual", "peekaboo app peekaboo app peekaboo app"),
+            tool_definition("mcp__app__thread_read", "Fetch a conversation"),
+            tool_definition("thread_manual", "thread read thread read thread read"),
+            tool_definition("record_search", "搜索历史记录"),
+        ]);
+        let tools = registry.script_declarations();
+        let names = |query, limit| {
+            registry
+                .search_tools(&tools, query, None, limit)
+                .into_iter()
+                .map(|tool| tool.name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names("搜索记录", 1), ["record_search"]);
+        assert_eq!(names("peekaboo app", 2), ["peekaboo_app", "manual"]);
+        assert_eq!(names("thread read", 1), ["mcp__app__thread_read"]);
+        assert_eq!(names("app__thread_read", 1), ["mcp__app__thread_read"]);
     }
 
     #[test]

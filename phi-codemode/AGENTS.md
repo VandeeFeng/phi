@@ -16,7 +16,7 @@ Do not add Agents, Sessions, authorization policy, Transcript persistence, CLI c
 - `src/runtime.rs` — Wasmtime compilation/cache, execution workers, guest bridge and resource enforcement.
 - `src/prelude.js` — guest tool/global bindings, output and snapshot-store API.
 - `src/source.rs` — source directives and line-preserving parsing.
-- `src/declarations.rs` / `src/mcp-types.d.ts` — model-facing TypeScript declarations and schema rendering.
+- `src/declarations.rs` — model-facing TypeScript declarations and schema rendering.
 - `vendor/quickjs-wasi/` / `build-quickjs.sh` — embedded guest engine and reproducible rebuild entry point.
 - `benches/` — construction and execution benchmarks.
 
@@ -46,7 +46,7 @@ Do not add Agents, Sessions, authorization policy, Transcript persistence, CLI c
 ## Validation
 
 ```bash
-cargo test -p phi-codemode
+./test.sh focus phi-codemode ''
 cargo clippy -p phi-codemode --all-targets -- -D warnings
 cargo fmt --all -- --check
 ```

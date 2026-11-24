@@ -3,6 +3,8 @@
 Standalone JavaScript tool orchestration for Rust, modeled on `pi-codemode`.
 QuickJS runs inside Wasmtime; scripts reach the host only through injected tools
 and globals. This crate owns neither Agents nor Sessions, permissions or storage.
+See [upstream references](vendor/README.md#pi-codemode) for pinned pi sources and
+behavioral changes adapted by Phi.
 
 ## Usage
 
@@ -85,7 +87,8 @@ Tool lists are immutable snapshots; build a new sandbox for a replacement set.
 Namespace keys, including original-name aliases, follow pi's first-tool-wins
 rule. Declarations list only the winning normalized names; avoid collisions.
 
-`parse_codemode_source()` accepts an optional first-line directive:
+`parse_codemode_source()` accepts an optional `@options` directive only on the
+first line. A directive on any later line is rejected before execution:
 
 ```js
 // @options: {"max_output_tokens": 2000, "timeout_ms": 30000}
@@ -95,7 +98,8 @@ return await tools.search({query: "example"});
 Parsing preserves line numbers. It does not apply the options: the caller maps
 `timeout_ms` to `ExecutionTimeout` and owns output token truncation.
 `sandbox.declarations()` and the exported schema utilities render TypeScript
-for model context. MCP result signatures require `MCP_TYPESCRIPT_PREAMBLE`.
+for model context, not runtime validation. MCP result declarations are
+self-contained.
 
 ## Lifecycle and limits
 
@@ -142,7 +146,7 @@ CLI `phi --codemode`, or application settings:
 }
 ```
 
-Application settings follow the [feature-block rules](../README.md#settings-reference).
+Application settings follow the [feature-block rules](../README.md#settings).
 SDK `CodemodeConfig::default()` is disabled. `inlineBudget` defaults to `3000`.
 `cache` defaults to `true`: Phi stores compilation artifacts in
 `~/.phi/cache/codemode/`, or `$PHI_CONFIG_DIR/cache/codemode/` when overridden.
@@ -155,10 +159,10 @@ recompilation on the next process start.
 `--no-tools` takes precedence. The tool accepts
 `{"code":"return await tools.Read({path: 'README.md'});"}` and has no default
 script deadline. An explicit `timeout_ms` shares one budget across discovery,
-store loading, sandbox initialization and script execution. Nested calls retain current tool availability, permissions,
-hooks and scheduling. Only script output enters provider tool history; nested
-calls have separate audit records. Successful store writes follow the current
-Transcript branch. Failure diagnostics follow console output before truncation.
+store loading, sandbox initialization and script execution. Nested calls retain
+current tool availability, permissions, hooks and scheduling. Only script
+output enters provider tool history; nested calls have separate audit records.
+Successful store writes follow the current Transcript branch. Failure diagnostics follow console output before truncation.
 Repeated images share one saved file per execution while retaining every image
 block in output.
 
@@ -195,6 +199,15 @@ them through the same governed nested execution path. Discovery includes tool
 guidelines. Codemode discovery does not load direct declarations. ToolSearch can
 load deferred tools for direct model calls from the next request.
 
+`searchTools()` and ToolSearch rank normalized full names and suffixes after
+`__` ahead of BM25 results. For example, `thread_read` matches
+`mcp__app__thread_read`, but `read` does not count as an exact match. This does
+not change registered names or which tools are eligible for discovery.
+
+MCP script declarations describe the full result (`content`, optional
+`structuredContent`, `isError` and `_meta`). The server's `outputSchema` types
+only `structuredContent`, which is `unknown` if no schema is supplied.
+
 MCP tools use the shared `exposure` and `toolExposure` configuration,
 independently of Codemode enablement. The MCP default is `deferred`;
 `direct` tools remain directly declared, while `hidden` tools are neither
@@ -214,7 +227,7 @@ Write, Edit and Bash effects cannot be rolled back by the adapter.
 ## Validation
 
 ```sh
-cargo test -p phi-codemode
+./test.sh focus phi-codemode ''
 cargo clippy -p phi-codemode --all-targets -- -D warnings
 ./test.sh focus phi-codemode timeout
 cargo bench -p phi-codemode --bench runtime -- --mode unmetered --samples 20
