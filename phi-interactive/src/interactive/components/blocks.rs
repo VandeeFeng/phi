@@ -772,6 +772,24 @@ impl ConversationView {
             }
         }
         self.finish_nested_calls(block_id);
+        if !is_error
+            && let Some(details) = details.filter(|details| !details.images.is_empty())
+            && self
+                .tool_block_meta
+                .get(&block_id)
+                .is_some_and(|meta| meta.name == "Read")
+            && let Some(position) = self.block_positions.get(&block_id).copied()
+        {
+            let start = self.blocks.len();
+            for source in &details.images {
+                let id = self
+                    .push_image_block(BlockRole::Event, super::conversation::image_block(source));
+                self.set_block_group(id, block_id);
+            }
+            let images = self.blocks.split_off(start);
+            self.blocks.splice(position + 1..position + 1, images);
+            self.reindex_blocks();
+        }
     }
 
     pub(in crate::interactive) fn refresh_tool_timing(&mut self, now: Instant) -> bool {
@@ -1516,6 +1534,25 @@ mod tests {
         state.set_tool_diff(edit, DiffView::from_prefixed_text("+1 independent edit"));
         assert!(state.block_is_expanded(edit));
         assert_eq!(state.block(edit).unwrap().parent_id, None);
+    }
+
+    #[test]
+    fn read_result_image_stays_with_its_tool_block() {
+        let mut view = ConversationView::default();
+        let read = view.project_tool_block("Read", r#"{"path":"/tmp/image.png"}"#, None);
+        let next = view.project_tool_block("Read", r#"{"path":"/tmp/notes.txt"}"#, None);
+        let details = ToolResultDetails {
+            images: vec![phi_sdk::transcript::ImageSource::Base64 {
+                data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mNgAAIAAAUAAen63NgAAAAASUVORK5CYII=".into(),
+                mime_type: "image/png".into(),
+            }],
+            ..Default::default()
+        };
+        view.project_tool_result(read, "Image: /tmp/image.png", false, Some(&details));
+        assert_eq!(view.blocks[0].id, read);
+        assert_eq!(view.blocks[1].group_id, read);
+        assert!(matches!(view.blocks[1].block.body, BlockBody::Image(_)));
+        assert_eq!(view.blocks[2].id, next);
     }
 
     #[test]

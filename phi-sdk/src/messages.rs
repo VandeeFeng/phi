@@ -1515,6 +1515,7 @@ mod tests {
             api: ProviderApi::OllamaChat,
             reasoning: false,
             input: vec![ModelInput::Text],
+            input_limits: None,
             context_window: 4096,
             max_output_tokens: 1024,
             cost: ModelCost::default(),

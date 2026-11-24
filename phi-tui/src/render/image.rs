@@ -1,6 +1,6 @@
 use std::io::Cursor;
 use std::sync::{
-    Arc,
+    Arc, OnceLock,
     atomic::{AtomicU32, Ordering},
 };
 
@@ -8,8 +8,7 @@ use base64::Engine;
 use image::GenericImageView;
 
 const DEFAULT_MAX_WIDTH: u16 = 60;
-const CELL_WIDTH_PX: u32 = 9;
-const CELL_HEIGHT_PX: u32 = 18;
+const DEFAULT_CELL_PIXELS: (f64, f64) = (9.0, 18.0);
 const KITTY_CHUNK_SIZE: usize = 4096;
 const MAX_IMAGE_DIMENSION: u32 = 16_384;
 const MAX_IMAGE_ALLOCATION: u64 = 256 * 1024 * 1024;
@@ -22,20 +21,32 @@ pub enum ImageProtocol {
     Iterm2,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct TerminalImage {
     inner: Arc<TerminalImageData>,
+    max_width: u16,
+    max_height: Option<u16>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl PartialEq for TerminalImage {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+            && self.max_width == other.max_width
+            && self.max_height == other.max_height
+    }
+}
+
+impl Eq for TerminalImage {}
+
+#[derive(Debug)]
 struct TerminalImageData {
     id: u32,
-    png_base64: String,
+    source_base64: String,
+    source_is_png: bool,
+    kitty_png: OnceLock<Option<String>>,
     mime_type: String,
     width_px: u32,
     height_px: u32,
-    max_width: u16,
-    max_height: Option<u16>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,44 +60,27 @@ impl TerminalImage {
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(data)
             .map_err(|error| anyhow::anyhow!("invalid image Base64: {error}"))?;
-        let mut reader = image::ImageReader::new(Cursor::new(&bytes))
-            .with_guessed_format()
-            .map_err(|error| anyhow::anyhow!("invalid {mime_type} image: {error}"))?;
-        let mut limits = image::Limits::default();
-        limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
-        limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
-        limits.max_alloc = Some(MAX_IMAGE_ALLOCATION);
-        reader.limits(limits);
-        let image = reader
-            .decode()
-            .map_err(|error| anyhow::anyhow!("invalid {mime_type} image: {error}"))?;
-        let (width_px, height_px) = image.dimensions();
-        let png_base64 = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-            data.to_string()
-        } else {
-            let mut png = Cursor::new(Vec::new());
-            image
-                .write_to(&mut png, image::ImageFormat::Png)
-                .map_err(|error| anyhow::anyhow!("failed to convert image to PNG: {error}"))?;
-            base64::engine::general_purpose::STANDARD.encode(png.into_inner())
-        };
+        let (width_px, height_px) = decode_image(&bytes)
+            .map_err(|error| anyhow::anyhow!("invalid {mime_type} image: {error}"))?
+            .dimensions();
         Ok(Self {
             inner: Arc::new(TerminalImageData {
                 id: NEXT_IMAGE_ID.fetch_add(1, Ordering::Relaxed).max(1),
-                png_base64,
+                source_base64: data.to_owned(),
+                source_is_png: bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+                kitty_png: OnceLock::new(),
                 mime_type: mime_type.to_string(),
                 width_px,
                 height_px,
-                max_width: DEFAULT_MAX_WIDTH,
-                max_height: None,
             }),
+            max_width: DEFAULT_MAX_WIDTH,
+            max_height: None,
         })
     }
 
     pub fn with_max_size(mut self, width: u16, height: Option<u16>) -> Self {
-        let image = Arc::make_mut(&mut self.inner);
-        image.max_width = width.max(1);
-        image.max_height = height.map(|height| height.max(1));
+        self.max_width = width.max(1);
+        self.max_height = height.map(|height| height.max(1));
         self
     }
 
@@ -98,18 +92,41 @@ impl TerminalImage {
         self.inner.id
     }
 
-    pub(crate) fn png_base64(&self) -> &str {
-        &self.inner.png_base64
+    pub(crate) fn encoded_len(&self) -> usize {
+        let cached = self.inner.kitty_png.get().and_then(Option::as_ref);
+        self.inner.source_base64.len() + cached.map_or(0, String::len)
     }
 
-    pub(crate) fn cell_size(&self, available_width: u16) -> ImageCellSize {
-        let max_width = available_width.min(self.inner.max_width).max(1);
-        let default_height = max_width.saturating_add(1) / 2;
+    fn kitty_base64(&self) -> Option<&str> {
+        if self.inner.source_is_png {
+            return Some(&self.inner.source_base64);
+        }
+        self.inner
+            .kitty_png
+            .get_or_init(|| {
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(&self.inner.source_base64)
+                    .ok()?;
+                let image = decode_image(&bytes).ok()?;
+                let mut png = Cursor::new(Vec::new());
+                image.write_to(&mut png, image::ImageFormat::Png).ok()?;
+                Some(base64::engine::general_purpose::STANDARD.encode(png.into_inner()))
+            })
+            .as_deref()
+    }
+
+    pub(crate) fn cell_size(
+        &self,
+        available_width: u16,
+        protocol: Option<ImageProtocol>,
+        cell_pixels: Option<(f64, f64)>,
+    ) -> ImageCellSize {
         calculate_cell_size(
-            self.inner.width_px,
-            self.inner.height_px,
-            max_width,
-            self.inner.max_height.unwrap_or(default_height),
+            self.dimensions(),
+            available_width.min(self.max_width).max(1),
+            self.max_height,
+            cell_pixels.unwrap_or(DEFAULT_CELL_PIXELS),
+            protocol,
         )
     }
 
@@ -119,6 +136,16 @@ impl TerminalImage {
             self.inner.mime_type, self.inner.width_px, self.inner.height_px
         )
     }
+}
+
+fn decode_image(bytes: &[u8]) -> image::ImageResult<image::DynamicImage> {
+    let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
+    limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
+    limits.max_alloc = Some(MAX_IMAGE_ALLOCATION);
+    reader.limits(limits);
+    reader.decode()
 }
 
 pub(crate) fn detect_image_protocol() -> Option<ImageProtocol> {
@@ -149,44 +176,39 @@ pub(crate) fn detect_image_protocol() -> Option<ImageProtocol> {
     None
 }
 
-pub(crate) fn encode_kitty(image: &TerminalImage, size: ImageCellSize) -> String {
+pub(crate) fn encode_kitty(image: &TerminalImage, size: ImageCellSize) -> Option<String> {
     let params = format!(
         "a=T,f=100,q=2,C=1,c={},r={},i={}",
         size.columns,
         size.rows,
         image.id()
     );
-    let chunks = image
-        .png_base64()
-        .as_bytes()
-        .chunks(KITTY_CHUNK_SIZE)
-        .collect::<Vec<_>>();
-    if chunks.len() == 1 {
-        return format!(
-            "\x1b_G{params};{}\x1b\\",
-            String::from_utf8_lossy(chunks[0])
-        );
+    let payload = image.kitty_base64()?;
+    let chunks = payload.as_bytes().chunks(KITTY_CHUNK_SIZE);
+    let chunk_count = chunks.len();
+    if chunk_count == 1 {
+        return Some(format!("\x1b_G{params};{payload}\x1b\\"));
     }
-    chunks
-        .iter()
-        .enumerate()
-        .map(|(index, chunk)| {
-            let more = usize::from(index + 1 < chunks.len());
-            let prefix = if index == 0 {
-                format!("\x1b_G{params},m={more};")
-            } else {
-                format!("\x1b_Gm={more};")
-            };
-            format!("{prefix}{}\x1b\\", String::from_utf8_lossy(chunk))
-        })
-        .collect()
+    Some(
+        chunks
+            .enumerate()
+            .map(|(index, chunk)| {
+                let more = usize::from(index + 1 < chunk_count);
+                let prefix = if index == 0 {
+                    format!("\x1b_G{params},m={more};")
+                } else {
+                    format!("\x1b_Gm={more};")
+                };
+                format!("{prefix}{}\x1b\\", String::from_utf8_lossy(chunk))
+            })
+            .collect(),
+    )
 }
 
 pub(crate) fn encode_iterm2(image: &TerminalImage, size: ImageCellSize) -> String {
     format!(
         "\x1b]1337;File=inline=1;width={};height=auto;preserveAspectRatio=1:{}\x07",
-        size.columns,
-        image.png_base64()
+        size.columns, image.inner.source_base64
     )
 }
 
@@ -194,20 +216,61 @@ pub(crate) fn delete_kitty_image(id: u32) -> String {
     format!("\x1b_Ga=d,d=I,i={id},q=2\x1b\\")
 }
 
+pub(crate) fn read_cell_pixels() -> (f64, f64) {
+    terminal_cell_pixels(crossterm::terminal::window_size().ok())
+}
+
+fn terminal_cell_pixels(window: Option<crossterm::terminal::WindowSize>) -> (f64, f64) {
+    match window {
+        Some(window)
+            if ![window.width, window.height, window.columns, window.rows].contains(&0) =>
+        {
+            (
+                f64::from(window.width) / f64::from(window.columns),
+                f64::from(window.height) / f64::from(window.rows),
+            )
+        }
+        _ => DEFAULT_CELL_PIXELS,
+    }
+}
+
 fn calculate_cell_size(
-    width_px: u32,
-    height_px: u32,
+    (width, height): (u32, u32),
     max_width: u16,
-    max_height: u16,
+    max_height: Option<u16>,
+    (cell_width, cell_height): (f64, f64),
+    protocol: Option<ImageProtocol>,
 ) -> ImageCellSize {
-    let width_scale = max_width as f64 * CELL_WIDTH_PX as f64 / width_px.max(1) as f64;
-    let height_scale = max_height as f64 * CELL_HEIGHT_PX as f64 / height_px.max(1) as f64;
+    let width = f64::from(width);
+    let height = f64::from(height);
+    let max_height = max_height
+        .unwrap_or_else(|| (f64::from(max_width) * cell_width / cell_height).ceil() as u16);
+    let width_scale = f64::from(max_width) * cell_width / width;
+    let height_scale = f64::from(max_height) * cell_height / height;
     let scale = width_scale.min(height_scale);
-    ImageCellSize {
-        columns: ((width_px as f64 * scale / CELL_WIDTH_PX as f64).ceil() as u16)
-            .clamp(1, max_width),
-        rows: ((height_px as f64 * scale / CELL_HEIGHT_PX as f64).ceil() as u16)
-            .clamp(1, max_height),
+    let mut columns = ((width * scale / cell_width).ceil() as u16).clamp(1, max_width);
+    let mut rows = ((height * scale / cell_height).ceil() as u16).clamp(1, max_height);
+    if protocol == Some(ImageProtocol::Kitty) {
+        if width_scale <= height_scale {
+            let ideal_rows = f64::from(columns) * cell_width * height / (width * cell_height);
+            rows = less_distorted_count(rows, ideal_rows);
+        } else {
+            let ideal_cols = f64::from(rows) * cell_height * width / (height * cell_width);
+            columns = less_distorted_count(columns, ideal_cols);
+        }
+    }
+    ImageCellSize { columns, rows }
+}
+
+fn less_distorted_count(upper: u16, ideal: f64) -> u16 {
+    let distortion = |count: u16| {
+        let count = f64::from(count);
+        (count / ideal).max(ideal / count)
+    };
+    if upper > 1 && distortion(upper - 1) < distortion(upper) {
+        upper - 1
+    } else {
+        upper
     }
 }
 
@@ -228,12 +291,69 @@ mod tests {
         .unwrap();
 
         assert_eq!(image.dimensions(), (1, 1));
-        assert_eq!(
-            image.cell_size(60),
-            ImageCellSize {
-                columns: 60,
-                rows: 30
+    }
+
+    #[test]
+    fn only_kitty_transcodes_jpeg_to_png() {
+        let mut jpeg = Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(4, 2)
+            .write_to(&mut jpeg, image::ImageFormat::Jpeg)
+            .unwrap();
+        let source = base64::engine::general_purpose::STANDARD.encode(jpeg.into_inner());
+        let image = TerminalImage::from_base64(&source, "image/jpeg").unwrap();
+        let size = ImageCellSize {
+            columns: 4,
+            rows: 1,
+        };
+
+        let iterm = encode_iterm2(&image, size);
+        assert!(iterm.ends_with(&format!(":{source}\x07")));
+        assert_eq!(image.encoded_len(), source.len());
+
+        let kitty = encode_kitty(&image, size).unwrap();
+        let (_, payload) = kitty
+            .strip_suffix("\x1b\\")
+            .unwrap()
+            .split_once(';')
+            .unwrap();
+        let png = base64::engine::general_purpose::STANDARD
+            .decode(payload)
+            .unwrap();
+        assert_eq!(image::guess_format(&png).unwrap(), image::ImageFormat::Png);
+        assert_eq!(decode_image(&png).unwrap().dimensions(), image.dimensions());
+        assert_eq!(image.encoded_len(), source.len() + payload.len());
+    }
+
+    #[test]
+    fn terminal_pixels_and_kitty_rounding_control_image_footprint() {
+        let pixels = terminal_cell_pixels(Some(crossterm::terminal::WindowSize {
+            columns: 80,
+            rows: 30,
+            width: 800,
+            height: 600,
+        }));
+        for (image, max_height, iterm, kitty) in [
+            ((100, 21), None, (20, 3), (20, 2)),
+            ((21, 100), Some(5), (3, 5), (2, 5)),
+            ((100, 100), None, (20, 10), (20, 10)),
+        ] {
+            for (protocol, expected) in [
+                (ImageProtocol::Iterm2, iterm),
+                (ImageProtocol::Kitty, kitty),
+            ] {
+                let size = calculate_cell_size(image, 20, max_height, pixels, Some(protocol));
+                assert_eq!((size.columns, size.rows), expected);
             }
+        }
+        assert_eq!(terminal_cell_pixels(None), DEFAULT_CELL_PIXELS);
+        assert_eq!(
+            terminal_cell_pixels(Some(crossterm::terminal::WindowSize {
+                columns: 80,
+                rows: 24,
+                width: 0,
+                height: 0,
+            })),
+            DEFAULT_CELL_PIXELS
         );
     }
 }

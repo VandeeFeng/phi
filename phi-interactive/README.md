@@ -48,6 +48,9 @@ There is no Dashboard, detached startup, `serve`, or cross-process `attach`. RPC
 | ↑ / ↓, Enter, Ctrl+D | In the execution region: select, open details/output, or stop the selected running execution. |
 | Esc | Close a panel or return from a child view. |
 | Ctrl+O | Toggle details and whole subagent traces; expanding a parent trace shows metadata and tool headers only. |
+| Ctrl+V | Paste copied file paths, a clipboard image, or plain text, in that order. The terminal’s text paste shortcut still works. |
+
+Copied files are pasted as absolute paths. Clipboard images are saved as temporary `phi-clipboard-<uuid>.png` files and pasted as paths for the agent to open with `Read`. They stay available until Phi exits. If your terminal intercepts Ctrl+V, configure it to forward the key to Phi.
 
 `@reviewer inspect` directs a named asynchronous delegation prompt to the master Agent. `@@` is not supported. Master names the primary conversation Agent, not a privileged role. The master Agent chooses the task and an existing working directory from your prompt and invokes the Agent tool. Optional child `role` and `team` are validated by SDK authority and are never inherited. Delegation performs no Git operations; worktree preparation through ordinary command tools remains subject to the active permission and sandbox policy. Child Agents keep separate histories and tool permissions; finishing a task never removes its worktree. The directed prompt is a normal master turn, eligible for its first Memory injection and user-authored Tape keyword anchors.
 

@@ -139,6 +139,8 @@ pub struct Settings {
     pub max_tokens: Option<u64>,
     pub temperature: Option<f64>,
     pub no_tools: Option<bool>,
+    /// Global policy for images opened by the builtin Read tool.
+    pub images: Option<phi_sdk::config::ImageSettings>,
     #[serde(deserialize_with = "deserialize_feature")]
     pub codemode: Option<phi_sdk::config::CodemodeConfig>,
     pub agent: AgentConfig,
@@ -369,6 +371,7 @@ impl From<&Settings> for phi_sdk::config::RuntimeConfig {
             max_tokens: settings.max_tokens,
             temperature: settings.temperature,
             no_tools: settings.no_tools,
+            images: settings.images.unwrap_or_default(),
             agent_background: settings.agent.background.unwrap_or(false),
             no_context_files: settings.no_context_files,
             context_window: settings.context_window,
@@ -870,6 +873,29 @@ mod tests {
     #[test]
     fn settings_do_not_accept_legacy_models_list() {
         assert!(serde_json::from_str::<Settings>(r#"{"models":["test"]}"#).is_err());
+    }
+
+    #[test]
+    fn read_image_settings_are_global_only() {
+        use phi_sdk::config::{ImageSettings, RuntimeConfig};
+
+        let settings = |value| serde_json::from_value::<Settings>(value).unwrap();
+        let global = settings(serde_json::json!({
+            "images": {"autoResize": false},
+        }));
+        let project = settings(serde_json::json!({
+            "images": {"autoResize": true},
+        }));
+        let defaults = RuntimeConfig::from(&Settings::default().merge_project(project.clone()));
+        assert_eq!(defaults.images, ImageSettings::default());
+        let merged = RuntimeConfig::from(&global.merge_project(project));
+        assert!(!merged.images.auto_resize);
+        assert!(
+            serde_json::from_value::<Settings>(serde_json::json!({
+                "images": {"resize": {"maxWidth": 80}},
+            }))
+            .is_err()
+        );
     }
 
     #[test]

@@ -2,6 +2,7 @@
 //! Reusable widget mechanics belong to phi-tui; committed business facts belong to application runtime/SDK.
 
 pub(super) mod blocks;
+mod completion;
 pub(super) mod conversation;
 pub(super) mod footer;
 pub(crate) mod format;

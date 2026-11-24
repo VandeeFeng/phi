@@ -228,6 +228,14 @@ Implementation naming distinguishes availability from permission and preapproval
 
 `TurnToolPolicy.allowances` and `ToolRules::into_allowances()` retain their established SDK names for preapproval intent. These names express preapproval, not a separate authorization concept. Terminology changes must not silently alter serialized fields, public SDK contracts or behavior.
 
+## Read images
+
+`Read` prepares images only after resolved-path authorization. File and decode limits apply whether or not auto-resize is enabled. The accepted model's `inputLimits.images.resize` overrides SDK defaults per field; `maxBytes` limits the Base64 payload, not the source file. If preparation fails, `Read` returns a tool error rather than a successful text result.
+
+Successful results retain the prepared image and any coordinate mapping to the original. Provider history policy projects that result for the target model without reprocessing the canonical image. Direct prompt attachments and terminal previews have separate policies.
+
+Image preparation follows Pi v1.6.0's [`processImage`](https://github.com/earendil-works/pi/blob/v1.6.0/packages/coding-agent/src/utils/image-process.ts) for normalization before optional resizing and [`resizeImageInProcess`](https://github.com/earendil-works/pi/blob/v1.6.0/packages/coding-agent/src/utils/image-resize-core.ts) for its resize defaults, strict Base64 budget, and PNG/JPEG fallback before further shrinking. Phi uses Rust's `image` crate and reports preparation failures as tool errors.
+
 ## Tool composition
 
 Codemode uses the ordinary governed tool pipeline for validation, hooks, permission and scheduling. It cannot call itself or ToolSearch, mutate Tape anchors, or invoke tools requiring durable finalization. These eligibility restrictions apply to discovery as well as dispatch and do not remove direct access to those tools.

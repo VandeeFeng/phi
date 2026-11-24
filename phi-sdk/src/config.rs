@@ -145,6 +145,57 @@ impl Default for CodemodeConfig {
     }
 }
 
+/// Policy for images opened by the builtin `Read` tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct ImageSettings {
+    pub auto_resize: bool,
+}
+
+impl Default for ImageSettings {
+    fn default() -> Self {
+        Self { auto_resize: true }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct ImageResizeLimits {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_width: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_height: Option<u32>,
+    /// Maximum size of the encoded base64 string, not the source file.
+    #[serde(rename = "maxBytes", skip_serializing_if = "Option::is_none")]
+    pub max_base64_bytes: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jpeg_quality: Option<u8>,
+}
+
+impl ImageResizeLimits {
+    pub(crate) fn with_fallback(self, fallback: Self) -> Self {
+        Self {
+            max_width: self.max_width.or(fallback.max_width),
+            max_height: self.max_height.or(fallback.max_height),
+            max_base64_bytes: self.max_base64_bytes.or(fallback.max_base64_bytes),
+            jpeg_quality: self.jpeg_quality.or(fallback.jpeg_quality),
+        }
+    }
+}
+
+/// Model metadata for the `inputLimits.images.resize` configuration path.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ImageInputLimits {
+    pub images: ModelImageLimits,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ModelImageLimits {
+    pub resize: ImageResizeLimits,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct RuntimeConfig {
     /// Application-owned identity captured with effective configuration during execution.
@@ -157,6 +208,7 @@ pub struct RuntimeConfig {
     pub max_tokens: Option<u64>,
     pub temperature: Option<f64>,
     pub no_tools: Option<bool>,
+    pub images: ImageSettings,
     /// Forces new delegations to background without changing admitted work.
     pub agent_background: bool,
     pub no_context_files: Option<bool>,

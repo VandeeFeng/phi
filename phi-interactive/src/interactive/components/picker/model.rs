@@ -1,5 +1,5 @@
+use super::super::completion::matching_arguments;
 use crate::config::SwitchSettings;
-use crate::interactive::completion::matching_arguments;
 use crate::interactive::state::{MenuKind, ModelCatalogNotice, PickerKind, PickerState, UiState};
 use crate::session::Session;
 use phi_tui::{NotifyKind, SelectItem, StyledLine, ThemeColor, text::display_width};

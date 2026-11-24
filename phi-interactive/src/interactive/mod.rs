@@ -16,7 +16,6 @@ use phi_sdk::transcript::Transcript;
 mod agent;
 mod assembly;
 mod commands;
-mod completion;
 mod components;
 mod controller;
 mod diagnostics;
@@ -25,7 +24,7 @@ mod memory;
 mod overlays;
 mod render;
 mod state;
-mod terminal_input;
+mod terminal;
 mod workspace;
 
 use components::format;
@@ -63,7 +62,7 @@ use diagnostics::report_resource_diagnostics;
 use phi_tui::{KeyInput, RuntimeEvent};
 use render::{render_current_target, render_frame, render_if_due};
 use state::{UiState, state_from_session};
-use terminal_input::next_terminal_event;
+use terminal::{clipboard, next_terminal_event};
 
 const PHI_TITLE: &str = "φ";
 const SAVE_STATUS_INTERVAL: Duration = Duration::from_millis(100);
@@ -248,6 +247,7 @@ async fn run(
     let mut terminal_guard = TerminalGuard::enter()?;
     terminal_guard.set_title(&terminal_title)?;
     let mut terminal_events = EventStream::new();
+    let mut clipboard = clipboard::ClipboardReader::default();
     render_current_target(
         &mut renderer,
         &mut subagents,
@@ -422,6 +422,35 @@ async fn run(
         } else {
             &no_agents
         };
+        if let Some(paste) = clipboard.poll().await {
+            match paste {
+                Ok(clipboard::ClipboardPaste::Files(paths)) => {
+                    components::input::paste_file_paths(&mut state, &paths, supported_agents);
+                }
+                Ok(clipboard::ClipboardPaste::Image(image)) => {
+                    match clipboard.retain_image(image) {
+                        Ok(path) => components::input::paste_file_paths(
+                            &mut state,
+                            &[path],
+                            supported_agents,
+                        ),
+                        Err(error) => state.notify(
+                            NotifyKind::Warning,
+                            format!("Failed to paste clipboard image path: {error}"),
+                        ),
+                    }
+                }
+                Ok(clipboard::ClipboardPaste::Text(text)) => {
+                    components::input::paste_text(&mut state, &text, supported_agents);
+                }
+                Ok(clipboard::ClipboardPaste::Empty) => {}
+                Err(error) => state.notify(
+                    NotifyKind::Warning,
+                    format!("Failed to paste from clipboard: {error}"),
+                ),
+            }
+            needs_render = true;
+        }
         state.runtime.request_render_when(needs_render);
         needs_render = false;
         if prompt_opened {
@@ -465,6 +494,15 @@ async fn run(
             match action {
                 UiAction::None | UiAction::SurfaceKey { .. } => {}
                 UiAction::Resize => needs_render = true,
+                UiAction::PasteClipboard => {
+                    if let Err(error) = clipboard.start_read() {
+                        state.notify(
+                            NotifyKind::Warning,
+                            format!("Failed to paste from clipboard: {error}"),
+                        );
+                    }
+                    needs_render = true;
+                }
                 UiAction::RunExtensionKeybinding(id) => {
                     if state
                         .picker

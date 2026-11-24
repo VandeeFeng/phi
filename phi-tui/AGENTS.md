@@ -43,6 +43,7 @@ Do not add Phi sessions, providers, tools, permissions, MCP, memory, SDK runtime
 - TUI `Transcript` is a display model, never the SDK transcript. `TrackedBlock` owns display mutation/clocks, not domain identity/routing/retirement; follow the existing [display transcript contract](../docs/tui/design-tui.md#display-transcript).
 - Invalidate derived layout for semantic changes, not storage handoffs. Reuse existing transcript caches rather than adding parallel cache owners.
 - Keep retained-history identity separate from bounded paint-tail coordinates. Renderer alone reconciles append versus replacement; acknowledge history only after successful output.
+- Measure image footprints during layout from one terminal geometry snapshot per frame. Diff and paint reuse the measured footprint; neither queries geometry per image.
 - Keep `BlockBody` centralized and semantic; raw log-like content uses `BlockBody::Log`.
 - Diff widgets render `DiffView` data only; do not add old/new file comparison, patch generation, or editor-navigation logic to `phi-tui`.
 - Do not expose the erased mounted-widget runtime.

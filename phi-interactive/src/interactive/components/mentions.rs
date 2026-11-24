@@ -309,7 +309,7 @@ fn match_agents<'a>(
             let name = agent.name.to_lowercase();
             query.is_empty()
                 || name.contains(&query)
-                || crate::interactive::completion::fuzzy_match(&name, &query).is_some()
+                || super::completion::fuzzy_match(&name, &query).is_some()
         })
         .take(MAX_MENTIONS)
         .collect()
@@ -389,7 +389,7 @@ fn match_files(files: &[String], query: &str, limit: usize) -> Vec<String> {
     let mut matches = files
         .iter()
         .filter_map(|path| {
-            crate::interactive::completion::completion_match_key(path, query)
+            super::completion::completion_match_key(path, query)
                 .map(|(gaps, length)| (gaps, length, path.clone()))
         })
         .collect::<Vec<_>>();

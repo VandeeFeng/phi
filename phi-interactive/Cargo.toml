@@ -13,6 +13,10 @@ phi-sdk = { path = "../phi-sdk" }
 phi-remote = { path = "../phi-remote" }
 phi-tui = { path = "../phi-tui" }
 anyhow = "1"
+arboard = { version = "3.7", default-features = false, features = ["image-data", "wayland-data-control"] }
+# Clipboard files use UUID names and disable tempfile's random suffix.
+tempfile = { version = "3", default-features = false }
+image = { version = "0.25", default-features = false, features = ["png"] }
 clap = { version = "4", features = ["derive", "env"] }
 compact_str = { version = "0.10", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }

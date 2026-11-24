@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{cell::OnceCell, sync::Arc};
 
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -136,25 +136,59 @@ pub(crate) fn minimum_row_bytes(width: u16) -> usize {
     (usize::from(width) * CELL_BYTES + ROW_BYTES) * ALLOCATION_ALLOWANCE_FACTOR
 }
 
-pub(crate) fn line_footprint(line: &StyledLine, width: u16) -> HistoryFootprint {
-    let styles = line
-        .segments
-        .len()
-        .max(1)
-        .saturating_mul(STYLE_ALLOWANCE_BYTES);
-    let graphemes = if line.text.bytes().all(|byte| (b' '..=b'~').contains(&byte)) {
-        0
-    } else {
-        line.text.graphemes(true).map(grapheme_bytes).sum::<usize>()
-    };
-    let (rows, image_bytes) = image_footprint(line, width);
-    let terminal_bytes = minimum_row_bytes(width)
-        .saturating_mul(rows)
-        .saturating_add((styles + graphemes).saturating_mul(ALLOCATION_ALLOWANCE_FACTOR));
-    HistoryFootprint {
-        terminal_bytes,
-        resident_bytes: resident_line_bytes(line),
-        image_bytes,
+pub(crate) struct HistoryMeasure {
+    width: u16,
+    cell_pixels: OnceCell<(f64, f64)>,
+}
+
+impl HistoryMeasure {
+    pub(crate) fn new(width: u16) -> Self {
+        Self {
+            width,
+            cell_pixels: OnceCell::new(),
+        }
+    }
+
+    pub(crate) fn line(&self, line: &StyledLine) -> HistoryFootprint {
+        let styles = line
+            .segments
+            .len()
+            .max(1)
+            .saturating_mul(STYLE_ALLOWANCE_BYTES);
+        let graphemes = if line.text.bytes().all(|byte| (b' '..=b'~').contains(&byte)) {
+            0
+        } else {
+            line.text.graphemes(true).map(grapheme_bytes).sum::<usize>()
+        };
+        let (rows, image_bytes) = self.image_footprint(line);
+        let terminal_bytes = minimum_row_bytes(self.width)
+            .saturating_mul(rows)
+            .saturating_add((styles + graphemes).saturating_mul(ALLOCATION_ALLOWANCE_FACTOR));
+        HistoryFootprint {
+            terminal_bytes,
+            resident_bytes: resident_line_bytes(line),
+            image_bytes,
+        }
+    }
+
+    fn image_footprint(&self, line: &StyledLine) -> (usize, usize) {
+        let Some(image) = &line.image else {
+            return (1, 0);
+        };
+        let available = self
+            .width
+            .saturating_sub(crate::text::display_width(&line.text) as u16)
+            .max(1);
+        let (columns, rows) = image.dimensions();
+        let decoded = (columns as usize)
+            .saturating_mul(rows as usize)
+            .saturating_mul(4);
+        let cell_pixels = *self.cell_pixels.get_or_init(super::image::read_cell_pixels);
+        (
+            // Without Kitty rounding, this reserves at least as many rows as either protocol uses.
+            usize::from(image.cell_size(available, None, Some(cell_pixels)).rows),
+            decoded.saturating_add(image.encoded_len()),
+        )
     }
 }
 
@@ -165,23 +199,6 @@ fn grapheme_bytes(grapheme: &str) -> usize {
     }
     codepoints.div_ceil(GRAPHEME_CHUNK_CODEPOINTS) * GRAPHEME_CHUNK_CODEPOINTS * CODEPOINT_BYTES
         + GRAPHEME_METADATA_BYTES
-}
-
-fn image_footprint(line: &StyledLine, width: u16) -> (usize, usize) {
-    let Some(image) = &line.image else {
-        return (1, 0);
-    };
-    let available = width
-        .saturating_sub(crate::text::display_width(&line.text) as u16)
-        .max(1);
-    let (columns, rows) = image.dimensions();
-    let decoded = (columns as usize)
-        .saturating_mul(rows as usize)
-        .saturating_mul(4);
-    (
-        image.cell_size(available).rows as usize,
-        decoded.saturating_add(image.png_base64().len()),
-    )
 }
 
 pub(crate) fn resident_lines_bytes(lines: &[StyledLine]) -> usize {
@@ -205,6 +222,28 @@ mod tests {
     use crate::{StyledSegment, ThemeColor};
 
     #[test]
+    fn history_uses_one_geometry_for_new_image_rows() {
+        let measure = HistoryMeasure::new(80);
+        let text = measure.line(&StyledLine::new("text", ThemeColor::Default));
+        assert!(measure.cell_pixels.get().is_none());
+
+        let image = crate::TerminalImage::from_base64(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+            "image/png",
+        ).unwrap();
+        measure.cell_pixels.set((10.0, 25.0)).unwrap();
+        for (columns, rows) in [(20, 8), (40, 16), (60, 24)] {
+            let line = StyledLine::image(image.clone().with_max_size(columns, None));
+            let measured = measure.line(&line);
+            assert_eq!(
+                measured.terminal_bytes - text.terminal_bytes,
+                (rows - 1) * minimum_row_bytes(80)
+            );
+            assert_eq!(measured.image_bytes, 4 + image.encoded_len());
+        }
+    }
+
+    #[test]
     fn default_budget_is_eighty_percent_of_ghostty_1_3() {
         assert_eq!(HistoryBudget::default().terminal_bytes, 8_000_000);
         assert_eq!(
@@ -218,15 +257,11 @@ mod tests {
         let plain = StyledLine::new("abc", ThemeColor::Default);
         let complex = StyledLine::new("a\u{301}b\u{301}c\u{301}", ThemeColor::Default);
         let styled = StyledLine::segments([("a", ThemeColor::Success), ("bc", ThemeColor::Error)]);
-        assert!(
-            line_footprint(&complex, 80).terminal_bytes > line_footprint(&plain, 80).terminal_bytes
-        );
-        assert!(
-            line_footprint(&styled, 80).terminal_bytes > line_footprint(&plain, 80).terminal_bytes
-        );
-        assert!(
-            line_footprint(&plain, 160).terminal_bytes > line_footprint(&plain, 80).terminal_bytes
-        );
+        let measure = HistoryMeasure::new(80);
+        let plain_bytes = measure.line(&plain).terminal_bytes;
+        assert!(measure.line(&complex).terminal_bytes > plain_bytes);
+        assert!(measure.line(&styled).terminal_bytes > plain_bytes);
+        assert!(HistoryMeasure::new(160).line(&plain).terminal_bytes > plain_bytes);
     }
 
     #[test]
@@ -265,7 +300,7 @@ mod tests {
                     let graphemes = line.text.graphemes(true).map(grapheme_bytes).sum::<usize>();
                     let styles = line.segments.len().max(1) * STYLE_ALLOWANCE_BYTES;
                     assert_eq!(
-                        line_footprint(&line, width),
+                        HistoryMeasure::new(width).line(&line),
                         HistoryFootprint {
                             terminal_bytes: minimum_row_bytes(width)
                                 + (styles + graphemes) * ALLOCATION_ALLOWANCE_FACTOR,
@@ -285,9 +320,8 @@ mod tests {
         let linked = StyledLine::rich_segments([StyledSegment::new("label", ThemeColor::Default)
             .with_link_uri(Some("https://example.com/destination".to_string()))]);
 
-        assert!(
-            line_footprint(&linked, 80).resident_bytes > line_footprint(&plain, 80).resident_bytes
-        );
+        let measure = HistoryMeasure::new(80);
+        assert!(measure.line(&linked).resident_bytes > measure.line(&plain).resident_bytes);
     }
 
     #[test]

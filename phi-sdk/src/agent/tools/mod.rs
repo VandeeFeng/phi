@@ -298,7 +298,7 @@ mod tests {
         let sandbox = Arc::new(crate::sandbox::Sandbox::new(false, &root).unwrap());
         let write = WriteTool::new(None, root.clone(), sandbox.clone());
         let edit = EditTool::new(None, root.clone(), sandbox);
-        let read = ReadTool::new(None, root.clone());
+        let read = ReadTool::new(None, root.clone(), Some(Default::default()));
         let (release, released) = tokio::sync::oneshot::channel();
         let held = with_file_mutation_queue(path, async { released.await.unwrap() });
         tokio::pin!(held);

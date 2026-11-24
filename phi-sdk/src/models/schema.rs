@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::config::ImageInputLimits;
 use crate::provider::ProviderApi;
 
 pub const MODEL_CATALOG_SCHEMA_VERSION: u32 = 2;
@@ -17,6 +18,8 @@ pub struct ModelDescriptor {
     pub api: ProviderApi,
     pub reasoning: bool,
     pub input: Vec<ModelInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_limits: Option<ImageInputLimits>,
     pub context_window: u64,
     pub max_output_tokens: u64,
     pub cost: ModelCost,
@@ -147,6 +150,8 @@ pub struct UserProviderConfig {
 pub struct ModelOverride {
     pub reasoning: Option<bool>,
     pub input: Option<Vec<ModelInput>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_limits: Option<ImageInputLimits>,
     pub context_window: Option<u64>,
     #[serde(rename = "maxTokens")]
     pub max_output_tokens: Option<u64>,
@@ -222,6 +227,7 @@ mod tests {
             api: ProviderApi::OpenAiResponses,
             reasoning: true,
             input: vec![ModelInput::Text],
+            input_limits: None,
             context_window: 128_000,
             max_output_tokens: 16_384,
             cost: ModelCost::default(),

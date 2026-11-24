@@ -593,6 +593,12 @@ fn apply_override(model: &mut ModelDescriptor, patch: ModelOverride) {
     if let Some(value) = patch.input {
         model.input = value;
     }
+    if let Some(mut limits) = patch.input_limits {
+        if let Some(previous) = model.input_limits {
+            limits.images.resize = limits.images.resize.with_fallback(previous.images.resize);
+        }
+        model.input_limits = Some(limits);
+    }
     if let Some(value) = patch.context_window {
         model.context_window = value;
     }
@@ -628,6 +634,7 @@ fn custom_descriptor(
         api,
         reasoning,
         input: patch.input.unwrap_or_else(|| vec![ModelInput::Text]),
+        input_limits: patch.input_limits,
         context_window,
         max_output_tokens,
         cost,
@@ -812,10 +819,56 @@ mod tests {
             api: ProviderApi::OpenAiResponses,
             reasoning: false,
             input: vec![ModelInput::Text],
+            input_limits: None,
             context_window: 128_000,
             max_output_tokens: 32_000,
             cost: ModelCost::default(),
         }
+    }
+
+    #[test]
+    fn read_image_limits_are_optional_and_overridable_per_field() {
+        let mut model = descriptor();
+        let existing_descriptor = serde_json::to_value(&model).unwrap();
+        assert!(existing_descriptor.get("inputLimits").is_none());
+        assert_eq!(
+            serde_json::from_value::<ModelDescriptor>(existing_descriptor).unwrap(),
+            model
+        );
+
+        let patch = |resize| {
+            serde_json::from_value::<ModelOverride>(serde_json::json!({
+                "inputLimits": {"images": {"resize": resize}},
+            }))
+            .unwrap()
+        };
+        apply_override(
+            &mut model,
+            patch(serde_json::json!({"maxWidth": 900, "maxHeight": 800})),
+        );
+        apply_override(&mut model, patch(serde_json::json!({"maxHeight": 700})));
+        let limits = model.input_limits.unwrap().images.resize;
+        assert_eq!(limits.max_width, Some(900));
+        assert_eq!(limits.max_height, Some(700));
+        assert_eq!(limits.max_base64_bytes, None);
+        assert_eq!(model.input, vec![ModelInput::Text]);
+
+        let custom = custom_descriptor(
+            "local",
+            "test".into(),
+            ProviderApi::OpenAiCompletions,
+            patch(serde_json::json!({"maxBytes": 1_250_000})),
+        )
+        .unwrap();
+        assert_eq!(
+            custom.input_limits.unwrap().images.resize.max_base64_bytes,
+            Some(1_250_000)
+        );
+        let serialized = serde_json::to_value(&custom).unwrap();
+        assert_eq!(
+            serialized["inputLimits"]["images"]["resize"],
+            serde_json::json!({"maxBytes": 1_250_000})
+        );
     }
 
     #[test]

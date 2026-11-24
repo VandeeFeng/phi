@@ -1680,12 +1680,139 @@ fn codemode_response(request: &serde_json::Value, code: &str) -> serde_json::Val
 }
 
 #[tokio::test]
-async fn codemode_images_allow_continuation_and_replay() {
-    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=";
+async fn read_image_from_submitted_path() {
+    use crate::transcript::{ContentBlock, ImageSource};
+    use base64::Engine as _;
+
+    // Explicit model width wins over the Read fallback, regardless of terminal size.
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAD6AAAAABCAYAAADKd1GgAAAAJUlEQVR4nO3BAQEAAACCIP+vriFAAQAAAAAAAAAAAAAAAAAAwA0+gQABLBLE0QAAAABJRU5ErkJggg==";
+    let root = std::env::temp_dir().join(format!("phi-read-image-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(
+        root.join("pixel.png"),
+        base64::engine::general_purpose::STANDARD
+            .decode(PNG)
+            .unwrap(),
+    )
+    .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let base = instance_for_provider(&root, address, false).await;
+    let path = root.join("image-model.json");
+    std::fs::write(&path, json!({"providers":{"local":{"api":"openai-completions",
+        "baseUrl":format!("http://{address}/v1"),"models":{"test":{"contextWindow":128000,"input":["text","image"],
+        "inputLimits":{"images":{"resize":{"maxWidth":1200}}}}}}}}).to_string()).unwrap();
+    let catalog = crate::models::ModelCatalog::load(crate::models::ModelCatalogOptions {
+        store_path: root.join("image-store.json"),
+        user_paths: vec![path],
+        offline: true,
+    })
+    .unwrap();
+    let phi = base.phi.clone().with_runtime_services(
+        base.phi
+            .runtime_services
+            .clone()
+            .model_catalog(Arc::new(catalog)),
+    );
+    let instance = base
+        .manager
+        .insert(
+            phi.agent_instance_builder()
+                .working_dir(root.clone())
+                .build()
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+    let (sender, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(mock_provider(listener, sender, |request| {
+        if request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| message["role"] == "tool")
+        {
+            completion(request)
+        } else {
+            json!({"id":"image-read", "model":"test", "choices":[{"delta":{"tool_calls":[{
+                "index":0,"id":"read-image","type":"function","function":{
+                    "name":"Read","arguments":json!({"path":"pixel.png"}).to_string()
+                }
+            }]},"finish_reason":"tool_calls"}]})
+        }
+    }));
+
+    let transcript = submit_prompt(&instance, "Inspect pixel.png").await;
+    let (text, data, mime_type) = transcript
+        .entries
+        .iter()
+        .find_map(|entry| {
+            let TranscriptEntryKind::Message {
+                message:
+                    AgentMessage::ToolResult {
+                        tool_name,
+                        content,
+                        is_error: false,
+                        ..
+                    },
+            } = &entry.kind
+            else {
+                return None;
+            };
+            match content.as_slice() {
+                [
+                    ContentBlock::Text { text, .. },
+                    ContentBlock::Image {
+                        source: ImageSource::Base64 { data, mime_type },
+                    },
+                ] if tool_name == "Read" => Some((text, data, mime_type)),
+                _ => None,
+            }
+        })
+        .expect("Read should commit a resized image");
+    assert!(text.contains("Resized from 4000x1 to 1200x1"));
+    assert!(text.contains("x=3.333333, y=1.000000"));
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD
+            .encode(std::fs::read(root.join("pixel.png")).unwrap()),
+        PNG
+    );
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .unwrap();
+    let image = image::load_from_memory(&bytes).unwrap();
+    assert_eq!((image.width(), image.height()), (1200, 1));
+    let first = requests.try_recv().unwrap();
+    assert!(!first["messages"].to_string().contains("data:image/"));
+    let next = requests.try_recv().unwrap();
+    let url = format!("data:{mime_type};base64,{data}");
+    assert!(next["messages"].as_array().unwrap().iter().any(|message| {
+        message["content"].as_array().is_some_and(|blocks| {
+            blocks
+                .iter()
+                .any(|block| block["type"] == "image_url" && block["image_url"]["url"] == url)
+        })
+    }));
+
+    base.manager.shutdown().await.unwrap();
+    server.abort();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn codemode_read_images_allow_continuation_and_replay() {
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
     for input in [vec!["text", "image"], vec!["text"]] {
         let root = std::path::Path::new("/tmp")
             .join(format!("phi-codemode-images-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("notes.txt"), "image notes").unwrap();
+        std::fs::write(
+            root.join("pixel.png"),
+            base64::Engine::decode(&base64::engine::general_purpose::STANDARD, PNG).unwrap(),
+        )
+        .unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let base = instance_for_provider(&root, address, false).await;
@@ -1717,9 +1844,16 @@ async fn codemode_images_allow_continuation_and_replay() {
             } else {
                 codemode_response(
                     request,
-                    &format!(
-                        "text('before'); image('data:image/png;base64,{PNG}'); text('after');"
-                    ),
+                    r#"const signature = await describeTool('Read');
+                     for (const part of ['Promise<string | {', 'type: "image"', 'data: string', 'mimeType: string', 'note: string']) {
+                         if (!signature.includes(part)) throw new Error(`Unexpected Read signature: ${signature}`);
+                     }
+                     const notes = await tools.Read({path: 'notes.txt'});
+                     if (typeof notes !== 'string' || !notes.includes('image notes')) throw new Error('expected text');
+                     text('before');
+                     const result = await tools.Read({path: 'pixel.png'});
+                     if (result.type !== 'image') throw new Error(JSON.stringify(result));
+                     text(result.note); image(result); text('after');"#,
                 )
             }
         }));
@@ -1733,28 +1867,8 @@ async fn codemode_images_allow_continuation_and_replay() {
                     .unwrap(),
             )
             .unwrap();
-        for prompt in ["show image", "replay image"] {
-            instance
-                .submit(TurnPrompt {
-                    prompt: prompt.into(),
-                    source: UserPromptSubmitSource::Sdk,
-                    images: vec![],
-                    injected_context: vec![],
-                    tool_policy: Default::default(),
-                })
-                .await
-                .unwrap();
-            let view =
-                tokio::time::timeout(Duration::from_secs(30), instance.wait_for_quiescence(None))
-                    .await
-                    .unwrap()
-                    .unwrap();
-            assert!(
-                view.snapshot.latest_error.is_none(),
-                "{:?}",
-                view.snapshot.latest_error
-            );
-        }
+        submit_prompt(&instance, "show image").await;
+        submit_prompt(&instance, "replay image").await;
         let requests = std::iter::from_fn(|| requests.try_recv().ok()).collect::<Vec<_>>();
         assert_eq!(requests.len(), 3);
         for request in &requests[1..] {
@@ -1764,6 +1878,14 @@ async fn codemode_images_allow_continuation_and_replay() {
                 .position(|message| message["role"] == "tool")
                 .unwrap();
             assert!(messages[tool]["content"].is_string());
+            assert!(
+                messages[tool]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Script completed"),
+                "{}",
+                messages[tool]["content"]
+            );
             let attached_image = messages.iter().any(|message| {
                 message["role"] == "user"
                     && message["content"].as_array().is_some_and(|content| {
@@ -1776,6 +1898,13 @@ async fn codemode_images_allow_continuation_and_replay() {
                     })
             });
             assert_eq!(attached_image, input.contains(&"image"));
+            assert_eq!(
+                messages[tool]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("image omitted"),
+                !input.contains(&"image")
+            );
             if input.contains(&"image") {
                 assert_eq!(messages[tool + 1]["role"], "user");
                 let content = messages[tool + 1]["content"].as_array().unwrap();

@@ -101,6 +101,22 @@ Phi loads global `~/.phi/settings.json`, then the current directory's `.phi/sett
 
 Reload an active standalone session with `/reload` after editing settings.
 
+### Images opened by Read
+
+`Read` prepares images for the model without modifying the source file or changing terminal preview sizing. Global `settings.json` defaults:
+
+```json
+{
+  "images": {
+    "autoResize": true
+  }
+}
+```
+
+In `~/.phi/models.json`, set `inputLimits.images.resize` per model to override `maxWidth` and `maxHeight` (2000 pixels each by default), `maxBytes` (a strict 4.5 MiB limit on the Base64 payload by default), or `jpegQuality` (initial quality 80 by default).
+
+Set `images.autoResize` to `false` to skip resizing and recompression for these limits. Format conversion (e.g. BMP to PNG) and `Read`'s file and decode limits still apply. This setting does not affect images attached directly to a prompt.
+
 ### Switches: reusable working presets
 
 A switch groups a provider, model, thinking level, mode, and optional prompt override under one name. Instead of reconfiguring each value separately, choose the preset for the current task and change back when you are done. Add `switches` to `~/.phi/settings.json` (or your project's `.phi/settings.json`):

@@ -9,11 +9,11 @@ use phi_tui::{
 };
 
 use super::super::state::{PickerKind, PickerState, UiState};
+use super::completion::{fuzzy_match, matching_arguments, matching_commands};
 use super::mentions::{complete_mention, file_mention_context};
 use super::picker::model;
 use super::picker::session::{ResumePickerAction, handle_resume_picker_input};
 use crate::commands::{SlashCommand, SlashCommandSource};
-use crate::interactive::completion::{fuzzy_match, matching_arguments, matching_commands};
 use crate::runtime::attachment::AgentCatalog;
 
 #[derive(Debug, Clone, Default)]
@@ -294,6 +294,7 @@ pub(crate) enum UiAction {
         key: KeyInput,
     },
     Resize,
+    PasteClipboard,
     RunExtensionKeybinding(phi_sdk::extension::ExtensionKeybindingId),
     Submit {
         query_prompt: QueryPrompt,
@@ -458,6 +459,14 @@ fn route_surface_key(
     agents: &AgentCatalog,
 ) -> anyhow::Result<UiAction> {
     state.runtime.request_interactive_render();
+    if key == KeyInput::Ctrl('v')
+        && matches!(
+            surface,
+            InputSurfaceKind::Editor | InputSurfaceKind::SlashMenu | InputSurfaceKind::FileMentions
+        )
+    {
+        return Ok(UiAction::PasteClipboard);
+    }
     match surface {
         InputSurfaceKind::Picker => Ok(handle_picker_key(state, key)),
         InputSurfaceKind::FileMentions => {
@@ -1086,6 +1095,40 @@ fn submit(
         history_entry,
         dispatch,
     })
+}
+
+pub(in crate::interactive) fn paste_text(state: &mut UiState, text: &str, agents: &AgentCatalog) {
+    state.editor.insert_paste(text);
+    refresh_after_paste(state, agents);
+}
+
+pub(in crate::interactive) fn paste_file_paths(
+    state: &mut UiState,
+    paths: &[String],
+    agents: &AgentCatalog,
+) {
+    let (before, after) = state.editor.text().split_at(state.editor.cursor());
+    let joined = paths.join("\n");
+    let leading = if before.ends_with(|c: char| !c.is_whitespace()) {
+        " "
+    } else {
+        ""
+    };
+    let trailing = if after.starts_with(|c: char| !c.is_whitespace()) {
+        " "
+    } else {
+        ""
+    };
+    state.editor.insert(&format!("{leading}{joined}{trailing}"));
+    refresh_after_paste(state, agents);
+}
+
+fn refresh_after_paste(state: &mut UiState, agents: &AgentCatalog) {
+    if state.file_mentions.is_path_menu() {
+        state.file_mentions.close();
+    }
+    update_completion_menus(state, agents);
+    clamp_slash_selection(state);
 }
 
 fn update_completion_menus(state: &mut UiState, agents: &AgentCatalog) {
@@ -1895,6 +1938,35 @@ mod tests {
         assert!(state.slash_menu.open);
         handle_text_key(&mut state, KeyInput::ShiftEnter, &agents);
         assert_eq!(state.editor.text(), "/\n");
+    }
+
+    #[test]
+    fn clipboard_paths_submit_as_plain_text() {
+        let mut state = UiState::default();
+        let agents = AgentCatalog::default();
+        let paths = ["/tmp/copied.png".into(), "/tmp/a file.txt".into()];
+        state.editor.set_text("seeboth");
+        for _ in 0..4 {
+            state.editor.move_left();
+        }
+        let action = route_surface_key(
+            &mut state,
+            InputSurfaceKind::Editor,
+            KeyInput::Ctrl('v'),
+            &mut None,
+            &agents,
+        )
+        .unwrap();
+        assert!(matches!(action, UiAction::PasteClipboard));
+        paste_file_paths(&mut state, &paths, &agents);
+        let action = submit(
+            &mut state,
+            &agents,
+            phi_sdk::turn::SubmissionDispatch::Steer,
+        )
+        .unwrap();
+        assert!(matches!(action, UiAction::Submit { query_prompt, .. }
+            if query_prompt.user_prompt == format!("see {}\n{} both", paths[0], paths[1])));
     }
 
     #[test]

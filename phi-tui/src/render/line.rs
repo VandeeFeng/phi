@@ -104,6 +104,7 @@ pub struct StyledLine {
     pub segments: Vec<StyledSegment>,
     pub image: Option<TerminalImage>,
     pub(crate) image_owner: Option<u32>,
+    pub(super) image_size: Option<super::image::ImageCellSize>,
 }
 
 impl StyledLine {
@@ -116,6 +117,7 @@ impl StyledLine {
             segments: Vec::new(),
             image: None,
             image_owner: None,
+            image_size: None,
         }
     }
 
@@ -148,6 +150,7 @@ impl StyledLine {
             segments,
             image: None,
             image_owner: None,
+            image_size: None,
         }
     }
 

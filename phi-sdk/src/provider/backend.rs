@@ -85,12 +85,12 @@ impl ProviderHistoryPolicy {
                     result
                         .content
                         .retain(|block| !matches!(block, ToolResultContent::Image(_)));
-                    if result.content.is_empty() {
-                        result.content.push(ToolResultContent::text(match self {
-                            Self::Attached => "(see attached image)",
-                            _ => "(image omitted: model does not accept images)",
-                        }));
-                    }
+                    let notice = match self {
+                        Self::TextOnly => "(image omitted: model does not accept images)",
+                        Self::Attached if result.content.is_empty() => "(see attached image)",
+                        _ => continue,
+                    };
+                    result.content.push(ToolResultContent::text(notice));
                 }
             }
             prepared.push(message);
@@ -691,6 +691,7 @@ mod tests {
             api,
             reasoning: false,
             input: vec![crate::models::ModelInput::Text],
+            input_limits: None,
             context_window: 128_000,
             max_output_tokens: 16_384,
             cost: crate::models::ModelCost::default(),

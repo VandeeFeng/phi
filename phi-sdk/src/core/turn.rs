@@ -1,7 +1,10 @@
 pub use crate::context::InjectedContext;
 use crate::core::lifecycle::UserPromptSubmitSource;
 use crate::transcript::UserContentBlock;
-use base64::Engine;
+use crate::utils::image::{
+    MAX_IMAGE_BYTES, detect_image_mime_type, encode_base64, is_supported_image_mime_type,
+    validate_base64_image,
+};
 use std::path::Path;
 
 /// Controls how accepted submissions are drained from a Steer or Follow-up queue.
@@ -45,8 +48,6 @@ pub struct TurnPrompt {
     #[serde(default)]
     pub tool_policy: TurnToolPolicy,
 }
-
-const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -138,10 +139,7 @@ impl ImageInput {
             detect_image_mime_type(&data).ok_or_else(|| ImageInputError::UnsupportedFormat {
                 path: path.to_path_buf(),
             })?;
-        Ok(Self::base64(
-            base64::engine::general_purpose::STANDARD.encode(data),
-            mime_type,
-        ))
+        Ok(Self::base64(encode_base64(&data), mime_type))
     }
 
     pub(crate) fn validate(&self) -> Result<(), ImageInputError> {
@@ -177,55 +175,10 @@ pub(crate) enum CoreTurnPreparation {
     Handled { reason: Option<String> },
 }
 
-fn validate_base64_image(data: &str, mime_type: &str) -> Result<(), ImageInputError> {
-    if !is_supported_image_mime_type(mime_type) {
-        return Err(ImageInputError::UnsupportedMimeType {
-            mime_type: mime_type.to_string(),
-        });
-    }
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(data)
-        .map_err(|source| ImageInputError::InvalidBase64 { source })?;
-    if bytes.len() > MAX_IMAGE_BYTES {
-        return Err(ImageInputError::TooLarge {
-            actual_bytes: bytes.len(),
-            max_bytes: MAX_IMAGE_BYTES,
-        });
-    }
-    let detected = detect_image_mime_type(&bytes);
-    if detected != Some(mime_type) {
-        return Err(ImageInputError::MimeTypeMismatch {
-            declared: mime_type.to_string(),
-            detected: detected.map(ToString::to_string),
-        });
-    }
-    Ok(())
-}
-
-fn is_supported_image_mime_type(mime_type: &str) -> bool {
-    matches!(
-        mime_type,
-        "image/jpeg" | "image/png" | "image/gif" | "image/webp"
-    )
-}
-
-fn detect_image_mime_type(data: &[u8]) -> Option<&'static str> {
-    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
-        Some("image/png")
-    } else if data.starts_with(b"\xff\xd8\xff") {
-        Some("image/jpeg")
-    } else if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
-        Some("image/gif")
-    } else if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP" {
-        Some("image/webp")
-    } else {
-        None
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine;
 
     #[test]
     fn local_image_is_snapshotted_as_valid_base64() {

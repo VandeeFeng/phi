@@ -1333,6 +1333,7 @@ mod tests {
             api,
             reasoning: false,
             input: vec![crate::models::ModelInput::Text],
+            input_limits: None,
             context_window: 128_000,
             max_output_tokens: 16_384,
             cost: Default::default(),

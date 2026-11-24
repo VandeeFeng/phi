@@ -4,7 +4,7 @@ use crossterm::event::Event;
 use futures_util::{Stream, StreamExt};
 use phi_tui::{KeyInput, RuntimeEvent};
 
-pub(super) async fn next_terminal_event(
+pub(in crate::interactive) async fn next_terminal_event(
     events: &mut (impl Stream<Item = io::Result<Event>> + Unpin),
     timeout: Duration,
 ) -> anyhow::Result<RuntimeEvent> {

@@ -797,6 +797,7 @@ fn test_model_catalog() -> Arc<crate::models::ModelCatalog> {
         api: crate::provider::ProviderApi::OpenAiCodexResponses,
         reasoning: true,
         input: vec![crate::models::ModelInput::Text],
+        input_limits: None,
         context_window: 272_000,
         max_output_tokens: 128_000,
         cost: crate::models::ModelCost::default(),

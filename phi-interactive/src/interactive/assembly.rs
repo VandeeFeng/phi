@@ -84,6 +84,7 @@ impl InteractiveFeatures {
             UiAction::None
             | UiAction::SurfaceKey { .. }
             | UiAction::Resize
+            | UiAction::PasteClipboard
             | UiAction::Submit { .. }
             | UiAction::ToggleAllBlocksExpanded
             | UiAction::PermissionAllowOnce

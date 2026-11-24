@@ -1,6 +1,6 @@
 use crate::agent::options::AgentOptions;
 use crate::agent::tools;
-use crate::config::RuntimeConfig;
+use crate::config::{ImageResizeLimits, RuntimeConfig};
 use crate::context::ContextFiles;
 use crate::extension::mcp::McpClientManager;
 use crate::harness::agentic_loop::AgentRuntime;
@@ -33,6 +33,7 @@ struct ToolBuildContext<'a> {
     working_dir: &'a std::path::Path,
     options: &'a AgentOptions,
     agents: &'a crate::agent::custom::AgentCatalog,
+    image_resize: Option<ImageResizeLimits>,
     permission: Option<PermissionRuntime>,
     sandbox: Sandbox,
     cfg: &'a RuntimeConfig,
@@ -69,6 +70,10 @@ pub(crate) async fn build_runtime_inner<M: GenerationModel + Clone + 'static>(
         working_dir,
         options,
         agents: &context.agent_catalog,
+        image_resize: cfg
+            .images
+            .auto_resize
+            .then(|| descriptor.input_limits.unwrap_or_default().images.resize),
         permission,
         sandbox,
         cfg,
@@ -210,6 +215,7 @@ async fn build_tools(build: ToolBuildContext<'_>) -> Vec<ToolRegistration> {
         working_dir,
         options,
         agents,
+        image_resize,
         permission,
         sandbox,
         cfg,
@@ -228,6 +234,7 @@ async fn build_tools(build: ToolBuildContext<'_>) -> Vec<ToolRegistration> {
             sandbox,
             working_dir,
             &metadata,
+            image_resize,
         )
     };
     if !options.no_tools {
@@ -281,6 +288,7 @@ fn base_tool_registrations(
     sandbox: Sandbox,
     working_dir: &std::path::Path,
     metadata: &HashMap<String, ToolMetadata>,
+    image_resize: Option<ImageResizeLimits>,
 ) -> Vec<ToolRegistration> {
     let mut registrations = Vec::new();
     if let Some(sender) = &options.agent_sender {
@@ -298,11 +306,14 @@ fn base_tool_registrations(
             ToolAuthorization::TaskOperation,
         ));
     }
-    registrations.push(builtin_registration(
-        tools::ReadTool::new(permission.clone(), working_dir.to_path_buf()),
-        metadata,
-        ToolAuthorization::ResolvedPath,
-    ));
+    registrations.push(
+        builtin_registration(
+            tools::ReadTool::new(permission.clone(), working_dir.to_path_buf(), image_resize),
+            metadata,
+            ToolAuthorization::ResolvedPath,
+        )
+        .with_script_output_schema(tools::ReadTool::script_output_schema()),
+    );
     let file_access = Arc::new(sandbox.clone());
     registrations.push(builtin_registration(
         tools::WriteTool::new(
@@ -350,6 +361,7 @@ mod tests {
             api: ProviderApi::OpenAiResponses,
             reasoning: true,
             input: vec![crate::models::ModelInput::Text],
+            input_limits: None,
             context_window: 128_000,
             max_output_tokens: 16_384,
             cost: Default::default(),

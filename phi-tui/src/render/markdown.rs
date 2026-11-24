@@ -1160,6 +1160,7 @@ mod tests {
         let mut state = IncrementalMarkdownState::default();
         let stable_finalizations = std::cell::Cell::new(0);
         let stable_measurements = std::cell::Cell::new(0);
+        let measure = crate::render::HistoryMeasure::new(80);
         for source in ["one\n\ntwo", "one\n\ntwo extended", "one\n\ntwo extended"] {
             let rendered = state.render_tail(
                 source,
@@ -1177,7 +1178,7 @@ mod tests {
                     if line.text.starts_with("0:one") {
                         stable_measurements.set(stable_measurements.get() + 1);
                     }
-                    crate::render::line_footprint(line, 80)
+                    measure.line(line)
                 },
             );
             assert!(rendered.lines[0].text.starts_with("0:one"));
@@ -1185,7 +1186,7 @@ mod tests {
                 .lines
                 .iter()
                 .fold(HistoryFootprint::default(), |total, line| {
-                    total.add(crate::render::line_footprint(line, 80))
+                    total.add(measure.line(line))
                 });
             assert_eq!(rendered.footprint, measured);
         }
@@ -1199,13 +1200,14 @@ mod tests {
         width: u16,
         row_budget: usize,
     ) -> MarkdownTail {
+        let measure = crate::render::HistoryMeasure::new(width);
         state.render_tail(
             source,
             width,
             ThemeColor::Default,
             row_budget,
             |line, _| line,
-            |line| crate::render::line_footprint(line, width),
+            |line| measure.line(line),
         )
     }
 

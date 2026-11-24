@@ -171,6 +171,7 @@ fn normalize_models_dev(
                         .as_ref()
                         .is_some_and(|value| value.input.iter().any(|item| item == "image")),
                 ),
+                input_limits: None,
                 context_window: model
                     .limit
                     .as_ref()
@@ -226,6 +227,7 @@ fn normalize_openrouter(response: OpenRouterResponse) -> anyhow::Result<Provider
                     .and_then(|value| value.modality.as_deref())
                     .is_some_and(|value| value.contains("image")),
             ),
+            input_limits: None,
             context_window,
             max_output_tokens,
             cost,
@@ -260,6 +262,7 @@ fn normalize_codex(
                     .iter()
                     .any(|modality| modality == "image"),
             ),
+            input_limits: source.input_limits,
             context_window: model.context_window.unwrap_or(source.context_window),
             max_output_tokens: source.max_output_tokens,
             cost: source.cost.clone(),

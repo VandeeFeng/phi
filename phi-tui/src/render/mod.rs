@@ -8,7 +8,7 @@ pub mod text;
 mod theme;
 
 pub use history::{HistoryBudget, HistoryFootprint, HistorySnapshot};
-pub(crate) use history::{line_footprint, resident_lines_bytes};
+pub(crate) use history::{HistoryMeasure, resident_lines_bytes};
 pub use image::{ImageProtocol, TerminalImage};
 pub use line::{StyledLine, StyledSegment};
 pub use markdown::render_markdown;

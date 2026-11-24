@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Deref;
 use std::sync::Arc;
 
-use crate::render::{IncrementalMarkdownState, line_footprint, render_markdown_tail};
+use crate::render::{HistoryMeasure, IncrementalMarkdownState, render_markdown_tail};
 use crate::{HistoryBudget, HistoryFootprint, HistorySnapshot};
 
 #[derive(Debug, Clone, Default)]
@@ -429,7 +429,8 @@ impl TranscriptTail {
             .map(|block| (block.id, block.clone()))
             .collect::<HashMap<_, _>>();
         let first = self.retained_blocks.first().map(|block| block.id);
-        let separator = line_footprint(&block_separator(request.width), request.width);
+        let measure = HistoryMeasure::new(request.width);
+        let separator = measure.line(&block_separator(request.width));
         let mut retained = Vec::new();
         let mut footprint = HistoryFootprint::default();
         let mut overflow = false;
@@ -444,7 +445,9 @@ impl TranscriptTail {
             }
             reached_first = Some(block.id) == first;
             newest.get_or_insert(block.id);
-            let Some(block) = self.retained_block(block, request, previous.get(&block.id)) else {
+            let Some(block) =
+                self.retained_block(block, request, previous.get(&block.id), &measure)
+            else {
                 overflow = true;
                 break;
             };
@@ -480,6 +483,7 @@ impl TranscriptTail {
         block: TranscriptBlockView<'_>,
         request: TranscriptRenderRequest,
         previous: Option<&BlockRows>,
+        measure: &HistoryMeasure,
     ) -> Option<BlockRows> {
         if source_bytes(block.block) > self.history_budget.resident_bytes {
             return None;
@@ -503,10 +507,10 @@ impl TranscriptTail {
         if rendered.omitted_rows > 0 {
             return None;
         }
-        let mut footprint = rendered.footprint(request.width);
+        let mut footprint = rendered.footprint(measure);
         if block.block.is_collapsible() {
             let collapsed = self.layout_block(block, request, rows, false);
-            footprint = footprint.maximum(collapsed.footprint(request.width));
+            footprint = footprint.maximum(collapsed.footprint(measure));
             if !key.expanded {
                 rendered = collapsed;
             }
@@ -603,13 +607,14 @@ impl TranscriptTail {
         }
         let body_width = block_body_width(width);
         let indent = block_indent();
+        let measure = HistoryMeasure::new(width);
         let markdown = layout.markdown.render_tail(
             text.trim(),
             body_width,
             ThemeColor::Default,
             row_budget,
             |line, row| finalize_assistant_line(line, width, flow, row, &indent),
-            |line| line_footprint(line, width),
+            |line| measure.line(line),
         );
         BlockRender {
             lines: markdown.lines,
@@ -823,7 +828,7 @@ struct BlockRender {
 }
 
 impl BlockRender {
-    fn footprint(&self, width: u16) -> HistoryFootprint {
+    fn footprint(&self, measure: &HistoryMeasure) -> HistoryFootprint {
         if let Some(mut footprint) = self.measured_footprint {
             // Cloning cached rows can change their allocation capacities.
             footprint.resident_bytes = crate::render::resident_lines_bytes(&self.lines);
@@ -832,7 +837,7 @@ impl BlockRender {
         self.lines
             .iter()
             .fold(HistoryFootprint::default(), |total, line| {
-                total.add(line_footprint(line, width))
+                total.add(measure.line(line))
             })
     }
 }
@@ -1755,8 +1760,8 @@ mod tests {
             100,
             true,
         )
-        .footprint(80);
-        let separator = line_footprint(&block_separator(80), 80);
+        .footprint(&HistoryMeasure::new(80));
+        let separator = HistoryMeasure::new(80).line(&block_separator(80));
         tail.set_history_budget(HistoryBudget {
             terminal_bytes: cost.terminal_bytes * 2 + separator.terminal_bytes,
             ..HistoryBudget::default()
@@ -2038,7 +2043,9 @@ mod tests {
     fn overflow_evicts_in_batches_and_reuses_unchanged_blocks_without_layout_cache() {
         let mut blocks = (0..20).map(|_| styled_block("line")).collect::<Vec<_>>();
         let mut tail = TranscriptTail::default();
-        let row_bytes = line_footprint(&block_separator(80), 80).terminal_bytes;
+        let row_bytes = HistoryMeasure::new(80)
+            .line(&block_separator(80))
+            .terminal_bytes;
         let budget = HistoryBudget {
             terminal_bytes: row_bytes * 39,
             ..HistoryBudget::default()
@@ -2131,16 +2138,17 @@ mod tests {
                                 "width={width}, rows={row_budget}"
                             );
                             assert_eq!(actual.omitted_rows, expected.omitted_rows);
+                            let measure = HistoryMeasure::new(width);
                             let measured = actual
                                 .lines
                                 .iter()
                                 .fold(HistoryFootprint::default(), |total, line| {
-                                    total.add(line_footprint(line, width))
+                                    total.add(measure.line(line))
                                 });
-                            assert_eq!(actual.footprint(width), measured);
+                            assert_eq!(actual.footprint(&measure), measured);
                             assert_eq!(
-                                actual.footprint(width).terminal_bytes,
-                                expected.footprint(width).terminal_bytes
+                                actual.footprint(&measure).terminal_bytes,
+                                expected.footprint(&measure).terminal_bytes
                             );
                         }
                         revision += 1;
@@ -2175,9 +2183,10 @@ mod tests {
             let expected = render_assistant(source, width, view.flow(), 128);
             assert_eq!(actual.lines, expected.lines);
             assert_eq!(actual.omitted_rows, expected.omitted_rows);
+            let measure = HistoryMeasure::new(width);
             assert_eq!(
-                actual.footprint(width).terminal_bytes,
-                expected.footprint(width).terminal_bytes
+                actual.footprint(&measure).terminal_bytes,
+                expected.footprint(&measure).terminal_bytes
             );
         }
     }

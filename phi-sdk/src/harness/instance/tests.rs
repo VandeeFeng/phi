@@ -32,6 +32,7 @@ pub(super) fn test_catalog() -> Arc<ModelCatalog> {
         api: ProviderApi::OpenAiCodexResponses,
         reasoning: true,
         input: vec![ModelInput::Text],
+        input_limits: None,
         context_window: 272_000,
         max_output_tokens: 128_000,
         cost: ModelCost::default(),

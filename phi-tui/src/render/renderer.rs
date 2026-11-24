@@ -12,7 +12,7 @@ use crossterm::terminal::{BeginSynchronizedUpdate, Clear, ClearType, EndSynchron
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::render::image::{
-    delete_kitty_image, detect_image_protocol, encode_iterm2, encode_kitty,
+    delete_kitty_image, detect_image_protocol, encode_iterm2, encode_kitty, read_cell_pixels,
 };
 use crate::{HistorySnapshot, ImageProtocol, StyledLine, StyledSegment, Theme, ThemeColor};
 
@@ -191,6 +191,7 @@ struct PaintContext<'a> {
     show_cursor: bool,
     theme: &'a Theme,
     image_protocol: Option<ImageProtocol>,
+    cell_pixels: Option<(f64, f64)>,
     content_len: usize,
     history: &'a HistorySnapshot,
     history_prefix_rows: usize,
@@ -287,6 +288,7 @@ pub struct TuiRenderer {
     state: RenderState,
     theme: Theme,
     image_protocol: Option<ImageProtocol>,
+    cell_pixels: Option<(f64, f64)>,
     history_invalidated: bool,
     history: HistorySnapshot,
     retired_image_ids: Vec<u32>,
@@ -324,6 +326,7 @@ impl TuiRenderer {
             state: RenderState::default(),
             theme,
             image_protocol: detect_image_protocol(),
+            cell_pixels: None,
             history_invalidated: false,
             history: HistorySnapshot::default(),
             retired_image_ids: Vec::new(),
@@ -402,7 +405,7 @@ impl TuiRenderer {
             col: 0,
         });
         let (image_lines, cursor, mut logical_row_heights) =
-            prepare_owned_image_lines(lines, width, self.image_protocol, cursor);
+            prepare_owned_image_lines(lines, width, self.image_protocol, self.cell_pixels, cursor);
         let painted_line_count = image_lines.len();
         let mut rendered_lines = if overlays.is_empty() {
             image_lines
@@ -447,6 +450,7 @@ impl TuiRenderer {
             show_cursor,
             theme: &self.theme,
             image_protocol: self.image_protocol,
+            cell_pixels: self.cell_pixels,
             content_len,
             history: &self.history,
             history_prefix_rows: retained_logical_origin,
@@ -515,12 +519,32 @@ impl TuiRenderer {
         self.render_materialized(frame, overlays, RenderMode::Cooperative)
     }
 
+    fn update_cell_pixels(&mut self, pixels: (f64, f64)) {
+        if self
+            .cell_pixels
+            .replace(pixels)
+            .is_some_and(|old| old != pixels)
+            && (!self.state.previous_history.image_ids().is_empty()
+                || self
+                    .state
+                    .previous_painted_rows
+                    .iter()
+                    .any(|line| line.image_size.is_some()))
+        {
+            self.invalidate_history();
+            self.recovery_needed = true;
+        }
+    }
+
     fn render_materialized(
         &mut self,
         frame: Frame,
         overlays: &[Overlay<'_>],
         mut mode: RenderMode,
     ) -> anyhow::Result<RenderProgress> {
+        if self.image_protocol.is_some() {
+            self.update_cell_pixels(read_cell_pixels());
+        }
         let stdout = io::stdout();
         let mut stdout = io::BufWriter::with_capacity(OUTPUT_BUFFER_BYTES, stdout.lock());
         let (width, height) = size()?;
@@ -857,7 +881,8 @@ fn prepare_image_lines(
     protocol: Option<ImageProtocol>,
     cursor: Cursor,
 ) -> (Vec<StyledLine>, Cursor) {
-    let (lines, cursor, _) = prepare_owned_image_lines(lines.to_vec(), width, protocol, cursor);
+    let (lines, cursor, _) =
+        prepare_owned_image_lines(lines.to_vec(), width, protocol, None, cursor);
     (lines, cursor)
 }
 
@@ -865,6 +890,7 @@ fn prepare_owned_image_lines(
     lines: Vec<StyledLine>,
     width: u16,
     protocol: Option<ImageProtocol>,
+    cell_pixels: Option<(f64, f64)>,
     mut cursor: Cursor,
 ) -> (Vec<StyledLine>, Cursor, Vec<usize>) {
     let mut rendered = Vec::new();
@@ -879,14 +905,16 @@ fn prepare_owned_image_lines(
         if protocol.is_none() || prefix_width >= width {
             let fallback = image.fallback();
             source.image = None;
+            source.image_size = None;
             source.segments.clear();
             source.text.push_str(&fallback);
             rendered.push(source.fit(width));
             logical_row_heights.push(1);
             continue;
         }
-        let size = image.cell_size(width.saturating_sub(prefix_width));
+        let size = image.cell_size(width - prefix_width, protocol, cell_pixels);
         let image_id = image.id();
+        source.image_size = Some(size);
         rendered.push(source);
         logical_row_heights.push(size.rows as usize);
         rendered.extend((1..size.rows).map(|_| {
@@ -1136,7 +1164,6 @@ fn append_history(
             lines,
             0,
             lines.len() - 1,
-            paint.width,
             paint.theme,
             paint.image_protocol,
         )?;
@@ -1265,7 +1292,6 @@ fn render_diff(
         lines,
         first_changed,
         last_changed,
-        width,
     );
     let prev_viewport_bottom = prev_viewport_top + height.saturating_sub(1);
     if first_changed < prev_viewport_top {
@@ -1337,7 +1363,6 @@ fn render_diff(
             lines,
             first_changed,
             render_end,
-            width,
             theme,
             image_protocol,
         )?
@@ -1477,7 +1502,7 @@ impl HistoryReplay {
         let visible = &lines[lines.len() - paint.height..];
         for &row in changed_rows {
             queue!(frame, crossterm::cursor::MoveTo(0, row as u16))?;
-            write_lines(&mut frame, visible, row, row, paint.width, theme, None)?;
+            write_lines(&mut frame, visible, row, row, theme, None)?;
         }
         let mut suffix = Vec::new();
         queue!(
@@ -1486,15 +1511,7 @@ impl HistoryReplay {
             Print(RESET_SCROLL_REGION),
             crossterm::cursor::MoveTo(0, 0)
         )?;
-        write_lines(
-            &mut suffix,
-            visible,
-            0,
-            REPLAY_REGION_ROWS - 1,
-            paint.width,
-            theme,
-            None,
-        )?;
+        write_lines(&mut suffix, visible, 0, REPLAY_REGION_ROWS - 1, theme, None)?;
         write_replay_cursor(&mut suffix, paint)?;
         queue!(suffix, EndSynchronizedUpdate)?;
         queue!(
@@ -1509,15 +1526,7 @@ impl HistoryReplay {
             .take((total - next).min(HISTORY_REPLAY_BATCH_ROWS))
         {
             let mut row = Vec::new();
-            write_lines(
-                &mut row,
-                std::slice::from_ref(line),
-                0,
-                0,
-                paint.width,
-                theme,
-                None,
-            )?;
+            write_lines(&mut row, std::slice::from_ref(line), 0, 0, theme, None)?;
             queue!(row, Print("\r\n"))?;
             if frame.len() + row.len() + suffix.len() > REPLAY_BATCH_BYTES {
                 break;
@@ -1555,6 +1564,7 @@ impl HistoryReplay {
             show_cursor: self.show_cursor,
             theme,
             image_protocol: None,
+            cell_pixels: None,
             content_len: self.state.previous_painted_rows.len(),
             history: &self.state.previous_history,
             history_prefix_rows: self.state.previous_logical_origin,
@@ -1625,15 +1635,7 @@ fn write_replay_viewport(
 ) -> anyhow::Result<()> {
     queue!(output, crossterm::cursor::MoveTo(0, 0))?;
     let visible = &lines[lines.len() - paint.height..];
-    write_lines(
-        output,
-        visible,
-        0,
-        visible.len() - 1,
-        paint.width,
-        paint.theme,
-        None,
-    )?;
+    write_lines(output, visible, 0, visible.len() - 1, paint.theme, None)?;
     write_replay_cursor(output, paint)
 }
 
@@ -1678,7 +1680,6 @@ fn full_render(
     clear: bool,
 ) -> anyhow::Result<()> {
     let PaintContext {
-        width,
         height,
         cursor,
         show_cursor,
@@ -1708,19 +1709,9 @@ fn full_render(
         )?;
     }
 
-    write_history_prefix(stdout, paint)?;
-    let render_start = 0;
-    let render_lines = &lines[render_start..];
-    if !render_lines.is_empty() {
-        write_lines(
-            stdout,
-            lines,
-            render_start,
-            lines.len() - 1,
-            width,
-            theme,
-            image_protocol,
-        )?;
+    write_history_range(stdout, paint, 0, paint.history_prefix_rows)?;
+    if !lines.is_empty() {
+        write_lines(stdout, lines, 0, lines.len() - 1, theme, image_protocol)?;
     }
 
     let max_lines = if clear {
@@ -1774,11 +1765,6 @@ fn render_visible_preview(
     Ok(())
 }
 
-fn write_history_prefix(stdout: &mut impl Write, paint: PaintContext<'_>) -> anyhow::Result<()> {
-    write_history_range(stdout, paint, 0, paint.history_prefix_rows)?;
-    Ok(())
-}
-
 fn write_history_range(
     stdout: &mut impl Write,
     paint: PaintContext<'_>,
@@ -1794,6 +1780,7 @@ fn write_history_range(
                 batch.to_vec(),
                 paint.width,
                 paint.image_protocol,
+                paint.cell_pixels,
                 Cursor { row: 0, col: 0 },
             );
             write_lines(
@@ -1801,7 +1788,6 @@ fn write_history_range(
                 &lines,
                 0,
                 lines.len() - 1,
-                paint.width,
                 paint.theme,
                 paint.image_protocol,
             )?;
@@ -1822,16 +1808,14 @@ fn expand_changed_range_for_images(
     lines: &[StyledLine],
     first_changed: usize,
     last_changed: usize,
-    width: u16,
 ) -> (usize, usize) {
     let mut expanded = (first_changed, last_changed);
     for source in [previous, lines] {
         for (row, line) in source.iter().enumerate() {
-            let Some(image) = &line.image else {
+            let Some(size) = line.image_size else {
                 continue;
             };
-            let prefix = crate::text::display_width(&line.text) as u16;
-            let end = row + image.cell_size(width.saturating_sub(prefix)).rows as usize - 1;
+            let end = row + usize::from(size.rows) - 1;
             if row <= last_changed && end >= first_changed {
                 expanded.0 = expanded.0.min(row);
                 expanded.1 = expanded.1.max(end);
@@ -1915,7 +1899,6 @@ fn write_lines<W: Write>(
     lines: &[StyledLine],
     start: usize,
     end: usize,
-    width: u16,
     theme: &Theme,
     protocol: Option<ImageProtocol>,
 ) -> anyhow::Result<usize> {
@@ -1924,14 +1907,8 @@ fn write_lines<W: Write>(
         if row > start {
             queue!(stdout, Print("\r\n"))?;
         }
-        let Some(image) = &lines[row].image else {
-            queue!(stdout, Clear(ClearType::CurrentLine))?;
-            write_line(stdout, &lines[row], width, theme, protocol)?;
-            row += 1;
-            continue;
-        };
-        let prefix = crate::text::display_width(&lines[row].text) as u16;
-        let rows = image.cell_size(width.saturating_sub(prefix)).rows as usize;
+        let line = &lines[row];
+        let rows = line.image_size.map_or(1, |size| usize::from(size.rows));
         let rows = rows.min(end - row + 1);
         queue!(stdout, Clear(ClearType::CurrentLine))?;
         for _ in 1..rows {
@@ -1940,7 +1917,7 @@ fn write_lines<W: Write>(
         if rows > 1 {
             queue!(stdout, MoveUp((rows - 1) as u16))?;
         }
-        write_line(stdout, &lines[row], width, theme, protocol)?;
+        write_line(stdout, line, theme, protocol)?;
         if protocol == Some(ImageProtocol::Kitty) && rows > 1 {
             queue!(stdout, MoveDown((rows - 1) as u16))?;
         }
@@ -1966,7 +1943,6 @@ fn delete_kitty_images<W: Write>(
 fn write_line<W: Write>(
     stdout: &mut W,
     line: &StyledLine,
-    width: u16,
     theme: &Theme,
     image_protocol: Option<ImageProtocol>,
 ) -> anyhow::Result<()> {
@@ -2009,14 +1985,14 @@ fn write_line<W: Write>(
         }
     }
     queue!(stdout, SetAttribute(Attribute::Reset), ResetColor)?;
-    if let (Some(image), Some(protocol)) = (&line.image, image_protocol) {
-        let prefix_width = crate::text::display_width(&line.text) as u16;
-        let size = image.cell_size(width.saturating_sub(prefix_width));
+    if let (Some(image), Some(size), Some(protocol)) =
+        (&line.image, line.image_size, image_protocol)
+    {
         let sequence = match protocol {
             ImageProtocol::Kitty => encode_kitty(image, size),
-            ImageProtocol::Iterm2 => encode_iterm2(image, size),
+            ImageProtocol::Iterm2 => Some(encode_iterm2(image, size)),
         };
-        queue!(stdout, Print(sequence))?;
+        queue!(stdout, Print(sequence.unwrap_or_else(|| image.fallback())))?;
     }
     Ok(())
 }
@@ -2108,6 +2084,7 @@ mod render_state_tests {
             show_cursor: false,
             theme: &theme,
             image_protocol: None,
+            cell_pixels: None,
             content_len: lines.len(),
             history: &history,
             history_prefix_rows: 0,
@@ -2179,6 +2156,7 @@ mod render_state_tests {
             show_cursor: true,
             theme: &theme,
             image_protocol: None,
+            cell_pixels: None,
             content_len: tail.len(),
             history: &history,
             history_prefix_rows: history.rows() - 48,
@@ -2775,6 +2753,7 @@ mod terminal_tests {
                 show_cursor: !lines.is_empty(),
                 theme: &Theme::default(),
                 image_protocol: None,
+                cell_pixels: None,
                 content_len: lines.len(),
                 history: &self.history,
                 history_prefix_rows: prefix,
@@ -3313,6 +3292,55 @@ mod image_tests {
     }
 
     #[test]
+    fn cell_resize_repaints_images_only() {
+        const PURGE_SCROLLBACK: &str = "\x1b[3J";
+        let text = StyledLine::new("text", ThemeColor::Default);
+        for (retained, live) in [(text.clone(), text), (image_line(), image_line())] {
+            let retained_id = retained.image.as_ref().map(|image| image.id());
+            let live_id = live.image.as_ref().map(|image| image.id());
+            let mut renderer =
+                TuiRenderer::default().with_image_protocol(Some(ImageProtocol::Kitty));
+            renderer.set_history(HistorySnapshot::new(
+                vec![vec![retained].into()],
+                retained_id.into_iter().collect(),
+            ));
+            let mut paint = |pixels| {
+                renderer.update_cell_pixels(pixels);
+                let mut output = Vec::new();
+                renderer
+                    .paint_frame_step(
+                        &mut output,
+                        Frame {
+                            lines: vec![live.clone()],
+                            cursor: None,
+                            logical_origin: 1,
+                        },
+                        &[],
+                        60,
+                        32,
+                        RenderMode::Synchronous,
+                    )
+                    .unwrap();
+                String::from_utf8(output).unwrap()
+            };
+            let initial = paint((9.0, 18.0));
+            let unchanged = paint((9.0, 18.0));
+            assert!(!unchanged.contains(PURGE_SCROLLBACK));
+            assert!(!unchanged.contains(",c=60,r=30,"));
+            let resized = paint((10.0, 25.0));
+            assert_eq!(resized.contains(PURGE_SCROLLBACK), retained_id.is_some());
+            if let (Some(retained_id), Some(live_id)) = (retained_id, live_id) {
+                for id in [retained_id, live_id] {
+                    assert!(initial.contains(&format!(",c=60,r=30,i={id};")));
+                    assert!(resized.contains(&format!(",c=60,r=24,i={id};")));
+                }
+            } else {
+                assert!(initial.contains("text"));
+            }
+        }
+    }
+
+    #[test]
     fn image_replacement_keeps_the_synchronous_path() {
         let mut renderer = TuiRenderer::default().with_image_protocol(Some(ImageProtocol::Kitty));
         renderer.recovery_needed = true;
@@ -3345,11 +3373,17 @@ mod image_tests {
         let (rendered, cursor) =
             prepare_image_lines(&lines, 60, Some(ImageProtocol::Kitty), cursor);
 
-        assert_eq!(rendered.len(), 31);
-        assert_eq!(cursor.row, 30);
+        let rows = lines[0]
+            .image
+            .as_ref()
+            .unwrap()
+            .cell_size(60, Some(ImageProtocol::Kitty), None)
+            .rows as usize;
+        assert_eq!(rendered.len(), rows + 1);
+        assert_eq!(cursor.row, rows);
         assert!(rendered[0].image.is_some());
         assert!(
-            rendered[1..30]
+            rendered[1..rows]
                 .iter()
                 .all(|line| line.image_owner.is_some())
         );
@@ -3370,16 +3404,26 @@ mod image_tests {
             &lines,
             0,
             lines.len() - 1,
-            60,
             &Theme::default(),
             Some(ImageProtocol::Kitty),
         )
         .unwrap();
         let output = String::from_utf8(output).unwrap();
 
-        assert!(output.contains("\x1b[29A"));
-        assert!(output.contains("\x1b_Ga=T,f=100,q=2,C=1,c=60,r=30"));
-        assert!(output.contains("\x1b[29B"));
+        let size = lines[0]
+            .image
+            .as_ref()
+            .unwrap()
+            .cell_size(60, Some(ImageProtocol::Kitty), None);
+        assert_eq!(lines.len(), usize::from(size.rows));
+        if size.rows > 1 {
+            assert!(output.contains(&format!("\x1b[{}A", size.rows - 1)));
+            assert!(output.contains(&format!("\x1b[{}B", size.rows - 1)));
+        }
+        assert!(output.contains(&format!(
+            "\x1b_Ga=T,f=100,q=2,C=1,c={},r={}",
+            size.columns, size.rows
+        )));
     }
 
     #[test]
@@ -3394,11 +3438,12 @@ mod image_tests {
         let history = HistorySnapshot::default();
         let paint = PaintContext {
             width: 60,
-            height: 24,
+            height: 1,
             cursor,
             show_cursor: true,
             theme: &theme,
             image_protocol: Some(ImageProtocol::Kitty),
+            cell_pixels: None,
             content_len: lines.len(),
             history: &history,
             history_prefix_rows: 0,

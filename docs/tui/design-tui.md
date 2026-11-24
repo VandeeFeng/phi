@@ -104,7 +104,7 @@ Render requests coalesce by revision and priority. Interactive and Immediate req
 - hardware cursor movement;
 - minimum-width and maximum-line safety limits.
 
-Renderer owns image normalization and reserved-row footprints. It translates cursors, excludes overlays from image rows, expands differential updates to complete owning footprints and releases replaced image resources. Unsupported/unreliable terminal graphics use text fallback. Widgets never write graphics sequences or manage terminal image IDs. See [image handling](../../phi-tui/src/render/image.rs) and [painting](../../phi-tui/src/render/renderer.rs).
+Renderer owns image normalization and reserved-row footprints. It samples terminal cell pixels once per image-capable frame and lays out live rows and replayed history against that snapshot. Diffing and output consume the measured footprints; previous painted rows retain their old footprints. It translates cursors, excludes overlays from image rows, expands differential updates to complete owning footprints and releases replaced image resources. Unsupported/unreliable terminal graphics use text fallback. Widgets never write graphics sequences or manage terminal image IDs. See [image handling](../../phi-tui/src/render/image.rs) and [painting](../../phi-tui/src/render/renderer.rs).
 
 TuiRuntime decides when and what to compose. Renderer decides how to paint it efficiently. Terminal writes do not belong in widgets or application command handlers.
 

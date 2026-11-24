@@ -240,9 +240,15 @@ pub(crate) struct ToolRegistration {
     pub(crate) governance: ToolRegistrationGovernance,
     pub(crate) override_existing: bool,
     finalizer: Option<Arc<dyn ToolResultFinalizer>>,
+    script_output_schema: Option<serde_json::Value>,
 }
 
 impl ToolRegistration {
+    pub(crate) fn with_script_output_schema(mut self, schema: serde_json::Value) -> Self {
+        self.script_output_schema = Some(schema);
+        self
+    }
+
     pub(crate) fn with_finalizer(mut self, finalizer: Arc<dyn ToolResultFinalizer>) -> Self {
         self.metadata = self.metadata.with_durable_finalization();
         self.finalizer = Some(finalizer);
@@ -332,6 +338,7 @@ impl ToolRegistration {
             governance,
             override_existing: false,
             finalizer: None,
+            script_output_schema: None,
         }
     }
 }
@@ -362,6 +369,7 @@ struct PreparedToolRegistration {
     metadata: ToolMetadata,
     governance: ToolRegistrationGovernance,
     finalizer: Option<Arc<dyn ToolResultFinalizer>>,
+    script_output_schema: Option<serde_json::Value>,
 }
 
 #[derive(Clone)]
@@ -373,6 +381,7 @@ struct ResolvedTool {
     metadata: ToolMetadata,
     governance: ResolvedToolGovernance,
     finalizer: Option<Arc<dyn ToolResultFinalizer>>,
+    script_output_schema: Option<serde_json::Value>,
 }
 
 fn discovery_definition(entry: &ResolvedTool) -> phi_codemode::ToolDefinition {
@@ -384,7 +393,7 @@ fn discovery_definition(entry: &ResolvedTool) -> phi_codemode::ToolDefinition {
         name: entry.name.clone(),
         description,
         input_schema: Some(entry.definition.parameters.clone()),
-        output_schema: None,
+        output_schema: entry.script_output_schema.clone(),
     }
 }
 
@@ -438,6 +447,7 @@ impl ToolCatalogBuilder {
                 metadata: registration.metadata,
                 governance: registration.governance,
                 finalizer: registration.finalizer,
+                script_output_schema: registration.script_output_schema,
             });
             (registration.install)(&mut toolset);
         }
@@ -487,6 +497,7 @@ fn resolve_tools(
             metadata: registration.metadata,
             governance,
             finalizer: registration.finalizer,
+            script_output_schema: registration.script_output_schema,
         });
     }
     if let Some(name) = definitions.keys().next() {
