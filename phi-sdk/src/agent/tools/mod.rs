@@ -88,12 +88,18 @@ pub struct WriteArgs {
     pub content: String,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EditArgs {
     pub path: String,
+    pub edits: Vec<TextReplacement>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TextReplacement {
     pub old_text: String,
     pub new_text: String,
-    pub replace_all: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -208,6 +214,24 @@ where
         .map_err(to_tool_error)
 }
 
+fn normalize_search_glob(pattern: &str) -> std::borrow::Cow<'_, str> {
+    if let Some(rest) = pattern.strip_prefix('!') {
+        let normalized = rest.trim_start_matches("./");
+        if normalized != rest {
+            return format!("!{normalized}").into();
+        }
+    }
+    pattern.trim_start_matches("./").into()
+}
+
+fn search_glob(root: &Path, pattern: &str) -> Result<ignore::overrides::Override, ToolError> {
+    let mut builder = ignore::overrides::OverrideBuilder::new(root);
+    builder
+        .add(&normalize_search_glob(pattern))
+        .and_then(|builder| builder.build())
+        .map_err(|error| ToolError::Msg(error.to_string()))
+}
+
 fn to_tool_error(error: anyhow::Error) -> ToolError {
     ToolError::Msg(error.to_string())
 }
@@ -249,9 +273,10 @@ mod tests {
                 &mut context,
                 EditArgs {
                     path: ".phi/settings.json".into(),
-                    old_text: "original".into(),
-                    new_text: "changed".into(),
-                    replace_all: None,
+                    edits: vec![TextReplacement {
+                        old_text: "original".into(),
+                        new_text: "changed".into(),
+                    }],
                 },
             )
             .await
@@ -272,9 +297,10 @@ mod tests {
             &mut context,
             EditArgs {
                 path: ".phi/memory/new/note.md".into(),
-                old_text: "original".into(),
-                new_text: "changed".into(),
-                replace_all: None,
+                edits: vec![TextReplacement {
+                    old_text: "original".into(),
+                    new_text: "changed".into(),
+                }],
             },
         )
         .await
@@ -317,9 +343,10 @@ mod tests {
             &mut edit_context,
             EditArgs {
                 path: "./shared.txt".into(),
-                old_text: "written".into(),
-                new_text: "edited".into(),
-                replace_all: None,
+                edits: vec![TextReplacement {
+                    old_text: "written".into(),
+                    new_text: "edited".into(),
+                }],
             },
         );
         tokio::pin!(writing, editing);

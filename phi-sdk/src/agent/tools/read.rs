@@ -1,5 +1,5 @@
 use rig::tool::Tool;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::agent::tools::{ReadArgs, ToolError, check_perm_path, resolve_tool_path};
 use crate::config::ImageResizeLimits;
@@ -9,7 +9,9 @@ use crate::tools::ScriptToolResult;
 use crate::transcript::ImageSource;
 use crate::utils::image::{prepare_read_image, read_image_format};
 
-const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
+const MAX_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
+const IMAGE_PROBE_BYTES: u64 = 32;
+const TEXT_CHUNK_BYTES: usize = 8 * 1024;
 const MAX_READ_LINES: usize = 2000;
 const MAX_READ_BYTES: usize = 50 * 1024;
 
@@ -49,32 +51,6 @@ impl ReadTool {
             ]
         })
     }
-
-    fn take_limited_lines<'a>(
-        lines: impl Iterator<Item = (usize, &'a str)>,
-        requested_limit: usize,
-    ) -> (Vec<(usize, &'a str)>, bool) {
-        let max_lines = requested_limit.min(MAX_READ_LINES);
-        let mut bytes = 0;
-        let mut selected = Vec::new();
-        let mut truncated = false;
-
-        for (line_number, line) in lines.take(requested_limit) {
-            if selected.len() >= max_lines {
-                truncated = true;
-                break;
-            }
-            let line_bytes = line.len() + usize::from(!selected.is_empty());
-            if bytes + line_bytes > MAX_READ_BYTES {
-                truncated = true;
-                break;
-            }
-            bytes += line_bytes;
-            selected.push((line_number, line));
-        }
-
-        (selected, truncated)
-    }
 }
 
 impl Tool for ReadTool {
@@ -85,14 +61,17 @@ impl Tool for ReadTool {
     type Output = String;
 
     fn description(&self) -> String {
-        "Read the contents of a text file or inspect an image (PNG, JPEG, GIF, WebP, or BMP). Text output is limited to 2000 lines or 50KB, whichever is hit first. Use offset/limit for text files only.".to_string()
+        format!(
+            "Read a file. Images (PNG, JPEG, GIF, WebP, BMP) are returned as attachments. Text output is capped at {MAX_READ_LINES} lines or {} KiB, whichever comes first. Use offset and limit for large files.",
+            MAX_READ_BYTES / 1024
+        )
     }
 
     fn parameters(&self) -> serde_json::Value {
         serde_json::json!({
             "type": "object",
             "properties": {
-                "path": { "type": "string", "description": "Path to the file (relative or absolute)" },
+                "path": { "type": "string", "description": "Path to the file to read (relative or absolute)" },
                 "offset": { "type": "integer", "description": "Line number to start from (1-indexed)" },
                 "limit": { "type": "integer", "description": "Maximum number of lines to read" }
             },
@@ -110,23 +89,30 @@ impl Tool for ReadTool {
             .into_owned();
         check_perm_path(&self.permission, "read", &args.path).await?;
 
-        let file = tokio::fs::File::open(&args.path).await?;
-        let file_size = file.metadata().await?.len();
-        if file_size > MAX_FILE_BYTES {
-            return Err(ToolError::Msg(format!(
-                "File too large ({} bytes). Max 10MB.",
-                file_size
-            )));
-        }
+        let mut file = tokio::fs::File::open(&args.path).await?;
         let mut bytes = Vec::new();
-        file.take(MAX_FILE_BYTES + 1)
+        (&mut file)
+            .take(IMAGE_PROBE_BYTES)
             .read_to_end(&mut bytes)
             .await?;
-        if bytes.len() as u64 > MAX_FILE_BYTES {
-            return Err(ToolError::Msg("File too large. Max 10MB.".into()));
-        }
+        let probe = match std::str::from_utf8(&bytes) {
+            Err(error) if error.error_len().is_none() => &bytes[..error.valid_up_to()],
+            _ => &bytes,
+        };
+        let format = if read_image_format(probe).is_some() {
+            (&mut file)
+                .take(MAX_IMAGE_BYTES + 1 - bytes.len() as u64)
+                .read_to_end(&mut bytes)
+                .await?;
+            if bytes.len() as u64 > MAX_IMAGE_BYTES {
+                return Err(ToolError::Msg("Image too large. Max 10 MiB.".into()));
+            }
+            read_image_format(&bytes)
+        } else {
+            None
+        };
 
-        if let Some(format) = read_image_format(&bytes) {
+        if let Some(format) = format {
             let resize = self.image_resize;
             let image =
                 tokio::task::spawn_blocking(move || prepare_read_image(&bytes, format, resize))
@@ -167,11 +153,14 @@ impl Tool for ReadTool {
             return Ok(info);
         }
 
-        let content = std::str::from_utf8(&bytes)
-            .map_err(|_| ToolError::Msg("stream did not contain valid UTF-8".into()))?;
-        let total_lines = content.lines().count();
-
+        let text = std::io::Cursor::new(bytes).chain(file);
         let offset = args.offset.unwrap_or(1).max(1) - 1;
+        let limit = args
+            .limit
+            .unwrap_or(MAX_READ_LINES)
+            .clamp(1, MAX_READ_LINES);
+        let page = TextPage::scan(text, offset, limit).await?;
+        let total_lines = page.total_lines;
         if offset >= total_lines && total_lines > 0 {
             return Err(ToolError::Msg(format!(
                 "Offset {} is beyond end of file ({} lines total).",
@@ -179,33 +168,44 @@ impl Tool for ReadTool {
                 total_lines
             )));
         }
-        let requested_limit = args.limit.unwrap_or(MAX_READ_LINES).max(1);
-        let (selected, truncated) =
-            Self::take_limited_lines(content.lines().enumerate().skip(offset), requested_limit);
-        let end = selected.last().map(|(index, _)| index + 1).unwrap_or(0);
+        if let Some(bytes) = page.oversized_first_line {
+            let continuation = if offset + 1 < total_lines {
+                format!(" Use offset={} to continue after this line.", offset + 2)
+            } else {
+                String::new()
+            };
+            return Ok(format!(
+                "File: {} ({total_lines} lines total)\n\n[Line {} is {bytes} bytes and exceeds the {} KiB page limit. It was not returned.{continuation}]",
+                args.path,
+                offset + 1,
+                MAX_READ_BYTES / 1024
+            ));
+        }
+        if page.lines.is_empty() {
+            return Ok(format!("File: {} (empty)", args.path));
+        }
+        let end = offset + page.lines.len();
 
-        let number_width = end.max(1).to_string().len();
-        let mut excerpt = selected
+        let number_width = end.to_string().len();
+        let mut excerpt = page
+            .lines
             .iter()
-            .map(|(index, line)| format!("{:>width$}  {}", index + 1, line, width = number_width))
+            .enumerate()
+            .map(|(index, line)| {
+                format!(
+                    "{:>width$}  {}",
+                    offset + index + 1,
+                    line,
+                    width = number_width
+                )
+            })
             .collect::<Vec<_>>()
             .join("\n");
-        if truncated || end < total_lines && args.limit.is_none() {
-            let next_offset = end + 1;
-            excerpt.push_str(&format!(
-                "\n\n[Showing lines {}-{} of {}. Use offset={} to continue.]",
-                offset + 1,
-                end,
-                total_lines,
-                next_offset
-            ));
-        } else if let Some(limit) = args.limit
-            && offset + limit < total_lines
-        {
+        if end < total_lines {
             excerpt.push_str(&format!(
                 "\n\n[{} more lines in file. Use offset={} to continue.]",
-                total_lines - offset - limit,
-                offset + limit + 1
+                total_lines - end,
+                end + 1
             ));
         }
         let info = format!(
@@ -220,9 +220,148 @@ impl Tool for ReadTool {
     }
 }
 
+#[derive(Default)]
+struct TextPage {
+    lines: Vec<String>,
+    total_lines: usize,
+    oversized_first_line: Option<usize>,
+}
+
+impl TextPage {
+    async fn scan(
+        mut text: impl AsyncRead + Unpin,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Self, ToolError> {
+        let mut page = Self::default();
+        let mut chunk = [0; TEXT_CHUNK_BYTES];
+        let mut pending = 0;
+        let mut remaining = MAX_READ_BYTES;
+        let mut line = String::new();
+        let mut line_bytes = 0;
+        let mut ends_with_cr = false;
+        let mut collecting = true;
+        loop {
+            let count = text.read(&mut chunk[pending..]).await?;
+            let bytes = &chunk[..pending + count];
+            let valid = match std::str::from_utf8(bytes) {
+                Ok(valid) => valid,
+                Err(error) if count != 0 && error.error_len().is_none() => {
+                    std::str::from_utf8(&bytes[..error.valid_up_to()]).unwrap()
+                }
+                Err(_) => return Err(ToolError::Msg("stream did not contain valid UTF-8".into())),
+            };
+            for part in valid.split_inclusive('\n') {
+                let newline = part.ends_with('\n');
+                let part = part.strip_suffix('\n').unwrap_or(part);
+                let selected = collecting && page.total_lines >= offset;
+                if selected && line_bytes <= remaining {
+                    // Keep one extra byte for CRLF split across chunks.
+                    let keep = (remaining + 1 - line.len()).min(part.len());
+                    line.push_str(&part[..part.floor_char_boundary(keep)]);
+                }
+                line_bytes += part.len();
+                if !part.is_empty() {
+                    ends_with_cr = part.ends_with('\r');
+                }
+                if newline {
+                    if selected {
+                        let size = line_bytes - usize::from(ends_with_cr);
+                        line.truncate(size.min(line.len()));
+                        collecting = page.push_line(&mut line, size, &mut remaining, limit);
+                    }
+                    page.total_lines += 1;
+                    line_bytes = 0;
+                    ends_with_cr = false;
+                }
+            }
+            if count == 0 {
+                if line_bytes != 0 {
+                    if collecting && page.total_lines >= offset {
+                        page.push_line(&mut line, line_bytes, &mut remaining, limit);
+                    }
+                    page.total_lines += 1;
+                }
+                return Ok(page);
+            }
+            let consumed = valid.len();
+            pending = bytes.len() - consumed;
+            chunk.copy_within(consumed..consumed + pending, 0);
+        }
+    }
+
+    fn push_line(
+        &mut self,
+        line: &mut String,
+        bytes: usize,
+        remaining: &mut usize,
+        limit: usize,
+    ) -> bool {
+        let separator = usize::from(!self.lines.is_empty());
+        if bytes + separator > *remaining {
+            if self.lines.is_empty() {
+                self.oversized_first_line = Some(bytes);
+            }
+            return false;
+        }
+        *remaining -= bytes + separator;
+        self.lines.push(std::mem::take(line));
+        self.lines.len() < limit
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn read_paginates_text_larger_than_the_image_limit() {
+        let directory =
+            std::path::Path::new("/tmp").join(format!("phi-read-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&directory).unwrap();
+        let prefix = "x".repeat(IMAGE_PROBE_BYTES as usize + TEXT_CHUNK_BYTES - 1);
+        let suffix = "y".repeat(TEXT_CHUNK_BYTES - '界'.len_utf8());
+        let first_line = format!("{prefix}界{suffix}");
+        std::fs::write(
+            directory.join("lines.txt"),
+            format!(
+                "{first_line}\r\n{}\r\nlast",
+                "x".repeat(MAX_IMAGE_BYTES as usize)
+            ),
+        )
+        .unwrap();
+        let tool = ReadTool::new(None, directory.clone(), None);
+        let mut pages = Vec::new();
+        for offset in [None, Some(2), Some(3)] {
+            pages.push(
+                tool.call(
+                    &mut rig::tool::ToolContext::new(),
+                    ReadArgs {
+                        path: "lines.txt".into(),
+                        offset,
+                        limit: None,
+                    },
+                )
+                .await,
+            );
+        }
+        std::fs::remove_dir_all(directory).unwrap();
+        let [first, oversized, last] = pages.try_into().unwrap();
+        let (first, oversized, last) = (first.unwrap(), oversized.unwrap(), last.unwrap());
+        assert!(
+            first.contains(&format!("\n1  {first_line}\n")) && first.contains("offset=2"),
+            "{first}"
+        );
+        assert!(
+            oversized.contains(&format!("Line 2 is {MAX_IMAGE_BYTES} bytes"))
+                && oversized.contains("offset=3"),
+            "{oversized}"
+        );
+        assert!(
+            last.ends_with("3  last") && !last.contains("offset="),
+            "{last}"
+        );
+    }
 
     #[tokio::test]
     async fn read_reports_invalid_image_as_tool_error() {

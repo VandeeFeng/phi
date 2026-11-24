@@ -182,7 +182,7 @@ implemented by this adapter.
 
 ```js
 await Promise.allSettled([tools.Read({path: "a.txt"}), tools.Read({path: "a.txt"})]);
-await tools.Edit({path: "a.txt", old_text: "before", new_text: "after"});
+await tools.Edit({path: "a.txt", edits: [{old_text: "before", new_text: "after"}]});
 return await tools.Read({path: "a.txt"});
 ```
 

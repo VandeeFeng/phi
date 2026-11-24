@@ -2197,9 +2197,9 @@ async fn codemode_file_calls_overlap_and_await_dependent_reads() {
             await Promise.all([tools.Read({path:'shared.txt'}), tools.Read({path:'shared.txt'})]);
             await Promise.all([tools.Read({path:'left.txt'}), tools.Read({path:'right.txt'})]);
             await Promise.all([tools.Write({path:'left.txt',content:'written'}), tools.Write({path:'right.txt',content:'written'})]);
-            await Promise.all([tools.Edit({path:'left.txt',old_text:'written',new_text:'edited'}), tools.Write({path:'right.txt',content:'rewritten'})]);
-            await Promise.all([tools.Edit({path:'left.txt',old_text:'edited',new_text:'done'}), tools.Edit({path:'right.txt',old_text:'rewritten',new_text:'done'})]);
-            await tools.Edit({path:'dependent.txt',old_text:'original',new_text:'awaited-result'});
+            await Promise.all([tools.Edit({path:'left.txt',edits:[{old_text:'written',new_text:'edited'}]}), tools.Write({path:'right.txt',content:'rewritten'})]);
+            await Promise.all([tools.Edit({path:'left.txt',edits:[{old_text:'edited',new_text:'done'}]}), tools.Edit({path:'right.txt',edits:[{old_text:'rewritten',new_text:'done'}]})]);
+            await tools.Edit({path:'dependent.txt',edits:[{old_text:'original',new_text:'awaited-result'}]});
             return await tools.Read({path:'dependent.txt'});
         "#,
         )

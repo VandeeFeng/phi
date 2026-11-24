@@ -52,8 +52,10 @@ impl Tool for BashTool {
     type Output = String;
 
     fn description(&self) -> String {
-        "Execute a bash command in the current working directory. Returns combined stdout and stderr, limited to the last 2000 lines or 50KB. Larger output is saved to a temporary file for paged reads. Optionally provide a timeout in seconds. Set background to true to return an execution ID and output path immediately; false (default) waits in the foreground. Set completion to resume (default) when the task requires further work after the result, or passive for independent work that must not wake the Agent. Both retain the result for subsequent model requests. Do not poll or sleep while waiting for background completion."
-            .to_string()
+        format!(
+            "Execute a Bash command in the working directory. Combined stdout and stderr are truncated to the last {MAX_OUTPUT_LINES} lines or {} KiB, whichever comes first. If truncated, returns a log path. Do not poll or sleep while waiting for a background result.",
+            MAX_OUTPUT_BYTES / 1024
+        )
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -61,9 +63,9 @@ impl Tool for BashTool {
             "type": "object",
             "properties": {
                 "command": { "type": "string", "description": "Bash command to execute" },
-                "timeout": { "type": "integer", "description": "Foreground wait in seconds (optional). On expiry the command moves to the background, except sleep commands which stop. For an explicitly background command in an unattended run, sets its runtime limit (default 1800, maximum 7200 seconds).", "minimum": 1 },
-                "background": { "type": "boolean", "description": "True starts a managed background command; false (default) waits in the foreground" },
-                "completion": { "type": "string", "enum": ["passive", "resume"], "description": "Background result handling, including a foreground command moved to the background: resume (default) continues the task, passive retains the result without waking the Agent. Choose based on whether the current task needs more work after the result. Explicit cancellation never resumes work." }
+                "timeout": { "type": "integer", "description": "Foreground wait in seconds. On expiry, commands move to the background unless the first word is sleep or there is no AgentInstance. With background: true, sets the runtime limit for unattended runs only (default 1800s, max 7200s).", "minimum": 1 },
+                "background": { "type": "boolean", "description": "True starts a managed background command and returns its execution ID and output path. False (default) waits in the foreground." },
+                "completion": { "type": "string", "enum": ["passive", "resume"], "description": "Applies to all background commands, including foreground timeouts that move to the background. Use resume (default) if the task needs to continue after completion, or passive to keep the result without waking the Agent. Both retain the result for later requests. Explicit cancellation never resumes work." }
             },
             "required": ["command"]
         })
@@ -425,7 +427,7 @@ impl OutputAccumulator {
     }
 
     async fn spill(&mut self) -> std::io::Result<()> {
-        let path = std::env::temp_dir().join(format!("phi-output-{}.log", uuid::Uuid::new_v4()));
+        let path = std::env::temp_dir().join(format!("phi-bash-{}.log", uuid::Uuid::new_v4()));
         let mut options = tokio::fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -713,6 +715,13 @@ mod tests {
             assert_eq!(details.total_bytes, text.len() as u64);
             assert_eq!(details.total_lines, 2);
             let path = details.full_output_path.unwrap();
+            assert!(
+                path.file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .starts_with("phi-bash-")
+            );
             assert_eq!(tokio::fs::read(&path).await.unwrap(), text.as_bytes());
             #[cfg(unix)]
             {

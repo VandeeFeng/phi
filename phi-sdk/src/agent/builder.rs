@@ -169,8 +169,8 @@ fn builtin_tool_metadata() -> HashMap<String, ToolMetadata> {
         (
             "Edit".to_string(),
             ToolMetadata::prompt(
-                ToolPromptMetadata::new("Make precise file edits with exact text replacement")
-                    .with_guidelines(["Use Edit for precise changes with exact text replacement."]),
+                ToolPromptMetadata::new("Make precise file edits by exact text replacement")
+                    .with_guidelines(["Use Edit for targeted changes. Batch disjoint changes to the same file in one call; merge overlapping changes."]),
             ),
         ),
         (

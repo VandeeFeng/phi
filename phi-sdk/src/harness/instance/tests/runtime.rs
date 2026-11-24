@@ -453,7 +453,7 @@ fn workspace_completion(request: &Value) -> Value {
         ),
         (
             "Edit",
-            json!({"path": "phi-workspace-scope.txt", "old_text": "workspace-written", "new_text": "workspace-after"}),
+            json!({"path": "phi-workspace-scope.txt", "edits": [{"old_text": "workspace-written", "new_text": "workspace-after"}]}),
         ),
         ("Grep", json!({"pattern": "workspace-after"})),
         ("Glob", json!({"pattern": "phi-workspace-scope.txt"})),

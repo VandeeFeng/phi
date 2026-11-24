@@ -228,9 +228,27 @@ Implementation naming distinguishes availability from permission and preapproval
 
 `TurnToolPolicy.allowances` and `ToolRules::into_allowances()` retain their established SDK names for preapproval intent. These names express preapproval, not a separate authorization concept. Terminology changes must not silently alter serialized fields, public SDK contracts or behavior.
 
+## Edit batches and diffs
+
+`Edit` validates a batch against the original file before writing. Every `old_text` must match exactly once, and the matched ranges must not overlap. Replacements preserve the target line ending. The SDK emits a unified patch and structured changes with file-relative line numbers.
+
+Pi v1.6.0 references: [`edit.ts`](https://github.com/earendil-works/pi/blob/v1.6.0/packages/coding-agent/src/core/tools/edit.ts) for the batch input, and [`edit-diff.ts`](https://github.com/earendil-works/pi/blob/v1.6.0/packages/coding-agent/src/core/tools/edit-diff.ts) for matching against the original, preserving line endings, and limiting diff work to windows around replacements. Phi uses exact matching only, not Pi's fuzzy fallback.
+
+## File tool output
+
+- `Read` scans UTF-8 text in chunks, keeping only the current page while counting lines through EOF. There is no text input size cap. Pages contain at most 2,000 lines or 50 KiB of raw text, excluding line numbers and notices. `offset` is 1-based. Read never splits a line: if the first requested line exceeds the byte budget, it reports the omission and gives the following line's offset when one exists.
+- `Grep` applies the same 50 KiB result-body budget to ripgrep and the built-in backend, in addition to `head_limit`. `head_limit: 0` removes only the row limit. A first row that exceeds the byte budget is clipped at a UTF-8 boundary and marked. A continuation `offset` advances by the number of rows returned, including a clipped row.
+- `Glob` returns at most 100 paths or 50 KiB of path text, with no offset. The 100-path cap follows Claude Code's documented Glob behavior; narrow the search when truncated.
+
+Pi v1.6.0 references:
+
+- [`read.ts`](https://github.com/earendil-works/pi/blob/v1.6.0/packages/coding-agent/src/core/tools/read.ts): scan text in chunks and retain only page content. Phi provides the next line's offset instead of suggesting Bash when the first line is too large.
+- [`grep.ts`](https://github.com/earendil-works/pi/blob/v1.6.0/packages/coding-agent/src/core/tools/grep.ts) and [`truncate.ts`](https://github.com/earendil-works/pi/blob/v1.6.0/packages/coding-agent/src/core/tools/truncate.ts): document and enforce a 50 KiB body budget. Phi keeps its own output modes and offset pagination.
+- [`find.ts`](https://github.com/earendil-works/pi/blob/v1.6.0/packages/coding-agent/src/core/tools/find.ts): return paths relative to the search root and cap output by both result count and bytes. Pi defaults to 1,000 results; Phi retains Claude Code's 100-path cap.
+
 ## Read images
 
-`Read` prepares images only after resolved-path authorization. File and decode limits apply whether or not auto-resize is enabled. The accepted model's `inputLimits.images.resize` overrides SDK defaults per field; `maxBytes` limits the Base64 payload, not the source file. If preparation fails, `Read` returns a tool error rather than a successful text result.
+`Read` prepares images only after resolved-path authorization. The 10 MiB source-file cap and decode limits apply whether or not auto-resize is enabled. The accepted model's `inputLimits.images.resize` overrides SDK defaults per field; `maxBytes` limits the Base64 payload, not the source file. If preparation fails, `Read` returns a tool error rather than a successful text result.
 
 Successful results retain the prepared image and any coordinate mapping to the original. Provider history policy projects that result for the target model without reprocessing the canonical image. Direct prompt attachments and terminal previews have separate policies.
 
