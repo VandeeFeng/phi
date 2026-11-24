@@ -16,7 +16,7 @@ use crate::interactive::overlays::ActiveOverlay;
 use crate::interactive::state::{SubagentStatus, SubagentView, UiState};
 use crate::runtime::attachment::{AgentActivities, AgentAttachment, AgentChanges};
 
-const MAX_PROGRESS_ROWS: usize = 3;
+const MAX_PROGRESS_ROWS: usize = 5;
 const PANEL_MAX_HEIGHT: usize = 24;
 const TASK_OWNER_GAP: &str = "   ";
 const WORK_PANEL_MAX_WIDTH: u16 = 96;
@@ -197,7 +197,7 @@ impl TasksOverlay {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(in crate::interactive) struct TaskPanel {
     view: Option<Arc<TaskListView>>,
     owners: HashMap<String, String>,
@@ -207,6 +207,21 @@ pub(in crate::interactive) struct TaskPanel {
     error: Option<String>,
     notice: Option<String>,
     pub(in crate::interactive) expanded: bool,
+}
+
+impl Default for TaskPanel {
+    fn default() -> Self {
+        Self {
+            view: None,
+            owners: HashMap::new(),
+            selected: 0,
+            detail_offset: 0,
+            loaded: false,
+            error: None,
+            notice: None,
+            expanded: true,
+        }
+    }
 }
 
 impl TaskPanel {
@@ -2342,10 +2357,6 @@ mod tests {
                 .iter()
                 .any(|line| line.bg == Some(ThemeColor::SelectedBg) && line.text.contains("> [-]"))
         );
-        let collapsed = panel.progress_lines(100);
-        assert_eq!(collapsed.len(), 2);
-        assert!(collapsed[1].text.starts_with("Tasks ·"));
-        panel.expanded = true;
         let progress = panel.progress_lines(100);
         assert!(
             progress
@@ -2389,10 +2400,38 @@ mod tests {
         panel.replace(Some(view));
         let lines = panel.progress_lines(100);
         assert!(lines[1].text.contains("3/3 completed"));
-        assert_eq!(lines.len(), 2 + MAX_PROGRESS_ROWS);
+        assert_eq!(lines.len(), 2 + 3);
         for (index, line) in lines[2..].iter().enumerate() {
             assert!(line.text.starts_with(&format!("  [x] #{} ", index + 1)));
         }
+    }
+
+    #[test]
+    fn progress_defaults_to_five_tasks_in_status_order() {
+        let mut state = UiState::default();
+        let mut view = list();
+        let mut extra = view.tasks.clone();
+        for (index, task) in extra.iter_mut().enumerate() {
+            task.id = (index + 4).to_string();
+        }
+        view.tasks.extend(extra);
+        for task in &mut view.tasks {
+            task.unresolved.clear();
+        }
+        state.tasks.replace(Some(view));
+
+        let lines = state.tasks.progress_lines(100);
+        assert!(lines[1].text.contains("2/6 completed · 2 in progress"));
+        let expected = ["[-] #2", "[-] #5", "[ ] #1", "[ ] #4", "[x] #3"];
+        assert_eq!(lines[2..].len(), expected.len());
+        for (line, prefix) in lines[2..].iter().zip(expected) {
+            assert!(line.text.trim_start().starts_with(prefix));
+        }
+
+        toggle_tasks(&mut state);
+        let collapsed = state.tasks.progress_lines(100);
+        assert_eq!(collapsed.len(), 2);
+        assert_eq!(collapsed[1].text, lines[1].text);
     }
 
     #[test]
