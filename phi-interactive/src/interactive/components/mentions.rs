@@ -88,6 +88,7 @@ pub(crate) struct MentionState {
     items: Vec<SelectItem>,
     selected: Vec<SelectedMention>,
     mode_hint: Option<String>,
+    path_prefix: Option<String>,
 }
 
 impl Default for MentionState {
@@ -99,6 +100,7 @@ impl Default for MentionState {
             items: Vec::new(),
             selected: Vec::new(),
             mode_hint: None,
+            path_prefix: None,
         }
     }
 }
@@ -122,6 +124,7 @@ impl MentionState {
     }
 
     pub fn refresh(&mut self, input: &str, agents: &AgentCatalog) {
+        self.path_prefix = None;
         let Some(query) = mention_query(input) else {
             self.close();
             return;
@@ -160,8 +163,41 @@ impl MentionState {
             items.push(SelectItem::with_label(format!("file:{path}"), label, path));
         }
 
-        self.items = items;
         self.selected = selected;
+        self.set_items(items);
+    }
+
+    pub(super) fn open_paths(&mut self, editor: &phi_tui::EditorState) -> usize {
+        let Some(token) = path_token(editor) else {
+            return 0;
+        };
+        let items = path_items(token);
+        let count = items.len();
+        if count != 0 {
+            self.close();
+            self.path_prefix = Some(token.to_owned());
+            self.set_items(items);
+        }
+        count
+    }
+
+    pub(super) fn is_path_menu(&self) -> bool {
+        self.path_prefix.is_some()
+    }
+
+    pub(super) fn apply_path(&mut self, editor: &mut phi_tui::EditorState) {
+        let cursor = editor.cursor();
+        if let Some(prefix) = self.path_prefix.as_deref()
+            && path_token(editor) == Some(prefix)
+            && let Some(item) = self.menu.selected_item(&self.items)
+        {
+            editor.replace_range(cursor - prefix.len()..cursor, &item.value);
+        }
+        self.close();
+    }
+
+    fn set_items(&mut self, items: Vec<SelectItem>) {
+        self.items = items;
         if self.items.is_empty() {
             self.menu.close();
         } else {
@@ -180,6 +216,7 @@ impl MentionState {
 
     pub fn close(&mut self) {
         self.mode_hint = None;
+        self.path_prefix = None;
         self.menu.close();
         self.items.clear();
         self.selected.clear();
@@ -276,6 +313,56 @@ fn match_agents<'a>(
         })
         .take(MAX_MENTIONS)
         .collect()
+}
+
+fn path_token(editor: &phi_tui::EditorState) -> Option<&str> {
+    let (before, after) = editor.text().split_at(editor.cursor());
+    if after.starts_with(|ch: char| !ch.is_whitespace()) {
+        return None;
+    }
+    before
+        .rsplit(char::is_whitespace)
+        .next()
+        .filter(|token| !token.is_empty())
+}
+
+fn path_items(token: &str) -> Vec<SelectItem> {
+    if !token.starts_with('/') && !token.starts_with("~/") {
+        return Vec::new();
+    }
+    let Some((parent, query)) = token.rsplit_once('/') else {
+        return Vec::new();
+    };
+    let parent = format!("{parent}/");
+    let directory = phi_sdk::workspace::expand_home_path(&parent);
+    if !directory.is_absolute() {
+        return Vec::new();
+    }
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return Vec::new();
+    };
+    let query = query.to_lowercase();
+    let mut items: Vec<_> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let mut name = entry.file_name().into_string().ok()?;
+            if !name.to_lowercase().starts_with(&query)
+                || (name.starts_with('.') && !query.starts_with('.'))
+                || name.contains(char::is_control)
+                || is_ignored_path(&name)
+            {
+                return None;
+            }
+            if entry.path().is_dir() {
+                name.push('/');
+            }
+            let path = format!("{parent}{name}");
+            Some(SelectItem::with_label(path.clone(), name, path))
+        })
+        .collect();
+    items.sort_unstable_by(|a, b| a.value.cmp(&b.value));
+    items.truncate(MAX_MENTIONS);
+    items
 }
 
 fn discover_files_at(root: &Path) -> Vec<String> {

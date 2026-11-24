@@ -599,6 +599,11 @@ fn route_editor(
         return submit(state, agents, dispatch).map(InputOutcome::Action);
     }
     match key {
+        KeyInput::Tab => {
+            if state.file_mentions.open_paths(&state.editor) == 1 {
+                apply_completion(state, &key, agents);
+            }
+        }
         KeyInput::Up => {
             state.editor.move_up();
             update_completion_menus(state, agents);
@@ -693,9 +698,14 @@ fn handle_file_mention_key(
             .file_mentions
             .menu
             .move_down(state.file_mentions.items().len()),
-        KeyInput::Tab | KeyInput::Enter => apply_file_mention(state, key),
+        KeyInput::Tab | KeyInput::Enter => apply_completion(state, &key, agents),
         KeyInput::Esc | KeyInput::Ctrl('c') => state.file_mentions.close(),
-        _ => handle_text_key(state, key, agents),
+        _ => {
+            if state.file_mentions.is_path_menu() {
+                state.file_mentions.close();
+            }
+            handle_text_key(state, key, agents);
+        }
     }
     Ok(UiAction::None)
 }
@@ -1088,13 +1098,18 @@ fn update_completion_menus(state: &mut UiState, agents: &AgentCatalog) {
     }
 }
 
-fn apply_file_mention(state: &mut UiState, key: KeyInput) {
+fn apply_completion(state: &mut UiState, key: &KeyInput, agents: &AgentCatalog) {
+    if state.file_mentions.is_path_menu() {
+        state.file_mentions.apply_path(&mut state.editor);
+        update_completion_menus(state, agents);
+        return;
+    }
     let Some(selected) = state.file_mentions.selected().cloned() else {
         return;
     };
     let mut input = state.editor.text().to_string();
     complete_mention(&mut input, &selected);
-    let suggest_mode = key == KeyInput::Tab
+    let suggest_mode = *key == KeyInput::Tab
         && selected.kind == super::mentions::MentionKind::Agent
         && input == format!("@{} ", selected.value);
     state.editor.replace_text(input);
@@ -1267,6 +1282,50 @@ mod tests {
     use super::*;
     use crate::commands::{CommandArgument, CommandArguments, CommandRegistry};
     use crate::interactive::components::permission::{ConfirmState, InteractionPrompt};
+
+    #[cfg(unix)]
+    #[test]
+    fn tab_completes_global_paths() {
+        let fixture = std::env::temp_dir().join(format!("phi-path-{}", uuid::Uuid::new_v4()));
+        let directory = fixture.join("Vandee");
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join("notes.md"), "").unwrap();
+        let home = phi_sdk::workspace::expand_home_path("~")
+            .canonicalize()
+            .unwrap();
+        let home_to_root = "../".repeat(home.ancestors().count() - 1);
+        let mut state = UiState::default();
+        let agents = AgentCatalog::default();
+        let home_prefix = format!(
+            "~/{home_to_root}{}",
+            fixture.strip_prefix("/").unwrap().display()
+        );
+        std::fs::write(directory.join("numbers.md"), "").unwrap();
+        let press = |state: &mut UiState, key| {
+            assert_eq!(
+                handle_terminal_event(state, &mut None, &agents, RuntimeEvent::Key(key)).unwrap(),
+                UiAction::None,
+            );
+        };
+        state.editor.set_text(format!("{home_prefix}/van"));
+        press(&mut state, KeyInput::Tab);
+        assert_eq!(state.editor.text(), format!("{home_prefix}/Vandee/"));
+
+        let directory = directory.display();
+        let missing = format!("{directory}/missing");
+        state.editor.set_text(&missing);
+        press(&mut state, KeyInput::Tab);
+        assert_eq!(state.editor.text(), missing);
+
+        let query = format!("查看 {directory}/n");
+        state.editor.set_text(&query);
+        press(&mut state, KeyInput::Tab);
+        assert_eq!(state.editor.text(), query);
+        press(&mut state, KeyInput::Down);
+        press(&mut state, KeyInput::Enter);
+        assert_eq!(state.editor.text(), format!("查看 {directory}/numbers.md"));
+        std::fs::remove_dir_all(fixture).unwrap();
+    }
 
     #[test]
     fn runtime_switch_picker_does_not_emit_administration() {
