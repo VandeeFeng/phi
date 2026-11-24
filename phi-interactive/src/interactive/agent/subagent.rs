@@ -2344,46 +2344,25 @@ mod tests {
             "{}",
             phi_sdk::tools::ToolDisplay::default(),
         );
-        let started = state.conversation.tool_block_meta[&main]
-            .tool_timer
-            .unwrap()
-            .started_at;
+        state
+            .conversation
+            .project_tool_execution_timing("main", chrono::Utc::now(), None);
+        let position = state.conversation.block_positions[&main];
+        let initial = state.conversation.blocks[position].block.footer.clone();
+        assert!(initial.is_some());
         manager.project_summary(&mut state, link.clone());
         manager.selected = Some(link.child_agent_id);
         refresh_detail(&mut manager.runs[0], child, None).unwrap();
         let detail = &mut manager.runs[0].detail.as_mut().unwrap().1;
-        let tool = detail.project_tool_call_started(
-            "child",
-            "Bash",
-            "{}",
-            phi_sdk::tools::ToolDisplay::default(),
-        );
-        let observed =
-            detail.tool_block_meta[&tool].tool_timer.unwrap().started_at + Duration::from_secs(2);
+        detail.project_tool_call_started("child", "Bash", "{}", Default::default());
+        detail.project_tool_execution_timing("child", chrono::Utc::now(), None);
+        let observed = Instant::now() + Duration::from_secs(2);
         assert!(manager.advance_clocks(&mut state, observed));
-        assert_eq!(
-            state.conversation.blocks[state.conversation.block_positions[&main]]
-                .block
-                .footer
-                .as_ref()
-                .unwrap()
-                .text
-                .trim(),
-            "Elapsed 0.0s"
-        );
+        assert_eq!(state.conversation.blocks[position].block.footer, initial);
         assert!(!manager.advance_clocks(&mut state, observed));
         manager.switch_to_main();
-        assert!(manager.advance_clocks(&mut state, started + Duration::from_secs(60)));
-        assert_eq!(
-            state.conversation.blocks[state.conversation.block_positions[&main]]
-                .block
-                .footer
-                .as_ref()
-                .unwrap()
-                .text
-                .trim(),
-            "Elapsed 60.0s"
-        );
+        assert!(manager.advance_clocks(&mut state, observed));
+        assert_ne!(state.conversation.blocks[position].block.footer, initial);
     }
 
     #[test]
@@ -2535,6 +2514,7 @@ mod tests {
             name: "Bash".into(),
             args: serde_json::json!({"command": "ls -la"}),
             display: None,
+            started_at: None,
         });
         assert!(manager.project_view(&mut state, link.clone(), view(live)));
         assert_eq!(state.conversation.blocks.len(), 3);

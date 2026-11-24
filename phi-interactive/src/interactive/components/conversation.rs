@@ -38,33 +38,13 @@ pub(in crate::interactive) const TOOL_TIMER_INTERVAL: Duration = Duration::from_
 const STATUS_FRAME_INTERVAL: Duration = Duration::from_millis(80);
 
 #[derive(Debug, Clone, Copy)]
-pub(in crate::interactive) struct ToolTimer {
-    pub(in crate::interactive) started_at: Instant,
-    pub(in crate::interactive) finished_at: Option<Instant>,
-    pub(in crate::interactive) last_observed_at: Instant,
-}
-
-impl ToolTimer {
-    pub(in crate::interactive) fn start(now: Instant) -> Self {
-        Self {
-            started_at: now,
-            finished_at: None,
-            last_observed_at: now,
-        }
-    }
-
-    pub(in crate::interactive) fn label(self, now: Instant) -> String {
-        let elapsed = self
-            .finished_at
-            .unwrap_or(now)
-            .saturating_duration_since(self.started_at);
-        let prefix = if self.finished_at.is_some() {
-            "Took"
-        } else {
-            "Elapsed"
-        };
-        format!("{prefix} {:.1}s", elapsed.as_secs_f64())
-    }
+pub(super) enum ToolTimer {
+    Pending,
+    Elapsed {
+        started_at: Instant,
+        last_observed_at: Instant,
+    },
+    Stopped,
 }
 
 #[derive(Debug)]
@@ -72,7 +52,7 @@ pub(in crate::interactive) struct ToolBlockMeta {
     pub(in crate::interactive) name: String,
     pub(in crate::interactive) args: String,
     pub(in crate::interactive) display: ToolDisplay,
-    pub(in crate::interactive) tool_timer: Option<ToolTimer>,
+    pub(super) tool_timer: Option<ToolTimer>,
 }
 
 // Routes display deltas only; AgentInstance/Transcript own execution and history.
@@ -271,6 +251,13 @@ impl ConversationView {
                     display.unwrap_or_default(),
                 );
             }
+            PhiEvent::ToolExecutionTiming {
+                id,
+                started_at,
+                duration_ms,
+            } => {
+                return self.project_tool_execution_timing(&id, started_at, duration_ms);
+            }
             PhiEvent::ToolCallFinished {
                 id,
                 output,
@@ -443,9 +430,6 @@ impl ConversationView {
             .copied()
             .or_else(|| self.replay_tool_calls.remove(&tool.id));
         if let Some(block_id) = existing {
-            if tool.name.eq_ignore_ascii_case("bash") {
-                self.start_tool_timing(block_id);
-            }
             if let Some(view) = self.live_run.as_mut() {
                 view.tool_blocks.insert(tool.id.clone(), block_id);
                 view.active_tool_block = Some(block_id);
@@ -457,6 +441,9 @@ impl ConversationView {
                 &tool.args.to_string(),
                 tool.display.clone().unwrap_or_default(),
             );
+        }
+        if let Some(started_at) = tool.started_at {
+            self.project_tool_execution_timing(&tool.id, started_at, None);
         }
     }
 
@@ -505,9 +492,12 @@ impl ConversationView {
             .then_some(self.last_status_frame + STATUS_FRAME_INTERVAL);
         self.tool_block_meta
             .values()
-            .filter_map(|meta| meta.tool_timer)
-            .filter(|timer| timer.finished_at.is_none())
-            .map(|timer| timer.last_observed_at + TOOL_TIMER_INTERVAL)
+            .filter_map(|meta| match meta.tool_timer {
+                Some(ToolTimer::Elapsed {
+                    last_observed_at, ..
+                }) => Some(last_observed_at + TOOL_TIMER_INTERVAL),
+                _ => None,
+            })
             .chain(spinner)
             .min()
     }
@@ -1457,10 +1447,12 @@ mod tests {
             name: "Bash".into(),
             args: serde_json::json!({}),
             display: None,
+            started_at: Some(chrono::Utc::now()),
         });
         view.observe_child(&session, Some(&live), true).unwrap();
         let tool = view.blocks.last().unwrap().id;
-        let started = view.tool_block_meta[&tool].tool_timer.unwrap().started_at;
+        let initial_footer = view.blocks.last().unwrap().block.footer.clone().unwrap();
+        assert!(initial_footer.text.trim().starts_with("Elapsed "));
         let ids = view.blocks.iter().map(|block| block.id).collect::<Vec<_>>();
         let revision = view.projection_revision;
         view.observe_child(&session, Some(&live), true).unwrap();
@@ -1476,7 +1468,12 @@ mod tests {
             .block
             .view(tool, BlockRole::Event, false)
             .content_epoch;
-        assert!(view.advance_clocks(started + Duration::from_secs(2)));
+        let observed = Instant::now() + Duration::from_secs(2);
+        assert!(view.advance_clocks(observed));
+        assert_ne!(
+            view.blocks.last().unwrap().block.footer.as_ref(),
+            Some(&initial_footer)
+        );
         assert_eq!(
             view.blocks
                 .last()
@@ -1540,9 +1537,7 @@ mod tests {
         assert_eq!(view.blocks[4].id, tool);
         assert!(matches!(&view.blocks[4].block.body, BlockBody::Output(text) if text == "done"));
         assert_eq!(view.blocks[1].group_id, view.blocks[3].group_id);
-        let timing = view.tool_block_meta[&tool].tool_timer.unwrap();
-        assert_eq!(timing.started_at, started);
-        assert!(timing.finished_at.is_some());
+        assert!(view.blocks[4].block.footer.is_none());
         let ids = view.blocks.iter().map(|block| block.id).collect::<Vec<_>>();
         view.observe_child(&session, None, false).unwrap();
         assert_eq!(
@@ -1550,7 +1545,7 @@ mod tests {
             ids
         );
         assert_eq!(view.usage.output, 7);
-        assert!(!view.advance_clocks(started + Duration::from_secs(60)));
+        assert!(!view.advance_clocks(observed + Duration::from_secs(60)));
         assert!(view.live_run.is_none());
     }
 

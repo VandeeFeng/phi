@@ -87,6 +87,11 @@ enum DisplayEvent {
         args: Value,
         display: Option<ToolDisplay>,
     },
+    ToolExecutionTiming {
+        id: String,
+        started_at: String,
+        duration_ms: Option<u64>,
+    },
     ToolCallFinished {
         id: String,
         output: String,
@@ -166,6 +171,15 @@ impl RemoteEvent {
                         display,
                         provider_call_id: None,
                         provider_item_id: None,
+                    },
+                    DisplayEvent::ToolExecutionTiming {
+                        id,
+                        started_at,
+                        duration_ms,
+                    } => PhiEvent::ToolExecutionTiming {
+                        id,
+                        started_at: started_at.parse()?,
+                        duration_ms,
                     },
                     DisplayEvent::ToolCallFinished {
                         id,

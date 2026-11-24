@@ -22,6 +22,154 @@ fn bash_lifecycle(transcript: &Transcript, id: &str) -> Vec<BashStatus> {
 }
 
 #[tokio::test]
+async fn bash_timing_excludes_permission_waiting_and_unstarted_calls() {
+    use crate::interaction::{InteractionResponse, PermissionDecision};
+    use crate::permission::{Action, PermissionConfig, ToolPerm};
+
+    for decision in [
+        Some(PermissionDecision::AllowOnce),
+        Some(PermissionDecision::Deny),
+        None,
+    ] {
+        let root = std::path::PathBuf::from("/tmp")
+            .join(format!("phi-bash-timing-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fixture = instance_for_provider(&root, listener.local_addr().unwrap(), false).await;
+        let services = fixture
+            .phi
+            .runtime_services
+            .clone()
+            .permission_policy(
+                PermissionConfig {
+                    bash: Some(ToolPerm::Simple(Action::Ask)),
+                    ..Default::default()
+                },
+                Some(root.clone()),
+            )
+            .interactive(true);
+        let candidate = fixture
+            .phi
+            .clone()
+            .with_runtime_services(services)
+            .agent_instance_builder()
+            .working_dir(root.clone())
+            .build()
+            .await
+            .unwrap();
+        let instance = fixture.manager.insert(candidate).unwrap();
+        let mut events = instance.subscribe();
+        let mut snapshots = instance.subscribe_snapshots();
+        let (requests, _received) = mpsc::unbounded_channel();
+        let server = tokio::spawn(mock_provider(listener, requests, |request| {
+            let tool_called = request["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|message| message["role"] == "tool");
+            let (delta, reason) = if tool_called {
+                (json!({"content":"done"}), "stop")
+            } else {
+                (
+                    json!({"tool_calls":[{"index":0,"id":"timed-bash","type":"function","function":{
+                        "name":"Bash","arguments":json!({"command":"printf ready; deadline=$((SECONDS + 5)); while ! test -f release; do (( SECONDS < deadline )) || exit 124; sleep 0.05; done"}).to_string()
+                    }}]}),
+                    "tool_calls",
+                )
+            };
+            json!({"id":"timing","model":"test","choices":[{"delta":delta,"finish_reason":reason}]})
+        }));
+        instance
+            .submit(TurnPrompt {
+                prompt: "run command".into(),
+                source: UserPromptSubmitSource::Sdk,
+                tool_policy: Default::default(),
+                injected_context: Vec::new(),
+                images: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let waiting = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let snapshot = snapshots.changed().await.unwrap();
+                if !snapshot.pending_interactions.is_empty() {
+                    break snapshot;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(waiting.bash_executions.is_empty());
+        assert!(waiting.live_run.unwrap().tool.unwrap().started_at.is_none());
+        let request = waiting.pending_interactions.into_iter().next().unwrap();
+        let approved_at = chrono::Utc::now();
+        if let Some(decision) = &decision {
+            instance
+                .respond_interaction(
+                    request.request_id,
+                    InteractionResponse::Permission(decision.clone()),
+                )
+                .await
+                .unwrap();
+            if matches!(decision, PermissionDecision::AllowOnce) {
+                let running = tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        let snapshot = snapshots.changed().await.unwrap();
+                        if !snapshot.bash_executions.is_empty() {
+                            break snapshot;
+                        }
+                    }
+                })
+                .await
+                .unwrap();
+                let tool = running.live_run.unwrap().tool.unwrap();
+                assert!(
+                    tool.started_at
+                        .is_some_and(|started| started >= approved_at)
+                );
+                instance.abort().await.unwrap();
+            }
+        } else {
+            instance.abort().await.unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(5), instance.wait_for_quiescence(None))
+            .await
+            .unwrap()
+            .unwrap();
+        let timings = std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|event| match event {
+                AgentInstanceEvent::Phi(crate::PhiEventEnvelope {
+                    event:
+                        crate::PhiEvent::ToolExecutionTiming {
+                            id,
+                            started_at,
+                            duration_ms,
+                        },
+                    ..
+                }) => Some((id, started_at, duration_ms)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        if matches!(decision, Some(PermissionDecision::AllowOnce)) {
+            assert_eq!(timings.len(), 2);
+            assert!(timings[0].1 >= approved_at);
+            assert_eq!(timings[0].0, timings[1].0);
+            assert_eq!(timings[0].1, timings[1].1);
+            assert!(timings[0].2.is_none());
+            assert!(timings[1].2.is_some());
+        } else {
+            assert!(timings.is_empty());
+        }
+        fixture.manager.shutdown().await.unwrap();
+        for execution in instance.snapshot().bash_executions {
+            let _ = std::fs::remove_file(execution.output_path);
+        }
+        server.abort();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[tokio::test]
 async fn restored_bash_history_is_passive_and_idempotent() {
     use crate::harness::instance::bash::BashExecution;
     use crate::transcript::{AgentMessage, TranscriptEntryKind};

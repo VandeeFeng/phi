@@ -893,6 +893,8 @@ pub struct LiveToolSnapshot {
     pub name: String,
     pub args: serde_json::Value,
     pub display: Option<crate::core::event::ToolDisplay>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -932,7 +934,16 @@ impl LiveRunSnapshot {
                     name: name.clone(),
                     args: args.clone(),
                     display: display.clone(),
+                    started_at: None,
                 });
+            }
+            PhiEvent::ToolExecutionTiming { id, started_at, .. } => {
+                if let Some(run) = live
+                    && let Some(tool) = run.tool.as_mut()
+                    && tool.id == *id
+                {
+                    tool.started_at = Some(*started_at);
+                }
             }
             PhiEvent::ToolCallFinished { id, .. } => {
                 if let Some(run) = live

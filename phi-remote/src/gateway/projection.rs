@@ -649,6 +649,7 @@ mod tests {
                         name: "Read".into(),
                         args: json!({"secret":"private tool argument"}),
                         display: None,
+                        started_at: None,
                     }),
                 }),
                 progress: None,

@@ -1,3 +1,5 @@
+use std::time::{Duration, Instant};
+
 use phi_sdk::tools::{
     NestedCallStatus, NestedToolCall, ToolDisplay, ToolDisplayFormatter, ToolResultDetails,
 };
@@ -15,6 +17,13 @@ use super::format::{
 };
 
 const TOOL_BODY_INDENT: &str = "   ";
+
+fn elapsed_label(started_at: Instant, now: Instant) -> String {
+    format!(
+        "Elapsed {:.1}s",
+        now.saturating_duration_since(started_at).as_secs_f64()
+    )
+}
 
 fn subagent_header(name: &str, args: &serde_json::Value) -> TranscriptBlock {
     let display = format_tool_display(name, &args.to_string());
@@ -38,7 +47,7 @@ impl ConversationView {
     pub(in crate::interactive) fn clear_live_run(&mut self) {
         if let Some(run) = self.live_run.take() {
             for block_id in run.tool_blocks.into_values() {
-                self.finish_tool_timing(block_id);
+                self.stop_bash_timer(block_id);
                 self.finish_nested_calls(block_id);
             }
         }
@@ -153,9 +162,6 @@ impl ConversationView {
         if let Some(block) = self.touch_block(block_id) {
             block.tool_call_id = Some(id.to_string());
         }
-        if name.eq_ignore_ascii_case("bash") {
-            self.start_tool_timing(block_id);
-        }
         let run = self.live_run.get_or_insert_default();
         run.tool_blocks.insert(id.to_string(), block_id);
         run.active_tool_block = Some(block_id);
@@ -222,18 +228,22 @@ impl ConversationView {
         };
         self.set_block_status(id, status);
         if !matches!(call.status, NestedCallStatus::Running) {
-            let prefix = if matches!(call.status, NestedCallStatus::Cancelled) {
-                "Cancelled · Took"
+            if self.is_bash_block(id) {
+                self.stop_bash_timer(id);
             } else {
-                "Took"
-            };
-            self.set_tool_timing_footer(
-                id,
-                format!(
-                    "{prefix} {:.1}s",
-                    std::time::Duration::from_millis(call.duration_ms).as_secs_f64()
-                ),
-            );
+                let prefix = if matches!(call.status, NestedCallStatus::Cancelled) {
+                    "Cancelled · Took"
+                } else {
+                    "Took"
+                };
+                self.set_tool_footer(
+                    id,
+                    Some(format!(
+                        "{prefix} {:.1}s",
+                        Duration::from_millis(call.duration_ms).as_secs_f64()
+                    )),
+                );
+            }
         }
         true
     }
@@ -249,7 +259,11 @@ impl ConversationView {
             .collect::<Vec<_>>();
         for id in pending {
             self.set_block_status(id, BlockStatus::Idle);
-            self.set_tool_timing_footer(id, "Status unavailable".into());
+            if self.is_bash_block(id) {
+                self.stop_bash_timer(id);
+            } else {
+                self.set_tool_footer(id, Some("Status unavailable".into()));
+            }
         }
     }
 
@@ -663,7 +677,9 @@ impl ConversationView {
             name: name.clone(),
             args: args.clone(),
             display,
-            tool_timer: None,
+            tool_timer: name
+                .eq_ignore_ascii_case("bash")
+                .then_some(ToolTimer::Pending),
         };
         let mut block = TranscriptBlock::output(title);
         block.input = input;
@@ -746,70 +762,107 @@ impl ConversationView {
         self.finish_nested_calls(block_id);
     }
 
-    pub(in crate::interactive) fn refresh_tool_timing(&mut self, now: std::time::Instant) -> bool {
+    pub(in crate::interactive) fn refresh_tool_timing(&mut self, now: Instant) -> bool {
         let updates: Vec<_> = self
             .tool_block_meta
             .iter_mut()
             .filter_map(|(&id, meta)| {
-                let timer = meta.tool_timer.as_mut()?;
-                if timer.finished_at.is_some() || now < timer.last_observed_at + TOOL_TIMER_INTERVAL
-                {
+                let Some(ToolTimer::Elapsed {
+                    started_at,
+                    last_observed_at,
+                }) = &mut meta.tool_timer
+                else {
+                    return None;
+                };
+                if now.saturating_duration_since(*last_observed_at) < TOOL_TIMER_INTERVAL {
                     return None;
                 }
-                timer.last_observed_at = now;
-                Some((id, timer.label(now)))
+                *last_observed_at = now;
+                Some((id, elapsed_label(*started_at, now)))
             })
             .collect();
         let mut changed = false;
         for (id, label) in updates {
-            changed |= self.set_tool_timing_footer(id, label);
+            changed |= self.set_tool_footer(id, Some(label));
         }
         changed
     }
 
-    pub(in crate::interactive) fn start_tool_timing(&mut self, id: BlockId) {
+    pub(in crate::interactive) fn project_tool_execution_timing(
+        &mut self,
+        tool_call_id: &str,
+        started_at: chrono::DateTime<chrono::Utc>,
+        duration_ms: Option<u64>,
+    ) -> bool {
+        // Terminal events remove live routing, but the displayed block can still receive timing.
+        let Some(id) = self.blocks.iter().rev().find_map(|block| {
+            (block.tool_call_id.as_deref() == Some(tool_call_id) && self.is_bash_block(block.id))
+                .then_some(block.id)
+        }) else {
+            return false;
+        };
+        let meta = self
+            .tool_block_meta
+            .get_mut(&id)
+            .expect("Bash block metadata");
+        if let Some(duration_ms) = duration_ms {
+            meta.tool_timer = Some(ToolTimer::Stopped);
+            return self.set_tool_footer(
+                id,
+                Some(format!(
+                    "Took {:.1}s",
+                    Duration::from_millis(duration_ms).as_secs_f64()
+                )),
+            );
+        }
+        if !matches!(meta.tool_timer, Some(ToolTimer::Pending)) {
+            return false;
+        }
+        let elapsed = chrono::Utc::now()
+            .signed_duration_since(started_at)
+            .to_std()
+            .unwrap_or_default();
+        let now = Instant::now();
+        let started_at = now.checked_sub(elapsed).unwrap_or(now);
+        meta.tool_timer = Some(ToolTimer::Elapsed {
+            started_at,
+            last_observed_at: now,
+        });
+        self.set_tool_footer(id, Some(elapsed_label(started_at, now)))
+    }
+
+    fn is_bash_block(&self, id: BlockId) -> bool {
+        self.tool_block_meta
+            .get(&id)
+            .is_some_and(|meta| meta.tool_timer.is_some())
+    }
+
+    fn stop_bash_timer(&mut self, id: BlockId) {
         let Some(meta) = self.tool_block_meta.get_mut(&id) else {
             return;
         };
-        if meta.tool_timer.is_some() {
-            return;
+        if matches!(
+            meta.tool_timer,
+            Some(ToolTimer::Pending | ToolTimer::Elapsed { .. })
+        ) {
+            meta.tool_timer = Some(ToolTimer::Stopped);
+            self.set_tool_footer(id, None);
         }
-        meta.tool_timer = Some(ToolTimer::start(std::time::Instant::now()));
-        self.set_tool_timing_footer(id, "Elapsed 0.0s".to_string());
     }
 
-    fn finish_tool_timing(&mut self, id: BlockId) {
-        self.finish_tool_timing_at(id, std::time::Instant::now());
-    }
-
-    fn finish_tool_timing_at(&mut self, id: BlockId, now: std::time::Instant) {
-        let Some(timer) = self
-            .tool_block_meta
-            .get_mut(&id)
-            .and_then(|meta| meta.tool_timer.as_mut())
-        else {
-            return;
-        };
-        timer.finished_at.get_or_insert(now);
-        let label = timer.label(now);
-        self.set_tool_timing_footer(id, label);
-    }
-
-    fn set_tool_timing_footer(&mut self, id: BlockId, label: String) -> bool {
-        let text = format!("{TOOL_BODY_INDENT}{label}");
+    fn set_tool_footer(&mut self, id: BlockId, label: Option<String>) -> bool {
+        let footer = label
+            .map(|label| StyledLine::new(format!("{TOOL_BODY_INDENT}{label}"), ThemeColor::Dim));
         if self
             .block(id)
-            .and_then(|block| block.block.footer.as_ref())
-            .is_some_and(|footer| footer.text == text)
+            .is_none_or(|block| block.block.footer == footer)
         {
             return false;
         }
         let Some(block) = self.touch_block(id) else {
             return false;
         };
-        block
-            .block
-            .set_footer(Some(StyledLine::new(text, ThemeColor::Dim)));
+        block.block.set_footer(footer);
         true
     }
 
@@ -878,7 +931,7 @@ impl ConversationView {
         id: BlockId,
         output: impl Into<String>,
     ) {
-        self.finish_tool_timing(id);
+        self.stop_bash_timer(id);
         let output = output.into();
         let view = self.tool_block_meta.get(&id);
         let is_codemode = view.is_some_and(|view| view.name == "Codemode");
@@ -929,7 +982,7 @@ impl ConversationView {
     }
 
     fn set_tool_diff_view_status(&mut self, id: BlockId, diff: DiffView, status: BlockStatus) {
-        self.finish_tool_timing(id);
+        self.stop_bash_timer(id);
         if let Some(block) = self.touch_block(id) {
             if !matches!(&block.block.body, BlockBody::Diff(current) if current == &diff) {
                 let expanded =
@@ -953,7 +1006,7 @@ impl ConversationView {
     }
 
     pub(in crate::interactive) fn set_tool_failed(&mut self, id: BlockId) {
-        self.finish_tool_timing(id);
+        self.stop_bash_timer(id);
         if let Some(block) = self.touch_block(id) {
             block.block.set_status(BlockStatus::Error);
         }
@@ -1597,30 +1650,93 @@ mod tests {
     }
 
     #[test]
-    fn bash_timing_updates_and_freezes_without_timing_other_tools() {
-        let mut state = live_run_state();
-        let bash = project_live_tool(&mut state, "Bash", r#"{"command":"sleep 1","timeout":20}"#);
-        let read = project_live_tool(&mut state, "Read", r#"{"path":"README.md"}"#);
+    fn bash_timing_uses_sdk_start_and_duration() {
+        for timing_first in [true, false] {
+            let mut view = live_run_state();
+            let bash =
+                project_live_tool(&mut view, "Bash", r#"{"command":"sleep 1","timeout":20}"#);
+            let read = project_live_tool(&mut view, "Read", r#"{"path":"README.md"}"#);
+            assert_eq!(
+                view.block(bash).unwrap().block.title_suffix.as_deref(),
+                Some(" (timeout 20s)")
+            );
+            assert!(view.block(bash).unwrap().block.footer.is_none());
 
-        assert_eq!(
-            state.block(bash).unwrap().block.title_suffix.as_deref(),
-            Some(" (timeout 20s)")
-        );
-        assert_eq!(tool_footer(&state, bash).text.trim(), "Elapsed 0.0s");
-        assert_eq!(tool_footer(&state, bash).fg, ThemeColor::Dim);
-        assert!(state.tool_block_meta[&bash].tool_timer.is_some());
-        assert!(state.block(read).unwrap().block.footer.is_none());
-        assert!(state.tool_block_meta[&read].tool_timer.is_none());
-        let started = state.tool_block_meta[&bash].tool_timer.unwrap().started_at;
-        assert!(!state.refresh_tool_timing(started));
-        let observed = started + std::time::Duration::from_millis(1_100);
-        assert!(state.refresh_tool_timing(observed));
-        assert_eq!(tool_footer(&state, bash).text.trim(), "Elapsed 1.1s");
-        assert!(!state.refresh_tool_timing(observed));
-        state.finish_tool_timing_at(bash, observed);
-        assert_eq!(tool_footer(&state, bash).text.trim(), "Took 1.1s");
-        assert!(!state.refresh_tool_timing(observed + std::time::Duration::from_secs(60)));
-        assert_eq!(tool_footer(&state, bash).text.trim(), "Took 1.1s");
+            let started_at = chrono::Utc::now() - chrono::Duration::seconds(30);
+            let timing = |duration_ms| phi_sdk::PhiEvent::ToolExecutionTiming {
+                id: "Bash-call".into(),
+                started_at,
+                duration_ms,
+            };
+            assert!(view.project_event(timing(None)));
+            let initial = tool_footer(&view, bash).clone();
+            let elapsed = initial
+                .text
+                .trim()
+                .strip_prefix("Elapsed ")
+                .unwrap()
+                .strip_suffix('s')
+                .unwrap()
+                .parse::<f64>()
+                .unwrap();
+            assert!(elapsed >= 30.0);
+            assert_eq!(initial.fg, ThemeColor::Dim);
+            let later = Instant::now() + Duration::from_secs(2);
+            assert!(view.refresh_tool_timing(later));
+            assert_ne!(tool_footer(&view, bash), &initial);
+            assert!(view.block(read).unwrap().block.footer.is_none());
+
+            if timing_first {
+                assert!(view.project_event(timing(Some(1_200))));
+            }
+            assert!(view.project_tool_call_finished("Bash-call", "done", false, None));
+            if !timing_first {
+                assert!(view.block(bash).unwrap().block.footer.is_none());
+                assert!(!view.project_event(timing(None)));
+                assert!(view.project_event(timing(Some(1_200))));
+            }
+            assert!(!view.refresh_tool_timing(later + Duration::from_secs(60)));
+            assert_eq!(tool_footer(&view, bash).text.trim(), "Took 1.2s");
+        }
+    }
+
+    #[test]
+    fn nested_bash_timing_ignores_audit_duration_and_stops_with_parent() {
+        let mut view = live_run_state();
+        let parent = project_live_tool(&mut view, "Codemode", r#"{"code":"return 1;"}"#);
+        let mut call = NestedToolCall {
+            id: "Codemode-call/1".into(),
+            parent_tool_call_id: "Codemode-call".into(),
+            name: "Bash".into(),
+            status: NestedCallStatus::Running,
+            arguments: None,
+            duration_ms: 0,
+            error: None,
+            details: None,
+        };
+        view.project_nested_tool_call(&call);
+        let child = view.nested_tool_block(parent, &call.id).unwrap();
+        let started_at = chrono::Utc::now();
+        assert!(view.project_tool_execution_timing(&call.id, started_at, None));
+        call.status = NestedCallStatus::Cancelled;
+        call.duration_ms = 42_000;
+        view.project_nested_tool_call(&call);
+        assert!(view.block(child).unwrap().block.footer.is_none());
+        assert!(!view.project_tool_execution_timing(&call.id, started_at, None));
+        assert!(view.project_tool_execution_timing(&call.id, started_at, Some(1_200)));
+        view.project_nested_tool_call(&call);
+        assert_eq!(tool_footer(&view, child).text.trim(), "Took 1.2s");
+        assert_eq!(view.block(child).unwrap().block.status, BlockStatus::Error);
+
+        call.id = "Codemode-call/2".into();
+        call.status = NestedCallStatus::Running;
+        view.project_nested_tool_call(&call);
+        let pending = view.nested_tool_block(parent, &call.id).unwrap();
+        assert!(view.project_tool_execution_timing(&call.id, started_at, None));
+        view.project_run_cancelled();
+        assert!(view.block(pending).unwrap().block.footer.is_none());
+        assert!(!view.refresh_tool_timing(Instant::now() + Duration::from_secs(60)));
+        assert_eq!(tool_footer(&view, child).text.trim(), "Took 1.2s");
     }
 
     #[test]

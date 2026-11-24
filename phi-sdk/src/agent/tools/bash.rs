@@ -145,13 +145,20 @@ async fn run_command(
     command: Command,
     timeout_secs: Option<u64>,
 ) -> Result<(String, ToolOutputDetails), ToolError> {
-    run_with_output(command, timeout_secs, OutputAccumulator::new(), None, None).await
+    run_with_output(
+        command,
+        timeout_secs,
+        OutputAccumulator::new(),
+        None::<fn()>,
+        None,
+    )
+    .await
 }
 
 pub(crate) async fn run_managed_bash(
     command: Command,
     path: PathBuf,
-    ready: tokio::sync::oneshot::Sender<()>,
+    on_spawn: impl FnOnce(),
     cancellation: tokio::sync::watch::Receiver<Option<String>>,
     output_changes: tokio::sync::watch::Sender<()>,
 ) -> Result<(String, ToolOutputDetails), ToolError> {
@@ -165,14 +172,14 @@ pub(crate) async fn run_managed_bash(
     output.path = Some(path);
     output.byte_limit = Some(MAX_COMMAND_OUTPUT_BYTES);
     output.changes = Some(output_changes);
-    run_with_output(command, None, output, Some(ready), Some(cancellation)).await
+    run_with_output(command, None, output, Some(on_spawn), Some(cancellation)).await
 }
 
 async fn run_with_output(
     mut command: Command,
     timeout_secs: Option<u64>,
     mut output: OutputAccumulator,
-    ready: Option<tokio::sync::oneshot::Sender<()>>,
+    on_spawn: Option<impl FnOnce()>,
     mut cancellation: Option<tokio::sync::watch::Receiver<Option<String>>>,
 ) -> Result<(String, ToolOutputDetails), ToolError> {
     if let Some(reason) = cancellation
@@ -191,9 +198,9 @@ async fn run_with_output(
 
     let mut child = command.spawn()?;
     let guard = ProcessGroupGuard::new(child.id());
-    let managed = ready.is_some();
-    if let Some(ready) = ready {
-        let _ = ready.send(());
+    let managed = on_spawn.is_some();
+    if let Some(on_spawn) = on_spawn {
+        on_spawn();
     }
     let status = {
         let wait = async {

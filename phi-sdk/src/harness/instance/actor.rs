@@ -767,6 +767,7 @@ impl AgentInstanceActor {
         let events = self.state.shutdown();
         self.state.shutdown_bash().await;
         self.publish_phi_events(events);
+        self.publish_bash_timing();
         self.finish_progress(
             ExecutionStatus::Cancelled,
             Some(crate::CancellationReason::AgentStopped),
@@ -804,6 +805,7 @@ impl AgentInstanceActor {
         self.observe_initial_cancellation();
         self.progress_submission();
         self.state.poll_bash();
+        self.publish_bash_timing();
         if self.completion_failure.is_some() && !self.completion.is_complete() {
             self.state.progress_child_workers();
             self.state.discard_subagent_outcomes();
@@ -823,6 +825,7 @@ impl AgentInstanceActor {
                 }
             }
         }
+        self.publish_bash_timing();
         self.publish_subagent_activity();
         self.publish_delegated_completion();
         self.progress_teammate().await;
@@ -1009,6 +1012,11 @@ impl AgentInstanceActor {
         for activity in self.state.drain_subagent_activity() {
             let _ = self.event_tx.send(AgentInstanceEvent::Subagent(activity));
         }
+    }
+
+    fn publish_bash_timing(&mut self) {
+        let events = self.state.take_bash_timing_events();
+        self.publish_phi_events(events);
     }
 
     fn publish_phi_events(&mut self, events: Vec<PhiEventEnvelope>) {

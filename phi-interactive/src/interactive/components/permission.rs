@@ -33,7 +33,10 @@ impl Widget for ConfirmState {
         let mut lines = vec![
             StyledLine::new(
                 phi_tui::text::truncate(
-                    &format!("⚠️ {}: {}", self.title, self.message),
+                    &format!("⚠️ {}: {}", self.title, self.message)
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" "),
                     inner_width as usize,
                 ),
                 ThemeColor::Warning,
@@ -407,6 +410,34 @@ mod tests {
     use super::*;
     use phi_sdk::agent_instance::AgentInstanceId;
     use phi_sdk::interaction::PermissionInteraction;
+
+    #[test]
+    fn multiline_permission_stays_within_panel_rows() {
+        let confirm = ConfirmState {
+            title: "allow bash?".into(),
+            message: "set -euo pipefail\nsrc=\"$PWD\"\r\ndst=\"$HOME/project\"\n\techo 中文".into(),
+            choice: Choice::new(["Allow once", "Always", "Deny"]),
+            help: "←→ / tab navigate  enter select  ESC cancel".into(),
+        };
+        let theme = phi_tui::Theme::default();
+        for width in 8..=120 {
+            let lines = confirm.render(&RenderContext::width(width, &theme));
+            assert_eq!(lines.len(), 5);
+            for line in &lines {
+                assert!(
+                    !line.text.chars().any(char::is_control),
+                    "control character in permission row at width {width}: {:?}",
+                    line.text
+                );
+                assert!(phi_tui::text::display_width(&line.text) <= width as usize);
+            }
+            if width >= 52 {
+                assert!(lines[2].text.contains("Allow once"));
+                assert!(lines[2].text.contains("Always"));
+                assert!(lines[2].text.contains("Deny"));
+            }
+        }
+    }
 
     #[test]
     fn workspace_trust_requires_explicit_selection() {

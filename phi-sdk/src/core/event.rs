@@ -338,6 +338,11 @@ pub enum CoreEvent {
         name: CompactString,
         args: serde_json::Value,
     },
+    ToolExecutionTiming {
+        id: CompactString,
+        started_at: chrono::DateTime<chrono::Utc>,
+        duration_ms: Option<u64>,
+    },
     ToolCallFinished {
         id: CompactString,
         output: CompactString,
@@ -417,6 +422,16 @@ pub enum PhiEvent {
         name: String,
         args: serde_json::Value,
         display: Option<ToolDisplay>,
+    },
+    /// Timing for the tool call, excluding permission and process startup waits.
+    ToolExecutionTiming {
+        id: String,
+        /// Wall-clock timestamp sampled at successful process spawn.
+        started_at: chrono::DateTime<chrono::Utc>,
+        /// `None` on start. Otherwise, monotonic time from spawn to foreground
+        /// completion or successful background handoff, whichever ends the call.
+        /// This is not the total lifetime of a background process.
+        duration_ms: Option<u64>,
     },
     ToolCallFinished {
         id: String,
@@ -511,6 +526,15 @@ impl From<CoreEventEnvelope> for PhiEventEnvelope {
                 text: text.to_string(),
             },
             CoreEvent::NestedToolCall { call } => PhiEvent::NestedToolCall { call },
+            CoreEvent::ToolExecutionTiming {
+                id,
+                started_at,
+                duration_ms,
+            } => PhiEvent::ToolExecutionTiming {
+                id: id.to_string(),
+                started_at,
+                duration_ms,
+            },
             CoreEvent::ToolCallStarted {
                 id,
                 provider_call_id,

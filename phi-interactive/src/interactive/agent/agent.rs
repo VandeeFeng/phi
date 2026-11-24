@@ -652,6 +652,7 @@ mod tests {
                     name: "read".into(),
                     args: serde_json::json!({}),
                     display: None,
+                    started_at: None,
                 }),
                 ..LiveRunSnapshot::default()
             }),
@@ -799,16 +800,17 @@ mod tests {
                 .conversation
                 .project_tool_call_started("read", "read", "{}", Default::default());
         state.conversation.set_live_reasoning("partial reasoning");
+        let started_at = chrono::Utc::now();
+        state
+            .conversation
+            .project_tool_execution_timing("bash", started_at, None);
 
         state.project_run_cancelled();
 
         assert!(state.conversation.live_run.is_none());
         assert!(!state.conversation.run_active_projection());
-        assert!(
-            state.conversation.tool_block_meta[&bash]
-                .tool_timer
-                .is_some_and(|timer| timer.finished_at.is_some())
-        );
+        let position = state.conversation.block_positions[&bash];
+        assert!(state.conversation.blocks[position].block.footer.is_none());
         assert!(
             !state
                 .conversation
@@ -829,6 +831,21 @@ mod tests {
         assert_eq!(
             state.conversation.blocks.last().unwrap().block.status,
             phi_tui::BlockStatus::Success
+        );
+        assert!(
+            state
+                .conversation
+                .project_tool_execution_timing("bash", started_at, Some(1_200))
+        );
+        assert_eq!(
+            state.conversation.blocks[position]
+                .block
+                .footer
+                .as_ref()
+                .unwrap()
+                .text
+                .trim(),
+            "Took 1.2s"
         );
     }
 

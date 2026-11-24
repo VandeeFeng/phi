@@ -191,6 +191,12 @@ Original and transformed Bash evidence are both evaluated using the stricter res
 
 See [permission runtime](../phi-sdk/src/permission/runtime.rs), [shell analysis](../phi-sdk/src/permission/shell.rs), [command requests](../phi-sdk/src/permission/command.rs), and [sandbox](../phi-sdk/src/sandbox.rs).
 
+### Bash execution timing
+
+Managed Bash emits `PhiEvent::ToolExecutionTiming` after successful process spawn, keyed by tool-call ID. `started_at` is a UTC timestamp for live observation and `duration_ms` is initially `None`. The final duration uses a monotonic clock from spawn to foreground execution completion (including cleanup on stop), or to a successful background handoff. Permission and pre-spawn setup are excluded; an unstarted call emits no timing. Background process completion does not revise the handoff duration.
+
+`LiveToolSnapshot.started_at` restores a live display clock. Timing events are transient and are not replayed from the Transcript. The handoff duration is not a full process lifetime.
+
 ## Provider protocols and reasoning
 
 Provider identity, implementation adapter and wire protocol are distinct. Custom providers declare a supported protocol explicitly; typed configuration is the extension point, not arbitrary injected Rig clients/runtimes. Credential interpolation/resolution stays in typed client construction and never enters catalog diagnostics or Session metadata.

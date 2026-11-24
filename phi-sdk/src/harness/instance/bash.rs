@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 
-use crate::core::event::{CoreEventScope, ToolOutputDetails};
+use crate::core::event::{CoreEvent, CoreEventEnvelope, CoreEventScope, ToolOutputDetails};
 
 const RECENT_EXECUTION_LIMIT: usize = 64;
 const ACTIVE_EXECUTION_LIMIT: usize = 32;
@@ -106,7 +106,8 @@ pub(crate) struct BashOutcome {
 
 struct Execution {
     view: BashExecution,
-    ready: bool,
+    scope: CoreEventScope,
+    started_at: Option<(chrono::DateTime<chrono::Utc>, Instant)>,
     reply: Option<oneshot::Sender<Result<BashReply, String>>>,
     deadline: Option<Instant>,
     wait_limit: Option<Duration>,
@@ -130,11 +131,12 @@ impl Execution {
 }
 
 enum WorkerMessage {
-    Started(String),
+    Started(String, (chrono::DateTime<chrono::Utc>, Instant)),
     Finished {
         id: String,
         result: Result<(String, ToolOutputDetails), String>,
         stopped: Option<String>,
+        finished_at: Instant,
     },
 }
 
@@ -156,6 +158,7 @@ pub(crate) struct BashExecutions {
     receiver: mpsc::UnboundedReceiver<WorkerMessage>,
     outcomes: VecDeque<BashOutcome>,
     feedback_batch: VecDeque<BashOutcome>,
+    timing_events: Vec<CoreEventEnvelope>,
 }
 
 impl Default for BashExecutions {
@@ -168,6 +171,7 @@ impl Default for BashExecutions {
             receiver,
             outcomes: VecDeque::new(),
             feedback_batch: VecDeque::new(),
+            timing_events: Vec::new(),
         }
     }
 }
@@ -206,6 +210,7 @@ impl BashExecutions {
                 .send(Err("Bash execution limit reached".into()));
             return;
         }
+        let scope = request.scope.clone();
         let Some(turn_id) = request.scope.turn_id else {
             let _ = request
                 .reply
@@ -243,6 +248,8 @@ impl BashExecutions {
         };
         let auto_background = request.description.split_whitespace().next() != Some("sleep");
         self.executions.push_back(Execution {
+            scope,
+            started_at: None,
             view: BashExecution {
                 id,
                 turn_id: turn_id.to_string(),
@@ -255,7 +262,6 @@ impl BashExecutions {
                 exit_code: None,
                 error: None,
             },
-            ready: false,
             reply: Some(request.reply),
             deadline: None,
             wait_limit: request.timeout,
@@ -269,10 +275,14 @@ impl BashExecutions {
         });
     }
 
+    pub(crate) fn take_timing_events(&mut self) -> Vec<CoreEventEnvelope> {
+        std::mem::take(&mut self.timing_events)
+    }
+
     pub(crate) fn snapshots(&self) -> Vec<BashExecution> {
         self.executions
             .iter()
-            .filter(|entry| entry.ready || entry.view.status != BashStatus::Running)
+            .filter(|entry| entry.started_at.is_some() || entry.view.status != BashStatus::Running)
             .map(|entry| entry.view.clone())
             .collect()
     }
@@ -343,10 +353,10 @@ impl BashExecutions {
         if entry.view.status != BashStatus::Running {
             return Err("Bash execution has already ended".into());
         }
-        if !entry.ready {
+        if entry.started_at.is_none() {
             return Err("Bash execution is still starting".into());
         }
-        acknowledge_background(entry, completion)?;
+        acknowledge_background(entry, completion, &mut self.timing_events)?;
         Ok(entry.view.clone())
     }
 
@@ -426,14 +436,16 @@ impl BashExecutions {
     pub(crate) fn poll(&mut self) {
         while let Ok(message) = self.receiver.try_recv() {
             match message {
-                WorkerMessage::Started(id) => {
+                WorkerMessage::Started(id, started_at) => {
                     if let Some(entry) =
                         self.executions.iter_mut().find(|entry| entry.view.id == id)
                     {
-                        entry.ready = true;
+                        entry.started_at = Some(started_at);
+                        self.timing_events
+                            .extend(execution_timing_event(entry, None));
                         entry.deadline = entry.wait_limit.map(|limit| Instant::now() + limit);
                         if entry.view.mode == BashMode::Background {
-                            let _ = acknowledge_background(entry, None);
+                            let _ = acknowledge_background(entry, None, &mut self.timing_events);
                         }
                     }
                 }
@@ -441,11 +453,17 @@ impl BashExecutions {
                     id,
                     result,
                     stopped,
+                    finished_at,
                 } => {
                     let Some(entry) = self.executions.iter_mut().find(|entry| entry.view.id == id)
                     else {
                         continue;
                     };
+                    if !entry.acknowledged
+                        && let Some(event) = execution_timing_event(entry, Some(finished_at))
+                    {
+                        self.timing_events.push(event);
+                    }
                     let (output, details) = match result {
                         Ok((output, details)) => {
                             entry.view.exit_code = Some(details.exit_code);
@@ -493,8 +511,11 @@ impl BashExecutions {
                 .is_some_and(|deadline| deadline <= Instant::now())
             {
                 entry.deadline = None;
-                if entry.view.mode == BashMode::Foreground && entry.ready && entry.auto_background {
-                    let _ = acknowledge_background(entry, None);
+                if entry.view.mode == BashMode::Foreground
+                    && entry.started_at.is_some()
+                    && entry.auto_background
+                {
+                    let _ = acknowledge_background(entry, None, &mut self.timing_events);
                 } else {
                     entry.cancel(BashStopReason::TimedOut);
                 }
@@ -515,6 +536,7 @@ impl BashExecutions {
 fn acknowledge_background(
     entry: &mut Execution,
     completion: Option<BashCompletion>,
+    timing_events: &mut Vec<CoreEventEnvelope>,
 ) -> Result<(), String> {
     if let Some(reply) = entry.reply.take() {
         let mut view = entry.view.clone();
@@ -529,6 +551,7 @@ fn acknowledge_background(
             entry.cancel(BashStopReason::InvocationInterrupted);
             return Err("Bash invocation was interrupted".into());
         }
+        timing_events.extend(execution_timing_event(entry, Some(Instant::now())));
         entry.view = view;
         entry.acknowledged = true;
         entry.deadline = entry.background_limit.map(|limit| Instant::now() + limit);
@@ -544,31 +567,19 @@ async fn run_execution(
     sender: mpsc::UnboundedSender<WorkerMessage>,
     output_changes: watch::Sender<()>,
 ) {
-    let (ready, mut started) = oneshot::channel();
-    let operation = crate::agent::tools::run_managed_bash(
+    let result = crate::agent::tools::run_managed_bash(
         command,
         path,
-        ready,
+        || {
+            let started_at = (chrono::Utc::now(), Instant::now());
+            let _ = sender.send(WorkerMessage::Started(id.clone(), started_at));
+        },
         cancellation.clone(),
         output_changes,
-    );
-    tokio::pin!(operation);
-    let mut reported = false;
-    let result = loop {
-        tokio::select! {
-            biased;
-            ready = &mut started, if !reported => {
-                reported = true;
-                if ready.is_ok() {
-                    let _ = sender.send(WorkerMessage::Started(id.clone()));
-                }
-            }
-            result = &mut operation => break result.map_err(|error| error.to_string()),
-        }
-    };
-    if !reported && started.try_recv().is_ok() {
-        let _ = sender.send(WorkerMessage::Started(id.clone()));
-    }
+    )
+    .await
+    .map_err(|error| error.to_string());
+    let finished_at = Instant::now();
     let stopped = result
         .is_err()
         .then(|| cancellation.borrow().clone())
@@ -577,7 +588,34 @@ async fn run_execution(
         id,
         result,
         stopped,
+        finished_at,
     });
+}
+
+fn execution_timing_event(
+    entry: &Execution,
+    finished_at: Option<Instant>,
+) -> Option<CoreEventEnvelope> {
+    let (started_at, start) = entry.started_at?;
+    let duration_ms = finished_at.map(|finish| {
+        finish
+            .saturating_duration_since(start)
+            .as_millis()
+            .try_into()
+            .unwrap_or(u64::MAX)
+    });
+    let mut scope = entry.scope.clone();
+    scope.parent_tool_call_id = None;
+    Some(CoreEventEnvelope {
+        id: uuid::Uuid::new_v4().to_string().into(),
+        emitted_at: chrono::Utc::now(),
+        scope,
+        event: CoreEvent::ToolExecutionTiming {
+            id: entry.view.tool_call_id.clone().into(),
+            started_at,
+            duration_ms,
+        },
+    })
 }
 
 #[cfg(test)]
@@ -732,6 +770,8 @@ mod tests {
                     BashStatus::Completed
                 };
                 executions.executions.push_back(Execution {
+                    scope: CoreEventScope::default(),
+                    started_at: (!starting).then(|| (chrono::Utc::now(), Instant::now())),
                     view: BashExecution {
                         id: index.to_string(),
                         turn_id: "turn".into(),
@@ -744,7 +784,6 @@ mod tests {
                         exit_code: None,
                         error: None,
                     },
-                    ready: !starting,
                     reply: if starting { reply.take() } else { None },
                     deadline: None,
                     wait_limit: None,
@@ -759,7 +798,10 @@ mod tests {
             }
             executions
                 .sender
-                .send(WorkerMessage::Started(RECENT_EXECUTION_LIMIT.to_string()))
+                .send(WorkerMessage::Started(
+                    RECENT_EXECUTION_LIMIT.to_string(),
+                    (chrono::Utc::now(), Instant::now()),
+                ))
                 .unwrap();
             executions
                 .sender
@@ -784,6 +826,7 @@ mod tests {
                         ))
                     },
                     stopped: (status == BashStatus::Stopped).then(|| "execution stopped".into()),
+                    finished_at: Instant::now(),
                 })
                 .unwrap();
             executions.shutdown().await;
@@ -820,6 +863,27 @@ mod tests {
             "ready"
         );
         let background = fixture.executions.background(&initial.id, None).unwrap();
+        let timing = fixture.executions.take_timing_events();
+        let [start, handoff] = timing.as_slice() else {
+            panic!("expected one start and one handoff event");
+        };
+        let CoreEvent::ToolExecutionTiming {
+            id,
+            started_at,
+            duration_ms: None,
+        } = &start.event
+        else {
+            panic!("expected start timing");
+        };
+        assert_eq!(id.as_str(), initial.tool_call_id);
+        assert!(matches!(
+            &handoff.event,
+            CoreEvent::ToolExecutionTiming {
+                id: handoff_id,
+                started_at: handoff_start,
+                duration_ms: Some(_),
+            } if handoff_id == id && handoff_start == started_at
+        ));
         assert_eq!(background.id, initial.id);
         assert_eq!(background.output_path, initial.output_path);
         assert!(matches!(
@@ -848,6 +912,7 @@ mod tests {
         );
         assert!(fixture.executions.take_outcome().is_none());
         assert!(!fixture.executions.pending());
+        assert!(fixture.executions.take_timing_events().is_empty());
         fixture.shutdown().await;
     }
 

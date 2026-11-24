@@ -134,6 +134,11 @@ impl AgentInstanceState {
         self.bash_owner_mode == DelegationMode::Foreground && self.bash_executions.has_running()
     }
 
+    pub(crate) fn take_bash_timing_events(&mut self) -> Vec<PhiEventEnvelope> {
+        let events = self.bash_executions.take_timing_events();
+        self.project_phi_events(events)
+    }
+
     pub(crate) fn poll_bash(&mut self) {
         self.bash_executions.poll();
         self.record_bash_control_outcomes();

@@ -1539,6 +1539,26 @@ proptest::proptest! {
 }
 
 #[test]
+fn bash_timing_round_trips_through_gateway() {
+    let started_at = chrono::Utc::now();
+    for duration_ms in [None, Some(5_000)] {
+        let wire = projected_event(phi_sdk::PhiEvent::ToolExecutionTiming {
+            id: "bash-call".into(),
+            started_at,
+            duration_ms,
+        });
+        assert!(matches!(
+            crate::RemoteEvent::decode(wire, "root").unwrap(),
+            crate::RemoteEvent::Phi(phi_sdk::PhiEventEnvelope {
+                event: phi_sdk::PhiEvent::ToolExecutionTiming {
+                    id, started_at: start, duration_ms: duration,
+                }, ..
+            }) if id == "bash-call" && start == started_at && duration == duration_ms
+        ));
+    }
+}
+
+#[test]
 fn tool_and_reasoning_streams_keep_existing_projection_semantics() {
     let reasoning = projected_event(phi_sdk::PhiEvent::ReasoningDelta {
         text: "accumulated reasoning".into(),

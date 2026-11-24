@@ -26,6 +26,13 @@ pub(super) fn project(event: AgentInstanceEvent) -> Value {
                 } => {
                     json!({"type":"tool_call_started","id":id,"name":name,"args":args,"display":display})
                 }
+                PhiEvent::ToolExecutionTiming {
+                    id,
+                    started_at,
+                    duration_ms,
+                } => {
+                    json!({"type":"tool_execution_timing","id":id,"started_at":started_at,"duration_ms":duration_ms})
+                }
                 PhiEvent::ToolCallFinished {
                     id,
                     output,
