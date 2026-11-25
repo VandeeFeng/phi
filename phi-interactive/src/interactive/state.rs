@@ -136,6 +136,7 @@ pub(crate) struct UiState {
     pub(crate) active_thinking_level: Option<String>,
     pub(crate) compact_enabled: Option<bool>,
     pub(crate) picker: Option<PickerState>,
+    pub(super) rewind_search: super::components::picker::session::RewindSearch,
     pub(crate) model_catalog_notice: Option<ModelCatalogNotice>,
     pub(crate) picker_confirming_delete: Option<String>,
     pub(crate) interaction: Option<WidgetHandle<InteractionWidget>>,
@@ -252,11 +253,13 @@ impl UiState {
 
     pub(crate) fn close_picker(&mut self) {
         self.picker = None;
+        self.rewind_search = Default::default();
         self.picker_confirming_delete = None;
         self.active_menu = None;
     }
 
     pub(crate) fn open_picker(&mut self, kind: MenuKind, picker: PickerState) {
+        self.rewind_search = Default::default();
         self.active_menu = Some(kind);
         self.picker = Some(picker);
     }
@@ -296,6 +299,7 @@ impl Default for UiState {
             active_thinking_level: None,
             compact_enabled: None,
             picker: None,
+            rewind_search: Default::default(),
             model_catalog_notice: None,
             model_arguments: Vec::new(),
             picker_confirming_delete: None,

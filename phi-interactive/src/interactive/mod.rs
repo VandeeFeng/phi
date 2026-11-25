@@ -30,9 +30,10 @@ mod workspace;
 use components::panel::{activities, mcp};
 pub(crate) use components::permission::confirm_hook_workspace;
 pub(crate) use components::picker::session::{
-    RESUME_PICKER_MAX_VISIBLE, ResumePickerAction, handle_resume_picker_input,
-    resume_picker_from_summaries, session_label, short_time,
+    ResumePickerAction, handle_resume_picker_input, resume_picker_from_summaries, session_label,
+    short_time,
 };
+pub(crate) use components::picker::{render_resume_picker, resume_search_cursor};
 pub(crate) use memory::{MemoryAdministration, MemoryNotice, RewindAnnotations, TapeReview};
 pub(crate) use state::PickerState as UiPickerState;
 
@@ -419,6 +420,10 @@ async fn run(
         } else {
             &no_agents
         };
+        let before_cursor = &state.editor.text()[..state.editor.cursor()];
+        needs_render |= state
+            .file_mentions
+            .poll_paths(before_cursor, supported_agents);
         if let Some(paste) = clipboard.poll().await {
             match paste {
                 Ok(clipboard::ClipboardPaste::Files(paths)) => {
@@ -1155,7 +1160,8 @@ pub(crate) async fn verify_gateway_commands(mut attachment: AgentAttachment) -> 
                 .unwrap();
             assert_eq!(current.label, "current · retained history");
             assert!(current.description.ends_with(&original_id[..8]));
-            assert_eq!(picker.title, "resume session · enter to resume");
+            assert!(picker.title.contains("/ search"));
+            assert!(!picker.title.contains("ctrl+d"));
         }
         assert!(
             !picker

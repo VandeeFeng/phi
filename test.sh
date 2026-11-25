@@ -4,9 +4,9 @@ set -euo pipefail
 usage() {
   printf '%s\n' \
          'usage: ./test.sh [full|web|runtime|sdk|repeat|check|focus CRATE FILTER]' \
-         '  full: Web tests/checks, workspace tests, then cargo check (default)' \
+         '  full: Web tests/checks, workspace tests, then strict Rust checks (default)' \
          '  web: Web tests, type checking and lint/format checks' \
-         '  check: Rust and Web static checks' \
+         '  check: Rust and Web static checks; Rust warnings fail the check' \
          '  runtime: application runtime regressions' \
          '  sdk: SDK harness regressions (Manager and Instance)' \
          '  repeat: repeat runtime and SDK harness suites (TEST_REPEAT_ROUNDS=5)' \
@@ -104,8 +104,17 @@ start_web_checks() {
   start_job web-check pnpm --dir phi-remote/plugins/web check
 }
 
+start_rust_check() {
+  if [[ -v CARGO_ENCODED_RUSTFLAGS ]]; then
+    local flags=$CARGO_ENCODED_RUSTFLAGS separator=$'\x1f'
+    start_job check env CARGO_ENCODED_RUSTFLAGS="${flags:+$flags$separator}-Dwarnings" cargo check --workspace
+  else
+    start_job check env RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-Dwarnings" cargo check --workspace
+  fi
+}
+
 start_checks() {
-  start_job check cargo check --workspace
+  start_rust_check
   start_job web-check pnpm --dir phi-remote/plugins/web check
   start_static_checks
 }
@@ -119,7 +128,7 @@ case "$mode" in
     wait_jobs
     start_job workspace cargo test --workspace
     wait_jobs
-    start_job check cargo check --workspace
+    start_rust_check
     ;;
   web) start_web_checks ;;
   runtime) start_job runtime cargo test -p phi-interactive runtime:: ;;

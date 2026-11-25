@@ -8,8 +8,8 @@ use phi_tui::{
     StyledLine, Theme, ThemeColor, TuiRuntime, Widget, WidgetHandle, text::pad,
 };
 
-use super::super::state::{PickerKind, PickerState, UiState};
-use super::completion::{fuzzy_match, matching_arguments, matching_commands};
+use super::super::state::{PickerKind, UiState};
+use super::completion::{fuzzy_match, matching_arguments, matching_commands, preferred_highlight};
 use super::mentions::{complete_mention, file_mention_context};
 use super::picker::model;
 use super::picker::session::{ResumePickerAction, handle_resume_picker_input};
@@ -479,6 +479,10 @@ fn route_surface_key(
             route_slash_menu(state, key, agents).map(outcome_action)
         }
         InputSurfaceKind::Editor => {
+            if key == KeyInput::Esc && state.file_mentions.awaiting_paths() {
+                state.file_mentions.close();
+                return Ok(UiAction::None);
+            }
             if let Some(action) =
                 handle_clear_text_key(state, &key, last_ctrl_c, agents).or_else(|| {
                     if input_hint(state).is_some() {
@@ -677,10 +681,9 @@ fn handle_text_key(state: &mut UiState, key: KeyInput, agents: &AgentCatalog) {
         KeyInput::Up => state.editor.move_cursor_up(),
         KeyInput::Down => state.editor.move_cursor_down(),
         _ => {
-            state.editor.handle_input(&key);
             if matches!(
-                key,
-                KeyInput::Char(_) | KeyInput::Paste(_) | KeyInput::Backspace
+                state.editor.handle_input(&key),
+                Some(phi_tui::EditorChange::Text | phi_tui::EditorChange::Cursor)
             ) {
                 update_completion_menus(state, agents);
             }
@@ -755,10 +758,12 @@ fn handle_picker_key(state: &mut UiState, key: KeyInput) -> UiAction {
     let Some(picker) = &mut state.picker else {
         return UiAction::None;
     };
-    if handle_rewind_search_key(picker, &key) {
-        return UiAction::None;
-    }
-    match picker.handle_input_with_filter(&key, filter_items) {
+    let outcome = if matches!(picker.kind, PickerKind::Rewind) {
+        state.rewind_search.handle_input(picker, &key)
+    } else {
+        picker.handle_input_with_filter(&key, filter_items)
+    };
+    match outcome {
         InputOutcome::Action(PickerAction::Cancelled) => cancel_picker(state),
         InputOutcome::Action(PickerAction::Selected(value)) => pick_value(state, value),
         InputOutcome::Consumed | InputOutcome::Ignored => UiAction::None,
@@ -777,39 +782,33 @@ fn apply_resume_picker_action(state: &mut UiState, action: ResumePickerAction) -
     }
 }
 
-fn handle_rewind_search_key(picker: &mut PickerState, key: &KeyInput) -> bool {
-    if !matches!(picker.kind, PickerKind::Rewind) {
-        return false;
-    }
-    match key {
-        KeyInput::Char('/') if !picker.filterable => {
-            picker.filterable = true;
-            true
-        }
-        KeyInput::Esc if picker.filterable => {
-            picker.query.clear();
-            picker.filter_with(filter_items);
-            picker.filterable = false;
-            true
-        }
-        _ => false,
-    }
-}
-
 fn filter_items(items: &[SelectItem], query: &str) -> Vec<SelectItem> {
     if query.trim().is_empty() {
+        return items.to_vec();
+    }
+    let query = query.to_lowercase();
+    let tokens: Vec<_> = query
+        .split(|ch: char| ch.is_whitespace() || ch == '/')
+        .filter(|token| !token.is_empty())
+        .collect();
+    if tokens.is_empty() {
         return items.to_vec();
     }
     let mut matches = items
         .iter()
         .filter_map(|item| {
-            let haystack = format!("{} {}", item.label, item.description);
-            fuzzy_match(&haystack.to_lowercase(), &query.to_lowercase())
-                .map(|gaps| (gaps, item.label.len(), item.clone()))
+            let haystack = format!("{} {}", item.label, item.description).to_lowercase();
+            let score = tokens.iter().try_fold(0, |total, token| {
+                fuzzy_match(&haystack, token).map(|score| total + score)
+            })?;
+            Some((score, item.label.len(), item))
         })
         .collect::<Vec<_>>();
-    matches.sort_by_key(|(gaps, len, _)| (*gaps, *len));
-    matches.into_iter().map(|(_, _, item)| item).collect()
+    matches.sort_by_key(|(score, len, _)| (*score, *len));
+    matches
+        .into_iter()
+        .map(|(_, _, item)| item.clone())
+        .collect()
 }
 
 fn handle_switch_name_key(state: &mut UiState, key: KeyInput) -> UiAction {
@@ -1128,11 +1127,29 @@ fn refresh_after_paste(state: &mut UiState, agents: &AgentCatalog) {
 
 fn update_completion_menus(state: &mut UiState, agents: &AgentCatalog) {
     state.argument_hint.refresh(state.editor.text());
-    state.file_mentions.refresh(state.editor.text(), agents);
+    let before_cursor = &state.editor.text()[..state.editor.cursor()];
+    state.file_mentions.refresh(before_cursor, agents);
     if state.file_mentions.is_open() {
         state.slash_menu.close();
     } else {
         state.slash_menu.open();
+        state.slash_menu.selected = if let Some(query) = model::completion_query(state) {
+            preferred_highlight(
+                model::completion_items(state)
+                    .iter()
+                    .map(|item| item.value.as_str()),
+                query,
+            )
+        } else if let Some(range) = slash_range(state.editor.text()) {
+            preferred_highlight(
+                slash_matches(state)
+                    .iter()
+                    .map(|command| command.name.as_str()),
+                range.prefix,
+            )
+        } else {
+            0
+        };
     }
 }
 
@@ -1145,14 +1162,14 @@ fn apply_completion(state: &mut UiState, key: &KeyInput, agents: &AgentCatalog) 
     let Some(selected) = state.file_mentions.selected().cloned() else {
         return;
     };
-    let mut input = state.editor.text().to_string();
-    complete_mention(&mut input, &selected);
+    complete_mention(&mut state.editor, &selected);
     let suggest_mode = *key == KeyInput::Tab
         && selected.kind == super::mentions::MentionKind::Agent
-        && input == format!("@{} ", selected.value);
-    state.editor.replace_text(input);
+        && state.editor.text() == format!("@{} ", selected.value);
     state.file_mentions.close();
-    if suggest_mode {
+    if selected.is_directory() {
+        update_completion_menus(state, agents);
+    } else if suggest_mode {
         state.file_mentions.suggest_mode(state.editor.text());
     }
 }
@@ -1320,6 +1337,7 @@ mod tests {
     use super::*;
     use crate::commands::{CommandArgument, CommandArguments, CommandRegistry};
     use crate::interactive::components::permission::{ConfirmState, InteractionPrompt};
+    use crate::interactive::state::PickerState;
 
     #[cfg(unix)]
     #[test]
@@ -1805,6 +1823,46 @@ mod tests {
     }
 
     #[test]
+    fn slash_highlight_prefers_insertion_prefix_without_reordering() {
+        let mut state = UiState {
+            slash_commands: vec![
+                SlashCommand::builtin("apply-diff", ""),
+                SlashCommand {
+                    source: SlashCommandSource::User,
+                    ..SlashCommand::builtin("diff", "")
+                },
+            ],
+            ..UiState::default()
+        };
+        state.editor.set_text("/dif");
+        update_completion_menus(&mut state, &AgentCatalog::default());
+
+        assert_eq!(slash_matches(&state)[0].name, "apply-diff");
+        apply_slash_command(&mut state);
+        assert_eq!(state.editor.text(), "/diff ");
+    }
+
+    #[test]
+    fn mention_completion_uses_cursor_and_preserves_following_text() {
+        let agents = AgentCatalog::new(vec![crate::resources::AgentDefinitionView {
+            name: "reviewer".into(),
+            description: String::new(),
+        }]);
+        let mut state = UiState::default();
+        state.editor.set_text("请 @rev 检查");
+        for _ in " 检查".chars() {
+            handle_text_key(&mut state, KeyInput::Left, &agents);
+        }
+        assert!(state.file_mentions.is_open());
+
+        handle_file_mention_key(&mut state, KeyInput::Tab, &agents).unwrap();
+
+        assert_eq!(state.editor.text(), "请 @reviewer 检查");
+        assert_eq!(state.editor.cursor(), "请 @reviewer".len());
+        assert!(!state.file_mentions.has_mode_hint(state.editor.text()));
+    }
+
+    #[test]
     fn completed_file_mentions_remain_normal_prompts_on_enter() {
         use super::super::mentions::{MentionKind, SelectedMention};
         use crate::interactive::agent::directed_agent_invocation;
@@ -1815,17 +1873,17 @@ mod tests {
         }]);
         for path in ["README.md", "phi-interactive/README.md"] {
             for suffix in ["", "inspect this file"] {
-                let mut input = "@READ".to_string();
+                let mut state = UiState::default();
+                state.editor.set_text("@READ");
                 complete_mention(
-                    &mut input,
+                    &mut state.editor,
                     &SelectedMention {
                         kind: MentionKind::File,
                         value: path.into(),
                     },
                 );
-                input.push_str(suffix);
-                let mut state = UiState::default();
-                state.editor.set_text(input.clone());
+                state.editor.insert(suffix);
+                let input = state.editor.text().to_owned();
                 let InputOutcome::Action(UiAction::Submit {
                     query_prompt,
                     display,
@@ -2330,24 +2388,73 @@ mod tests {
     }
 
     #[test]
+    fn rewind_search_matches_full_text_and_restores_selection() {
+        let mut session = crate::session::new("local", "test", 1_000, std::path::Path::new("."));
+        session.append_user_message("first checkpoint");
+        session.append_user_message("original checkpoint");
+        session.append_user_message(&format!("{} hidden keyword", "padding ".repeat(20)));
+        let mut state = UiState::default();
+        super::super::picker::session::open_rewind_picker(
+            &mut state,
+            &session,
+            &Default::default(),
+        );
+        handle_picker_key(&mut state, KeyInput::Down);
+        let original = state
+            .picker
+            .as_ref()
+            .unwrap()
+            .selected_item()
+            .unwrap()
+            .value
+            .clone();
+        let picker = state.picker.as_ref().unwrap();
+        assert!(!picker.items[2].label.contains("hidden keyword"));
+        let matched_id = picker.items[2].value.clone();
+
+        handle_picker_key(&mut state, KeyInput::Char('/'));
+        handle_picker_key(&mut state, KeyInput::Paste("checkpoint".into()));
+        assert_eq!(
+            state
+                .picker
+                .as_ref()
+                .unwrap()
+                .selected_item()
+                .unwrap()
+                .value,
+            original
+        );
+        for _ in "checkpoint".chars() {
+            handle_picker_key(&mut state, KeyInput::Backspace);
+        }
+        handle_picker_key(&mut state, KeyInput::Paste("KEYWORD hidden".into()));
+        let picker = state.picker.as_ref().unwrap();
+        assert_eq!(picker.items.len(), 1);
+        assert_eq!(picker.selected_item().unwrap().value, matched_id);
+        handle_picker_key(&mut state, KeyInput::Char('x'));
+        assert!(state.picker.as_ref().unwrap().items.is_empty());
+
+        handle_picker_key(&mut state, KeyInput::Esc);
+        let picker = state.picker.as_ref().unwrap();
+        assert!(!picker.filterable);
+        assert_eq!(picker.items.len(), 3);
+        assert_eq!(picker.selected_item().unwrap().value, original);
+    }
+
+    #[test]
     fn filterable_rewind_picker_searches_tool_labels() {
         let items = vec![
             SelectItem::with_label("rewind:1", "[Edit: src/main.rs]", ""),
-            SelectItem::with_label("rewind:2", "user: explain this", ""),
+            SelectItem::with_label("rewind:2", "user: explain main", ""),
+            SelectItem::with_label("rewind:3", "[Edit: src/lib.rs]", ""),
         ];
         let mut picker = PickerState::with_kind(PickerKind::Rewind, "rewind", items);
+        let mut search = super::super::picker::session::RewindSearch::default();
 
-        assert!(handle_rewind_search_key(&mut picker, &KeyInput::Char('/')));
-        for key in "edit".chars().map(KeyInput::Char) {
-            picker.handle_input_with_filter(&key, filter_items);
-        }
+        search.handle_input(&mut picker, &KeyInput::Char('/'));
+        search.handle_input(&mut picker, &KeyInput::Paste("src/main edit".into()));
 
         assert_eq!(picker.items.len(), 1);
         assert_eq!(picker.items[0].value, "rewind:1");
-
-        assert!(handle_rewind_search_key(&mut picker, &KeyInput::Esc));
-        assert!(!picker.filterable);
-        assert!(picker.query.is_empty());
-        assert_eq!(picker.items.len(), 2);
     }
 }

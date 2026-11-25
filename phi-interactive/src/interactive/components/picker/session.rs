@@ -5,6 +5,7 @@ use crate::interactive::state::{MenuKind, PickerKind, PickerState, UiState};
 use crate::session::discovery::SessionSummary;
 use crate::session::{AgentMessage, ContentBlock, Session, TranscriptEntryKind, UserContentBlock};
 use phi_sdk::extension::memory::TapeAnchorType;
+use phi_sdk::transcript::SharedText;
 use phi_tui::{
     InputOutcome, KeyInput, NotifyKind, PickerAction, SelectItem, StyledLine, ThemeColor,
     text::display_width,
@@ -109,7 +110,8 @@ impl SessionPicker {
     }
 }
 
-pub(crate) const RESUME_PICKER_TITLE: &str = "resume session · enter to resume · ctrl+d delete";
+pub(crate) const RESUME_PICKER_TITLE: &str =
+    "resume session · / search · enter resume · ctrl+d delete";
 pub(crate) const RESUME_PICKER_MAX_VISIBLE: usize = 10;
 const REWIND_PREVIEW_CHARS: usize = 72;
 
@@ -143,11 +145,49 @@ pub(crate) fn handle_resume_picker_input(
     if key == &KeyInput::Ctrl('d') {
         return begin_delete_confirmation(picker, confirming_delete);
     }
-    match picker.handle_input_with_filter(key, |items, _| items.to_vec()) {
+    if super::handle_search_key(picker, key, filter_sessions) {
+        return ResumePickerAction::None;
+    }
+    match picker.handle_input_with_filter(key, filter_sessions) {
         InputOutcome::Action(PickerAction::Cancelled) => ResumePickerAction::Cancelled,
         InputOutcome::Action(PickerAction::Selected(value)) => ResumePickerAction::Selected(value),
         InputOutcome::Consumed | InputOutcome::Ignored => ResumePickerAction::None,
     }
+}
+
+fn filter_sessions(items: &[SelectItem], query: &str) -> Vec<SelectItem> {
+    filter_literal_items(items, query, |item| {
+        let id = item.value.strip_prefix("resume:").unwrap_or(&item.value);
+        [item.label.as_str(), id]
+    })
+}
+
+fn filter_literal_items<'a, Fields: IntoIterator<Item = &'a str>>(
+    items: &'a [SelectItem],
+    query: &str,
+    fields: impl Fn(&'a SelectItem) -> Fields,
+) -> Vec<SelectItem> {
+    let query = query.to_lowercase();
+    let tokens: Vec<_> = query.split_whitespace().collect();
+    if tokens.is_empty() {
+        return items.to_vec();
+    }
+    let mut unmatched = Vec::with_capacity(tokens.len());
+    items
+        .iter()
+        .filter(|item| {
+            unmatched.clone_from(&tokens);
+            for field in fields(item) {
+                let field = field.to_lowercase();
+                unmatched.retain(|token| !field.contains(*token));
+                if unmatched.is_empty() {
+                    return true;
+                }
+            }
+            false
+        })
+        .cloned()
+        .collect()
 }
 
 fn confirm_delete_action(
@@ -181,7 +221,7 @@ fn begin_delete_confirmation(
 
 pub(crate) fn show_resume_picker(state: &mut UiState, mut picker: PickerState) {
     if !state.features.sessions.deletion {
-        picker.title = String::from("resume session · enter to resume");
+        picker.title = String::from("resume session · / search · enter resume");
     }
     if picker.items.is_empty() {
         state.notify(NotifyKind::Info, "no matching sessions");
@@ -240,12 +280,68 @@ pub(crate) fn short_time(value: &str) -> String {
         .unwrap_or_else(|| value.to_string())
 }
 
+#[derive(Default)]
+pub(in crate::interactive) struct RewindSearch {
+    text_by_value: HashMap<String, Vec<SharedText>>,
+    before_search: Option<String>,
+    preferred: Option<String>,
+}
+
+impl RewindSearch {
+    pub(in crate::interactive::components) fn handle_input(
+        &mut self,
+        picker: &mut PickerState,
+        key: &KeyInput,
+    ) -> InputOutcome<PickerAction> {
+        if matches!(key, KeyInput::Char('/')) && !picker.filterable {
+            self.before_search = picker.selected_item().map(|item| item.value.clone());
+            self.preferred.clone_from(&self.before_search);
+        }
+        let filter = |items: &[SelectItem], query: &str| {
+            filter_literal_items(items, query, |item| {
+                let blocks = self.text_by_value.get(&item.value).into_iter().flatten();
+                std::iter::once(item.label.as_str()).chain(blocks.map(SharedText::as_str))
+            })
+        };
+        if super::handle_search_key(picker, key, filter) {
+            if !picker.filterable {
+                highlight_entry(picker, self.before_search.take().as_deref());
+                self.preferred = None;
+            }
+            return InputOutcome::Consumed;
+        }
+        let outcome = picker.handle_input_with_filter(key, filter);
+        if picker.filterable {
+            match key {
+                KeyInput::Up | KeyInput::Down => {
+                    if let Some(item) = picker.selected_item() {
+                        self.preferred = Some(item.value.clone());
+                    }
+                }
+                KeyInput::Char(_) | KeyInput::Paste(_) | KeyInput::Backspace => {
+                    highlight_entry(picker, self.preferred.as_deref());
+                }
+                _ => {}
+            }
+        }
+        outcome
+    }
+}
+
+fn highlight_entry(picker: &mut PickerState, value: Option<&str>) {
+    if let Some(value) = value
+        && let Some(index) = picker.items.iter().position(|item| item.value == value)
+    {
+        picker.menu.selected = index;
+    }
+}
+
 pub(crate) fn open_rewind_picker(
     state: &mut UiState,
     session: &Session,
     annotations: &RewindAnnotations,
 ) {
-    let items = rewind_items(session, annotations);
+    let (items, search) = rewind_items(session, annotations);
     if items.is_empty() {
         state.notify(NotifyKind::Info, "no rewind points");
         return;
@@ -258,10 +354,14 @@ pub(crate) fn open_rewind_picker(
             items,
         ),
     );
+    state.rewind_search = search;
     state.runtime.request_render();
 }
 
-fn rewind_items(session: &Session, annotations: &RewindAnnotations) -> Vec<phi_tui::SelectItem> {
+fn rewind_items(
+    session: &Session,
+    annotations: &RewindAnnotations,
+) -> (Vec<SelectItem>, RewindSearch) {
     let active_path = active_path_ids(session);
     let anchor_labels = rewind_anchor_labels(session, annotations);
     let entries_by_id = session
@@ -269,7 +369,8 @@ fn rewind_items(session: &Session, annotations: &RewindAnnotations) -> Vec<phi_t
         .iter()
         .map(|entry| (entry.id.as_str(), entry))
         .collect::<HashMap<_, _>>();
-    flatten_rewind_tree(session, &active_path)
+    let mut search = RewindSearch::default();
+    let items = flatten_rewind_tree(session, &active_path)
         .into_iter()
         .filter_map(|node| {
             let entry = entries_by_id.get(node.entry_id.as_str())?;
@@ -279,13 +380,39 @@ fn rewind_items(session: &Session, annotations: &RewindAnnotations) -> Vec<phi_t
                 .then_some("• ")
                 .unwrap_or("");
             let label = rewind_item_label(&label, anchor_labels.get(entry.id.as_str()));
-            Some(phi_tui::SelectItem::with_label(
-                format!("rewind:{}", entry.id),
+            let value = format!("rewind:{}", entry.id);
+            let text = rewind_search_text(&entry.kind);
+            if !text.is_empty() {
+                search.text_by_value.insert(value.clone(), text);
+            }
+            Some(SelectItem::with_label(
+                value,
                 format!("{}{}{}", rewind_tree_prefix(&node), marker, label),
                 String::new(),
             ))
         })
-        .collect()
+        .collect();
+    (items, search)
+}
+
+fn rewind_search_text(kind: &TranscriptEntryKind) -> Vec<SharedText> {
+    let content = match kind {
+        TranscriptEntryKind::Failure { failure, .. } => {
+            return vec![SharedText::from(failure.message.clone())];
+        }
+        TranscriptEntryKind::Message { message } => match message {
+            AgentMessage::User { content } => {
+                return user_text_blocks(content).cloned().collect();
+            }
+            AgentMessage::System { content } => return vec![content.clone()],
+            AgentMessage::Context { content, .. }
+            | AgentMessage::Agent { content }
+            | AgentMessage::Assistant { content, .. }
+            | AgentMessage::ToolResult { content, .. } => content,
+        },
+        _ => return Vec::new(),
+    };
+    text_blocks(content).cloned().collect()
 }
 
 #[derive(Clone)]
@@ -632,7 +759,10 @@ fn rewind_entry_label(
     };
     let (role, content) = match message {
         AgentMessage::User { content } => {
-            return Some(format!("user: {}", summarize_user_blocks(content)));
+            return Some(format!(
+                "user: {}",
+                summarize_text(user_text_blocks(content))
+            ));
         }
         AgentMessage::Context {
             source:
@@ -787,33 +917,33 @@ fn compact_arg_summary(args: &serde_json::Value) -> String {
         .unwrap_or_default()
 }
 
-fn summarize_user_blocks(blocks: &[UserContentBlock]) -> String {
+fn user_text_blocks(blocks: &[UserContentBlock]) -> impl Iterator<Item = &SharedText> {
+    blocks.iter().filter_map(|block| match block {
+        UserContentBlock::Text { text } => Some(text),
+        UserContentBlock::Image { .. } => None,
+    })
+}
+
+fn text_blocks(blocks: &[ContentBlock]) -> impl Iterator<Item = &SharedText> {
+    blocks.iter().filter_map(|block| match block {
+        ContentBlock::Text { text, .. } => Some(text),
+        ContentBlock::Image { .. }
+        | ContentBlock::Thinking { .. }
+        | ContentBlock::ToolCall { .. } => None,
+    })
+}
+
+fn summarize_blocks(blocks: &[ContentBlock]) -> String {
+    summarize_text(text_blocks(blocks))
+}
+
+fn summarize_text<'a>(blocks: impl Iterator<Item = &'a SharedText>) -> String {
     let summary = blocks
-        .iter()
-        .filter_map(|block| match block {
-            UserContentBlock::Text { text } => Some(text.as_str()),
-            UserContentBlock::Image { .. } => None,
-        })
+        .map(SharedText::as_str)
         .collect::<Vec<_>>()
         .join(" ")
         .replace('\n', " ");
     truncate_chars(summary.trim(), REWIND_PREVIEW_CHARS, "…")
-}
-
-fn summarize_blocks(blocks: &[ContentBlock]) -> String {
-    let summary = blocks
-        .iter()
-        .filter_map(|block| match block {
-            ContentBlock::Text { text, .. } => Some(text.as_str()),
-            ContentBlock::Image { .. }
-            | ContentBlock::Thinking { .. }
-            | ContentBlock::ToolCall { .. } => None,
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-        .replace('\n', " ");
-    let summary = summary.trim();
-    truncate_chars(summary, REWIND_PREVIEW_CHARS, "…")
 }
 
 pub(super) fn render_rewind_items(picker: &PickerState, width: u16) -> Vec<StyledLine> {
@@ -912,7 +1042,7 @@ mod tests {
                     None,
                 ),
             });
-        let items = rewind_items(
+        let (items, _) = rewind_items(
             &session,
             &RewindAnnotations {
                 anchors: Vec::new(),
@@ -991,7 +1121,7 @@ mod tests {
             anchors,
             label_prefix: "startup/".into(),
         };
-        let items = rewind_items(&session, &annotations);
+        let (items, _) = rewind_items(&session, &annotations);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].value, format!("rewind:{visible}"));
         assert!(
@@ -999,10 +1129,40 @@ mod tests {
                 .label
                 .contains("[startup/normal/two · normal/three · normal/four +1]")
         );
-        let canonical = rewind_items(&session, &RewindAnnotations::default());
+        let (canonical, _) = rewind_items(&session, &RewindAnnotations::default());
         assert_eq!(canonical[0].value, items[0].value);
         assert!(canonical[0].label.contains("user: visible"));
         assert!(!canonical[0].label.contains("startup/"));
+    }
+
+    #[test]
+    fn resume_search_requires_slash_and_clears_on_escape() {
+        let mut picker = PickerState::with_kind(
+            PickerKind::Resume,
+            RESUME_PICKER_TITLE,
+            vec![
+                SelectItem::with_label("resume:AbC", "Deploy guide", ""),
+                SelectItem::with_label("resume:def", "Database notes", ""),
+            ],
+        );
+        let mut confirming_delete = None;
+        let mut input = |picker: &mut PickerState, key| {
+            handle_resume_picker_input(picker, &mut confirming_delete, &key)
+        };
+        input(&mut picker, KeyInput::Char('g'));
+        assert!(!picker.filterable);
+        assert_eq!(picker.items.len(), 2);
+        input(&mut picker, KeyInput::Char('/'));
+        input(&mut picker, KeyInput::Paste("GUIDE abc".into()));
+        assert_eq!(picker.items.len(), 1);
+        assert_eq!(
+            input(&mut picker, KeyInput::Enter),
+            ResumePickerAction::Selected("resume:AbC".into())
+        );
+        assert_eq!(input(&mut picker, KeyInput::Esc), ResumePickerAction::None);
+        assert!(!picker.filterable);
+        assert!(picker.query.is_empty());
+        assert_eq!(picker.items.len(), 2);
     }
 
     #[test]

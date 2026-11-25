@@ -9,14 +9,15 @@ pub(crate) mod web;
 use clap::{Parser, Subcommand};
 use compact_str::CompactString;
 use phi_tui::{
-    Frame, InputContext, InputOutcome, KeyInput, MountOptions, Picker, RenderContext, RuntimeEvent,
-    StyledLine, TerminalGuard, Theme, ThemeColor, TuiRenderer, TuiRuntime, Widget,
+    CursorPosition, Frame, InputContext, InputOutcome, KeyInput, MountOptions, RenderArea,
+    RenderContext, RuntimeEvent, StyledLine, TerminalGuard, Theme, ThemeColor, TuiRenderer,
+    TuiRuntime, Widget,
 };
 
 use crate::config::Settings;
 use crate::interactive::{
-    RESUME_PICKER_MAX_VISIBLE, ResumePickerAction, UiPickerState, handle_resume_picker_input,
-    resume_picker_from_summaries,
+    ResumePickerAction, UiPickerState, handle_resume_picker_input, render_resume_picker,
+    resume_picker_from_summaries, resume_search_cursor,
 };
 
 #[derive(Parser, Debug, Clone)]
@@ -348,14 +349,18 @@ impl Widget for ResumeScreen {
     type Action = ResumePickerAction;
 
     fn render(&self, context: &RenderContext<'_>) -> Vec<StyledLine> {
-        let picker = Picker {
-            state: self.picker.clone(),
-            max_visible: RESUME_PICKER_MAX_VISIBLE,
-        };
         let mut lines = vec![StyledLine::new("", ThemeColor::Default)];
-        lines.extend(picker.render(context));
+        lines.extend(render_resume_picker(&self.picker, context));
         lines.push(StyledLine::new("", ThemeColor::Default));
         lines
+    }
+
+    fn cursor(&self, area: RenderArea) -> Option<CursorPosition> {
+        let cursor = resume_search_cursor(&self.picker, area.width)?;
+        Some(CursorPosition {
+            row: cursor.row + 1,
+            col: cursor.col,
+        })
     }
 
     fn handle_input(&mut self, key: &KeyInput) -> InputOutcome<Self::Action> {

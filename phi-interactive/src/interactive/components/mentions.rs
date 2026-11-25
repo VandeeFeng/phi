@@ -1,8 +1,14 @@
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use ignore::WalkBuilder;
-use phi_tui::{RenderContext, SelectItem, SelectMenu, SelectMenuState, StyledLine, Widget};
+use tokio::sync::oneshot;
 
+use phi_tui::{
+    EditorState, RenderContext, SelectItem, SelectMenu, SelectMenuState, StyledLine, Widget,
+};
+
+use super::completion::preferred_highlight;
 use crate::runtime::attachment::{AgentAttachment, AgentCatalog};
 
 #[derive(Default)]
@@ -80,11 +86,13 @@ pub(crate) struct SelectedMention {
     pub value: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct MentionState {
     pub menu: SelectMenuState,
     directory: Option<PathBuf>,
-    files: Vec<String>,
+    paths: Option<Vec<String>>,
+    scan: Option<oneshot::Receiver<Vec<String>>>,
+    refresh_after_scan: bool,
     items: Vec<SelectItem>,
     selected: Vec<SelectedMention>,
     mode_hint: Option<String>,
@@ -96,7 +104,9 @@ impl Default for MentionState {
         Self {
             menu: SelectMenuState::closed(),
             directory: None,
-            files: Vec::new(),
+            paths: None,
+            scan: None,
+            refresh_after_scan: false,
             items: Vec::new(),
             selected: Vec::new(),
             mode_hint: None,
@@ -123,21 +133,34 @@ impl MentionState {
         .render(context)
     }
 
-    pub fn refresh(&mut self, input: &str, agents: &AgentCatalog) {
+    pub fn refresh(&mut self, before_cursor: &str, agents: &AgentCatalog) {
         self.path_prefix = None;
-        let Some(query) = mention_query(input) else {
+        let Some(range) = mention_range(before_cursor) else {
             self.close();
             return;
         };
-        if self.files.is_empty()
+        if self.paths.is_none()
             && let Some(directory) = &self.directory
         {
-            self.files = discover_files_at(directory);
+            self.refresh_after_scan = true;
+            if self.scan.is_none() {
+                let directory = directory.clone();
+                let (sender, receiver) = oneshot::channel();
+                self.scan = Some(receiver);
+                tokio::task::spawn_blocking(move || {
+                    let paths = discover_paths_at(&directory, &sender);
+                    let _ = sender.send(paths);
+                });
+            }
         }
 
         let mut selected = Vec::new();
         let mut items = Vec::new();
-        let agent_matches = match_agents(agents, query.text);
+        let agent_matches = if range.quoted {
+            Vec::new()
+        } else {
+            match_agents(agents, &range.query)
+        };
         for agent in agent_matches {
             selected.push(SelectedMention {
                 kind: MentionKind::Agent,
@@ -150,21 +173,56 @@ impl MentionState {
             ));
         }
 
-        for path in match_files(
-            &self.files,
-            query.text,
+        for path in match_paths(
+            self.paths.as_deref().unwrap_or_default(),
+            &range.query,
             MAX_MENTIONS.saturating_sub(items.len()),
         ) {
             selected.push(SelectedMention {
                 kind: MentionKind::File,
                 value: path.clone(),
             });
-            let label = file_name(&path).to_string();
+            let name = file_name(&path);
+            let label = if path.ends_with('/') {
+                format!("{name}/")
+            } else {
+                name.to_string()
+            };
             items.push(SelectItem::with_label(format!("file:{path}"), label, path));
         }
 
+        let highlight = preferred_highlight(
+            selected.iter().map(|mention| mention.value.as_str()),
+            &range.query,
+        );
         self.selected = selected;
-        self.set_items(items);
+        self.set_items(items, highlight);
+    }
+
+    pub(in crate::interactive) fn poll_paths(
+        &mut self,
+        before_cursor: &str,
+        agents: &AgentCatalog,
+    ) -> bool {
+        let Some(receiver) = &mut self.scan else {
+            return false;
+        };
+        let paths = match receiver.try_recv() {
+            Ok(paths) => paths,
+            Err(oneshot::error::TryRecvError::Empty) => return false,
+            Err(oneshot::error::TryRecvError::Closed) => Vec::new(),
+        };
+        self.scan = None;
+        self.paths = Some(paths);
+        if !std::mem::take(&mut self.refresh_after_scan) {
+            return false;
+        }
+        self.refresh(before_cursor, agents);
+        self.is_open()
+    }
+
+    pub(super) fn awaiting_paths(&self) -> bool {
+        self.refresh_after_scan
     }
 
     pub(super) fn open_paths(&mut self, editor: &phi_tui::EditorState) -> usize {
@@ -174,9 +232,11 @@ impl MentionState {
         let items = path_items(token);
         let count = items.len();
         if count != 0 {
+            let highlight =
+                preferred_highlight(items.iter().map(|item| item.value.as_str()), token);
             self.close();
             self.path_prefix = Some(token.to_owned());
-            self.set_items(items);
+            self.set_items(items, highlight);
         }
         count
     }
@@ -196,13 +256,13 @@ impl MentionState {
         self.close();
     }
 
-    fn set_items(&mut self, items: Vec<SelectItem>) {
+    fn set_items(&mut self, items: Vec<SelectItem>, highlight: usize) {
         self.items = items;
         if self.items.is_empty() {
             self.menu.close();
         } else {
             self.menu.open();
-            self.menu.clamp(self.items.len());
+            self.menu.selected = highlight;
         }
     }
 
@@ -215,6 +275,7 @@ impl MentionState {
     }
 
     pub fn close(&mut self) {
+        self.refresh_after_scan = false;
         self.mode_hint = None;
         self.path_prefix = None;
         self.menu.close();
@@ -235,14 +296,40 @@ impl MentionState {
     }
 }
 
-pub(crate) fn complete_mention(input: &mut String, selected: &SelectedMention) {
-    let Some(range) = mention_range(input) else {
+impl SelectedMention {
+    pub(super) fn is_directory(&self) -> bool {
+        self.kind == MentionKind::File && self.value.ends_with('/')
+    }
+}
+
+pub(crate) fn complete_mention(editor: &mut EditorState, selected: &SelectedMention) {
+    let cursor = editor.cursor();
+    let (before, after) = editor.text().split_at(cursor);
+    let Some(range) = mention_range(before) else {
         return;
     };
-    let prefix = match selected.kind {
-        MentionKind::File | MentionKind::Agent => "@",
+    let quoted = range.quoted
+        || (selected.kind == MentionKind::File
+            && selected
+                .value
+                .contains(|ch: char| ch.is_whitespace() || ch == '"'));
+    let end = cursor + usize::from(range.quoted && after.starts_with('"'));
+    let suffix = if selected.is_directory() || editor.text()[end..].starts_with(char::is_whitespace)
+    {
+        ""
+    } else {
+        " "
     };
-    input.replace_range(range.start.., &format!("{prefix}{} ", selected.value));
+    let value = if quoted {
+        let escaped = selected.value.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("@\"{escaped}\"{suffix}")
+    } else {
+        format!("@{}{suffix}", selected.value)
+    };
+    editor.replace_range(range.start..end, &value);
+    if quoted && selected.is_directory() {
+        editor.move_left();
+    }
 }
 
 pub(crate) fn file_mention_context(input: &str, agents: &AgentCatalog) -> Option<String> {
@@ -257,7 +344,14 @@ pub(crate) fn file_mention_context(input: &str, agents: &AgentCatalog) -> Option
 fn format_references(paths: &[String]) -> String {
     let references = paths
         .iter()
-        .map(|path| format!("<file path=\"{path}\" />"))
+        .map(|path| {
+            let attribute = path
+                .replace('&', "&amp;")
+                .replace('"', "&quot;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;");
+            format!("<file path=\"{attribute}\" />")
+        })
         .collect::<Vec<_>>()
         .join("\n");
     format!(
@@ -265,36 +359,82 @@ fn format_references(paths: &[String]) -> String {
     )
 }
 
-#[derive(Debug, Clone, Copy)]
-struct MentionQuery<'a> {
-    text: &'a str,
-}
-
-#[derive(Debug, Clone, Copy)]
 struct MentionRange<'a> {
     start: usize,
-    query: MentionQuery<'a>,
-}
-
-fn mention_query(input: &str) -> Option<MentionQuery<'_>> {
-    mention_range(input).map(|range| range.query)
+    query: Cow<'a, str>,
+    quoted: bool,
 }
 
 fn mention_range(input: &str) -> Option<MentionRange<'_>> {
-    let start = input
-        .char_indices()
-        .rev()
-        .find_map(|(index, c)| c.is_whitespace().then_some(index + c.len_utf8()))
-        .unwrap_or(0);
-    let token = &input[start..];
-    let rest = token.strip_prefix('@')?;
-    if rest.starts_with('@') {
+    let line = input.rsplit('\n').next()?;
+    let token = reference_tokens(line).last()?;
+    if !line.ends_with(token) {
         return None;
     }
-    Some(MentionRange {
+    let start = input.len() - token.len();
+    let rest = token.strip_prefix('@')?;
+    if let Some(path) = rest.strip_prefix('"') {
+        return closing_quote(path).is_none().then(|| MentionRange {
+            start,
+            query: unescape_path(path),
+            quoted: true,
+        });
+    }
+    (!rest.starts_with('@')).then_some(MentionRange {
         start,
-        query: MentionQuery { text: rest },
+        query: Cow::Borrowed(rest),
+        quoted: false,
     })
+}
+
+fn reference_tokens(mut input: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        input = input.trim_start();
+        if input.is_empty() {
+            return None;
+        }
+        let end = if let Some(quoted) = input.strip_prefix("@\"") {
+            let line = quoted.split('\n').next().unwrap_or_default();
+            "@\"".len() + closing_quote(line).map_or(line.len(), |index| index + 1)
+        } else {
+            input.find(char::is_whitespace).unwrap_or(input.len())
+        };
+        let (token, rest) = input.split_at(end);
+        input = rest;
+        Some(token)
+    })
+}
+
+fn closing_quote(path: &str) -> Option<usize> {
+    let mut characters = path.char_indices();
+    while let Some((index, ch)) = characters.next() {
+        match ch {
+            '\\' => {
+                characters.next();
+            }
+            '"' => return Some(index),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn unescape_path(path: &str) -> Cow<'_, str> {
+    if !path.contains('\\') {
+        return Cow::Borrowed(path);
+    }
+    let mut decoded = String::with_capacity(path.len());
+    let mut characters = path.chars().peekable();
+    while let Some(ch) = characters.next() {
+        if ch == '\\'
+            && let Some('"' | '\\') = characters.peek()
+        {
+            decoded.push(characters.next().unwrap());
+        } else {
+            decoded.push(ch);
+        }
+    }
+    Cow::Owned(decoded)
 }
 
 fn match_agents<'a>(
@@ -365,7 +505,7 @@ fn path_items(token: &str) -> Vec<SelectItem> {
     items
 }
 
-fn discover_files_at(root: &Path) -> Vec<String> {
+fn discover_paths_at(root: &Path, sender: &oneshot::Sender<Vec<String>>) -> Vec<String> {
     WalkBuilder::new(root)
         .hidden(false)
         .git_ignore(true)
@@ -373,10 +513,21 @@ fn discover_files_at(root: &Path) -> Vec<String> {
         .git_global(true)
         .require_git(false)
         .build()
+        .take_while(|_| !sender.is_closed())
         .filter_map(Result::ok)
-        .filter(|entry| entry.file_type().is_some_and(|kind| kind.is_file()))
-        .filter_map(|entry| relative_path(root, entry.path()))
-        .filter(|path| !is_ignored_path(path))
+        .filter_map(|entry| {
+            let kind = entry.file_type()?;
+            let mut path = relative_path(root, entry.path())?;
+            if path.is_empty() || path.contains(char::is_control) || is_ignored_path(&path) {
+                return None;
+            }
+            if kind.is_dir() {
+                path.push('/');
+            } else if !kind.is_file() {
+                return None;
+            }
+            Some(path)
+        })
         .collect()
 }
 
@@ -385,20 +536,64 @@ fn relative_path(root: &Path, path: &Path) -> Option<String> {
     Some(path.to_string_lossy().trim_start_matches('/').to_string())
 }
 
-fn match_files(files: &[String], query: &str, limit: usize) -> Vec<String> {
-    let mut matches = files
+fn match_paths(paths: &[String], query: &str, limit: usize) -> Vec<String> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let (parent, query) = query
+        .rfind('/')
+        .map(|index| query.split_at(index + 1))
+        .filter(|(parent, _)| paths.iter().any(|path| path == parent))
+        .unwrap_or(("", query));
+    let query = query.to_lowercase();
+    let mut matches = paths
         .iter()
         .filter_map(|path| {
-            super::completion::completion_match_key(path, query)
-                .map(|(gaps, length)| (gaps, length, path.clone()))
+            let relative = path.strip_prefix(parent)?;
+            if relative.is_empty() {
+                return None;
+            }
+            let rank = path_match(relative, &query)?;
+            let is_directory = relative.ends_with('/');
+            let prefer_directory = !query.is_empty() && is_directory;
+            let depth = relative.trim_end_matches('/').split('/').count();
+            Some(((rank, !prefer_directory, depth, relative.len()), path))
         })
         .collect::<Vec<_>>();
-    matches.sort_by_key(|(gaps, len, _)| (*gaps, *len));
+    matches.sort_unstable_by_key(|(key, path)| (*key, *path));
     matches
         .into_iter()
         .take(limit)
-        .map(|(_, _, path)| path)
+        .map(|(_, path)| path.clone())
         .collect()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum PathMatch {
+    ExactName,
+    NamePrefix,
+    NameSubstring,
+    PathSubstring,
+    Fuzzy(i64),
+}
+
+fn path_match(path: &str, query: &str) -> Option<PathMatch> {
+    if query.is_empty() {
+        return Some(PathMatch::ExactName);
+    }
+    let lower_path = path.to_lowercase();
+    let name = file_name(&lower_path);
+    if name == query {
+        Some(PathMatch::ExactName)
+    } else if name.starts_with(query) {
+        Some(PathMatch::NamePrefix)
+    } else if name.contains(query) {
+        Some(PathMatch::NameSubstring)
+    } else if lower_path.contains(query) {
+        Some(PathMatch::PathSubstring)
+    } else {
+        super::completion::fuzzy_match(&lower_path, query).map(PathMatch::Fuzzy)
+    }
 }
 
 fn file_name(path: &str) -> &str {
@@ -409,12 +604,20 @@ fn file_name(path: &str) -> &str {
 }
 
 fn mentioned_paths(input: &str, agents: &AgentCatalog) -> Vec<String> {
-    input
-        .split_whitespace()
-        .filter_map(|token| token.strip_prefix('@'))
-        .filter(|token| !token.starts_with('@'))
-        .filter(|path| !path.is_empty() && agents.get(path).is_none() && !is_ignored_path(path))
-        .map(ToString::to_string)
+    reference_tokens(input)
+        .filter_map(|token| {
+            let rest = token.strip_prefix('@')?;
+            let path = if let Some(quoted) = rest.strip_prefix('"') {
+                unescape_path(&quoted[..closing_quote(quoted)?])
+            } else {
+                if rest.starts_with('@') || agents.get(rest).is_some() {
+                    return None;
+                }
+                Cow::Borrowed(rest)
+            };
+            (!path.is_empty() && !path.contains(char::is_control) && !is_ignored_path(&path))
+                .then(|| path.into_owned())
+        })
         .collect()
 }
 
@@ -433,8 +636,19 @@ fn is_env_path(path: &str) -> bool {
 mod tests {
     use super::*;
 
-    #[test]
-    fn completion_is_scoped_to_the_selected_directory() {
+    async fn finish_scan(state: &mut MentionState, before_cursor: &str, agents: &AgentCatalog) {
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while state.scan.is_some() {
+                state.poll_paths(before_cursor, agents);
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn completion_is_scoped_to_the_selected_directory() {
         let directory = std::env::temp_dir().join(format!("phi-mentions-{}", uuid::Uuid::new_v4()));
         let first = directory.join("first");
         let second = directory.join("second");
@@ -445,8 +659,13 @@ mod tests {
         let agents = AgentCatalog::default();
         let mut state = MentionState::for_directory(&first);
         state.refresh("@", &agents);
+        finish_scan(&mut state, "@", &agents).await;
         assert_eq!(state.selected().unwrap().value, "first.txt");
         state = MentionState::for_directory(&second);
+        state.refresh("@", &agents);
+        state.close();
+        finish_scan(&mut state, "@", &agents).await;
+        assert!(!state.is_open());
         state.refresh("@", &agents);
         assert_eq!(state.selected().unwrap().value, "second.txt");
         state = MentionState::default();
@@ -458,18 +677,103 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 
+    #[tokio::test]
+    async fn scanned_directory_mention_submits_one_quoted_path() {
+        let directory = std::env::temp_dir().join(format!("phi-mentions-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(directory.join("my docs")).unwrap();
+        std::fs::write(directory.join("my docs/a & b.md"), "").unwrap();
+        std::fs::write(directory.join("my docs.md"), "").unwrap();
+
+        let mut state = MentionState::for_directory(&directory);
+        let agents = AgentCatalog::default();
+        let mut editor = EditorState::default();
+        state.refresh("review @other", &agents);
+        editor.set_text("review @my");
+        state.refresh(editor.text(), &agents);
+        finish_scan(&mut state, editor.text(), &agents).await;
+        complete_mention(&mut editor, state.selected().unwrap());
+        assert_eq!(editor.text(), r#"review @"my docs/""#);
+        assert_eq!(&editor.text()[editor.cursor()..], "\"");
+
+        state.refresh(&editor.text()[..editor.cursor()], &agents);
+        assert_eq!(state.items().len(), 1);
+        complete_mention(&mut editor, state.selected().unwrap());
+        assert_eq!(editor.text(), "review @\"my docs/a & b.md\" ");
+        assert_eq!(
+            mentioned_paths(editor.text(), &agents),
+            ["my docs/a & b.md"]
+        );
+        assert!(
+            file_mention_context(editor.text(), &agents)
+                .unwrap()
+                .contains("my docs/a &amp; b.md")
+        );
+
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn mention_highlight_prefers_exact_insertion_without_reordering() {
+        let mut state = MentionState {
+            paths: Some(["src/foo/", "foo"].map(String::from).to_vec()),
+            ..MentionState::default()
+        };
+        let mut editor = EditorState::default();
+        editor.set_text("@foo");
+        state.refresh(editor.text(), &AgentCatalog::default());
+
+        assert_eq!(state.items()[0].label, "foo/");
+        complete_mention(&mut editor, state.selected().unwrap());
+        assert_eq!(editor.text(), "@foo ");
+    }
+
+    #[test]
+    fn path_mentions_rank_literal_matches_before_fuzzy_matches() {
+        let paths = [
+            "src/doc.md",
+            "docker-guide.md",
+            "guide-doc.md",
+            "docs/readme.md",
+            "d-o-c/",
+            "docs/",
+            "doc",
+        ]
+        .map(String::from);
+
+        assert_eq!(
+            match_paths(&paths, "DOC", paths.len()),
+            [
+                "doc",
+                "docs/",
+                "docker-guide.md",
+                "src/doc.md",
+                "guide-doc.md",
+                "docs/readme.md",
+                "d-o-c/",
+            ]
+        );
+    }
+
+    #[test]
+    fn empty_path_query_prefers_shallower_entries() {
+        let paths = ["src/a", "guide.md", "src/"].map(String::from);
+
+        assert_eq!(match_paths(&paths, "", 3), ["src/", "guide.md", "src/a"]);
+    }
+
     #[test]
     fn mentions_complete_single_at_and_reject_double_at() {
-        assert_eq!(mention_query("@probe").unwrap().text, "probe");
-        assert!(mention_query("@@probe").is_none());
-        let mut input = "@pro".to_string();
+        assert_eq!(mention_range("@probe").unwrap().query, "probe");
+        assert!(mention_range("@@probe").is_none());
+        let mut editor = EditorState::default();
+        editor.set_text("@pro");
         complete_mention(
-            &mut input,
+            &mut editor,
             &SelectedMention {
                 kind: MentionKind::Agent,
                 value: "probe".into(),
             },
         );
-        assert_eq!(input, "@probe ");
+        assert_eq!(editor.text(), "@probe ");
     }
 }

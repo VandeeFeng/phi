@@ -7,10 +7,28 @@ pub(in crate::interactive) type PickerDraft =
     std::rc::Rc<std::cell::RefCell<crate::config::SwitchSettings>>;
 
 use phi_tui::{
-    Cursor, RenderContext, SelectMenu, StyledLine, TextInput, Theme, ThemeColor, Widget,
+    Cursor, KeyInput, RenderContext, SelectItem, SelectMenu, StyledLine, TextInput, Theme,
+    ThemeColor, Widget, text::display_width,
 };
 
-use crate::interactive::state::{PickerKind, UiState};
+use crate::interactive::state::{PickerKind, PickerState, UiState};
+
+pub(super) fn handle_search_key(
+    picker: &mut PickerState,
+    key: &KeyInput,
+    filter: impl FnOnce(&[SelectItem], &str) -> Vec<SelectItem>,
+) -> bool {
+    match key {
+        KeyInput::Char('/') if !picker.filterable => picker.filterable = true,
+        KeyInput::Esc if picker.filterable => {
+            picker.query.clear();
+            picker.filter_with(filter);
+            picker.filterable = false;
+        }
+        _ => return false,
+    }
+    true
+}
 
 pub(super) fn render_menu(
     state: &UiState,
@@ -18,7 +36,8 @@ pub(super) fn render_menu(
     theme: &Theme,
 ) -> (Vec<StyledLine>, Option<Cursor>) {
     if state.naming_switch {
-        let mut lines = render_input_lines(state.editor.text(), width, theme);
+        let mut lines =
+            render_input_lines(state.editor.text(), &RenderContext::width(width, theme));
         lines.push(StyledLine::new("  input switch name", ThemeColor::Dim).fit(width));
         let cursor = Cursor {
             row: 0,
@@ -32,12 +51,19 @@ pub(super) fn render_menu(
     let Some(picker) = &state.picker else {
         return (Vec::new(), None);
     };
+    let context = RenderContext::width(width, theme);
+    if matches!(picker.kind, PickerKind::Resume) {
+        return (
+            render_resume_picker(picker, &context),
+            resume_search_cursor(picker, width),
+        );
+    }
     let mut lines = Vec::new();
     let cursor = if picker.filterable {
-        lines.extend(render_input_lines(&picker.query, width, theme));
+        lines.extend(render_input_lines(&picker.query, &context));
         Some(Cursor {
             row: 0,
-            col: ("> ".len() + phi_tui::text::display_width(&picker.query)) as u16,
+            col: search_cursor_col(&picker.query) as u16,
         })
     } else {
         None
@@ -47,18 +73,7 @@ pub(super) fn render_menu(
     } else if picker.filterable {
         lines.extend(model::render_items(picker, width));
     } else {
-        let max_visible = if matches!(picker.kind, PickerKind::Resume) {
-            session::RESUME_PICKER_MAX_VISIBLE
-        } else {
-            5
-        };
-        let widget = SelectMenu {
-            title: Some(picker.title.clone()),
-            items: picker.items.clone(),
-            selected: picker.menu.selected,
-            max_visible,
-        };
-        lines.extend(widget.render(&RenderContext::width(width, theme)));
+        lines.extend(render_standard_items(picker, 5, &context));
     }
     if matches!(picker.kind, PickerKind::Model)
         && let Some(notice) = &state.model_catalog_notice
@@ -75,12 +90,54 @@ pub(super) fn render_menu(
     (lines, cursor)
 }
 
-fn render_input_lines(text: &str, width: u16, theme: &Theme) -> Vec<StyledLine> {
+pub(crate) fn render_resume_picker(
+    picker: &PickerState,
+    context: &RenderContext<'_>,
+) -> Vec<StyledLine> {
+    let mut lines = if picker.filterable {
+        render_input_lines(&picker.query, context)
+    } else {
+        Vec::new()
+    };
+    lines.extend(render_standard_items(
+        picker,
+        session::RESUME_PICKER_MAX_VISIBLE,
+        context,
+    ));
+    lines
+}
+
+pub(crate) fn resume_search_cursor(picker: &PickerState, width: u16) -> Option<Cursor> {
+    picker.filterable.then(|| Cursor {
+        row: 0,
+        col: search_cursor_col(&picker.query).min(usize::from(width.saturating_sub(1))) as u16,
+    })
+}
+
+fn search_cursor_col(query: &str) -> usize {
+    "> ".len() + display_width(query)
+}
+
+fn render_standard_items(
+    picker: &PickerState,
+    max_visible: usize,
+    context: &RenderContext<'_>,
+) -> Vec<StyledLine> {
+    SelectMenu {
+        title: Some(picker.title.clone()),
+        items: picker.items.clone(),
+        selected: picker.menu.selected,
+        max_visible,
+    }
+    .render(context)
+}
+
+fn render_input_lines(text: &str, context: &RenderContext<'_>) -> Vec<StyledLine> {
     TextInput {
         text: text.to_string(),
         label: Some(String::from(">")),
     }
-    .render(&RenderContext::width(width, theme))
+    .render(context)
 }
 
 #[cfg(test)]

@@ -467,6 +467,22 @@ Switch identity/configuration comes from persisted switch definitions and branch
 
 Catalog first-run bootstrap and local-first refresh are application resource policy; background updates do not block normal picker usage. Offline without a usable store fails directly. Sources, schema, versions, refresh periods and aliases belong to [models](../phi-sdk/src/models/) and [settings](../phi-interactive/src/config/settings.rs). Picker presentation and update-result handling belong to [ModelPicker](../phi-interactive/src/interactive/components/picker/model.rs); accepted runtime selection remains with the [controller](../phi-interactive/src/interactive/controller.rs) and application runtime.
 
+### Completion and search
+
+Candidate discovery, ranking and default selection are separate UI decisions. None changes command resolution, navigation or execution authority.
+
+- [Shared matching](../phi-interactive/src/interactive/components/completion.rs) provides case-insensitive fuzzy subsequence scoring: exact, contiguous and word-boundary matches score better; gaps and later positions cost more. Slash and argument completion, searchable pickers and `@` mentions reuse the scorer without sharing one ranking policy. The generic picker splits on whitespace and `/` and requires every token to match.
+- Completion menus share a case-sensitive default highlight based on the insertion value: exact match, then first prefix match, then the first row. This leaves the ranked order unchanged and does not override manual navigation between refreshes.
+- Resume and Rewind share the search interaction: `/` opens the input; `Esc` clears it and restores the list. Each supplies its own filter.
+
+| Surface | Candidate and ranking policy |
+| --- | --- |
+| Slash commands | Preserve source priority. Within each source, search Skill names without `skill:` first and use the full name as a fallback. Insert the full command name. |
+| Arguments and `/model` | Rank declared values and aliases, preferring exact and prefix matches. Model completion displays model and provider separately, inserts `provider/model`, and searches one query rather than using the picker’s token filter. |
+| `@` files | Build the Session-scoped path inventory in a background worker and apply it only to the current active mention. Rank exact filename, name prefix, name substring and full-path substring before fuzzy fallback. Prefer directories within a literal match tier, then shallower and shorter paths. Complete at the cursor without changing following text; quote paths with spaces and parse them as one reference on submission. |
+| Resume | Filter the existing current-project list (normally the 50 most recent) by case-insensitive literal tokens over the displayed title or preview and Session ID. Keep list order; do not search other projects or index full transcripts. |
+| Rewind | Filter selectable tree rows by case-insensitive literal tokens over original text blocks and projected labels, including tool and Tape labels. Keep the active-branch-first tree order. Search keeps the preferred entry selected while visible; `Esc` restores the pre-search entry by ID. The picker shares text storage for its lifetime without retaining a Transcript snapshot. |
+
 ## Transactional transitions
 
 Controller sends selection/navigation/reload intent to the owning workflow or scoped attachment, then installs the accepted Session and declarations. Rewind also restores editor text from the returned Session. Preparation, branch resolution, commit and failure semantics belong to [runtime replacement](agent/design-agent-runtime.md#candidate-first-runtime-replacement) and [Session transitions](agent/design-agent-runtime.md#tui-transition-behavior), not UI runtime construction.
