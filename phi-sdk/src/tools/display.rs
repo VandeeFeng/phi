@@ -12,7 +12,7 @@ pub struct ToolDisplay {
     pub title_suffix: Option<String>,
     /// Whether the result block should be expanded by default.
     pub expand: bool,
-    /// Optional display content prepended to the raw tool output.
+    /// Optional display content prepended to successful tool output.
     pub content: Option<String>,
 }
 

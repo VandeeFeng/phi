@@ -784,21 +784,18 @@ mod tests {
     fn cancellation_finishes_live_reasoning_and_only_unfinished_tools() {
         let mut state = UiState::default();
         state.conversation.project_main_run_started();
-        let finished =
-            state
-                .conversation
-                .project_tool_call_started("done", "read", "{}", Default::default());
+        let finished = state
+            .conversation
+            .project_tool_call_started("done", "read", "{}", None);
         state
             .conversation
             .project_tool_call_finished("done", "result", false, None);
-        let bash =
-            state
-                .conversation
-                .project_tool_call_started("bash", "Bash", "{}", Default::default());
-        let read =
-            state
-                .conversation
-                .project_tool_call_started("read", "read", "{}", Default::default());
+        let bash = state
+            .conversation
+            .project_tool_call_started("bash", "Bash", "{}", None);
+        let read = state
+            .conversation
+            .project_tool_call_started("read", "read", "{}", None);
         state.conversation.set_live_reasoning("partial reasoning");
         let started_at = chrono::Utc::now();
         state

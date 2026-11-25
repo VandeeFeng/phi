@@ -473,12 +473,9 @@ mod tests {
         ] {
             let mut state = UiState::default();
             state.conversation.project_main_run_started();
-            let block = state.conversation.project_tool_call_started(
-                "call",
-                "Edit",
-                "{}",
-                Default::default(),
-            );
+            let block = state
+                .conversation
+                .project_tool_call_started("call", "Edit", "{}", None);
             let mut envelope = InteractionEnvelope {
                 request_id: "permission".into(),
                 emitted_at: chrono::Utc::now(),

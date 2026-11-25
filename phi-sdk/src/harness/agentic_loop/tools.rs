@@ -409,19 +409,22 @@ impl ToolExecutor {
                         session_entry_id: &entry_id,
                     })
                 } else {
-                    Ok(())
+                    Ok(None)
                 };
                 match finalized {
-                    Ok(()) => {
+                    Ok(output) => {
+                        let has_final_output = output.is_some();
                         let mut item = tool_batch_item(
                             &call,
                             entry_id,
                             &tool_input,
-                            result.result.output().clone(),
+                            output.unwrap_or_else(|| result.result.output().clone()),
                             !result.result.is_success(),
                             result.details,
                         );
-                        item.script_value = result.script_value;
+                        if !has_final_output {
+                            item.script_value = result.script_value;
+                        }
                         item.terminate = !item.is_error && result.terminate_on_success;
                         item
                     }
@@ -1289,8 +1292,8 @@ for line in sys.stdin:
             fn finalize(
                 &self,
                 _: crate::tools::ToolResultFinalizeContext<'_>,
-            ) -> Result<(), String> {
-                Ok(())
+            ) -> Result<Option<ToolOutput>, String> {
+                Ok(None)
             }
         }
         let forbidden = [

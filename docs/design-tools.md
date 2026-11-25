@@ -57,6 +57,14 @@ AgentInstance owns execution and the canonical live Transcript. The registry own
 
 Tool-to-tool invocation belongs within SDK-owned execution. Codemode receives a scoped host, not independent Registry/ToolSet authority. Nested calls inherit the caller's Agent identity, turn scope, permission constraints and cancellation/lifetime boundary. Discovery and dispatch use the same eligibility rules, with live admission rechecked for each invocation. This does not expose a general nested-call API to portable Rust tools or extensions.
 
+### Tool display
+
+A tool's schema defines accepted arguments. A `ToolDisplayFormatter` independently maps a tool name and invocation arguments to optional display content, such as a title, input summary, suffix, or result prefix. `ToolDisplayRegistry` is distinct from `ToolRegistry`: it does not select arguments, change calls or results, or grant execution authority.
+
+The runtime registry resolves optional live display values. It returns the first `Some(ToolDisplay)` as-is, skips `None`, and logs errors before trying the next formatter. The extension formatter tries Lua before built-in extension rules. Interactive receives the value, not the registry or its callbacks.
+
+Historical display does not consult the runtime registry or run Lua. The application derives default presentation from the recorded invocation and result. See [Interactive tool display projection](design-interactive.md#tool-display-projection).
+
 ## 1. Registration: the capability catalog
 
 Registration establishes the runtime's tool contracts: name, schema, implementation, source, owner, governance, prompt and scheduling metadata, authorization adapter, and durable-finalization metadata. A declared `terminate_on_success` hint affects only the agent loop after successful execution; it neither authorizes a call nor suppresses its ToolResult.

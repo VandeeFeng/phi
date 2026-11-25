@@ -105,10 +105,19 @@ impl TapeService {
         entry_id: impl Into<CompactString>,
         anchor: TapeAnchor,
     ) -> anyhow::Result<()> {
-        let mut anchor = anchor;
+        self.persist_anchor_at_entry(session_id, entry_id, anchor)
+            .map(drop)
+    }
+
+    pub(in crate::extension::memory) fn persist_anchor_at_entry(
+        &self,
+        session_id: impl Into<CompactString>,
+        entry_id: impl Into<CompactString>,
+        mut anchor: TapeAnchor,
+    ) -> anyhow::Result<TapeAnchor> {
         anchor.session_id = session_id.into();
         anchor.session_entry_id = entry_id.into();
-        self.append_anchor(anchor).map(drop)
+        self.append_anchor(anchor)
     }
 
     pub fn create_anchor_without_transcript(

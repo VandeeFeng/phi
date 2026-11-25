@@ -1,19 +1,18 @@
 use std::time::{Duration, Instant};
 
-use phi_sdk::tools::{
-    NestedCallStatus, NestedToolCall, ToolDisplay, ToolDisplayFormatter, ToolResultDetails,
-};
+use phi_sdk::tools::{NestedCallStatus, NestedToolCall, ToolDisplay, ToolResultDetails};
 use phi_tui::{
     BlockBody, BlockExpansion, BlockRole, BlockStatus, BlockText, DiffView, ImageBlock, NotifyKind,
     NotifyMessage, StyledLine, ThemeColor, TranscriptBlock,
 };
 
 use super::conversation::{
-    BlockId, ConversationView, LiveRunView, TOOL_TIMER_INTERVAL, ToolBlockMeta, ToolTimer, UiBlock,
+    BlockId, ConversationView, LiveRunView, TOOL_TIMER_INTERVAL, ToolBlockMeta, ToolDisplaySource,
+    ToolTimer, UiBlock,
 };
 use super::format::{
-    bash_execution_label, codemode_output_body, format_tool_display, format_tool_title,
-    read_input_from_output, tool_diff_view,
+    bash_execution_label, codemode_output_body, format_default_tool_display, format_tool_input,
+    tool_diff_view,
 };
 
 const TOOL_BODY_INDENT: &str = "   ";
@@ -25,31 +24,18 @@ fn elapsed_label(started_at: Instant, now: Instant) -> String {
     )
 }
 
-fn project_tool_input(name: &str, input: &str) -> String {
-    if input.is_empty() {
-        return String::new();
-    }
-    let input = format!("{{{input}}}");
-    if name == "Codemode" {
-        input
-    } else {
-        phi_tui::abbreviate_home_paths(&input)
+fn default_tool_title(name: &str, display: &ToolDisplay, mcp_name: Option<&str>) -> String {
+    match mcp_name {
+        Some(mcp_name) => phi_tui::abbreviate_home_paths(&format!("MCP {mcp_name}")),
+        None => phi_tui::abbreviate_home_paths(display.title.as_deref().unwrap_or(name)),
     }
 }
 
-fn subagent_header(name: &str, args: &serde_json::Value) -> TranscriptBlock {
-    let display = format_tool_display(name, &args.to_string());
-    TranscriptBlock {
-        title: display.title.unwrap_or_else(|| name.into()),
-        input: display
-            .input
-            .as_deref()
-            .map(|input| project_tool_input(name, input)),
-        body: BlockBody::Output("".into()),
-        status: BlockStatus::Running,
-        expansion: BlockExpansion::Fixed,
-        ..TranscriptBlock::text("")
-    }
+struct ToolHeader {
+    display: ToolDisplay,
+    source: ToolDisplaySource,
+    title: String,
+    input: Option<String>,
 }
 
 impl ConversationView {
@@ -165,8 +151,9 @@ impl ConversationView {
         id: &str,
         name: &str,
         args: &str,
-        display: ToolDisplay,
+        display: impl Into<Option<ToolDisplay>>,
     ) -> BlockId {
+        let display = display.into();
         let run = self.live_run.get_or_insert_default();
         if let Some(block_id) = run.tool_blocks.get(id) {
             return *block_id;
@@ -222,7 +209,7 @@ impl ConversationView {
                 .as_ref()
                 .map(ToString::to_string)
                 .unwrap_or_default();
-            let id = self.project_tool_block(&call.name, args, None);
+            let id = self.project_tool_block(&call.name, args);
             if let Some(block) = self.touch_block(id) {
                 block.tool_call_id = Some(call.id.clone());
                 if call.arguments.is_none() {
@@ -432,7 +419,7 @@ impl ConversationView {
         )
     }
 
-    pub(in crate::interactive) fn project_subagent_container(
+    pub(in crate::interactive) fn project_subagent_status_row(
         &mut self,
         call_id: Option<&str>,
         title: String,
@@ -440,9 +427,9 @@ impl ConversationView {
         let id = self.push_agent_result_block(title, "", BlockStatus::Running);
         if let Some(block) = self.touch_block(id) {
             block.agent_container = true;
-            block.block.set_body(BlockBody::Group("".into()));
+            block.block.set_expansion(BlockExpansion::Fixed);
         }
-        self.place_subagent_container(call_id);
+        self.place_subagent_status_row(call_id);
         id
     }
 
@@ -464,7 +451,7 @@ impl ConversationView {
         }
     }
 
-    fn place_subagent_container(&mut self, call_id: Option<&str>) {
+    fn place_subagent_status_row(&mut self, call_id: Option<&str>) {
         let position = call_id.and_then(|id| {
             self.blocks.iter().position(|block| {
                 block.tool_call_id.as_deref() == Some(id) && block.parent_id.is_none()
@@ -474,7 +461,7 @@ impl ConversationView {
             let block = self
                 .blocks
                 .pop()
-                .expect("subagent container was just appended");
+                .expect("subagent status row was just appended");
             let mut insertion = position + 1;
             while self
                 .blocks
@@ -488,9 +475,9 @@ impl ConversationView {
         }
     }
 
-    pub(in crate::interactive) fn remove_subagent_trace(&mut self, parent: BlockId) {
+    pub(in crate::interactive) fn remove_subagent_status_row(&mut self, id: BlockId) {
         self.blocks.retain(|block| {
-            let retained = block.id != parent && block.parent_id != Some(parent);
+            let retained = block.id != id;
             if !retained && self.focused_block == Some(block.id) {
                 self.focused_block = None;
             }
@@ -504,85 +491,23 @@ impl ConversationView {
         &mut self,
         parent: BlockId,
         title: impl Into<String>,
-        metadata: &str,
+        label: &str,
         status: BlockStatus,
     ) {
         let title = title.into();
-        let output = metadata.to_string();
+        let suffix = format!(" · {label}");
         if self.block(parent).is_some_and(|block| {
             block.block.title == title
                 && block.block.status == status
-                && matches!(&block.block.body, BlockBody::Group(text) | BlockBody::Output(text)
-                    if &**text == output)
+                && block.block.title_suffix.as_deref() == Some(suffix.as_str())
         }) {
             return;
         }
-        self.set_output_block(parent, title, output, status);
-    }
-
-    pub(in crate::interactive) fn project_subagent_tool_finished(
-        &mut self,
-        parent_id: BlockId,
-        call_id: &str,
-        is_error: bool,
-    ) -> bool {
-        let status = if is_error {
-            BlockStatus::Error
-        } else {
-            BlockStatus::Success
-        };
-        let Some(id) = self.nested_tool_block(parent_id, call_id) else {
-            return false;
-        };
-        if self
-            .block(id)
-            .is_some_and(|block| block.block.status == status)
-        {
-            return false;
+        if let Some(block) = self.touch_block(parent) {
+            block.block.set_title(title.into());
+            block.block.set_title_suffix(Some(suffix));
+            block.block.set_status(status);
         }
-        self.set_block_status(id, status);
-        true
-    }
-
-    pub(in crate::interactive) fn project_subagent_thinking(
-        &mut self,
-        parent: BlockId,
-        thinking: bool,
-        observed: bool,
-    ) -> bool {
-        let status = if thinking {
-            BlockStatus::Running
-        } else {
-            BlockStatus::Success
-        };
-        let existing = self
-            .blocks
-            .iter()
-            .find(|block| {
-                block.parent_id == Some(parent)
-                    && matches!(block.block.body, BlockBody::Thinking(_))
-            })
-            .map(|block| (block.id, block.block.status));
-        if let Some((id, previous)) = existing {
-            if previous == status {
-                return false;
-            }
-            if thinking {
-                self.set_block_status(id, status);
-            } else {
-                self.complete_thinking_block(id);
-            }
-        } else if observed {
-            let start = self.blocks.len();
-            let id = self.push_thinking_block_with_status("", status, 0);
-            if let Some(block) = self.touch_block(id) {
-                block.block.set_expansion(BlockExpansion::Fixed);
-            }
-            self.nest_agent_blocks(parent, start);
-        } else {
-            return false;
-        }
-        true
     }
 
     fn nested_tool_block(&self, parent_id: BlockId, call_id: &str) -> Option<BlockId> {
@@ -592,25 +517,6 @@ impl ConversationView {
                 block.parent_id == Some(parent_id) && block.tool_call_id.as_deref() == Some(call_id)
             })
             .map(|block| block.id)
-    }
-
-    pub(in crate::interactive) fn project_subagent_tool_started(
-        &mut self,
-        parent_id: BlockId,
-        call_id: &str,
-        name: &str,
-        args: &serde_json::Value,
-    ) -> bool {
-        if self.nested_tool_block(parent_id, call_id).is_some() {
-            return false;
-        }
-        let start = self.blocks.len();
-        let id = self.push_block(BlockRole::Event, subagent_header(name, args));
-        if let Some(block) = self.touch_block(id) {
-            block.tool_call_id = Some(call_id.into());
-        }
-        self.nest_agent_blocks(parent_id, start);
-        true
     }
 
     pub(in crate::interactive) fn nest_agent_blocks(&mut self, parent_id: BlockId, start: usize) {
@@ -649,46 +555,30 @@ impl ConversationView {
         &mut self,
         name: impl Into<String>,
         args: impl Into<String>,
-        tool_display: Option<&dyn ToolDisplayFormatter>,
     ) -> BlockId {
-        let name = name.into();
-        let args = args.into();
-        let display = resolve_tool_display(self, &name, &args, tool_display);
-        self.project_tool_block_with_display(name, args, display)
+        self.project_tool_block_with_display(name, args, None)
     }
 
     fn project_tool_block_with_display(
         &mut self,
         name: impl Into<String>,
         args: impl Into<String>,
-        mut display: ToolDisplay,
+        display: Option<ToolDisplay>,
     ) -> BlockId {
         let name = name.into();
         let args = args.into();
-        let mcp_display_name = self
-            .tool_display_name_projection
-            .get(&name)
-            .map(String::as_str);
-        if display.title.is_none()
-            || (name.eq_ignore_ascii_case("bash") && display.title_suffix.is_none())
-        {
-            let fallback = format_tool_display(&name, &args);
-            if display.title.is_none() {
-                display.title = fallback.title;
-                display.input = display.input.or(fallback.input);
-            }
-            display.title_suffix = display.title_suffix.or(fallback.title_suffix);
-        }
-        let title = format_tool_title(display.title.as_deref().unwrap_or(&name), mcp_display_name);
-        let input = display
-            .input
-            .as_deref()
-            .map(|input| project_tool_input(&name, input));
+        let ToolHeader {
+            display,
+            source,
+            title,
+            input,
+        } = self.resolve_tool_header(&name, &args, display);
         let title_suffix = display.title_suffix.clone();
         let view = ToolBlockMeta {
             name: name.clone(),
-            args: args.clone(),
+            args,
             display,
+            display_source: source,
             tool_timer: name
                 .eq_ignore_ascii_case("bash")
                 .then_some(ToolTimer::Pending),
@@ -702,21 +592,92 @@ impl ConversationView {
         id
     }
 
+    fn resolve_tool_header(
+        &self,
+        name: &str,
+        args: &str,
+        display: Option<ToolDisplay>,
+    ) -> ToolHeader {
+        if let Some(display) = display {
+            let title = default_tool_title(name, &display, None);
+            let input = display
+                .input
+                .as_deref()
+                .map(|input| format_tool_input(name, input));
+            return ToolHeader {
+                display,
+                source: ToolDisplaySource::Live,
+                title,
+                input,
+            };
+        }
+        let display = format_default_tool_display(name, args).ok().flatten();
+        let input = match &display {
+            Some(display) => display.input.as_deref(),
+            None => Some(args),
+        }
+        .map(|input| format_tool_input(name, input));
+        let display = display.unwrap_or_default();
+        let mcp_display_name = self
+            .tool_display_name_projection
+            .get(name)
+            .map(String::as_str);
+        ToolHeader {
+            title: default_tool_title(name, &display, mcp_display_name),
+            display,
+            source: ToolDisplaySource::Default,
+            input,
+        }
+    }
+
+    pub(super) fn restore_tool_header(
+        &mut self,
+        id: BlockId,
+        name: &str,
+        args: &str,
+        display: Option<&ToolDisplay>,
+    ) {
+        let ToolHeader {
+            display,
+            source,
+            title,
+            input,
+        } = self.resolve_tool_header(name, args, display.cloned());
+        if self.tool_block_meta.get(&id).is_some_and(|meta| {
+            meta.display == display && meta.display_source == source && meta.args == args
+        }) && self
+            .block(id)
+            .is_some_and(|block| block.block.title == title && block.block.input == input)
+        {
+            return;
+        }
+        if let Some(block) = self.touch_block(id) {
+            block.block.set_title(title);
+            block.block.set_input(input);
+            block.block.set_title_suffix(display.title_suffix.clone());
+        }
+        if let Some(meta) = self.tool_block_meta.get_mut(&id) {
+            meta.args = args.to_owned();
+            meta.display = display;
+            meta.display_source = source;
+        }
+    }
+
     pub(in crate::interactive) fn refresh_mcp_tool_titles(&mut self) -> bool {
         let mut changed = false;
         for block in &mut self.blocks {
             let Some(view) = self.tool_block_meta.get(&block.id) else {
                 continue;
             };
+            if view.display_source == ToolDisplaySource::Live {
+                continue;
+            }
             let name = &view.name;
             let mcp_display_name = self
                 .tool_display_name_projection
                 .get(name)
                 .map(String::as_str);
-            let title = format_tool_title(
-                view.display.title.as_deref().unwrap_or(name),
-                mcp_display_name,
-            );
+            let title = default_tool_title(name, &view.display, mcp_display_name);
             if block.block.title != title {
                 block.block.set_title(title);
                 changed = true;
@@ -758,13 +719,15 @@ impl ConversationView {
                 block.block.set_title_suffix(Some(suffix));
             }
         }
-        if let Some(diff) = details.and_then(|details| details.diff.as_ref()) {
-            self.set_tool_diff(block_id, tool_diff_view(diff));
+        let status = if is_error {
+            BlockStatus::Error
         } else {
-            self.set_tool_output(block_id, output);
-        }
-        if is_error {
-            self.set_tool_failed(block_id);
+            BlockStatus::Success
+        };
+        if let Some(diff) = details.and_then(|details| details.diff.as_ref()) {
+            self.set_tool_diff_view_status(block_id, tool_diff_view(diff), status);
+        } else {
+            self.set_result_output(block_id, output.into(), status);
         }
         if let Some(calls) = details.and_then(|details| details.nested_calls.as_ref()) {
             for call in &calls.calls {
@@ -908,26 +871,6 @@ impl ConversationView {
         }
     }
 
-    pub(in crate::interactive) fn set_output_block(
-        &mut self,
-        id: BlockId,
-        title: impl Into<String>,
-        output: impl Into<String>,
-        status: BlockStatus,
-    ) {
-        if let Some(block) = self.touch_block(id) {
-            block.block.set_title(title.into());
-            let output = BlockText::from(output.into());
-            let body = if matches!(block.block.body, BlockBody::Group(_)) {
-                BlockBody::Group(output)
-            } else {
-                BlockBody::Output(output)
-            };
-            block.block.set_body(body);
-            block.block.set_status(status);
-        }
-    }
-
     pub(in crate::interactive) fn set_text_block(
         &mut self,
         id: BlockId,
@@ -961,8 +904,11 @@ impl ConversationView {
         id: BlockId,
         output: impl Into<String>,
     ) {
+        self.set_result_output(id, output.into(), BlockStatus::Success);
+    }
+
+    fn set_result_output(&mut self, id: BlockId, output: String, status: BlockStatus) {
         self.stop_bash_timer(id);
-        let output = output.into();
         let view = self.tool_block_meta.get(&id);
         let is_codemode = view.is_some_and(|view| view.name == "Codemode");
         let expand = self.blocks_expanded.unwrap_or_else(|| {
@@ -972,21 +918,13 @@ impl ConversationView {
                 view.is_some_and(|view| view.display.expand)
             }
         });
-        let read_input = view
-            .filter(|view| view.name.eq_ignore_ascii_case("read"))
-            .and_then(|view| {
-                read_input_from_output(&view.args, view.display.input.as_deref()?, &output)
-            });
-        let content = view.and_then(|view| view.display.content.as_deref());
+        let content = view
+            .filter(|_| status == BlockStatus::Success)
+            .and_then(|view| view.display.content.as_deref());
         let output = content
             .map(|content| format!("{content}\n{output}"))
             .unwrap_or(output);
         if let Some(block) = self.touch_block(id) {
-            if let Some(input) = read_input {
-                block
-                    .block
-                    .set_input(Some(project_tool_input("Read", &input)));
-            }
             let body = if is_codemode {
                 codemode_output_body(&output)
             } else {
@@ -994,11 +932,12 @@ impl ConversationView {
             };
             block.block.set_body(body);
             block.block.set_expanded(expand);
-            block.block.set_status(BlockStatus::Success);
+            block.block.set_status(status);
         }
     }
 
-    pub(in crate::interactive) fn set_tool_diff(&mut self, id: BlockId, diff: DiffView) {
+    #[cfg(test)]
+    fn set_tool_diff(&mut self, id: BlockId, diff: DiffView) {
         self.set_tool_diff_view_status(id, diff, BlockStatus::Success);
     }
 
@@ -1172,124 +1111,9 @@ impl ConversationView {
     }
 }
 
-fn resolve_tool_display(
-    state: &mut ConversationView,
-    name: &str,
-    args: &str,
-    formatter: Option<&dyn ToolDisplayFormatter>,
-) -> ToolDisplay {
-    formatter
-        .and_then(
-            |formatter| match formatter.format_tool_display(name, args) {
-                Ok(display) => display,
-                Err(error) => {
-                    state.notify(
-                        NotifyKind::Warning,
-                        format!("tool display formatter failed for {name}: {error}"),
-                    );
-                    None
-                }
-            },
-        )
-        .unwrap_or_default()
-}
-
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn subagent_headers_are_ordered_scoped_complete_and_never_expand() {
-        let mut state = ConversationView::default();
-        let parent = state.project_subagent_container(None, "[agent] probe".into());
-        assert_eq!(
-            state.block(parent).unwrap().block.status,
-            phi_tui::BlockStatus::Running
-        );
-        let command = format!("{}\npwd", "x".repeat(300));
-        assert!(state.project_subagent_tool_started(
-            parent,
-            "same",
-            "Bash",
-            &serde_json::json!({"command": command}),
-        ));
-        assert!(state.project_subagent_tool_started(
-            parent,
-            "read",
-            "Read",
-            &serde_json::json!({"path": "AGENTS.md", "offset": 1, "limit": 53}),
-        ));
-        assert!(!state.project_subagent_tool_started(
-            parent,
-            "same",
-            "Bash",
-            &serde_json::json!({"command": "duplicate"}),
-        ));
-        let other = state.project_subagent_container(None, "[agent] other".into());
-        assert!(state.project_subagent_tool_started(
-            other,
-            "same",
-            "Bash",
-            &serde_json::json!({"command": "other"}),
-        ));
-        assert!(state.project_subagent_tool_finished(parent, "same", false));
-        let revision = state.projection_revision;
-        assert!(!state.project_subagent_tool_finished(parent, "same", false));
-        assert!(!state.project_subagent_tool_finished(parent, "missing", true));
-        assert!(!state.project_subagent_tool_started(
-            parent,
-            "same",
-            "Bash",
-            &serde_json::json!({})
-        ));
-        assert_eq!(state.projection_revision, revision);
-        assert!(state.project_subagent_tool_finished(parent, "read", true));
-        let children: Vec<_> = state
-            .blocks
-            .iter()
-            .filter(|block| block.parent_id == Some(parent))
-            .collect();
-        assert_eq!(children.len(), 2);
-        assert_eq!(children[0].block.title, "Bash");
-        assert_eq!(
-            children[0].block.input.as_deref(),
-            Some(format!("{{{command}}}").as_str())
-        );
-        assert_eq!(children[0].block.status, phi_tui::BlockStatus::Success);
-        assert!(children[1].block.title.starts_with("Read"));
-        assert_eq!(children[1].block.status, phi_tui::BlockStatus::Error);
-        assert!(children.iter().all(
-            |block| matches!(&block.block.body, phi_tui::BlockBody::Output(text) if text.is_empty())
-        ));
-        assert_eq!(
-            state
-                .block(state.nested_tool_block(other, "same").unwrap())
-                .unwrap()
-                .block
-                .status,
-            phi_tui::BlockStatus::Running
-        );
-        assert!(
-            children
-                .iter()
-                .all(|block| block.block.expansion == phi_tui::BlockExpansion::Fixed)
-        );
-        assert!(state.toggle_all_collapsible_blocks());
-        state.project_subagent_status(
-            parent,
-            "[agent] probe",
-            "taskId: task",
-            BlockStatus::Success,
-        );
-        let revision = state.projection_revision;
-        state.project_subagent_status(
-            parent,
-            "[agent] probe",
-            "taskId: task",
-            BlockStatus::Success,
-        );
-        assert_eq!(state.projection_revision, revision);
-    }
-
-    use super::super::format::tool_display_formatter;
+    use super::super::format::{format_default_tool_display, format_tool_display};
     use super::*;
 
     #[test]
@@ -1308,17 +1132,12 @@ mod tests {
         );
         let args = serde_json::json!({"code": source});
         let mut view = ConversationView::default();
-        let direct = view.project_tool_block("Codemode", args.to_string(), None);
-        let parent = view.project_subagent_container(None, "[agent] child".into());
-        assert!(view.project_subagent_tool_started(parent, "script", "Codemode", &args));
-        let child = view.nested_tool_block(parent, "script").unwrap();
-        let expected = format!("{{{source}}}");
-        for id in [direct, child] {
-            assert_eq!(
-                view.block(id).unwrap().block.input.as_deref(),
-                Some(expected.as_str())
-            );
-        }
+        let direct = view.project_tool_block("Codemode", args.to_string());
+        let expected = format!("[{source}]");
+        assert_eq!(
+            view.block(direct).unwrap().block.input.as_deref(),
+            Some(expected.as_str())
+        );
     }
 
     #[test]
@@ -1335,7 +1154,7 @@ mod tests {
         assert!(!state.block_is_expanded(parent));
         assert!(state.project_tool_call_finished("script", "1", false, None));
 
-        let edit = state.project_tool_block("Edit", r#"{"path":"README.md"}"#, None);
+        let edit = state.project_tool_block("Edit", r#"{"path":"README.md"}"#);
         let diff = DiffView::from_prefixed_text("+1 updated document");
         state.set_tool_diff(edit, diff.clone());
         assert!(state.block_is_expanded(edit));
@@ -1371,7 +1190,7 @@ mod tests {
                 "script",
                 "Codemode",
                 &args,
-                ToolDisplay::default(),
+                format_default_tool_display("Codemode", &args).unwrap(),
             );
             state
                 .touch_block(parent)
@@ -1380,7 +1199,7 @@ mod tests {
                 .set_expanded(expanded);
             assert_eq!(
                 state.block(parent).unwrap().block.input.as_deref(),
-                Some(format!("{{{source}}}").as_str())
+                Some(format!("[{source}]").as_str())
             );
             assert!(state.project_tool_call_finished("script", &output, true, None));
             assert_eq!(state.block_is_expanded(parent), expanded);
@@ -1476,7 +1295,7 @@ mod tests {
             rendered
                 .lines
                 .iter()
-                .any(|line| line.text.contains("Read {README.md}"))
+                .any(|line| line.text.contains("Read [README.md]"))
         );
         call.status = NestedCallStatus::Error;
         call.error = Some("read denied".into());
@@ -1502,7 +1321,7 @@ mod tests {
         let completed_id = state.nested_tool_block(parent, &completed.id).unwrap();
         let completed_block = &state.block(completed_id).unwrap().block;
         assert_eq!(completed_block.status, BlockStatus::Success);
-        assert_eq!(completed_block.input.as_deref(), Some("{README.md}"));
+        assert_eq!(completed_block.input.as_deref(), Some("[README.md]"));
         assert_eq!(
             state.block(pending_id).unwrap().block.status,
             BlockStatus::Idle
@@ -1530,7 +1349,7 @@ mod tests {
             matches!(&state.block(completed_id).unwrap().block.body, BlockBody::Output(text) if text.is_empty())
         );
         assert_eq!(state.blocks_expanded, None);
-        let edit = state.project_tool_block("Edit", r#"{"path":"README.md"}"#, None);
+        let edit = state.project_tool_block("Edit", r#"{"path":"README.md"}"#);
         state.set_tool_diff(edit, DiffView::from_prefixed_text("+1 independent edit"));
         assert!(state.block_is_expanded(edit));
         assert_eq!(state.block(edit).unwrap().parent_id, None);
@@ -1539,8 +1358,8 @@ mod tests {
     #[test]
     fn read_result_image_stays_with_its_tool_block() {
         let mut view = ConversationView::default();
-        let read = view.project_tool_block("Read", r#"{"path":"/tmp/image.png"}"#, None);
-        let next = view.project_tool_block("Read", r#"{"path":"/tmp/notes.txt"}"#, None);
+        let read = view.project_tool_block("Read", r#"{"path":"/tmp/image.png"}"#);
+        let next = view.project_tool_block("Read", r#"{"path":"/tmp/notes.txt"}"#);
         let details = ToolResultDetails {
             images: vec![phi_sdk::transcript::ImageSource::Base64 {
                 data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mNgAAIAAAUAAen63NgAAAAASUVORK5CYII=".into(),
@@ -1556,77 +1375,43 @@ mod tests {
     }
 
     #[test]
-    fn read_headers_show_actual_ranges_without_overwriting_custom_input() {
+    fn read_headers_preserve_registered_input() {
         let args = r#"{"path":"notes:1-4","offset":2,"limit":3}"#;
         let range_result = "(100 lines, showing lines 2-3)\ntext";
-        for (name, custom, output, is_error, before, after) in [
-            (
-                "read",
-                None,
-                range_result,
-                false,
-                "{notes:1-4:2-4}",
-                "{notes:1-4:2-3}",
-            ),
-            (
-                "Read",
-                None,
-                "read failed",
-                true,
-                "{notes:1-4:2-4}",
-                "{notes:1-4:2-4}",
-            ),
+        for (name, custom, output, is_error, expected) in [
+            ("read", None, range_result, false, "[notes:1-4:2-4]"),
+            ("Read", None, "read failed", true, "[notes:1-4:2-4]"),
             (
                 "Read",
                 Some("{custom summary}"),
                 range_result,
                 false,
-                "{{custom summary}}",
-                "{{custom summary}}",
+                "[{custom summary}]",
             ),
         ] {
             let mut view = ConversationView::default();
-            let mut display = format_tool_display(name, args);
-            if let Some(input) = custom {
-                display.input = Some(input.into());
-            }
-            let formatter = |_: &str, _: &str| Ok(Some(display.clone()));
-            let history = view.project_tool_block(name, args, Some(&formatter));
-            let live = view.project_tool_call_started("read-live", name, args, display.clone());
-            for id in [history, live] {
-                assert_eq!(view.block(id).unwrap().block.input.as_deref(), Some(before));
-            }
-            assert!(view.project_tool_call_finished("read-live", output, is_error, None));
-            view.project_tool_result(history, output, is_error, None);
-            for id in [history, live] {
-                let block = &view.block(id).unwrap().block;
-                assert_eq!(block.title, "Read");
-                assert_eq!(block.input.as_deref(), Some(after));
-                assert!(matches!(&block.body, BlockBody::Output(text) if text == output));
-            }
+            let id = if let Some(input) = custom {
+                let display = ToolDisplay {
+                    input: Some(input.into()),
+                    ..Default::default()
+                };
+                let id = view.project_tool_call_started("read-live", name, args, display);
+                assert!(view.project_tool_call_finished("read-live", output, is_error, None));
+                id
+            } else {
+                let id = view.project_tool_block(name, args);
+                view.project_tool_result(id, output, is_error, None);
+                id
+            };
+            let block = &view.block(id).unwrap().block;
+            assert_eq!(block.title, "Read");
+            assert_eq!(block.input.as_deref(), Some(expected));
+            assert!(matches!(&block.body, BlockBody::Output(text) if text == output));
         }
     }
 
     #[test]
-    fn sdk_title_suffix_is_projected_in_live_and_history_views() {
-        let mut state = ConversationView::default();
-        let args = r#"{"command":"sleep 1","timeout":20}"#;
-        let mut display = format_tool_display("Bash", args);
-        assert_eq!(display.title_suffix.as_deref(), Some(" (timeout 20s)"));
-        display.title_suffix = Some(" (custom metadata)".into());
-        let formatter = |_: &str, _: &str| Ok(Some(display.clone()));
-        let history = state.project_tool_block("Bash", args, Some(&formatter));
-        let live = state.project_tool_call_started("bash-live", "Bash", args, display.clone());
-        for id in [history, live] {
-            assert_eq!(
-                state.block(id).unwrap().block.title_suffix.as_deref(),
-                Some(" (custom metadata)")
-            );
-        }
-    }
-
-    #[test]
-    fn bash_background_receipt_updates_live_and_history_suffixes() {
+    fn bash_handoff_projects_effective_mode() {
         let shell_output = ToolResultDetails {
             output: Some(phi_sdk::tools::ToolOutputDetails {
                 total_bytes: 100,
@@ -1637,7 +1422,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        for (completion, details, suffix) in [
+        for (completion, details, expected) in [
             ("passive", None, " · background-passive (timeout 20s)"),
             ("resume", None, " · background-resume (timeout 20s)"),
             ("resume", Some(&shell_output), " (timeout 20s)"),
@@ -1650,7 +1435,7 @@ mod tests {
                 args,
                 format_tool_display("Bash", args),
             );
-            let history = state.project_tool_block("Bash", args, None);
+            let history = state.project_tool_block("Bash", args);
             let receipt = serde_json::json!({
                 "status": "background_started",
                 "execution_id": "bash-execution",
@@ -1662,7 +1447,7 @@ mod tests {
             for id in [live, history] {
                 assert_eq!(
                     state.block(id).unwrap().block.title_suffix.as_deref(),
-                    Some(suffix)
+                    Some(expected)
                 );
             }
         }
@@ -1670,48 +1455,59 @@ mod tests {
 
     #[test]
     fn custom_displays_keep_header_and_result_fields_separate() {
-        let title = "custom label {not input}";
-        for (input, expected) in [
-            (None, None),
-            (Some(""), Some("")),
-            (Some("{custom}\nnext line"), Some("{{custom}\nnext line}")),
+        let args = r#"{"command":"pwd","timeout":20}"#;
+        for (title, input, expected_input, suffix) in [
+            (None, None, None, None),
+            (Some("custom label"), Some(""), Some(""), None),
+            (
+                Some("custom label"),
+                Some("{custom}\nnext line"),
+                Some("[{custom}\nnext line]"),
+                Some(" (metadata)"),
+            ),
         ] {
-            let mut state = ConversationView::default();
             let display = ToolDisplay {
-                title: Some(title.into()),
+                title: title.map(str::to_string),
                 input: input.map(str::to_string),
-                title_suffix: Some(" (metadata)".into()),
+                title_suffix: suffix.map(str::to_string),
                 content: Some("result prefix".into()),
                 ..ToolDisplay::default()
             };
-            let formatter = |_: &str, _: &str| Ok(Some(display.clone()));
-            let history = state.project_tool_block("custom", "{}", Some(&formatter));
-            let live = state.project_tool_call_started("live", "custom", "{}", display.clone());
-            assert!(state.project_tool_call_finished("live", "result", false, None));
-            state.project_tool_result(history, "result", false, None);
-            for id in [history, live] {
-                let block = &state.block(id).unwrap().block;
-                assert_eq!(block.title, title);
-                assert_eq!(block.input.as_deref(), expected);
-                assert_eq!(block.title_suffix.as_deref(), Some(" (metadata)"));
-                assert!(
-                    matches!(&block.body, BlockBody::Output(text) if text == "result prefix\nresult")
-                );
+            for (is_error, status, expected_output) in [
+                (false, BlockStatus::Success, "result prefix\nresult"),
+                (true, BlockStatus::Error, "result"),
+            ] {
+                let mut state = ConversationView::default();
+                let live = state.project_tool_call_started("live", "Bash", args, display.clone());
+                assert!(state.project_tool_call_finished("live", "result", is_error, None));
+                let block = &state.block(live).unwrap().block;
+                assert_eq!(block.title, title.unwrap_or("Bash"));
+                assert_eq!(block.input.as_deref(), expected_input);
+                assert_eq!(block.title_suffix.as_deref(), suffix);
+                assert_eq!(block.status, status);
+                assert!(matches!(&block.body, BlockBody::Output(text) if text == expected_output));
             }
         }
     }
 
     #[test]
-    fn mcp_projection_overrides_generic_tool_title() {
+    fn mcp_titles_refresh_only_defaults() {
         let mut state = ConversationView::default();
         state.tool_display_name_projection.insert(
             "exa_web_search_exa".to_string(),
             "exa: web_search_exa".to_string(),
         );
-        let formatter = tool_display_formatter;
-
-        let id = state.project_tool_block("exa_web_search_exa", "{}", Some(&formatter));
-        let invalid = state.project_tool_block("exa_web_search_exa", "invalid json", None);
+        let id = state.project_tool_block("exa_web_search_exa", "{}");
+        let name = "exa_web_search_exa";
+        let live = state.project_tool_call_started(
+            "exa-call",
+            name,
+            "{}",
+            ToolDisplay::title("Search the web"),
+        );
+        let untitled =
+            state.project_tool_call_started("exa-untitled", name, "{}", ToolDisplay::default());
+        let invalid = state.project_tool_block(name, "invalid json");
         assert_eq!(
             state.block(id).unwrap().block.title,
             "MCP exa: web_search_exa"
@@ -1727,10 +1523,15 @@ mod tests {
             (std::collections::HashMap::new(), "exa_web_search_exa"),
         ] {
             state.install_tool_titles(titles);
-            for (id, input) in [(id, "{{}}"), (invalid, "{invalid json}")] {
+            for (id, title, input) in [
+                (id, title, Some("[{}]")),
+                (invalid, title, Some("[invalid json]")),
+                (live, "Search the web", None),
+                (untitled, name, None),
+            ] {
                 let block = &state.block(id).unwrap().block;
                 assert_eq!(block.title, title);
-                assert_eq!(block.input.as_deref(), Some(input));
+                assert_eq!(block.input.as_deref(), input);
             }
         }
     }
@@ -1859,7 +1660,12 @@ mod tests {
     }
 
     fn project_live_tool(state: &mut ConversationView, name: &str, args: &str) -> BlockId {
-        state.project_tool_call_started(&format!("{name}-call"), name, args, ToolDisplay::default())
+        state.project_tool_call_started(
+            &format!("{name}-call"),
+            name,
+            args,
+            format_default_tool_display(name, args).unwrap(),
+        )
     }
 
     fn tool_footer(state: &ConversationView, id: BlockId) -> &StyledLine {
@@ -1869,13 +1675,13 @@ mod tests {
     #[test]
     fn expansion_intent_applies_only_to_retained_and_future_blocks() {
         let mut state = ConversationView::default();
-        let retired = state.project_tool_block("Read", "{}", None);
-        let retained = state.project_tool_block("Read", "{}", None);
+        let retired = state.project_tool_block("Read", "{}");
+        let retained = state.project_tool_block("Read", "{}");
         state.buffer_first_block = Some(retained);
 
         assert!(state.toggle_all_collapsible_blocks());
         state.set_tool_output(retained, "result");
-        let future = state.project_tool_block("Read", "{}", None);
+        let future = state.project_tool_block("Read", "{}");
         assert!(!state.block_is_expanded(retired));
         assert!(state.block_is_expanded(retained));
         assert!(state.block_is_expanded(future));

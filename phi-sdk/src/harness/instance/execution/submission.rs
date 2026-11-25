@@ -1194,6 +1194,18 @@ mod tests {
                 );
             }
             let accepted = action == "rewritten";
+            let notices = state.generation.hooks.take_notices();
+            assert_eq!(
+                notices
+                    .iter()
+                    .filter(|notice| matches!(notice,
+                        crate::hooks::HookNotice::Info { message }
+                            if message == "Tape keyword detected: remember"
+                    ))
+                    .count(),
+                usize::from(accepted),
+                "{action}"
+            );
             state.generation.hooks = hooks;
             assert_eq!(
                 keyword_context(&mut state, turn_prompt("remember this decision"))
@@ -1231,6 +1243,81 @@ mod tests {
             let mut prompt = turn_prompt("remember this generated text");
             prompt.source = source;
             assert!(keyword_context(&mut state, prompt).await.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn manual_anchor_context_stays_with_submission() {
+        let input = "/memory-anchor record the design decision";
+        for dispatch in [SubmissionDispatch::Steer, SubmissionDispatch::FollowUp] {
+            let mut state = test_client().await;
+            state.generation.cfg.extensions.memory = Some(crate::extension::memory::MemoryConfig {
+                tape: Some(crate::extension::memory::TapeConfig {
+                    enabled: Some(true),
+                    only_git: Some(false),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+            let _events = state.install_test_main_run("active");
+            let mut preparation = state
+                .prepare_input(turn_prompt(input), SubmissionIntent::Dispatch(dispatch))
+                .unwrap();
+            let result = preparation.ready().await;
+            let Ok(CoreTurnPreparation::Ready(prompt)) = &result else {
+                panic!("expected a prepared anchor request");
+            };
+            let source = crate::transcript::ContextSource::Extension(
+                crate::transcript::ContextKey::new("builtin:memory", "anchor_request"),
+            );
+            let mut requests = prompt
+                .contexts
+                .iter()
+                .filter(|context| context.source == source);
+            let request = requests.next().expect("expected anchor context");
+            assert!(request.content.contains("`tape_anchor`"));
+            assert!(request.content.contains("record the design decision"));
+            assert!(requests.next().is_none());
+            assert!(matches!(
+                state.finish_submission(preparation, result).unwrap(),
+                SubmissionDisposition::Queued { dispatch: actual, prompt, .. }
+                    if actual == dispatch && prompt == input
+            ));
+            assert_eq!(state.pending_submission_ids().len(), 1);
+            assert!(!state.transcript.has_user_message());
+            state.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_anchor_is_not_admitted() {
+        let mut state = test_client().await;
+        state.generation.services.working_dir = std::env::temp_dir();
+        let git_only = crate::extension::memory::MemoryConfig {
+            tape: Some(crate::extension::memory::TapeConfig {
+                only_git: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        for (input, memory, expected) in [
+            ("/memory-anchor   ", None, "Usage: /memory-anchor <prompt>"),
+            ("/memory-anchor record this", None, "Tape is unavailable"),
+            (
+                "/memory-anchor record this",
+                Some(git_only),
+                r#"{"memory": {"tape": {"onlyGit": true}}}"#,
+            ),
+        ] {
+            state.generation.cfg.extensions.memory = memory;
+            let error = state
+                .submit_input(turn_prompt(input), SubmissionIntent::Immediate)
+                .await
+                .unwrap_err();
+            assert!(matches!(error, PhiTurnError::Session { source }
+                if source.to_string().contains(expected)));
+            assert!(state.pending_submission_ids().is_empty());
+            assert!(!state.transcript.has_user_message());
         }
     }
 

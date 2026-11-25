@@ -307,7 +307,7 @@ Observation freshness and repaint intent are separate. Hidden child text cannot 
 
 These boundaries do not make all operations nonblocking: explicit user workflows, extension render hooks, changed-content layout and terminal painting may still await or run synchronously. Cooperative replay yields between batches, but event readiness and zero-delay scheduling cannot preempt layout, an individual write/flush or synchronous replay fallback. Measurement scope and remaining stalls belong to [TUI performance](tui/design-tui-performance.md#latency-evidence-and-limits).
 
-History restoration first reconstructs child summaries from parent links/admission history without opening every child file. Child links persist the resolved creation delegation mode: foreground children restore folded traces; background children restore no trace or status notification. Historical trace expansion reads canonical child data only when needed; folds reuse projected headers. Detailed child opening refreshes canonical recovery through the scoped attachment.
+History restoration reconstructs subagent metadata and foreground status rows from parent links and admission history without reading child history. Child links persist the resolved creation delegation mode; background subagents restore neither rows nor notifications. Opening a detail view reads canonical child history through the scoped attachment.
 
 Implementation: [UI loop](../phi-interactive/src/interactive/mod.rs), [main projection](../phi-interactive/src/interactive/agent/agent.rs), and [child projection](../phi-interactive/src/interactive/agent/subagent.rs).
 
@@ -321,9 +321,9 @@ Restore/rewind/compaction rebuild selected-branch display; public events increme
 
 Normal cancellation is incremental: SDK completion events finalize existing content before `RunCancelled` ends live routes, tool timers and run status and adds the cancellation notice. It preserves block identity, notification position, expansion intent and the retained history window; cancellation itself never requests history replacement. Queued input restoration happens after preceding commit events and retains the current editor draft. Failed abort requests leave live projection and queued input intact.
 
-Coherent recovery after event loss/failure preserves editor/overlay state, expansion intent and retained local notification blocks while replacing execution/history projection. Local notices are not persisted in the Transcript; Session/branch replacement still starts a fresh notification projection. Restoring child summaries is silent. Same-Agent history recovery rebuilds only child summary blocks, preserving observed links/outcomes, selected child details and descendant attachments; historical links seed missing children without overwriting live observations. Only a parent Agent identity change resets child observations. Live observation transitions, not display reconstruction, produce status notifications. Covered deltas are not replayed; later events remain queued. Existing queued chrome retains original editor/paste text for still-pending IDs, while committed/discarded IDs disappear. New attachments do not invent unknown queue payloads.
+Coherent recovery after event loss/failure preserves editor/overlay state, expansion intent and retained local notification blocks while replacing execution/history projection. Local notices are not persisted in the Transcript; Session/branch replacement still starts a fresh notification projection. Restoring subagent status rows is silent. Same-Agent history recovery rebuilds those rows while preserving observed links and outcomes, selected detail and descendant attachments; historical links seed missing subagents without overwriting live observations. A parent Agent ID change clears subagent state and selection. A registration change under the same ID cancels pending observation reads and rebuilds subscriptions without clearing the rows or selected detail. Live observation transitions, not display reconstruction, produce status notifications. Covered deltas are not replayed; later events remain queued. Existing queued chrome retains original editor/paste text for still-pending IDs, while committed/discarded IDs disappear. New attachments do not invent unknown queue payloads.
 
-See [UI state](../phi-interactive/src/interactive/state.rs), [block projection](../phi-interactive/src/interactive/blocks.rs), and [attachment recovery](../phi-interactive/src/runtime/attachment.rs).
+See [UI state](../phi-interactive/src/interactive/state.rs), [block projection](../phi-interactive/src/interactive/components/blocks.rs), and [attachment recovery](../phi-interactive/src/runtime/attachment.rs).
 
 ## Input and prompt flow
 
@@ -375,15 +375,23 @@ Only original user-authored input—including directed master input—can produc
 
 ## Retained history and Ctrl+O
 
-Main and opened-child views each use a byte-budgeted history window measured at fully expanded footprint, not terminal height. Parent child-agent traces are compact projection, not another child history window. Ctrl+O changes presentation in the current retained range without changing its membership; tool updates/new blocks preserve explicit expansion intent.
+Main and opened-child views each use a byte-budgeted history window measured at fully expanded footprint, not terminal height. Child status rows do not read or retain child history. Ctrl+O changes presentation in the current retained range without changing its membership; tool updates/new blocks preserve explicit expansion intent.
 
 Large prompt folding is display-only and preserves canonical content. Buffer/expansion changes request renderer-owned replacement. The terminal retains one selected render target through preparation, paint and acknowledgment; a view-source switch requests replacement independently of numeric history revisions. Prepared frames carry private conversation identity and reject another view's paint/ack path. Only successful paint updates the terminal's displayed source and that view's revision/boundary or retires unpinned groups; failures leave them retryable. Resume does not call terminal-exit cleanup or implement another history replay loop.
 
-Accounting, cache and replacement invariants belong to [TUI performance](tui/design-tui-performance.md); exact folding/layout policy belongs to [block renderer](../phi-tui/src/widgets/transcript.rs) and [UI projection](../phi-interactive/src/interactive/blocks.rs).
+Accounting, cache and replacement invariants belong to [TUI performance](tui/design-tui-performance.md); exact folding/layout policy belongs to [block renderer](../phi-tui/src/widgets/transcript.rs) and [UI projection](../phi-interactive/src/interactive/components/blocks.rs).
 
 ## Event projection and persistence
 
-Public scoped events route started/finished tools by call ID, not latest block. Replay reconstructs the same identity. SDK supplies semantic diff/display metadata; application maps it to TUI primitives without recomputing diffs or receiving executable formatter registries. Tool projection keeps `ToolDisplay.title`, `input`, and `title_suffix` separate. Formatters supply input content without presentation delimiters. Interactive projection encloses nonempty tool input in `{}` without removing braces from the content. This applies to direct and replayed tool blocks, calls nested inside Codemode, and subagent tool summaries under foreground `Agent` blocks. SDK display metadata and generic TUI rendering remain unchanged. The application formatter supplies Bash timeout metadata through `title_suffix`; Read result ranges update `input`, not the title. Codemode displays JavaScript source without abbreviating HOME paths to `~`, even in subagent tool summaries. When truncated, ` … N more lines` appears inside the braces. Input and output share expansion, including before output arrives. Collapsed output retains its original line-count summary; expanded output preserves text-region headings and previews the first 100 characters per region with a Dim ` ...` suffix. Script failure diagnostics use `<script_error>` tags in the tool result. Full-output links and failure diagnostics remain outside region previews and appear only when expanded. Nested calls project into indented tracked blocks from public events and canonical history/result summaries, displaying tool headers, inputs, status and available duration, never output, error bodies or diffs. Nested Bash follows the same timing rules as direct Bash, not the Codemode audit duration. Nested headers remain visible when the script is collapsed; missing terminal observations remain unknown, never inferred successful.
+Public scoped events route started/finished tools by call ID, not latest block. Replay reconstructs the same identity. SDK supplies semantic diffs; the application maps them to TUI primitives without recomputing them.
+
+### Tool display projection
+
+Interactive derives default titles and input summaries from tool names and arguments, using the same rules for live calls, history and child views. Unknown tools use the original invocation. A resolved live `ToolDisplay` from the start event or snapshot replaces the default without filling omitted input or suffix fields. The original tool name identifies a call with no supplied title. Historical display does not need an Agent runtime or execute extension callbacks. The Transcript stores invocation and result facts, not display rules.
+
+Interactive wraps nonempty input in square brackets without removing any input delimiters; `phi-tui` handles layout and styling. Bash invocation summaries show the requested timeout. A successful background handoff receipt also identifies the effective mode, including on replay. Read headers retain the requested range; actual ranges stay in the result. Display result prefixes appear only on success.
+
+Codemode displays JavaScript source without abbreviating HOME paths to `~`. When truncated, ` … N more lines` appears inside the square brackets. Input and output share expansion, including before output arrives. Collapsed output retains its original line-count summary; expanded output preserves text-region headings and previews the first 100 characters per region with a Dim ` ...` suffix. Script failure diagnostics use `<script_error>` tags in the tool result. Full-output links and failure diagnostics remain outside region previews and appear only when expanded. Nested calls project into indented tracked blocks from public events and canonical history/result summaries, displaying tool headers, inputs, status and available duration, never output, error bodies or diffs. Nested Bash follows the same timing rules as direct Bash, not the Codemode audit duration. Nested headers remain visible when the script is collapsed; missing terminal observations remain unknown, never inferred successful.
 
 `TurnFailed` and SDK `PumpFailed` request coherent recovery. ConversationView projects Failure entries through the same typed mapping for live recovery, replay and reopen; neither events nor `snapshot.latest_error` append duplicate error notices. Local transport/save notices remain ephemeral.
 
@@ -399,15 +407,15 @@ Child views validate the parent/child association and wrap coherent live recover
 
 ### Main view: child projection only
 
-The ordinary Agent tool block is followed by a separate folded `[agent] <name>` trace beneath its matching invocation. Expansion exposes instance/directory facts, execution status and ordered **tool headers**, not child payloads.
+A foreground delegation shows a non-expandable `[agent] <name>` status row below the matching Agent tool call. That call represents the parent's wait; the row represents the child. If the parent stops waiting while the child is still running, the row gives way to a background notification.
 
-Headers retain full invocation summaries, embedded newlines, normal width wrapping and normal running/success/error markers, without a subagent-specific length cutoff. They have no individual output-body expansion. Thinking uses fixed empty status rendering, never reasoning text. Whole-trace folding persists through completion/status updates.
-
-Child tool results/diffs/reasoning/messages and raw delivered outcome prompts stay out of the parent display. The master's own response remains normal conversation output. Resume restores invocation identity so traces do not migrate to the history tail. Exact styling/indentation is in [subagent projection](../phi-interactive/src/interactive/agent/subagent.rs).
+Child tools, reasoning and messages appear only in child detail. The master's own response remains normal conversation output. Resume restores the row beneath its original invocation. Exact styling/indentation is in [subagent projection](../phi-interactive/src/interactive/agent/subagent.rs).
 
 ### Child view: detailed TUI
 
-Opening a live child exposes that instance's detailed history, live tools/content and scoped interactions; Ctrl+O uses its own history range. Historical reads never create a runtime or move files. Only the selected detail view retains full child projection; historical header extraction discards its source payload.
+Opening a live child exposes that instance's detailed history, live tools/content and scoped interactions; Ctrl+O uses its own history range. Historical reads never create a runtime or move files. Only the selected detail view retains child history projection. It releases its source Transcript snapshot after projection.
+
+Activities and Checklist open child details through a separate background read. The requesting panel stays open until a current result is applied; closing it, changing selection or replacing the master Agent or its registration invalidates the request. Opening a detail does not read any other child history.
 
 Authorized descendant observation keeps permission requests actionable even when details are closed. Viewing, closing or returning never starts, cancels, checkpoints or consumes outcomes.
 
@@ -427,7 +435,7 @@ Authorized descendant observation keeps permission requests actionable even when
 | Child Escape | Return to main, not stop |
 | Main cancellation | Abort main turn; accepted children continue |
 | Child invocation cancellation | Cancel initial execution, retaining the accepted instance with automatic activation suspended |
-| Ctrl+O | Toggle current-view details/whole traces, never projected tool payloads |
+| Ctrl+O | Toggle expandable blocks in the current view |
 
 The resume shortcut requires a terminal that distinguishes Ctrl+Shift+b from Ctrl+b.
 

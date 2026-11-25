@@ -179,6 +179,18 @@ impl SessionAccess {
             .await?)
     }
 
+    pub(super) fn child_view_source_changed(
+        &self,
+        id: &str,
+        generation: Option<&str>,
+    ) -> anyhow::Result<bool> {
+        let child = self.associations.find(&AgentInstanceId::new(id))?;
+        Ok(match child {
+            Some(child) => Some(child.runtime().generation_id()) != generation,
+            None => generation.is_some() && self.binding()?.persists(),
+        })
+    }
+
     pub(crate) async fn subagent_view(
         &self,
         instance_id: &str,
@@ -190,31 +202,34 @@ impl SessionAccess {
             .into_iter()
             .find(|link| link.child_agent_id == instance_id)
             .ok_or_else(|| anyhow::anyhow!("unknown subagent `{instance_id}`"))?;
-        let (session, live_run, compact_enabled) = if let Some(child) = self
+        let view = if let Some(child) = self
             .associations
             .find(&AgentInstanceId::new(&link.child_agent_id))?
         {
             let recovery = child.recovery().await?;
-            (
-                recovery.session,
-                recovery.snapshot.instance.live_run,
-                recovery.declarations.capabilities.compact_enabled,
-            )
+            super::SubagentView {
+                link,
+                session: recovery.session,
+                live_run: recovery.snapshot.instance.live_run,
+                compact_enabled: recovery.declarations.capabilities.compact_enabled,
+                generation_id: Some(recovery.declarations.generation_id),
+            }
         } else {
-            (
-                storage::load_session_id(&link.child_session_id)?,
-                None,
-                None,
-            )
+            let session_id = link.child_session_id.clone();
+            let session =
+                tokio::task::spawn_blocking(move || storage::load_session_id(&session_id))
+                    .await??;
+            super::SubagentView {
+                link,
+                session,
+                live_run: None,
+                compact_enabled: None,
+                generation_id: None,
+            }
         };
-        session.validate_parent(&parent.session().await)?;
-        let view = super::SubagentView {
-            session,
-            live_run,
-            compact_enabled,
-        };
+        view.session.validate_parent(&parent.session().await)?;
         anyhow::ensure!(
-            view.session.id == link.child_session_id,
+            view.session.id == view.link.child_session_id,
             "child Session does not match the parent child link"
         );
         Ok(view)

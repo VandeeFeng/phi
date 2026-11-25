@@ -4,18 +4,18 @@ use std::sync::{Arc, Mutex};
 
 use compact_str::CompactString;
 
-use super::MemoryContextKind;
 use super::service::MemoryService;
 use super::tape::gate::{
     KeywordAnchorCandidate, KeywordAnchorInstruction, TapeMutationState, clear_keyword_anchor,
     detect_unseen_keyword_context, set_keyword_anchor,
 };
 use super::tools::collect_memory_tools;
+use super::{MemoryContextKind, MemorySettings};
 use crate::config::RuntimeConfig;
 use crate::core::lifecycle::{PromptContextOutcome, UserPromptSubmitSource};
 use crate::core::turn::{InjectedContext, TurnPrompt};
 use crate::extension::{BuiltinExtension, ExtensionToolContext};
-use crate::hooks::{Hook, HookRegistry};
+use crate::hooks::{Hook, HookNotice, HookRegistry};
 use crate::tools::{ToolMetadata, ToolPromptMetadata, ToolRegistration};
 
 const SUBAGENT_DENIED_TOOLS: &[&str] = &["tape_anchor", "tape_delete", "tape_reset", "memory_sync"];
@@ -23,6 +23,8 @@ const SUBAGENT_DENIED_TOOLS: &[&str] = &["tape_anchor", "tape_delete", "tape_res
 pub(in crate::extension) fn delegated_tool_denials() -> &'static [&'static str] {
     SUBAGENT_DENIED_TOOLS
 }
+
+const MEMORY_ANCHOR: &str = "memory-anchor";
 
 const MEMORY_COMMANDS: &[(&str, &str, Option<(&str, &[&str])>)] = &[
     (
@@ -36,6 +38,11 @@ const MEMORY_COMMANDS: &[(&str, &str, Option<(&str, &[&str])>)] = &[
         Some(("[prompt]", &[])),
     ),
     ("memory-refresh", "refresh memory context from files", None),
+    (
+        MEMORY_ANCHOR,
+        "ask the agent to create a Tape anchor from a prompt",
+        Some(("<prompt>", &[])),
+    ),
     (
         "memory-review",
         "show tape anchor summary and recent anchors",
@@ -56,13 +63,15 @@ pub(in crate::extension) fn adapter_commands(
     MEMORY_COMMANDS
         .iter()
         .copied()
-        .filter(|(name, _, _)| *name != "memory-review" || config.tape_enabled())
+        .filter(|(name, _, _)| {
+            !matches!(*name, "memory-review" | MEMORY_ANCHOR) || config.tape_enabled()
+        })
         .map(
             |(name, description, arguments)| super::super::RegisteredCommand {
                 name: name.into(),
                 description: Some(description.into()),
                 source: BuiltinExtension::Memory.path().into(),
-                target: if name == "memory-inject" {
+                target: if matches!(name, "memory-inject" | MEMORY_ANCHOR) {
                     super::super::CommandTarget::Prompt
                 } else {
                     super::super::CommandTarget::Application {
@@ -194,23 +203,23 @@ impl MemorySession {
                 .injected_context
                 .retain(|context| context.source != MemoryContextKind::KeywordIntro.source());
             None
+        } else if let Some(description) = manual_anchor_prompt(&prompt.prompt) {
+            register_anchor_prompt_hook(config, working_dir, description, hooks)?;
+            None
         } else {
             self.keyword_candidate(config, working_dir, &prompt.prompt)?
         };
         if let Some(candidate) = &candidate {
-            let message = candidate.instruction.message.clone();
-            hooks.register_hook(Hook::prompt_context(move |_| {
-                let message = message.clone();
-                async move {
-                    Ok(PromptContextOutcome {
-                        contexts: vec![InjectedContext {
-                            source: MemoryContextKind::KeywordIntro.source(),
-                            content: message,
-                        }],
-                        ..Default::default()
-                    })
-                }
-            }));
+            register_anchor_context(
+                hooks,
+                InjectedContext {
+                    source: MemoryContextKind::KeywordIntro.source(),
+                    content: candidate.instruction.message.clone(),
+                },
+                Some(HookNotice::Info {
+                    message: format!("Tape keyword detected: {}", candidate.instruction.primary),
+                }),
+            );
         }
         Ok(MemorySubmission {
             state: self.state.clone(),
@@ -230,16 +239,11 @@ impl MemorySession {
         working_dir: &Path,
         prompt: &str,
     ) -> anyhow::Result<Option<KeywordAnchorCandidate>> {
-        if !config.extensions.is_enabled(BuiltinExtension::Memory) {
-            return Ok(None);
-        }
-        let Some(memory) = config.extensions.memory.as_ref() else {
+        let Some(settings) = memory_settings(config)
+            .filter(|settings| super::tape_gate_enabled(settings, working_dir))
+        else {
             return Ok(None);
         };
-        let settings = super::settings_from_config(memory);
-        if !super::tape_gate_enabled(&settings, working_dir) {
-            return Ok(None);
-        }
         let keywords = settings
             .tape
             .as_ref()
@@ -251,6 +255,79 @@ impl MemorySession {
             .map_err(|_| anyhow::anyhow!("tape anchor gate is unavailable"))?;
         Ok(detect_unseen_keyword_context(&state, prompt, keywords))
     }
+}
+
+fn memory_settings(config: &RuntimeConfig) -> Option<MemorySettings> {
+    config
+        .extensions
+        .memory
+        .as_ref()
+        .filter(|_| config.extensions.is_enabled(BuiltinExtension::Memory))
+        .map(super::settings_from_config)
+}
+
+fn manual_anchor_prompt(input: &str) -> Option<&str> {
+    let rest = input.strip_prefix('/')?.strip_prefix(MEMORY_ANCHOR)?;
+    (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| rest.trim())
+}
+
+fn register_anchor_prompt_hook(
+    config: &RuntimeConfig,
+    working_dir: &Path,
+    description: &str,
+    hooks: &mut HookRegistry,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(!description.is_empty(), "Usage: /{MEMORY_ANCHOR} <prompt>");
+    let unavailable =
+        || anyhow::anyhow!("Tape is unavailable for /{MEMORY_ANCHOR} in this workspace");
+    let settings = memory_settings(config).ok_or_else(unavailable)?;
+    let gate = super::tape::gate::resolve_tape_gate(
+        working_dir.to_string_lossy().as_ref(),
+        settings.tape.as_ref(),
+    )?;
+    if !gate.enabled {
+        if gate.reason == super::tape::gate::TapeGateReason::MissingGit {
+            anyhow::bail!(
+                r#"/{MEMORY_ANCHOR} requires a Git workspace with `{{"memory": {{"tape": {{"onlyGit": true}}}}}}` (the default). Use a Git workspace or set `"onlyGit": false` in that section."#
+            );
+        }
+        return Err(unavailable());
+    }
+    let content = format!(
+        "The user requested a Tape anchor via /{MEMORY_ANCHOR}. Call `tape_anchor` once with a concrete hierarchical name, a brief summary in the user's language (under 18 words), and a one- or two-word purpose. Derive these fields from the description below.\n\nUser description:\n{description}"
+    );
+    register_anchor_context(
+        hooks,
+        InjectedContext {
+            source: crate::transcript::ContextSource::Extension(
+                crate::transcript::ContextKey::new(
+                    BuiltinExtension::Memory.path(),
+                    "anchor_request",
+                ),
+            ),
+            content,
+        },
+        None,
+    );
+    Ok(())
+}
+
+fn register_anchor_context(
+    hooks: &mut HookRegistry,
+    context: InjectedContext,
+    notice: Option<HookNotice>,
+) {
+    hooks.register_hook(Hook::prompt_context(move |_| {
+        let context = context.clone();
+        let notice = notice.clone();
+        async move {
+            Ok(PromptContextOutcome {
+                contexts: vec![context],
+                notices: notice.into_iter().collect(),
+                ..Default::default()
+            })
+        }
+    }));
 }
 
 impl MemorySubmission {

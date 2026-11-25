@@ -275,11 +275,12 @@ mod tests {
         fn command_declarations_follow_extension_configuration(
             present in any::<bool>(), enabled in any::<bool>(),
             tape in any::<bool>(), disabled in any::<bool>(),
+            only_git in prop::option::of(any::<bool>()),
         ) {
             let mut config = RuntimeConfig::default();
             config.extensions.memory = present.then_some(MemoryConfig {
                 enabled,
-                tape: Some(TapeConfig { enabled: Some(tape), ..Default::default() }),
+                tape: Some(TapeConfig { enabled: Some(tape), only_git, ..Default::default() }),
                 ..Default::default()
             });
             if disabled {
@@ -287,11 +288,11 @@ mod tests {
             }
             let commands = adapter_commands(&config);
             let active = present && enabled && !disabled;
-            prop_assert_eq!(commands.len(), if active { 3 + usize::from(tape) } else { 0 });
+            prop_assert_eq!(commands.len(), if active { 3 + 2 * usize::from(tape) } else { 0 });
             for command in commands {
                 prop_assert!(builtin_command_names().contains(&command.name.as_str()));
                 prop_assert_eq!(command.source, BuiltinExtension::Memory.path());
-                if command.name == "memory-inject" {
+                if matches!(command.name.as_str(), "memory-inject" | "memory-anchor") {
                     prop_assert_eq!(command.target, super::super::CommandTarget::Prompt);
                 } else {
                     prop_assert_eq!(command.target, super::super::CommandTarget::Application {

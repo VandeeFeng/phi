@@ -5,7 +5,9 @@ use crate::permission::runtime::PermissionRuntime;
 use compact_str::CompactString;
 use rig::completion::ToolDefinition;
 use rig::serve::adapters::ToolAdapter;
-use rig::tool::{ContextValue, DynamicTool, Tool, ToolContext, ToolExecutionError, ToolResult};
+use rig::tool::{
+    ContextValue, DynamicTool, Tool, ToolContext, ToolExecutionError, ToolOutput, ToolResult,
+};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -96,10 +98,13 @@ pub(crate) struct ToolResultFinalizeContext<'a> {
     pub session_entry_id: &'a CompactString,
 }
 
-/// Commits durable tool effects before the result enters provider history.
+/// Commits durable tool effects and may return the canonical output before publication.
 /// A failure therefore becomes the same tool error for the model, transcript, and adapters.
 pub(crate) trait ToolResultFinalizer: Send + Sync {
-    fn finalize(&self, context: ToolResultFinalizeContext<'_>) -> Result<(), String>;
+    fn finalize(
+        &self,
+        context: ToolResultFinalizeContext<'_>,
+    ) -> Result<Option<ToolOutput>, String>;
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1010,10 +1015,10 @@ impl ToolRegistry {
     pub(crate) fn finalize_result(
         &self,
         context: ToolResultFinalizeContext<'_>,
-    ) -> Result<(), String> {
+    ) -> Result<Option<ToolOutput>, String> {
         self.entry(context.tool_name)
             .and_then(|entry| entry.finalizer.as_ref())
-            .map_or(Ok(()), |finalizer| finalizer.finalize(context))
+            .map_or(Ok(None), |finalizer| finalizer.finalize(context))
     }
 
     pub(crate) async fn call(
@@ -1390,9 +1395,12 @@ mod runtime_tests {
     struct CountingFinalizer(AtomicUsize);
 
     impl ToolResultFinalizer for CountingFinalizer {
-        fn finalize(&self, _context: ToolResultFinalizeContext<'_>) -> Result<(), String> {
+        fn finalize(
+            &self,
+            _context: ToolResultFinalizeContext<'_>,
+        ) -> Result<Option<ToolOutput>, String> {
             self.0.fetch_add(1, Ordering::Relaxed);
-            Ok(())
+            Ok(None)
         }
     }
 
@@ -1511,7 +1519,10 @@ mod runtime_tests {
     fn finalizer_failure_preserves_other_tool_finalizers() {
         struct FailedFinalizer;
         impl ToolResultFinalizer for FailedFinalizer {
-            fn finalize(&self, context: ToolResultFinalizeContext<'_>) -> Result<(), String> {
+            fn finalize(
+                &self,
+                context: ToolResultFinalizeContext<'_>,
+            ) -> Result<Option<ToolOutput>, String> {
                 assert_eq!(context.tool_name, "archive");
                 assert_eq!(context.session_entry_id, "entry");
                 Err("archive persistence failed".into())
@@ -1535,8 +1546,8 @@ mod runtime_tests {
             session_entry_id: &entry_id,
         };
         assert_eq!(
-            registry.finalize_result(context("archive")),
-            Err("archive persistence failed".into())
+            registry.finalize_result(context("archive")).unwrap_err(),
+            "archive persistence failed"
         );
         assert_eq!(independent.0.load(Ordering::Relaxed), 0);
         registry.finalize_result(context("index")).unwrap();

@@ -31,8 +31,8 @@ Architecture: [application](../docs/design-interactive.md), [runtime boundaries]
 - `src/interactive/agent/` — main recovery/submission/queue projection and passive child observations/details.
 - `src/interactive/controller.rs` / `commands.rs` — typed command execution, local handlers and accepted transactional transitions.
 - `src/interactive/components/completion.rs` — presentation-only completion ranking and fuzzy matching shared by slash input, argument hints and mentions.
-- `src/interactive/state.rs` / `conversation.rs` / `blocks.rs` / `render.rs` — interaction state, display projection, indexed mutations and frame composition.
-- `src/interactive/activities.rs` — Tasks overlay with Checklist (recorded work) and Activities (subagents/Bash); projection, refresh and panel state synchronization, not execution ownership.
+- Under `src/interactive/`: `state.rs`, `components/conversation.rs`, `components/blocks.rs`, and `render.rs` own interaction state, display projection, indexed mutations and frame composition, respectively.
+- `src/interactive/components/panel/activities.rs` — Tasks overlay with Checklist (recorded work) and Activities (subagents/Bash); projection, refresh and panel state synchronization, not execution ownership.
 - `src/interactive/memory.rs` — process-local Memory administration shared by commands, Rewind and Review; `runtime/session.rs` coordinates generation-scoped hook notices and submission.
 - `src/interactive/components/panel/memory.rs` — Memory Review panel state, input and rendering.
 - `src/interactive/overlays.rs` — active-panel dispatch, mounting and dismissal; business modules own panel layout.
@@ -96,6 +96,7 @@ Architecture: [application](../docs/design-interactive.md), [runtime boundaries]
 ## Interactive and terminal
 
 - UiState owns interaction; ConversationView owns display projection, never canonical history. Project public PhiEventEnvelope, never SDK internal Core events.
+- Derive default tool display from invocation and result facts in the application. A supplied live display replaces the default without filling omitted fields. Never pass formatter registries into UI or call live formatters for history. See [tool display projection](../docs/design-interactive.md#tool-display-projection).
 - Reconcile recovery with matching actor boundaries; on lag/missing markers retry or fail, never clear blindly. Queue projection uses submission IDs. Enter is Steer; Alt+Enter is Follow-up; SDK owns draining.
 - Controller requests preparation/navigation intent and installs accepted results. New/resume prepares before stopping the outgoing root; no promise of resurrection after stop. Reads never navigate.
 - Keep UI Activity vocabulary separate from SDK Execution semantics. Checklist progress and Activity status never determine each other; retain SDK `BashExecution` and explicit typed control intents.

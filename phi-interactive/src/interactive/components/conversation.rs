@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use phi_sdk::agent_instance::LiveRunSnapshot;
 
-use phi_sdk::tools::{ToolDisplay, ToolDisplayFormatter};
+use phi_sdk::tools::ToolDisplay;
 use phi_sdk::transcript::{ImageSource, Transcript, TranscriptEntry, UserContentBlock};
 use phi_sdk::{PhiEvent, PhiFailure, PhiFailureKind};
 use phi_tui::{
@@ -47,11 +47,18 @@ pub(super) enum ToolTimer {
     Stopped,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ToolDisplaySource {
+    Default,
+    Live,
+}
+
 #[derive(Debug)]
 pub(in crate::interactive) struct ToolBlockMeta {
     pub(in crate::interactive) name: String,
-    pub(in crate::interactive) args: String,
+    pub(super) args: String,
     pub(in crate::interactive) display: ToolDisplay,
+    pub(super) display_source: ToolDisplaySource,
     pub(super) tool_timer: Option<ToolTimer>,
 }
 
@@ -244,12 +251,7 @@ impl ConversationView {
                     self.reset_live_assistant_display();
                 }
                 self.reset_live_reasoning();
-                self.project_tool_call_started(
-                    &id,
-                    &name,
-                    &args.to_string(),
-                    display.unwrap_or_default(),
-                );
+                self.project_tool_call_started(&id, &name, &args.to_string(), display);
             }
             PhiEvent::ToolExecutionTiming {
                 id,
@@ -430,6 +432,12 @@ impl ConversationView {
             .copied()
             .or_else(|| self.replay_tool_calls.remove(&tool.id));
         if let Some(block_id) = existing {
+            self.restore_tool_header(
+                block_id,
+                &tool.name,
+                &tool.args.to_string(),
+                tool.display.as_ref(),
+            );
             if let Some(view) = self.live_run.as_mut() {
                 view.tool_blocks.insert(tool.id.clone(), block_id);
                 view.active_tool_block = Some(block_id);
@@ -439,7 +447,7 @@ impl ConversationView {
                 &tool.id,
                 &tool.name,
                 &tool.args.to_string(),
-                tool.display.clone().unwrap_or_default(),
+                tool.display.clone(),
             );
         }
         if let Some(started_at) = tool.started_at {
@@ -632,19 +640,15 @@ impl ConversationView {
     pub(in crate::interactive) fn rebuild_history(&mut self, session: &Session) {
         self.clear_history_projection();
         self.refresh_usage(session, &session.transcript);
-        self.project_history(session, &super::format::tool_display_formatter);
+        self.project_history(session);
     }
 
-    pub(in crate::interactive) fn project_history(
-        &mut self,
-        session: &Session,
-        formatter: &dyn ToolDisplayFormatter,
-    ) {
+    pub(in crate::interactive) fn project_history(&mut self, session: &Session) {
         let mut calls = HashMap::new();
         for entry in session.current_branch() {
             match &entry.kind {
                 TranscriptEntryKind::Message { message } => {
-                    project_transcript_message(self, message, formatter, &mut calls);
+                    project_transcript_message(self, message, &mut calls);
                 }
                 entry => self.project_history_event(entry),
             }
@@ -834,7 +838,7 @@ impl ConversationView {
             self.commit_child_content(content, calls);
             return;
         }
-        project_transcript_message(self, message, &super::format::tool_display_formatter, calls);
+        project_transcript_message(self, message, calls);
         if let AgentMessage::ToolResult { tool_call_id, .. } = message
             && let Some(run) = &mut self.live_run
         {
@@ -934,21 +938,13 @@ impl ConversationView {
             .and_then(|run| run.tool_blocks.get(id))
             .copied()
             .or_else(|| calls.get(id).copied());
-        let block = existing.unwrap_or_else(|| {
-            self.project_history_tool(id, name, args, &super::format::tool_display_formatter)
-        });
+        let block = existing.unwrap_or_else(|| self.project_history_tool(id, name, args));
         calls.insert(id.to_string(), block);
         block
     }
 
-    fn project_history_tool(
-        &mut self,
-        id: &str,
-        name: &str,
-        args: &serde_json::Value,
-        formatter: &dyn ToolDisplayFormatter,
-    ) -> BlockId {
-        let block = self.project_tool_block(name, args.to_string(), Some(formatter));
+    fn project_history_tool(&mut self, id: &str, name: &str, args: &serde_json::Value) -> BlockId {
+        let block = self.project_tool_block(name, args.to_string());
         if let Some(position) = self.block_positions.get(&block) {
             self.blocks[*position].tool_call_id = Some(id.to_string());
         }
@@ -1271,6 +1267,53 @@ mod tests {
     }
 
     #[test]
+    fn recovery_restores_live_display_over_replay() {
+        use phi_sdk::agent_instance::LiveToolSnapshot;
+
+        let args = serde_json::json!({"query": "decision", "limit": 20});
+        let mut session =
+            crate::session::new("local", "test", 1_000, &std::env::current_dir().unwrap());
+        append_child_response(
+            &mut session,
+            vec![ContentBlock::ToolCall {
+                metadata: None,
+                invalid_arguments: None,
+                id: "search".into(),
+                name: "memory_search".into(),
+                args: args.clone(),
+                provider_call_id: None,
+                provider_item_id: None,
+            }],
+        );
+        let mut view = ConversationView::default();
+        view.recover_history(&session);
+        let block_id = view.blocks[0].id;
+        assert_eq!(view.blocks[0].block.title, "Memory Search");
+        assert_eq!(
+            view.blocks[0].block.input.as_deref(),
+            Some(r#"[{"query":"decision"}]"#)
+        );
+
+        view.restore_live_content(Some(&LiveRunSnapshot {
+            tool: Some(LiveToolSnapshot {
+                id: "search".into(),
+                name: "memory_search".into(),
+                args,
+                display: Some(ToolDisplay::title("Live search")),
+                started_at: None,
+            }),
+            ..Default::default()
+        }));
+        assert!(view.project_tool_call_finished("search", "result", false, None));
+        assert_eq!(view.blocks.len(), 1);
+        assert_eq!(view.blocks[0].id, block_id);
+        let block = &view.blocks[0].block;
+        assert_eq!(block.title, "Live search");
+        assert_eq!(block.input, None);
+        assert_eq!(block.status, BlockStatus::Success);
+    }
+
+    #[test]
     fn codemode_replay_and_child_updates_reconcile_nested_events_with_results() {
         use phi_sdk::tools::{NestedCallStatus, NestedCalls, NestedToolCall, ToolResultDetails};
 
@@ -1312,7 +1355,7 @@ mod tests {
             assert_eq!(view.blocks.len(), 2);
             assert_eq!(
                 view.blocks[0].block.input.as_deref(),
-                Some("{return await tools.Read({path: 'README.md'});}")
+                Some("[return await tools.Read({path: 'README.md'});]")
             );
             assert_eq!(view.blocks[1].block.status, BlockStatus::Running);
             assert_eq!(
@@ -1782,7 +1825,6 @@ fn failure_notice(failure: &PhiFailure) -> NotifyMessage {
 pub(in crate::interactive) fn project_transcript_message(
     state: &mut ConversationView,
     message: &AgentMessage,
-    tool_display: &dyn ToolDisplayFormatter,
     tool_calls: &mut HashMap<String, BlockId>,
 ) {
     match message {
@@ -1811,7 +1853,7 @@ pub(in crate::interactive) fn project_transcript_message(
                     ContentBlock::Thinking { .. } => {}
                     ContentBlock::ToolCall { id, name, args, .. } => {
                         group_id = None;
-                        let block_id = state.project_history_tool(id, name, args, tool_display);
+                        let block_id = state.project_history_tool(id, name, args);
                         tool_calls.insert(id.to_string(), block_id);
                     }
                 }

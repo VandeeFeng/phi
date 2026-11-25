@@ -85,6 +85,7 @@ pub(crate) struct AgentSessionRecovery {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RuntimeDeclarations {
     pub(crate) generation_id: String,
+    #[serde(default)]
     pub(crate) capabilities: AgentCapabilities,
     pub(crate) commands: Vec<crate::commands::SlashCommand>,
 }
@@ -521,8 +522,9 @@ impl AgentSession {
     }
 
     fn runtime_declarations(&self) -> RuntimeDeclarations {
+        let generation_id = self.runtime().generation_id().to_string();
         RuntimeDeclarations {
-            generation_id: self.runtime().generation_id().to_string(),
+            generation_id,
             capabilities: self.capabilities(),
             commands: self.commands(),
         }

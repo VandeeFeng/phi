@@ -827,134 +827,37 @@ mod tests {
     }
 
     #[test]
-    fn subagent_trace_folds_below_agent_tool_with_aligned_headers() {
+    fn foreground_agent_status_stays_visible_without_expansion() {
         let mut state = UiState::default();
-        let tool = state
-            .conversation
-            .project_tool_block("Agent", r#"{"role":"probe"}"#, None);
         state
             .conversation
-            .blocks
-            .iter_mut()
-            .find(|block| block.id == tool)
-            .unwrap()
-            .tool_call_id = Some("agent-call".into());
-        state
+            .project_tool_call_started("agent-call", "Agent", "{}", None);
+        let summary = state
             .conversation
-            .push_text_block(phi_tui::BlockRole::Assistant, "main output");
-        let parent = state
-            .conversation
-            .project_subagent_container(Some("agent-call"), "[agent] probe".into());
+            .project_subagent_status_row(Some("agent-call"), "[agent] probe".into());
         state.conversation.project_subagent_status(
-            parent,
+            summary,
             "[agent] probe",
-            "taskId: task\nworkspace: /tmp/phi",
-            phi_tui::BlockStatus::Success,
+            "running",
+            phi_tui::BlockStatus::Running,
         );
-        state
-            .conversation
-            .project_subagent_thinking(parent, true, true);
-        assert_ne!(parent, tool);
-        assert_eq!(state.conversation.blocks[0].id, tool);
-        assert_eq!(state.conversation.blocks[1].id, parent);
-        state.conversation.project_subagent_tool_started(
-            parent,
-            "read",
-            "Read",
-            &serde_json::json!({"path": "AGENTS.md"}),
-        );
-        state
-            .conversation
-            .project_subagent_tool_finished(parent, "read", false);
-        let initial = history_frame(&mut state, 24).frame.lines;
-        assert!(
-            initial
-                .iter()
-                .any(|line| line.text.contains("[agent] probe"))
-        );
-        assert!(!initial.iter().any(|line| line.text.contains("Read")
-            || line.text.contains("taskId")
-            || line.text.contains("workspace")));
-        assert!(initial.iter().any(|line| line.text.contains("main output")));
-        assert!(initial.iter().any(|line| {
-            line.text
-                .trim_end()
-                .ends_with("[agent] probe (ctrl+o to expand)")
-        }));
-        assert!(
-            !initial
-                .iter()
-                .any(|line| line.text.contains("lines") || line.text.contains("Thinking"))
-        );
-        assert!(state.conversation.toggle_all_collapsible_blocks());
-        let expanded = history_frame(&mut state, 24).frame.lines;
-        let tool = expanded
-            .iter()
-            .find(|line| line.text.contains("Read {AGENTS.md}"))
-            .unwrap();
-        let metadata = expanded
-            .iter()
-            .find(|line| line.text.contains("taskId: task"))
-            .unwrap();
-        assert_eq!(metadata.text.trim(), "└╴ taskId: task");
-        let workspace = expanded
-            .iter()
-            .find(|line| line.text.contains("workspace: /tmp/phi"))
-            .unwrap();
-        assert_eq!(workspace.text.trim_end(), "      workspace: /tmp/phi");
-        assert!(!tool.text.contains("├─"));
-        let thinking = expanded
-            .iter()
-            .find(|line| line.text.contains("∴ Thinking…"))
-            .unwrap();
-        assert!(!thinking.text.contains("ctrl+o"));
-        assert!(
-            state
-                .conversation
-                .project_subagent_thinking(parent, false, false)
-        );
-        let completed = history_frame(&mut state, 24).frame.lines;
-        assert!(
-            completed
-                .iter()
-                .any(|line| line.text.contains("∴ Thinking") && !line.text.contains("Thinking…"))
-        );
-        assert!(state.conversation.toggle_all_collapsible_blocks());
-        assert_eq!(initial, history_frame(&mut state, 24).frame.lines);
-    }
-
-    #[test]
-    fn subagent_tool_headers_wrap_without_losing_command_text() {
-        let mut state = UiState::default();
-        let parent = state
-            .conversation
-            .project_subagent_container(None, "[agent] probe".into());
-        let command = format!("{}\nprintf final-command-marker", "pwd; ".repeat(60));
-        state.conversation.project_subagent_tool_started(
-            parent,
-            "bash",
-            "Bash",
-            &serde_json::json!({"command": command}),
-        );
-        assert!(state.conversation.toggle_all_collapsible_blocks());
-        let lines = history_frame(&mut state, 24).frame.lines;
-        assert!(
-            lines
-                .iter()
-                .any(|line| line.text.contains("final-command-marker}"))
-        );
-        assert!(
-            lines
-                .iter()
-                .filter(|line| line.text.contains("pwd;"))
-                .count()
-                > 1
-        );
-        assert!(
-            lines
-                .iter()
-                .all(|line| phi_tui::text::display_width(&line.text) <= 80)
-        );
+        for status in ["running", "complete"] {
+            let built = history_frame(&mut state, 24);
+            assert!(
+                built
+                    .frame
+                    .lines
+                    .iter()
+                    .any(|line| line.text.contains(&format!("[agent] probe · {status}")))
+            );
+            state.conversation.toggle_all_collapsible_blocks();
+            state.conversation.project_subagent_status(
+                summary,
+                "[agent] probe",
+                "complete",
+                phi_tui::BlockStatus::Success,
+            );
+        }
     }
 
     #[test]

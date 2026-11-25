@@ -1556,16 +1556,12 @@ fn render_output_header(entry: &TranscriptBlock, width: u16, expanded: bool) -> 
         } else {
             (wrap(&header, body_width), 0)
         };
+    let closing = match entry.input.as_deref() {
+        Some(input) if input.starts_with('[') && input.ends_with(']') => "]",
+        Some(input) if input.starts_with('{') && input.ends_with('}') => "}",
+        _ => "",
+    };
     if omitted_rows > 0 {
-        let closing = if entry
-            .input
-            .as_deref()
-            .is_some_and(|input| input.starts_with('{') && input.ends_with('}'))
-        {
-            "}"
-        } else {
-            ""
-        };
         let preview = format!(
             "{} … {omitted_rows} more lines{closing}",
             title_lines.join("\n").trim_end()
@@ -1601,11 +1597,12 @@ fn render_output_header(entry: &TranscriptBlock, width: u16, expanded: bool) -> 
                 }
             })
             .unwrap_or(line.len());
-        let dim_end = if annotation_start.is_some() && index == last_index && line.ends_with('}') {
-            line.len() - 1
-        } else {
-            line.len()
-        };
+        let dim_end =
+            if annotation_start.is_some() && index == last_index && line.ends_with(closing) {
+                line.len() - closing.len()
+            } else {
+                line.len()
+            };
         let mut segments = vec![
             (line[..dim_offset].to_string(), ThemeColor::Title),
             (line[dim_offset..dim_end].to_string(), ThemeColor::Dim),
@@ -2311,10 +2308,7 @@ mod tests {
     #[test]
     fn long_input_shares_expansion_with_output_even_before_output_arrives() {
         let mut entry = TranscriptBlock::output("Codemode");
-        let input = format!(
-            "{{{}return value;}}",
-            "const value = '第二行';\n".repeat(12)
-        );
+        let input = format!("[{}return value;]", "const value = '第二行';\n".repeat(12));
         entry.input = Some(input.clone());
         for width in [16, 40, 80] {
             for output in ["", "script result"] {
@@ -2324,16 +2318,16 @@ mod tests {
                 assert_eq!(&collapsed.lines[..header.len()], header.as_slice());
                 let text = line_texts(&collapsed.lines).join("\n");
                 let compact = text.split_whitespace().collect::<Vec<_>>().join(" ");
-                assert!(compact.contains(" more lines}"));
+                assert!(compact.contains(" more lines]"));
                 assert!(!text.contains("input rows"));
                 let mut annotation_seen = false;
                 for segment in header.iter().flat_map(|line| &line.segments) {
                     annotation_seen |= segment.text().contains('…');
                     if annotation_seen && !segment.text().trim().is_empty() {
-                        if segment.text() == "}" {
+                        if segment.text() == "]" {
                             assert_eq!(segment.color(), ThemeColor::Title);
                         } else {
-                            assert!(!segment.text().contains('}'));
+                            assert!(!segment.text().contains(']'));
                             assert_eq!(segment.color(), ThemeColor::Dim);
                         }
                     }

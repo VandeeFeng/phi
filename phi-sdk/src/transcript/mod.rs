@@ -15,6 +15,7 @@ pub use types::{
     TranscriptEntryKind, TranscriptToolCall, TranscriptToolExchange, TranscriptToolResult, Usage,
     UsageObservation, UserContentBlock,
 };
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Transcript {
     pub id: CompactString,

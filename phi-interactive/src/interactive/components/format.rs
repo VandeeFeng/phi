@@ -69,25 +69,36 @@ fn tool_diff_line(change: &ToolDiffChange) -> DiffLine {
     DiffLine::change(kind, change.old_line, change.new_line, change.text.clone())
 }
 
-pub(crate) fn tool_display_formatter(
+pub(in crate::interactive) fn format_default_tool_display(
     name: &str,
     args: &str,
 ) -> anyhow::Result<Option<ToolDisplay>> {
-    Ok(Some(format_tool_display(name, args)))
+    Ok(match name {
+        "Bash" | "bash" | "Read" | "read" | "Codemode" | "Write" | "Edit" | "Grep" | "Glob" => {
+            Some(format_tool_display(name, args))
+        }
+        _ => {
+            use phi_sdk::tools::ToolDisplayFormatter;
+            return phi_sdk::extension::memory::MemoryToolDisplayFormatter
+                .format_tool_display(name, args);
+        }
+    })
 }
 
 pub(in crate::interactive) fn format_agent_title(name: &str) -> String {
     format!("[agent] {name}")
 }
 
-pub(in crate::interactive) fn format_tool_title(
-    title: &str,
-    mcp_display_name: Option<&str>,
-) -> String {
-    let title = mcp_display_name
-        .map(|name| format!("MCP {name}"))
-        .unwrap_or_else(|| title.to_string());
-    phi_tui::abbreviate_home_paths(&title)
+pub(super) fn format_tool_input(name: &str, input: &str) -> String {
+    if input.is_empty() {
+        return String::new();
+    }
+    let wrapped = format!("[{input}]");
+    if name == "Codemode" {
+        wrapped
+    } else {
+        phi_tui::abbreviate_home_paths(&wrapped)
+    }
 }
 
 pub(in crate::interactive) fn format_tool_display(name: &str, args: &str) -> ToolDisplay {
@@ -150,22 +161,6 @@ fn tool_invocation_input(name: &str, value: &serde_json::Value) -> Option<String
 
 fn tool_path(value: &serde_json::Value) -> Option<String> {
     value.get("path")?.as_str().map(phi_tui::compact_path)
-}
-
-pub(in crate::interactive) fn read_input_from_output(
-    args: &str,
-    input: &str,
-    output: &str,
-) -> Option<String> {
-    let value = serde_json::from_str::<serde_json::Value>(args).ok()?;
-    let path = tool_path(&value)?;
-    if input != format_read_input(&path, &value) {
-        return None;
-    }
-    let header = output.lines().next()?;
-    let (_, range) = header.split_once("showing lines ")?;
-    let range = range.strip_suffix(')')?;
-    Some(format!("{path}:{range}"))
 }
 
 pub(in crate::interactive) fn text_from_user_blocks(blocks: &[UserContentBlock]) -> Option<String> {

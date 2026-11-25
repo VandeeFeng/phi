@@ -2,14 +2,18 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use futures_util::FutureExt;
-use phi_sdk::agent_instance::{BashCompletion, BashExecution, BashMode, BashStatus};
+use phi_sdk::agent_instance::{
+    AgentInstanceId, BashCompletion, BashExecution, BashMode, BashStatus,
+};
 use phi_sdk::agent_manager::AgentRegistrationId;
 use phi_sdk::tasks::{TaskItemView, TaskListView, TaskStatusView};
 use phi_tui::{
     InputContext, InputOutcome, KeyInput, MountOptions, NotifyKind, OverlayOptions, OverlaySize,
-    Panel, RenderArea, RenderContext, SelectMenuState, StyledLine, Theme, ThemeColor, Widget, text,
+    Panel, RenderArea, RenderContext, SelectMenuState, StyledLine, Theme, ThemeColor, Widget,
+    WidgetHandle, text,
 };
 
+use crate::interactive::agent::SubagentProjection;
 use crate::interactive::components::format::bash_execution_label;
 use crate::interactive::components::input::UiAction;
 use crate::interactive::overlays::ActiveOverlay;
@@ -110,6 +114,7 @@ pub(in crate::interactive) struct TasksOverlay {
     pub(in crate::interactive) checklist: TaskPanel,
     pub(in crate::interactive) activities: ActivityPanel,
     region: TaskRegion,
+    opening_agent: bool,
 }
 
 impl TasksOverlay {
@@ -125,6 +130,19 @@ impl TasksOverlay {
             } else {
                 TaskRegion::Checklist
             },
+            opening_agent: false,
+        }
+    }
+
+    fn agent_open_selection(&self) -> AgentOpenSelection {
+        match self.region {
+            TaskRegion::Checklist => AgentOpenSelection::Checklist(
+                self.checklist
+                    .items()
+                    .get(self.checklist.selected)
+                    .map(|task| (task.id.clone(), task.owner.clone())),
+            ),
+            TaskRegion::Activities => AgentOpenSelection::Activity(self.activities.selection()),
         }
     }
 
@@ -181,6 +199,7 @@ impl TasksOverlay {
             ));
         }
         let hint = match self.region {
+            _ if self.opening_agent => "Loading agent details… · ESC close",
             TaskRegion::Checklist => {
                 "tab / ← → switch tab · ↑↓ select · enter agent · ctrl+↑↓ details · ESC close"
             }
@@ -475,29 +494,168 @@ fn dependencies(ids: &[String]) -> String {
     }
 }
 
-pub(in crate::interactive) async fn open_owner(
-    id: String,
-    subagents: &mut crate::interactive::agent::SubagentProjection,
-    attachment: &AgentAttachment,
-    state: &mut UiState,
-) {
-    let result = if id == attachment.id().as_str() {
-        subagents.switch_to_main();
-        Ok(true)
-    } else {
-        subagents.open(id, attachment).await
-    };
-    let error = match result {
-        Ok(true) => {
+#[derive(PartialEq)]
+enum AgentOpenSelection {
+    Checklist(Option<(String, Option<AgentInstanceId>)>),
+    Activity(Option<ActivitySelection>),
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::interactive) enum AgentOpenSource {
+    Activity,
+    Checklist,
+}
+
+struct AgentDetailRequest {
+    master_id: AgentInstanceId,
+    registration: Option<AgentRegistrationId>,
+    panel: WidgetHandle<ActiveOverlay>,
+    selection: AgentOpenSelection,
+    source: AgentOpenSource,
+    read: tokio::task::JoinHandle<anyhow::Result<crate::runtime::SubagentView>>,
+}
+
+impl Drop for AgentDetailRequest {
+    fn drop(&mut self) {
+        self.read.abort();
+    }
+}
+
+#[derive(Default)]
+pub(in crate::interactive) struct AgentDetailOpener {
+    pending: Option<AgentDetailRequest>,
+}
+
+impl AgentDetailOpener {
+    pub(in crate::interactive) fn start(
+        &mut self,
+        target: String,
+        source: AgentOpenSource,
+        attachment: &AgentAttachment,
+        subagents: &mut SubagentProjection,
+        state: &mut UiState,
+    ) {
+        self.clear(state);
+        if matches!(source, AgentOpenSource::Checklist) && target == attachment.id().as_str() {
+            subagents.switch_to_main();
             close_tasks(state);
             return;
         }
-        Ok(false) => "The responsible agent's session is unavailable.".into(),
-        Err(error) => format!("Cannot open the responsible agent: {error}"),
-    };
-    retain_tasks(state);
-    state.tasks.notice = Some(error);
-    sync_tasks(state);
+        let Some(panel) = state.active_overlay else {
+            return;
+        };
+        let Some(ActiveOverlay::Tasks(tasks)) = state.runtime.widget(panel) else {
+            return;
+        };
+        let selection = tasks.agent_open_selection();
+        let registration = match attachment.registration_id() {
+            Ok(registration) => registration,
+            Err(error) => {
+                Self::report_failure(source, Err(error), state);
+                return;
+            }
+        };
+        let master_id = attachment.id().clone();
+        let attachment = attachment.clone();
+        let read = tokio::spawn(async move { attachment.subagent_view(&target).await });
+        self.pending = Some(AgentDetailRequest {
+            master_id,
+            registration,
+            panel,
+            selection,
+            source,
+            read,
+        });
+        Self::set_loading(state, panel, true);
+    }
+
+    pub(in crate::interactive) fn poll(
+        &mut self,
+        attachment: &AgentAttachment,
+        subagents: &mut SubagentProjection,
+        state: &mut UiState,
+    ) -> bool {
+        let Some(request) = &mut self.pending else {
+            return false;
+        };
+        if state.active_overlay.map(|panel| panel.id()) != Some(request.panel.id())
+            || !matches!(state.runtime.widget(request.panel), Some(ActiveOverlay::Tasks(panel))
+                if panel.agent_open_selection() == request.selection)
+            || attachment.id() != &request.master_id
+            || attachment.registration_id().ok().as_ref() != Some(&request.registration)
+        {
+            self.clear(state);
+            return true;
+        }
+        if state.interaction.is_some() {
+            return false;
+        }
+        let Some(result) = (&mut request.read).now_or_never() else {
+            return false;
+        };
+        let result = result
+            .map_err(anyhow::Error::from)
+            .and_then(|view| view)
+            .and_then(|view| subagents.install_detail(state, view));
+        let source = request.source;
+        self.clear(state);
+        if matches!(result, Ok(true)) {
+            close_tasks(state);
+        } else {
+            Self::report_failure(source, result, state);
+        }
+        true
+    }
+
+    #[cfg(test)]
+    pub(in crate::interactive) async fn settle(
+        &mut self,
+        attachment: &AgentAttachment,
+        subagents: &mut SubagentProjection,
+        state: &mut UiState,
+    ) {
+        if let Some(request) = &self.pending {
+            while !request.read.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        }
+        self.poll(attachment, subagents, state);
+    }
+
+    fn clear(&mut self, state: &mut UiState) {
+        if let Some(request) = self.pending.take() {
+            Self::set_loading(state, request.panel, false);
+        }
+    }
+
+    fn set_loading(state: &mut UiState, panel: WidgetHandle<ActiveOverlay>, loading: bool) {
+        state.runtime.update_widget(panel, |overlay| {
+            if let ActiveOverlay::Tasks(panel) = overlay {
+                panel.opening_agent = loading;
+            }
+        });
+    }
+
+    fn report_failure(source: AgentOpenSource, result: anyhow::Result<bool>, state: &mut UiState) {
+        match source {
+            AgentOpenSource::Activity => {
+                let message = match result {
+                    Err(error) => format!("failed to open subagent: {error}"),
+                    Ok(_) => "subagent session is not available".into(),
+                };
+                state.notify(NotifyKind::Warning, message);
+            }
+            AgentOpenSource::Checklist => {
+                let message = match result {
+                    Err(error) => format!("Cannot open the responsible agent: {error}"),
+                    Ok(_) => "The responsible agent's session is unavailable.".into(),
+                };
+                retain_tasks(state);
+                state.tasks.notice = Some(message);
+                sync_tasks(state);
+            }
+        }
+    }
 }
 
 type TaskRead = tokio::task::JoinHandle<(

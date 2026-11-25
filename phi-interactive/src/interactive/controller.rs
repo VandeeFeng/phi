@@ -582,7 +582,6 @@ impl InteractiveController<'_> {
             self.state.features,
             self.session,
             self.capabilities,
-            &super::components::format::tool_display_formatter,
             commands,
             tool_names.unwrap_or_default(),
         );
@@ -803,7 +802,6 @@ mod tests {
             },
             &crate::session::new("local", "test", 128_000, &std::env::current_dir().unwrap()),
             &capabilities,
-            &super::super::components::format::tool_display_formatter,
             Vec::new(),
             Default::default(),
         );

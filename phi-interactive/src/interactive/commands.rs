@@ -45,9 +45,7 @@ impl ShellCommands {
         }
 
         state.conversation.push_text_block(BlockRole::User, display);
-        let block = state
-            .conversation
-            .project_tool_block("shell", command, None);
+        let block = state.conversation.project_tool_block("shell", command);
         match self.run(command).await {
             Ok(output) => {
                 state

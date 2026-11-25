@@ -658,7 +658,7 @@ async fn failed_outer_turn_hands_unconsumed_steer_to_a_fresh_policy_scope() {
 #[tokio::test]
 async fn tape_finalization_and_memory_queries_use_instance_scope() {
     use crate::extension::memory::{MemoryService, TapeConfig};
-    use crate::transcript::{AgentMessage, TranscriptEntryKind};
+    use crate::transcript::{AgentMessage, ContentBlock, TranscriptEntryKind};
 
     let root =
         std::path::PathBuf::from("/tmp").join(format!("phi-tape-flow-{}", uuid::Uuid::new_v4()));
@@ -730,6 +730,7 @@ async fn tape_finalization_and_memory_queries_use_instance_scope() {
         };
         json!({"id": "completion", "model": "test", "choices": [{"delta": delta, "finish_reason": if round < 4 { "tool_calls" } else { "stop" }}]})
     }));
+    let mut events = instance.subscribe();
     instance
         .submit(TurnPrompt {
             prompt: "record checkpoint".into(),
@@ -767,6 +768,42 @@ async fn tape_finalization_and_memory_queries_use_instance_scope() {
             if tool_call_id == "call_1")).unwrap();
     assert_eq!(anchor["sessionId"], history.id.as_str());
     assert_eq!(anchor["sessionEntryId"], entry.id.as_str());
+    let output = request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["tool_call_id"] == "call_1")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert_eq!(&serde_json::from_str::<Value>(output).unwrap(), anchor);
+    let TranscriptEntryKind::Message {
+        message: AgentMessage::ToolResult { content, .. },
+    } = &entry.kind
+    else {
+        unreachable!();
+    };
+    assert!(
+        matches!(content.as_slice(), [ContentBlock::Text { text, .. }] if text.as_str() == output)
+    );
+    let displayed = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let AgentInstanceEvent::Phi(envelope) = events.recv().await.unwrap()
+                && let PhiEvent::ToolCallFinished {
+                    id,
+                    output,
+                    is_error: false,
+                    ..
+                } = envelope.event
+                && id == "call_1"
+            {
+                break output;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(displayed, output);
     assert!(history.entries.iter().any(|entry| matches!(&entry.kind,
         TranscriptEntryKind::Message { message: AgentMessage::ToolResult { tool_call_id, is_error: true, .. } }
             if tool_call_id == "call_0")));

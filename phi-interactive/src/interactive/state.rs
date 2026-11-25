@@ -19,7 +19,6 @@ use crate::runtime::attachment::AgentCapabilities;
 #[cfg(test)]
 use crate::session::ContentBlock;
 use crate::session::{AgentMessage, Session, TranscriptEntryKind};
-use phi_sdk::tools::ToolDisplayFormatter;
 #[cfg(test)]
 use phi_sdk::transcript::{ImageSource, UserContentBlock};
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -315,7 +314,6 @@ pub(crate) fn state_from_session(
     features: super::assembly::InteractiveFeatures,
     session: &Session,
     capabilities: &AgentCapabilities,
-    tool_display: &dyn ToolDisplayFormatter,
     commands: Vec<SlashCommand>,
     tool_display_names: HashMap<String, String>,
 ) -> UiState {
@@ -335,7 +333,7 @@ pub(crate) fn state_from_session(
         phi_tui::InputContext::Editor,
     );
     state.restore_history_interaction(session);
-    state.conversation.project_history(session, tool_display);
+    state.conversation.project_history(session);
     state
 }
 
@@ -408,7 +406,6 @@ mod tests {
     #[test]
     fn outcome_delivery_is_not_displayed_but_parent_response_is() {
         let mut state = UiState::default();
-        let formatter = super::super::components::format::tool_display_formatter;
         let mut calls = HashMap::new();
         let outcome = AgentMessage::Agent {
             content: vec![ContentBlock::Text {
@@ -416,8 +413,8 @@ mod tests {
                 text: "private child result".into(),
             }],
         };
-        project_transcript_message(&mut state.conversation, &outcome, &formatter, &mut calls);
-        project_transcript_message(&mut state.conversation, &outcome, &formatter, &mut calls);
+        project_transcript_message(&mut state.conversation, &outcome, &mut calls);
+        project_transcript_message(&mut state.conversation, &outcome, &mut calls);
         assert!(state.conversation.blocks.is_empty());
         let parent = AgentMessage::Assistant {
             execution: Default::default(),
@@ -433,7 +430,7 @@ mod tests {
             usage: Default::default(),
             stop_reason: "stop".into(),
         };
-        project_transcript_message(&mut state.conversation, &parent, &formatter, &mut calls);
+        project_transcript_message(&mut state.conversation, &parent, &mut calls);
         assert_eq!(state.conversation.blocks.len(), 1);
         assert!(
             matches!(&state.conversation.blocks[0].block.body, phi_tui::BlockBody::Text(text) if text == "parent response")
@@ -443,7 +440,6 @@ mod tests {
     #[test]
     fn replay_tool_result_only_updates_matching_call() {
         let mut state = UiState::default();
-        let formatter = super::super::components::format::tool_display_formatter;
         let mut tool_calls = HashMap::new();
         let call = |id: &str| ContentBlock::ToolCall {
             metadata: None,
@@ -467,7 +463,6 @@ mod tests {
                 usage: Default::default(),
                 stop_reason: "stop".into(),
             },
-            &formatter,
             &mut tool_calls,
         );
         assert_eq!(
@@ -493,13 +488,11 @@ mod tests {
         project_transcript_message(
             &mut state.conversation,
             &result("unknown", "orphan"),
-            &formatter,
             &mut tool_calls,
         );
         project_transcript_message(
             &mut state.conversation,
             &result("first", "matched"),
-            &formatter,
             &mut tool_calls,
         );
         assert!(

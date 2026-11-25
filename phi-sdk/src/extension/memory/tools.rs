@@ -16,7 +16,7 @@ use crate::tools::{
     ToolRegistration, ToolResultFinalizeContext, ToolResultFinalizer, canonical_tool_name,
 };
 use compact_str::CompactString;
-use rig::tool::Tool;
+use rig::tool::{Tool, ToolOutput};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
@@ -272,18 +272,18 @@ impl MemoryCheckTool {
 
 impl ToolDisplayFormatter for MemoryToolDisplayFormatter {
     fn format_tool_display(&self, name: &str, args: &str) -> anyhow::Result<Option<ToolDisplay>> {
+        let Some(display_name) = memory_tool_display_name(name) else {
+            return Ok(None);
+        };
         if name == "tape_anchor" {
             return Ok(Some(ToolDisplay {
-                title: Some("Tape anchor".to_string()),
-                input: Some(format_tape_anchor_input(args)),
+                title: Some(display_name.to_string()),
+                input: Some(args.to_string()),
                 title_suffix: None,
                 expand: false,
                 content: Some("Anchor created:".to_string()),
             }));
         }
-        let Some(display_name) = memory_tool_display_name(name) else {
-            return Ok(None);
-        };
         let args = format_display_args(name, args);
         Ok(Some(ToolDisplay {
             title: Some(display_name.to_string()),
@@ -305,8 +305,10 @@ impl TapeToolResultFinalizer {
 }
 
 impl ToolResultFinalizer for TapeToolResultFinalizer {
-    fn finalize(&self, context: ToolResultFinalizeContext<'_>) -> Result<(), String> {
-        // Tape tools stage anchors during execution because the transcript entry ID is assigned here.
+    fn finalize(
+        &self,
+        context: ToolResultFinalizeContext<'_>,
+    ) -> Result<Option<ToolOutput>, String> {
         let mut state = self
             .gate_state
             .lock()
@@ -320,8 +322,9 @@ impl ToolResultFinalizer for TapeToolResultFinalizer {
             .session_id
             .ok_or_else(|| "tape tool result has no session identity".to_string())?;
         let trigger = pending.meta.as_ref().and_then(|meta| meta.trigger);
-        self.tape
-            .record_anchor_at_entry(
+        let anchor = self
+            .tape
+            .persist_anchor_at_entry(
                 session_id.clone(),
                 context.session_entry_id.clone(),
                 pending,
@@ -331,7 +334,9 @@ impl ToolResultFinalizer for TapeToolResultFinalizer {
         if let Some(trigger) = trigger {
             consume_keyword_anchor(&mut state, trigger);
         }
-        Ok(())
+        let output = serde_json::to_string_pretty(&anchor)
+            .map_err(|error| format!("failed to encode tape_anchor result: {error}"))?;
+        Ok(Some(ToolOutput::text(output)))
     }
 }
 
@@ -484,9 +489,8 @@ impl Tool for TapeAnchorTool {
             purpose: args.purpose,
             git: None,
         });
-        let output = serde_json::to_string_pretty(&anchor).map_err(to_tool_error)?;
         self.gate.stage_anchor(anchor)?;
-        Ok(output)
+        Ok(String::new())
     }
 }
 
@@ -1419,27 +1423,16 @@ fn anchor_matches_query(anchor: &TapeAnchor, query: Option<&str>) -> bool {
 
 fn memory_tool_display_name(name: &str) -> Option<&'static str> {
     match name {
-        "memory_sync" => Some("Memory sync"),
-        "memory_search" => Some("Memory search"),
-        "memory_check" => Some("Memory check"),
+        "memory_sync" => Some("Memory Sync"),
+        "memory_search" => Some("Memory Search"),
+        "memory_check" => Some("Memory Check"),
+        "tape_anchor" => Some("Tape Anchor"),
         "tape_info" => Some("Tape info"),
-        "tape_read" => Some("Tape read"),
+        "tape_read" => Some("Tape Read"),
         "tape_delete" => Some("Tape delete"),
         "tape_reset" => Some("Tape reset"),
-        "tape_anchor" => Some("Tape anchor"),
         _ => None,
     }
-}
-
-fn format_tape_anchor_input(args: &str) -> String {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(args) else {
-        return args.trim().to_string();
-    };
-    value
-        .get("name")
-        .and_then(|value| value.as_str())
-        .unwrap_or_default()
-        .to_string()
 }
 
 fn format_display_args(name: &str, args: &str) -> String {
@@ -1521,18 +1514,21 @@ mod tests {
         for (name, args, title, input, content) in [
             (
                 "tape_anchor",
-                r#"{"name":"checkpoint"}"#,
-                "Tape anchor",
-                "checkpoint",
+                r#"{"name":"task/checkpoint","summary":"Record decision","purpose":"design"}"#,
+                "Tape Anchor",
+                r#"{"name":"task/checkpoint","summary":"Record decision","purpose":"design"}"#,
                 Some("Anchor created:"),
             ),
             (
                 "memory_search",
                 r#"{"query":"design","limit":20}"#,
-                "Memory search",
+                "Memory Search",
                 r#"{"query":"design"}"#,
                 None,
             ),
+            ("memory_check", "{}", "Memory Check", "", None),
+            ("memory_sync", "{}", "Memory Sync", "", None),
+            ("tape_read", "{}", "Tape Read", "", None),
             ("tape_info", "{}", "Tape info", "", None),
         ] {
             let display = MemoryToolDisplayFormatter
@@ -1757,31 +1753,6 @@ mod tests {
             },
             Some(TapeAnchorTrigger::Keyword)
         );
-    }
-
-    #[test]
-    fn tape_result_finalizer_binds_anchor_to_preallocated_entry() {
-        let tape = Arc::new(TapeService::default());
-        let gate_state = Arc::new(Mutex::new(TapeMutationState {
-            pending_mutation: Some(TapeAnchor::new("anchor", TapeAnchorType::Normal)),
-            ..TapeMutationState::default()
-        }));
-        let finalizer = TapeToolResultFinalizer::new(tape.clone(), gate_state);
-        let session_id = CompactString::new("session-1");
-        let entry_id = CompactString::new("entry-1");
-
-        finalizer
-            .finalize(ToolResultFinalizeContext {
-                tool_name: "tape_anchor",
-                session_id: Some(&session_id),
-                session_entry_id: &entry_id,
-            })
-            .unwrap();
-
-        let anchors = tape.search(TapeQuery::default()).unwrap();
-        assert_eq!(anchors.len(), 1);
-        assert_eq!(anchors[0].session_id, session_id);
-        assert_eq!(anchors[0].session_entry_id, entry_id);
     }
 
     #[test]

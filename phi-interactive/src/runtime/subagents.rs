@@ -9,12 +9,13 @@ use phi_sdk::agent_instance::AgentInstanceId;
 use super::session::AgentSession;
 use super::{AgentRuntime, PreparedAgentRuntime, associations::SessionAssociations};
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone)]
 pub(crate) struct SubagentView {
+    pub(crate) link: crate::session::SubagentChildLink,
     pub(crate) session: Session,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) compact_enabled: Option<bool>,
     pub(crate) live_run: Option<phi_sdk::agent_instance::LiveRunSnapshot>,
+    pub(crate) generation_id: Option<String>,
 }
 
 #[derive(Clone)]

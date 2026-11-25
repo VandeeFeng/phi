@@ -27,8 +27,6 @@ mod state;
 mod terminal;
 mod workspace;
 
-use components::format;
-pub(crate) use components::format::tool_display_formatter;
 use components::panel::{activities, mcp};
 pub(crate) use components::permission::confirm_hook_workspace;
 pub(crate) use components::picker::session::{
@@ -188,7 +186,6 @@ async fn run(
     } else {
         Default::default()
     };
-    let tool_display = format::tool_display_formatter;
     let mut agent_events = agent_instance.subscribe();
     let mut startup_recovery = agent_instance.recover_events(&mut agent_events).await?;
     startup_recovery.declarations = features.filter(startup_recovery.declarations);
@@ -200,7 +197,6 @@ async fn run(
         features,
         session,
         &capabilities,
-        &tool_display,
         commands,
         tool_display_names,
     );
@@ -215,6 +211,7 @@ async fn run(
     }
     let mut observed_instance_id = agent_instance.id().clone();
     let mut subagents = SubagentProjection::default();
+    let mut agent_open = activities::AgentDetailOpener::default();
     let mut save_status = SaveStatus::default();
     let mut workspace = workspace::WorkspaceRefresh::default();
     subagents.restore_summaries(&mut state, session);
@@ -531,24 +528,27 @@ async fn run(
                     needs_render = true;
                 }
                 UiAction::EnterSubagent(id) => {
-                    match subagents.open(id, &agent_instance).await {
-                        Ok(true) => activities::close_tasks(&mut state),
-                        Ok(false) => {
-                            state.notify(NotifyKind::Warning, "subagent session is not available")
-                        }
-                        Err(error) => state.notify(
-                            NotifyKind::Warning,
-                            format!("failed to open subagent: {error}"),
-                        ),
-                    }
+                    agent_open.start(
+                        id,
+                        activities::AgentOpenSource::Activity,
+                        &agent_instance,
+                        &mut subagents,
+                        &mut state,
+                    );
+                    needs_render = true;
+                }
+                UiAction::OpenTaskOwner(id) => {
+                    agent_open.start(
+                        id,
+                        activities::AgentOpenSource::Checklist,
+                        &agent_instance,
+                        &mut subagents,
+                        &mut state,
+                    );
                     needs_render = true;
                 }
                 UiAction::ToggleTasks => {
                     activities::toggle_tasks(&mut state);
-                    needs_render = true;
-                }
-                UiAction::OpenTaskOwner(id) => {
-                    activities::open_owner(id, &mut subagents, &agent_instance, &mut state).await;
                     needs_render = true;
                 }
                 UiAction::OpenMemoryAnchor(id) => {
@@ -788,6 +788,8 @@ async fn run(
                 }
             }
         }
+        // Input gets the first chance to dismiss or change the requesting panel.
+        needs_render |= agent_open.poll(&agent_instance, &mut subagents, &mut state);
         if needs_render {
             state.runtime.request_interactive_render();
         }
@@ -803,6 +805,7 @@ async fn run(
         tokio::task::yield_now().await;
     }
 
+    drop(agent_open);
     drop(mcp_actions);
     if let Some(sessions) = &owned_sessions {
         let stopping = sessions.stop(
@@ -886,10 +889,43 @@ pub(crate) async fn verify_subagent_view(
     state.features.activities = true;
     state.editor.replace_text("retained parent draft");
     let mut manager = SubagentProjection::default();
-    manager.settle(main, &mut state).await.unwrap();
+    state.subagent_views = main
+        .subagents()
+        .await
+        .unwrap()
+        .iter()
+        .map(state::SubagentView::from)
+        .collect();
     select_subagent_view(main, &mut state, task_id).await;
-    overlays::open_tasks(&mut state);
-    activities::open_owner(task_id.into(), &mut manager, main, &mut state).await;
+    let mut opening = activities::AgentDetailOpener::default();
+    for key in [KeyInput::Tab, KeyInput::Esc] {
+        opening.start(
+            task_id.into(),
+            activities::AgentOpenSource::Activity,
+            main,
+            &mut manager,
+            &mut state,
+        );
+        assert!(manager.active_subagent().is_none());
+        assert!(activities::tasks_open(&state));
+        if matches!(
+            state.runtime.dispatch_key(key),
+            phi_tui::InputOutcome::Action(UiAction::CloseActiveOverlay)
+        ) {
+            overlays::close_active(&mut state);
+        }
+        assert!(opening.poll(main, &mut manager, &mut state));
+        assert!(manager.active_subagent().is_none());
+        select_subagent_view(main, &mut state, task_id).await;
+    }
+    opening.start(
+        task_id.into(),
+        activities::AgentOpenSource::Activity,
+        main,
+        &mut manager,
+        &mut state,
+    );
+    opening.settle(main, &mut manager, &mut state).await;
     assert_eq!(manager.active_subagent(), Some(task_id));
     assert!(state.active_overlay.is_none());
     let target = manager.render_target(&mut state, &parent);
@@ -942,7 +978,12 @@ pub(crate) async fn verify_subagent_interaction_scope(
         .into_iter()
         .find(|task| task.child_agent_id == owner.id().as_str())
         .unwrap();
-    assert!(manager.open(task.child_agent_id, main).await.unwrap());
+    assert!(
+        manager
+            .open(task.child_agent_id, main, &mut state)
+            .await
+            .unwrap()
+    );
     assert_eq!(
         manager.render_target(&mut state, &parent).session().id,
         parent.id
@@ -1070,7 +1111,6 @@ pub(crate) async fn verify_gateway_commands(mut attachment: AgentAttachment) -> 
         features,
         &session,
         &capabilities,
-        &format::tool_display_formatter,
         declarations.commands,
         Default::default(),
     );
@@ -2620,22 +2660,26 @@ mod tests {
         .await;
         overlays::open_tasks(&mut outgoing.state);
         let mut subagents = SubagentProjection::default();
-        activities::open_owner(
+        let mut opening = activities::AgentDetailOpener::default();
+        opening.start(
             "unrelated-instance".into(),
-            &mut subagents,
+            activities::AgentOpenSource::Checklist,
             &outgoing.attachment,
+            &mut subagents,
             &mut outgoing.state,
-        )
-        .await;
+        );
+        opening
+            .settle(&outgoing.attachment, &mut subagents, &mut outgoing.state)
+            .await;
         assert!(activities::tasks_open(&outgoing.state));
         assert!(subagents.active_subagent().is_none());
-        activities::open_owner(
+        opening.start(
             outgoing.attachment.id().as_str().into(),
-            &mut subagents,
+            activities::AgentOpenSource::Checklist,
             &outgoing.attachment,
+            &mut subagents,
             &mut outgoing.state,
-        )
-        .await;
+        );
         assert!(!activities::tasks_open(&outgoing.state));
         refresh
             .poll(

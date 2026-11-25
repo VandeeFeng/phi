@@ -1036,6 +1036,19 @@ impl AgentAttachment {
         Ok(Self::new(&binding, access, local.preparation.clone()))
     }
 
+    pub(crate) fn child_view_source_changed(
+        &self,
+        id: &str,
+        generation: Option<&str>,
+    ) -> anyhow::Result<bool> {
+        match &self.backend {
+            AttachmentBackend::Embedded(local) => {
+                local.session.child_view_source_changed(id, generation)
+            }
+            AttachmentBackend::Gateway(_) => Ok(false),
+        }
+    }
+
     pub(crate) async fn subagent_view(
         &self,
         instance_id: &str,

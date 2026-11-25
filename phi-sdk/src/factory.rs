@@ -790,7 +790,7 @@ mod tests {
                     .unwrap()
                     .title
                     .as_deref(),
-                Some("Tape anchor")
+                Some("Tape Anchor")
             );
             assert_eq!(
                 display
@@ -912,7 +912,7 @@ register_tool("counter", {
             assert_eq!(output["count"], count);
             for (tool, title) in [
                 ("counter", "captured display"),
-                ("tape_anchor", "Tape anchor"),
+                ("tape_anchor", "Tape Anchor"),
                 ("unknown", "fallback"),
             ] {
                 assert_eq!(

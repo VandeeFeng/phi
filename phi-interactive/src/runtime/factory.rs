@@ -12,7 +12,6 @@ use phi_sdk::{AgentInstanceCandidate, Phi, PhiRuntimeServices};
 
 use crate::cli::Cli;
 use crate::config::Settings;
-use crate::interactive::tool_display_formatter;
 use crate::session::Session;
 
 use super::subagents::ChildRuntimePolicy;
@@ -905,8 +904,7 @@ impl AgentRuntimeFactory {
                 Self::extension_runtime_services(&resources.sdk, resources.sandbox.clone())
                     .hook_policy(hook_policy),
             )
-            .memory_extension(hooks)
-            .tool_display_formatter(tool_display_formatter);
+            .memory_extension(hooks);
         if let Some(api_key) = &options.phi.cli.api_key {
             builder = builder.api_key(api_key.clone());
         }

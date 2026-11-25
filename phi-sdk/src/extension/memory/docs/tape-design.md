@@ -173,7 +173,7 @@ Tape mutation decisions are centralized in `tape/gate.rs`:
 - `TapeMutationGate` is constructed for the active runtime from resolved memory settings, shared session mutation state, and the current `PermissionRuntime`.
 - `TapeAnchorTool` holds the shared gate for settings and permission decisions.
 - `authorize_anchor(name)` first checks trusted active-turn keyword state; an exact match resolves to `keyword`, otherwise Manual mode uses the existing permission flow and auto mode resolves to `direct`.
-- The staged-anchor finalizer remains session-scoped. Before Anchor persistence, `TapeService` creates its Git checkpoint when the working directory belongs to a repository. It consumes keyword state only after all durable persistence succeeds and preserves it when persistence fails so the same turn can retry.
+- The session-scoped finalizer binds the staged anchor to the preallocated tool-result entry. `TapeService` captures a Git checkpoint in repositories before persisting the anchor. The finalizer consumes keyword state only on success and returns the persisted anchor as the tool output.
 
 ## Tape Tools Reference
 
@@ -648,6 +648,7 @@ ${PHI_SESSION_DIR:-~/.phi/projects}/        # Phi session storage (read-only to 
 - `memory-write` - Durable memory creation/update through Markdown files and frontmatter validation
 - `memory-import` - Import durable knowledge from URLs, folders, or files
 - `memory-digest` - Convert recent tape/session context into confirmed long-term memories
+- `/memory-anchor <prompt>` - Attach a request to derive anchor fields and call `tape_anchor` to the same submission. It does not submit a second prompt, change dispatch, or grant tool permission.
 - `/memory-review` - Human-facing anchor timeline, search, jump, `ctrl+d` delete
 - Native tools: `memory_check`, `memory_search`, and `memory_sync`
 

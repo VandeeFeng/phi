@@ -1907,6 +1907,13 @@ mod tests {
         let workspace = recovered.application.workspace.as_ref().unwrap();
         assert_eq!(workspace.working_dir, directory);
         assert_eq!(workspace.git_branch, None);
+        let received: GatewayRecovery =
+            serde_json::from_value(serde_json::to_value(&recovered.application).unwrap()).unwrap();
+        assert!(received.declarations.capabilities.compact_enabled.is_some());
+        assert_eq!(
+            serde_json::to_value(received.declarations.capabilities).unwrap(),
+            serde_json::to_value(&recovered.application.declarations.capabilities).unwrap(),
+        );
         let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
             .await
             .unwrap()
