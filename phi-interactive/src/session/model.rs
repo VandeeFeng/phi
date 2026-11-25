@@ -355,30 +355,3 @@ impl DerefMut for Session {
 pub(crate) fn default_switch() -> CompactString {
     CompactString::new("default")
 }
-
-pub(crate) fn new(
-    provider: &str,
-    model: &str,
-    context_window: u64,
-    working_dir: &std::path::Path,
-) -> Session {
-    Session {
-        transcript: phi_sdk::transcript::Transcript::new(),
-        name: CompactString::new(""),
-        context_window,
-        model: CompactString::new(model),
-        thinking_level: None,
-        current_switch: default_switch(),
-        provider: CompactString::new(provider),
-        working_dir: CompactString::new(working_dir.to_string_lossy()),
-        task_list_id: None,
-        agent_kind: phi_sdk::agents::AgentKind::Master,
-        definition: None,
-        alias: None,
-        sidechain: None,
-        children: Vec::new(),
-        workflow_run_ids: Vec::new(),
-        permission_allowlist: Vec::new(),
-        total_estimated_tokens: 0,
-    }
-}

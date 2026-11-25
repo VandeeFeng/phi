@@ -18,9 +18,9 @@ use tokio::sync::broadcast;
 use crate::resources::AgentDefinitionView;
 #[cfg(test)]
 use crate::resources::prompts::PromptExpandResult;
-use crate::runtime::save::SaveObservation;
 use crate::runtime::session::SessionInteractionAnswer as InteractionAnswer;
 use crate::runtime::session::SessionSubmission;
+use crate::runtime::session_manager::SaveObservation;
 use crate::runtime::{RuntimePreparation, SessionAccess};
 use crate::session::Session;
 
@@ -246,7 +246,7 @@ fn operation_error(source: anyhow::Error) -> AgentInstanceError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::save::{SaveCompletion, SaveOperation};
+    use crate::runtime::session_manager::{SaveCompletion, SaveOperation};
 
     fn failed() -> SaveObservation {
         let mut observation = SaveObservation {

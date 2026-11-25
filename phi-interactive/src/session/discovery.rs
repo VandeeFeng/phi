@@ -8,7 +8,6 @@ use super::journal::{SessionJsonlEntry, SessionMetadata};
 use super::{AgentMessage, TranscriptEntry, TranscriptEntryKind, UserContentBlock};
 
 const SESSION_SUMMARY_BYTES: u64 = 1024 * 1024;
-const RECENT_SESSION_LIMIT: usize = 50;
 const MAX_SESSION_ENTRIES: usize = 100_000;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -19,29 +18,8 @@ pub struct SessionSummary {
     pub first_user_prompt: Option<CompactString>,
 }
 
-fn current_session_scope_dir() -> PathBuf {
-    let working_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    session_scope_dir(&working_dir.to_string_lossy())
-}
-
-pub(crate) fn discover_sessions(query: &str) -> anyhow::Result<Vec<SessionSummary>> {
-    if query.is_empty() {
-        find_recent_sessions(RECENT_SESSION_LIMIT)
-    } else {
-        find_sessions_by_prefix(query)
-    }
-}
-
-pub fn find_sessions_by_prefix(prefix: &str) -> anyhow::Result<Vec<SessionSummary>> {
-    let mut sessions = load_session_summaries(&current_session_scope_dir())?;
-    sessions.retain(|session| session.id.starts_with(prefix));
-    Ok(sessions)
-}
-
-pub fn find_recent_sessions(limit: usize) -> anyhow::Result<Vec<SessionSummary>> {
-    let mut sessions = load_session_summaries(&current_session_scope_dir())?;
-    sessions.truncate(limit);
-    Ok(sessions)
+pub(crate) fn scan_scope(working_dir: &Path) -> anyhow::Result<Vec<SessionSummary>> {
+    load_session_summaries(&session_scope_dir(&working_dir.to_string_lossy()))
 }
 
 fn load_session_summaries(dir: &Path) -> anyhow::Result<Vec<SessionSummary>> {

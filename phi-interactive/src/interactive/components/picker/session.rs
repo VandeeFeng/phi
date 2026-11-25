@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::interactive::RewindAnnotations;
 use crate::interactive::state::{MenuKind, PickerKind, PickerState, UiState};
-use crate::session::discovery::{self, SessionSummary};
+use crate::session::discovery::SessionSummary;
 use crate::session::{AgentMessage, ContentBlock, Session, TranscriptEntryKind, UserContentBlock};
 use phi_sdk::extension::memory::TapeAnchorType;
 use phi_tui::{
@@ -121,21 +121,6 @@ pub(crate) enum ResumePickerAction {
     Delete(String),
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum ResumeDeleteOutcome {
-    Deleted,
-    Current,
-}
-
-pub(crate) fn resume_picker(query: &str, current_id: &str) -> anyhow::Result<PickerState> {
-    let sessions = if query.is_empty() {
-        discovery::find_recent_sessions(50)?
-    } else {
-        discovery::find_sessions_by_prefix(query)?
-    };
-    Ok(resume_picker_from_summaries(&sessions, current_id))
-}
-
 pub(crate) fn resume_picker_from_summaries(
     sessions: &[SessionSummary],
     current_id: &str,
@@ -192,17 +177,6 @@ fn begin_delete_confirmation(
     *confirming_delete = Some(item.value.clone());
     picker.title = String::from("delete session? enter confirm · ESC/ctrl+c cancel");
     ResumePickerAction::None
-}
-
-pub(crate) fn delete_resume_candidate(
-    id: &str,
-    current_id: &str,
-) -> anyhow::Result<ResumeDeleteOutcome> {
-    if !current_id.is_empty() && id == current_id {
-        return Ok(ResumeDeleteOutcome::Current);
-    }
-    crate::session::storage::delete_session(id)?;
-    Ok(ResumeDeleteOutcome::Deleted)
 }
 
 pub(crate) fn show_resume_picker(state: &mut UiState, mut picker: PickerState) {

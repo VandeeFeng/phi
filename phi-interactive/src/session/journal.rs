@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use phi_sdk::transcript::{SwitchSnapshotRecord, Transcript};
 
-use super::{ChildSessionLink, PermissionAllowEntry, Session, TranscriptEntry};
+use super::{ChildSessionLink, PermissionAllowEntry, SavedBoundary, Session, TranscriptEntry};
 
 const SESSION_VERSION: u32 = 1;
 
@@ -33,26 +33,27 @@ pub(super) fn load_session_file(path: &Path) -> anyhow::Result<Session> {
     session_from_jsonl(BufReader::new(std::fs::File::open(path)?))
 }
 
-pub(super) fn remove_empty_checkpoint(path: &Path) -> anyhow::Result<()> {
+pub(super) fn remove_empty_checkpoint(path: &Path) -> anyhow::Result<Option<SavedBoundary>> {
     if !path.exists() {
-        return Ok(());
+        return Ok(None);
     }
     let _lock = crate::file_lock::FileLock::acquire(&path.with_extension("journal-lock"))?;
     if !path.exists() {
-        return Ok(());
+        return Ok(None);
     }
     let saved = session_from_jsonl(BufReader::new(std::fs::File::open(path)?))?;
     if saved.transcript.entries.is_empty() && saved.children.is_empty() {
         std::fs::remove_file(path)?;
+        return Ok(None);
     }
-    Ok(())
+    Ok(Some(SavedBoundary::from_transcript(&saved.transcript)))
 }
 
 pub(super) fn append_or_checkpoint_session(
     path: &Path,
     session: &Session,
     transcript: &Transcript,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<SavedBoundary> {
     let _lock = crate::file_lock::FileLock::acquire(&path.with_extension("journal-lock"))?;
     let mut cursors = journal_cursors()
         .lock()
@@ -101,14 +102,14 @@ pub(super) fn append_or_checkpoint_session(
             || envelope.workflow_run_ids.len() != session.workflow_run_ids.len()
         {
             cursors.remove(path);
-            return Ok(());
+            return Ok(SavedBoundary::from_transcript(&merged));
         }
         &merged
     };
     let mut updated = cursor_from_session(session, persisted);
     updated.file_len = path.metadata()?.len();
     cursors.insert(path.to_path_buf(), updated);
-    Ok(())
+    Ok(SavedBoundary::from_transcript(persisted))
 }
 
 fn merge_transcripts(saved: &Transcript, incoming: &Transcript) -> anyhow::Result<Transcript> {
@@ -605,6 +606,30 @@ mod tests {
             );
             assert!(visit_jsonl_entries(Cursor::new(&input), |_| {}).is_err());
         }
+    }
+
+    #[test]
+    fn save_reports_merged_boundary() {
+        let path = std::env::temp_dir().join(format!("phi-journal-{}.jsonl", uuid::Uuid::new_v4()));
+        let mut first =
+            crate::session::new("local", "model", 128_000, &std::env::current_dir().unwrap());
+        first.append_user_message("common ancestor");
+        append_or_checkpoint_session(&path, &first, &first.transcript).unwrap();
+        let mut second = first.clone();
+        first.append_user_message("first branch");
+        append_or_checkpoint_session(&path, &first, &first.transcript).unwrap();
+        second.append_user_message("second branch");
+        let boundary = append_or_checkpoint_session(&path, &second, &second.transcript).unwrap();
+        assert_eq!(boundary.entry_count, 3);
+        assert_eq!(boundary.leaf_id.as_deref(), second.leaf_id.as_deref());
+        let durable = load_session_file(&path).unwrap();
+        assert_eq!(
+            boundary,
+            SavedBoundary::from_transcript(&durable.transcript)
+        );
+        let unchanged = append_or_checkpoint_session(&path, &first, &first.transcript).unwrap();
+        assert_eq!(unchanged, boundary);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[tokio::test]

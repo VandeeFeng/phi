@@ -132,6 +132,7 @@ fn ensure_builtin_skill_links(
     let Ok(entries) = std::fs::read_dir(builtin_skills_dir) else {
         return;
     };
+    remove_retired_skill_links(user_skills_dir, builtin_skills_dir, diagnostics);
     for entry in entries.flatten() {
         let source = entry.path();
         if !source.join("SKILL.md").is_file() {
@@ -145,6 +146,27 @@ fn ensure_builtin_skill_links(
             ensure_skill_symlink(&source, &target, diagnostics);
         } else {
             remove_owned_skill_symlink(&source, &target, diagnostics);
+        }
+    }
+}
+
+fn remove_retired_skill_links(
+    user_skills_dir: &Path,
+    builtin_skills_dir: &Path,
+    diagnostics: &mut Vec<SkillDiagnostic>,
+) {
+    let Ok(entries) = std::fs::read_dir(user_skills_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|kind| kind.is_symlink()) {
+            continue;
+        }
+        let source = builtin_skills_dir.join(entry.file_name());
+        if std::fs::symlink_metadata(&source)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        {
+            remove_owned_skill_symlink(&source, &entry.path(), diagnostics);
         }
     }
 }
@@ -809,41 +831,45 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn builtin_reconciliation_preserves_unowned_skill_links() {
+    fn builtin_reconciliation_only_changes_owned_links() {
         let directory = std::env::temp_dir().join(format!("phi-skills-{}", uuid::Uuid::new_v4()));
-        let builtin = directory.join("builtin/extension-skill");
-        let external = directory.join("external/extension-skill");
-        let target = directory.join("user/extension-skill");
-        std::fs::create_dir_all(&builtin).unwrap();
-        std::fs::create_dir_all(&external).unwrap();
-        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
-        std::fs::write(builtin.join("SKILL.md"), "test").unwrap();
-        std::fs::write(external.join("SKILL.md"), "test").unwrap();
-        std::os::unix::fs::symlink(&external, &target).unwrap();
+        let user = directory.join("user");
+        let builtin = directory.join("builtin");
+        let retired = builtin.join("retired");
+        let shadowed = builtin.join("shadowed");
+        let external = directory.join("external");
+        let local = user.join("local");
+        for skill in [&retired, &shadowed, &external, &local] {
+            std::fs::create_dir_all(skill).unwrap();
+            std::fs::write(skill.join("SKILL.md"), "test").unwrap();
+        }
+        std::os::unix::fs::symlink(&external, user.join("shadowed")).unwrap();
+        std::os::unix::fs::symlink(&retired, user.join("alias")).unwrap();
         let mut diagnostics = Vec::new();
-        let enabled = [BuiltinSkill {
-            name: "extension-skill",
-            enabled: true,
-        }];
-        let disabled = [BuiltinSkill {
-            name: "extension-skill",
-            enabled: false,
-        }];
+        ensure_builtin_skill_links(&[], &user, &builtin, &mut diagnostics);
+        assert_eq!(std::fs::read_link(user.join("retired")).unwrap(), retired);
+        assert_eq!(std::fs::read_link(user.join("shadowed")).unwrap(), external);
 
+        std::fs::remove_dir_all(&retired).unwrap();
         ensure_builtin_skill_links(
-            &enabled,
-            target.parent().unwrap(),
-            builtin.parent().unwrap(),
-            &mut diagnostics,
-        );
-        ensure_builtin_skill_links(
-            &disabled,
-            target.parent().unwrap(),
-            builtin.parent().unwrap(),
+            &[BuiltinSkill {
+                name: "shadowed",
+                enabled: false,
+            }],
+            &user,
+            &builtin,
             &mut diagnostics,
         );
 
-        assert_eq!(std::fs::read_link(&target).unwrap(), external);
+        assert_eq!(
+            std::fs::symlink_metadata(user.join("retired"))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert_eq!(std::fs::read_link(user.join("shadowed")).unwrap(), external);
+        assert_eq!(std::fs::read_link(user.join("alias")).unwrap(), retired);
+        assert!(local.join("SKILL.md").is_file());
         assert!(diagnostics.is_empty());
         std::fs::remove_dir_all(directory).unwrap();
     }

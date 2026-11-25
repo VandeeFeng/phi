@@ -59,11 +59,10 @@ async fn history_changes_checkpoint_without_a_turn() {
         serde_json::to_value(&session.transcript).unwrap(),
         serde_json::to_value(&view.transcript).unwrap()
     );
-    let path = crate::session::storage::session_path(&session);
-    let saved = crate::session::storage::load_session(path.to_str().unwrap()).unwrap();
+    let saved = SessionManager::read(&session.id).unwrap();
     assert_eq!(
         serde_json::to_value(saved.transcript).unwrap(),
-        serde_json::to_value(session.transcript).unwrap()
+        serde_json::to_value(&session.transcript).unwrap()
     );
     assert_eq!(
         agent.instance().snapshot().status,

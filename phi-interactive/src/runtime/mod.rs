@@ -6,9 +6,9 @@ mod factory;
 mod gateway;
 mod mcp;
 pub(crate) mod preparation;
-pub(crate) mod save;
 pub(crate) mod selection;
 pub(crate) mod session;
+pub(crate) mod session_manager;
 mod subagents;
 #[cfg(test)]
 mod tests;
@@ -16,7 +16,7 @@ mod workspace;
 
 #[cfg(test)]
 pub(crate) use associations::ActiveSessionDeletion;
-pub(crate) use associations::{SavedSessionLocator, SessionAccess, SessionAssociations};
+pub(crate) use associations::{SessionAccess, SessionAssociations};
 pub(crate) use factory::{
     AgentInstanceBuildOptions, AgentRuntime, AgentRuntimeFactory, PhiBuildOptions,
     PreparedAgentRuntime, RuntimeRebuildOptions, RuntimeResources,
@@ -27,6 +27,7 @@ pub(crate) use preparation::tests::TestConfiguration;
 #[cfg(test)]
 pub(crate) use session::AgentSessionSnapshot;
 pub(crate) use session::{AgentSessionRecovery, RuntimeDeclarations, RuntimeView};
+pub(crate) use session_manager::{SavedSessionLocator, SessionManager};
 pub(crate) use subagents::SubagentView;
 #[cfg(test)]
 pub(crate) use tests::TestRuntime;

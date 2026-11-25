@@ -15,8 +15,8 @@ use phi_tui::{
 
 use crate::config::Settings;
 use crate::interactive::{
-    RESUME_PICKER_MAX_VISIBLE, ResumeDeleteOutcome, ResumePickerAction, UiPickerState,
-    delete_resume_candidate, handle_resume_picker_input, resume_picker,
+    RESUME_PICKER_MAX_VISIBLE, ResumePickerAction, UiPickerState, handle_resume_picker_input,
+    resume_picker_from_summaries,
 };
 
 #[derive(Parser, Debug, Clone)]
@@ -266,16 +266,24 @@ impl Cli {
     }
 }
 
-pub fn select_session() -> anyhow::Result<Option<String>> {
-    let picker = resume_picker("", "")?;
+fn load_resume_picker(startup_dir: &std::path::Path) -> anyhow::Result<UiPickerState> {
+    let summaries = crate::runtime::SessionManager::discover(startup_dir, "")?;
+    Ok(resume_picker_from_summaries(&summaries, ""))
+}
+
+pub fn select_session(startup_dir: &std::path::Path) -> anyhow::Result<Option<String>> {
+    let picker = load_resume_picker(startup_dir)?;
     if picker.items.is_empty() {
         return Ok(None);
     }
 
-    select_session_id(picker)
+    select_session_id(startup_dir, picker)
 }
 
-fn select_session_id(picker: UiPickerState) -> anyhow::Result<Option<String>> {
+fn select_session_id(
+    startup_dir: &std::path::Path,
+    picker: UiPickerState,
+) -> anyhow::Result<Option<String>> {
     let _guard = TerminalGuard::enter()?;
     let mut renderer = TuiRenderer::new(Theme::default());
     let mut runtime = TuiRuntime::new();
@@ -311,20 +319,16 @@ fn select_session_id(picker: UiPickerState) -> anyhow::Result<Option<String>> {
                 let Some(id) = resume_id(&value) else {
                     continue;
                 };
-                if matches!(
-                    delete_resume_candidate(id, "")?,
-                    ResumeDeleteOutcome::Deleted
-                ) {
-                    let picker = resume_picker("", "")?;
-                    let empty = picker.items.is_empty();
-                    runtime.update_widget(handle, |screen| {
-                        screen.picker = picker;
-                        screen.confirming_delete = None;
-                    });
-                    if empty {
-                        renderer.finish()?;
-                        return Ok(None);
-                    }
+                crate::runtime::SessionManager::delete(id)?;
+                let picker = load_resume_picker(startup_dir)?;
+                let empty = picker.items.is_empty();
+                runtime.update_widget(handle, |screen| {
+                    screen.picker = picker;
+                    screen.confirming_delete = None;
+                });
+                if empty {
+                    renderer.finish()?;
+                    return Ok(None);
                 }
             }
         }
@@ -406,7 +410,7 @@ mod tests {
         let handle = runtime.mount_widget(
             super::ResumeScreen {
                 picker: super::UiPickerState::with_kind(
-                    super::resume_picker("", "").unwrap().kind,
+                    super::resume_picker_from_summaries(&[], "").kind,
                     "resume",
                     vec![SelectItem::new("resume:id", "saved")],
                 ),

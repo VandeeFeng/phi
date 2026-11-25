@@ -136,6 +136,14 @@ This capability is available only inside a bound command invocation, expires whe
 
 The [review example](review.lua) registers `/review` and submits its generated prompt directly; it does not use an input hook.
 
+## Read the current Session
+
+Lua command handlers bound to a Session receive a read-only metadata snapshot at invocation. Use dot syntax: `ctx.sessionManager.getSessionId()`, `getSessionName()`, `getSessionFile()`, `getSessionDir()`, and `getEntryCount()`. Missing name or file returns `nil`.
+
+Commands can call `ctx.sessionManager.getEntries()` to read live history on demand. The getter expires when the command ends. The returned table is a copy and can still be retained by the extension; command and tool handlers share Lua state.
+
+Tools opt in with `session_metadata = true` and receive only the metadata getters. Hooks, keybindings, and unbound invocations do not receive the manager. The [session-info example](session-info.lua) registers the model-callable `session_info` tool.
+
 ## Tool registration and override
 
 New tool names register normally. Reusing a canonical name such as `Bash` or `bash` requires explicit replacement intent:

@@ -9,6 +9,7 @@ use crate::hooks::{
 use crate::tools::{
     ToolAuthority, ToolDisplay, ToolDisplayFormatter, ToolMetadata, ToolRegistration,
 };
+pub use lua::{ExtensionSessionFuture, ExtensionSessionMetadata};
 pub use process::{
     ExtensionHookPolicy, ExtensionProcessFuture, ExtensionProcessOutput, ExtensionProcessPolicy,
     ExtensionProcessRequest, ExtensionProcessRunner, ExtensionRuntimeServices,
@@ -301,12 +302,56 @@ impl ExtensionRuntime {
             .unwrap_or_default()
     }
 
+    /// Bind this generation's metadata and command-only history readers.
+    pub fn bind_session_readers(
+        &self,
+        metadata: impl Fn() -> ExtensionSessionFuture<ExtensionSessionMetadata> + Send + Sync + 'static,
+        history: impl Fn() -> ExtensionSessionFuture<Vec<crate::transcript::TranscriptEntry>>
+        + Send
+        + Sync
+        + 'static,
+    ) {
+        if let Some(lua) = &self.lua {
+            lua.bind_session_readers(Box::new(metadata), Arc::new(history));
+        }
+    }
+
+    pub(crate) async fn call_model_tool(
+        self: Arc<Self>,
+        name: String,
+        args: String,
+    ) -> anyhow::Result<String> {
+        use crate::permission::execution_scope::OuterTurnPolicy;
+
+        let session = self
+            .lua
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("extension tool runtime is unavailable"))?
+            .read_tool_session(&name)
+            .await?;
+        let scope = OuterTurnPolicy::capture();
+        tokio::task::spawn_blocking(move || {
+            OuterTurnPolicy::with_captured(scope, || self.call_lua_tool(&name, args, session))
+        })
+        .await?
+    }
+
+    #[cfg(test)]
     pub(crate) fn call_tool(&self, name: &str, args: String) -> anyhow::Result<String> {
+        self.call_lua_tool(name, args, None)
+    }
+
+    fn call_lua_tool(
+        &self,
+        name: &str,
+        args: String,
+        session: Option<ExtensionSessionMetadata>,
+    ) -> anyhow::Result<String> {
         let lua = self
             .lua
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("extension tool runtime is unavailable"))?;
-        lua.call_tool(name, args)
+        lua.call_tool_with_session(name, args, session)
             .map_err(|error| anyhow::anyhow!(error.to_string()))
     }
 

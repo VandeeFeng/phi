@@ -14,8 +14,9 @@ use phi_sdk::lifecycle::{SessionEndReason, SessionStartReason};
 use phi_sdk::sandbox::Sandbox;
 use tokio::sync::{Mutex, Notify};
 
-use super::save::{SaveCompletion, SaveObservation, SaveOperation, SavedBoundary};
+use super::session_manager::{SaveCompletion, SaveObservation, SaveOperation, SavedBoundary};
 use super::{AgentRuntime, PreparedAgentRuntime};
+use crate::runtime::SessionManager;
 use crate::session::{ChildSessionLink, PermissionAllowEntry, Session, SubagentChildLink};
 
 use crate::session::SubagentOutcome;
@@ -170,7 +171,7 @@ impl AgentSession {
             .iter()
             .map(|child| child.child_agent_id.clone())
             .collect();
-        Arc::new(Self {
+        let binding = Arc::new(Self {
             instance,
             historical_children,
             creator_id: session.creator_id().cloned(),
@@ -194,7 +195,53 @@ impl AgentSession {
             checkpoint_gate: Mutex::new(()),
             runtime_changed: Arc::new(Notify::new()),
             mcp_events: tokio::sync::broadcast::channel(256).0,
-        })
+        });
+        binding.bind_extension_session(&binding.runtime());
+        binding
+    }
+
+    fn bind_extension_session(self: &Arc<Self>, runtime: &AgentRuntime) {
+        let binding = Arc::downgrade(self);
+        let history_binding = binding.clone();
+        let generation = runtime.generation_id().to_string();
+        runtime.extensions().bind_session_readers(
+            move || {
+                let binding = binding.upgrade();
+                Box::pin(async move {
+                    let binding = binding.ok_or_else(|| {
+                        anyhow::anyhow!("extension Session is no longer available")
+                    })?;
+                    let entry_count = binding.instance.history_entry_count().await?;
+                    let state = binding.session.lock().await;
+                    let session = &state.session;
+                    let path = crate::session::storage::session_path(session);
+                    let directory = path.parent().expect("Session directory").to_path_buf();
+                    Ok(phi_sdk::extension::ExtensionSessionMetadata::new(
+                        binding.instance.id().to_string(),
+                        entry_count,
+                        (!session.name.is_empty()).then(|| session.name.to_string()),
+                        binding.persists().then_some(path),
+                        directory,
+                    ))
+                })
+            },
+            move || {
+                let binding = history_binding.upgrade();
+                let generation = generation.clone();
+                Box::pin(async move {
+                    let binding = binding.ok_or_else(|| {
+                        anyhow::anyhow!("extension Session is no longer available")
+                    })?;
+                    let _transition = binding.transition.lock().await;
+                    binding.ensure_session_open().await?;
+                    anyhow::ensure!(
+                        binding.runtime().generation_id() == generation,
+                        "command runtime has been replaced"
+                    );
+                    Ok(binding.instance.transcript().await?.entries)
+                })
+            },
+        );
     }
 
     pub(crate) async fn submit(
@@ -579,7 +626,7 @@ impl AgentSession {
     }
 
     pub(crate) async fn replace_runtime(
-        &self,
+        self: &Arc<Self>,
         prepared: PreparedAgentRuntime,
         session: Session,
         branch: Option<phi_sdk::agent_instance::BranchSelection>,
@@ -596,7 +643,7 @@ impl AgentSession {
     }
 
     pub(super) async fn replace_runtime_if_generation(
-        &self,
+        self: &Arc<Self>,
         prepared: PreparedAgentRuntime,
         mut session: Session,
         branch: Option<phi_sdk::agent_instance::BranchSelection>,
@@ -637,6 +684,7 @@ impl AgentSession {
             candidate = candidate.select_branch(selection);
         }
         runtime.workflow_tool.inherit(&self.runtime().workflow_tool);
+        self.bind_extension_session(&runtime);
         let transcript = self.instance.replace_runtime(candidate).await?;
         session.set_transcript(transcript);
         *self
@@ -688,11 +736,8 @@ impl AgentSession {
             "child must have a distinct Session and creation identity"
         );
         let mut candidate = state.session.clone();
-        candidate.set_transcript(transcript);
         candidate.children.push(link);
-        if self.persist {
-            crate::session::storage::save_session(&candidate)?;
-        }
+        SessionManager::update_checkpoint(&mut candidate, transcript, self.persist.into())?;
         state.session = candidate;
         Ok(())
     }
@@ -800,15 +845,15 @@ impl AgentSession {
         attempt: u64,
         operation: SaveOperation,
         attempts: u8,
-        result: &anyhow::Result<Option<SavedBoundary>>,
+        result: Result<&Option<SavedBoundary>, &anyhow::Error>,
     ) {
         let mut state = self.session.lock().await;
-        let error = result.as_ref().err().map(ToString::to_string);
+        let error = result.err().map(ToString::to_string);
         if state.save_observation.complete(SaveCompletion {
             attempt,
             operation,
             attempts,
-            saved_boundary: result.as_ref().ok().cloned().flatten(),
+            saved_boundary: result.ok().cloned().flatten(),
             error: error.clone(),
         }) {
             state.persistence_error = error;
@@ -840,16 +885,21 @@ impl AgentSession {
         }
     }
 
-    pub(crate) async fn end_and_save_session(
+    pub(super) async fn end_and_save_session(
         &self,
         transcript: phi_sdk::transcript::Transcript,
-    ) -> anyhow::Result<Session> {
+    ) -> anyhow::Result<(Session, Option<SavedBoundary>)> {
         let _transition = self.transition.lock().await;
         let _permissions = self.permission_gate.lock().await;
         {
             let mut session = self.session.lock().await;
             if session.finalized {
-                return Ok(session.session.clone());
+                let boundary = session
+                    .save_observation
+                    .finalization
+                    .as_ref()
+                    .and_then(|save| save.saved_boundary.clone());
+                return Ok((session.session.clone(), boundary));
             }
             if !session.session_ended {
                 session.session_ended = true;
@@ -870,15 +920,9 @@ impl AgentSession {
         }
         let mut session = self.session.lock().await;
         session.session.set_transcript(transcript);
-        if self.persist {
-            if let Err(error) = crate::session::storage::save_session(&session.session) {
-                session.persistence_error = Some(error.to_string());
-                return Err(error);
-            }
-        }
-        session.persistence_error = None;
+        let boundary = SessionManager::save_if_persistent(&session.session, self.persist.into())?;
         session.finalized = true;
-        Ok(session.session.clone())
+        Ok((session.session.clone(), boundary))
     }
 
     pub(crate) async fn activity_agents(&self) -> anyhow::Result<Vec<SubagentChildLink>> {
@@ -908,38 +952,22 @@ impl AgentSession {
         Ok(links)
     }
 
-    pub(super) async fn checkpoint_history(&self) -> anyhow::Result<Option<Session>> {
+    pub(super) async fn checkpoint_history(&self) -> anyhow::Result<Option<SavedBoundary>> {
         let _transition = self.transition.lock().await;
         let view = self.instance.view().await?;
         let mut state = self.session.lock().await;
         if state.finalized {
-            return Ok((self.persist
-                && crate::session::storage::session_path(&state.session).exists())
-            .then(|| state.session.clone()));
+            return Ok(state
+                .save_observation
+                .finalization
+                .as_ref()
+                .and_then(|save| save.saved_boundary.clone()));
         }
-        let mut candidate = state.session.clone();
-        candidate.set_transcript(view.transcript);
-        if self.persist {
-            if let Err(error) = crate::session::storage::save_session(&candidate) {
-                state.persistence_error = Some(error.to_string());
-                return Err(error);
-            }
-        }
-        state.persistence_error = None;
-        state.session = candidate;
-        Ok(
-            (self.persist && crate::session::storage::session_path(&state.session).exists())
-                .then(|| state.session.clone()),
-        )
+        SessionManager::update_checkpoint(&mut state.session, view.transcript, self.persist.into())
     }
 
     pub(crate) fn request_checkpoint(&self) {
         self.checkpoint_requested.notify_one();
-    }
-
-    pub(super) fn saved_boundary(&self, session: &Session) -> Option<SavedBoundary> {
-        (self.persist && crate::session::storage::session_path(session).exists())
-            .then(|| SavedBoundary::from_session(session))
     }
 
     async fn ensure_session_open(&self) -> anyhow::Result<()> {
@@ -951,11 +979,8 @@ impl AgentSession {
     }
 
     async fn save_session(&self) -> anyhow::Result<()> {
-        if self.persist {
-            let session = self.session.lock().await;
-            crate::session::storage::save_session(&session.session)?;
-        }
-        Ok(())
+        let session = self.session.lock().await;
+        SessionManager::save_if_persistent(&session.session, self.persist.into()).map(|_| ())
     }
 
     pub(super) fn runtime(&self) -> std::sync::RwLockReadGuard<'_, AgentRuntime> {
@@ -2907,23 +2932,23 @@ impl AgentSession {
             let mut candidate = agent_session.session().await;
             candidate.workflow_run_ids.push(launch.id());
             candidate.set_transcript(view.transcript);
-            if agent_session.persist {
-                if let Err(error) = crate::session::storage::save_session(&candidate) {
-                    if let Some(storage) = &storage {
-                        storage.save(&WorkflowRecord::new(
-                            launch.id(),
-                            agent_session.instance.id().as_str(),
-                            launch.request(),
-                            WorkflowState::LaunchFailed {
-                                error: error.to_string(),
-                            },
-                        ))?;
-                    }
-                    let mut state = agent_session.session.lock().await;
-                    state.session = candidate;
-                    state.persistence_error = Some(error.to_string());
-                    return Err(error);
+            if let Err(error) =
+                SessionManager::save_if_persistent(&candidate, agent_session.persist.into())
+            {
+                if let Some(storage) = &storage {
+                    storage.save(&WorkflowRecord::new(
+                        launch.id(),
+                        agent_session.instance.id().as_str(),
+                        launch.request(),
+                        WorkflowState::LaunchFailed {
+                            error: error.to_string(),
+                        },
+                    ))?;
                 }
+                let mut state = agent_session.session.lock().await;
+                state.session = candidate;
+                state.persistence_error = Some(error.to_string());
+                return Err(error);
             }
             agent_session.session.lock().await.session = candidate;
             let id = launch.id();

@@ -15,6 +15,7 @@ use super::preparation::{CreateSessionRequest, SessionWorkflows};
 use super::session::{
     AgentSession, AgentSessionRecovery, AgentSessionSnapshot, RuntimeDeclarations,
 };
+use crate::runtime::SessionManager;
 use crate::session::Session;
 use phi_sdk::interaction::{InteractionEnvelope, InteractionResponse};
 use phi_sdk::turn::{SubmissionDispatch, TurnPrompt};
@@ -28,7 +29,7 @@ pub(super) struct GatewayRecovery {
     current_switch: String,
     declarations: RuntimeDeclarations,
     persistence_error: Option<String>,
-    save_observation: super::save::SaveObservation,
+    save_observation: super::session_manager::SaveObservation,
     #[serde(default)]
     workspace: Option<super::WorkspaceView>,
 }
@@ -404,7 +405,7 @@ impl GatewayAttachment {
             })
     }
 
-    pub(super) fn save_observation(&self) -> super::save::SaveObservation {
+    pub(super) fn save_observation(&self) -> super::session_manager::SaveObservation {
         self.connection
             .snapshot
             .read()
@@ -444,7 +445,7 @@ fn session_projection(
     transcript: &phi_sdk::transcript::Transcript,
     application: &GatewayRecovery,
 ) -> Session {
-    let mut session = crate::session::new(
+    let mut session = SessionManager::create(
         &metadata.provider,
         &metadata.model,
         application.context_window,
@@ -622,7 +623,7 @@ impl GatewaySessions {
 
 fn accepted_update(
     accepted: super::RuntimeView,
-    save_observation: super::save::SaveObservation,
+    save_observation: super::session_manager::SaveObservation,
 ) -> phi_remote::RemoteRuntimeUpdate<GatewayRecovery> {
     phi_remote::RemoteRuntimeUpdate {
         session: remote_session(&accepted.session),
@@ -806,7 +807,8 @@ impl RemoteHost for GatewaySessions {
     }
 
     async fn saved(&self, query: String) -> anyhow::Result<Vec<SavedSession>> {
-        Ok(crate::session::discovery::discover_sessions(&query)?
+        let host_dir = std::env::current_dir()?;
+        Ok(SessionManager::discover(&host_dir, &query)?
             .into_iter()
             .map(|session| SavedSession {
                 id: session.id.to_string(),
@@ -1543,7 +1545,7 @@ mod tests {
             .await
             .unwrap();
         let local_choices =
-            crate::session::discovery::discover_sessions(saved.id.as_str()).unwrap();
+            SessionManager::discover(&std::env::current_dir().unwrap(), saved.id.as_str()).unwrap();
         assert_eq!(hosted_choices.len(), 1);
         assert_eq!(
             serde_json::to_value(hosted_choices).unwrap(),
@@ -2059,14 +2061,14 @@ mod tests {
         binding.stop_checkpoint_observer().await;
         let revision = binding.instance().snapshot().revision;
         let attempt = binding
-            .begin_save(super::super::save::SaveOperation::Checkpoint)
+            .begin_save(super::super::session_manager::SaveOperation::Checkpoint)
             .await;
         binding
             .complete_save(
                 attempt,
-                super::super::save::SaveOperation::Checkpoint,
+                super::super::session_manager::SaveOperation::Checkpoint,
                 1,
-                &Err(anyhow::anyhow!("test save failure")),
+                Err(&anyhow::anyhow!("test save failure")),
             )
             .await;
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -2097,14 +2099,14 @@ mod tests {
             Some(crate::runtime::attachment::SaveNotice::Warning(_))
         ));
         let attempt = binding
-            .begin_save(super::super::save::SaveOperation::Checkpoint)
+            .begin_save(super::super::session_manager::SaveOperation::Checkpoint)
             .await;
         binding
             .complete_save(
                 attempt,
-                super::super::save::SaveOperation::Checkpoint,
+                super::super::session_manager::SaveOperation::Checkpoint,
                 1,
-                &Ok(None),
+                Ok(&None),
             )
             .await;
         tokio::time::timeout(Duration::from_secs(5), async {

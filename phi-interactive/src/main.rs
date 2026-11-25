@@ -127,7 +127,7 @@ async fn main() -> anyhow::Result<()> {
         return cli::config::run(*local);
     }
     if matches!(cli.command, Some(cli::Command::List)) {
-        return cli::list::run();
+        return cli::list::run(&startup_dir);
     }
     if cli.web {
         if let Some(view) = cli::web::existing().await? {
@@ -148,37 +148,31 @@ async fn main() -> anyhow::Result<()> {
             "Gateway is not running; start phi gateway first"
         );
     }
-    let mut saved_session = None;
-    let mut session_lock = None;
-    if cli.resume && cli.session.is_none() && !cli.continue_session {
-        match cli::select_session()? {
-            Some(selected) => {
-                let (session, lock) =
-                    session::storage::SavedSessionPath::resolve_id(&selected)?.open()?;
-                saved_session = Some(session);
-                session_lock = Some(lock);
-            }
-            None => {
-                eprintln!("No session selected.");
-                return Ok(());
-            }
-        }
-    }
-    if cli.continue_session
-        && cli.session.is_none()
-        && let Ok(sessions) = session::discovery::find_recent_sessions(1)
-        && let Some(summary) = sessions.into_iter().next()
-    {
-        let (session, lock) =
-            session::storage::SavedSessionPath::resolve_id(&summary.id)?.open()?;
-        saved_session = Some(session);
-        session_lock = Some(lock);
-    }
-    if let Some(session_id) = &cli.session {
-        let (session, lock) = session::storage::SavedSessionPath::resolve(session_id)?.open()?;
-        saved_session = Some(session);
-        session_lock = Some(lock);
-    }
+    let selected_id = if cli.session.is_some() {
+        None
+    } else if cli.continue_session {
+        runtime::SessionManager::recent(&startup_dir, 1)
+            .ok()
+            .and_then(|sessions| sessions.into_iter().next())
+            .map(|summary| summary.id.to_string())
+    } else if cli.resume {
+        let Some(id) = cli::select_session(&startup_dir)? else {
+            eprintln!("No session selected.");
+            return Ok(());
+        };
+        Some(id)
+    } else {
+        None
+    };
+    let locator = cli
+        .session
+        .as_deref()
+        .map(runtime::SavedSessionLocator::IdOrPath)
+        .or_else(|| selected_id.as_deref().map(runtime::SavedSessionLocator::Id));
+    let (saved_session, session_lock) = locator
+        .map(runtime::SessionManager::open)
+        .transpose()?
+        .unzip();
     let working_directory = match &saved_session {
         Some(session) => std::path::PathBuf::from(session.working_dir.as_str()),
         None if matches!(cli.command, Some(cli::Command::Gateway { .. })) => {
@@ -263,7 +257,7 @@ async fn main() -> anyhow::Result<()> {
     );
 
     let mut session = saved_session.unwrap_or_else(|| {
-        session::new(
+        runtime::SessionManager::create(
             &cli.resolve_provider(&settings),
             &cli.resolve_model(&settings),
             settings.context_window.unwrap_or(128_000),

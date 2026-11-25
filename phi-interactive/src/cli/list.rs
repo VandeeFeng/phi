@@ -1,11 +1,12 @@
 use std::fmt::Write;
 
-use crate::session::discovery::{self, SessionSummary};
+use crate::runtime::SessionManager;
+use crate::session::discovery::SessionSummary;
 
 const SAVED_SESSION_LIMIT: usize = 10;
 
-pub(crate) fn run() -> anyhow::Result<()> {
-    let sessions = discovery::discover_sessions("")?;
+pub(crate) fn run(startup_dir: &std::path::Path) -> anyhow::Result<()> {
+    let sessions = SessionManager::recent(startup_dir, SAVED_SESSION_LIMIT)?;
     print!("{}", format_sessions(&sessions));
     Ok(())
 }

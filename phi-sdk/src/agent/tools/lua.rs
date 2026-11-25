@@ -16,16 +16,10 @@ fn lua_agent_tool(spec: ExtensionToolSpec, runtime: Arc<ExtensionRuntime>) -> Dy
             let runtime = runtime.clone();
             Box::pin(async move {
                 let args = serde_json::to_string(&args).map_err(ToolExecutionError::from_error)?;
-                let scope = crate::permission::execution_scope::OuterTurnPolicy::capture();
-                let output = tokio::task::spawn_blocking(move || {
-                    crate::permission::execution_scope::OuterTurnPolicy::with_captured(
-                        scope,
-                        || runtime.call_tool(&name, args),
-                    )
-                })
-                .await
-                .map_err(|error| tool_error(format!("lua tool task failed: {error}")))?
-                .map_err(|error| tool_error(error.to_string()))?;
+                let output = runtime
+                    .call_model_tool(name, args)
+                    .await
+                    .map_err(|error| tool_error(error.to_string()))?;
                 Ok(ToolOutput::text(output))
             })
         },
@@ -59,6 +53,47 @@ fn tool_error(message: impl Into<String>) -> ToolExecutionError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn session_info_tool_returns_bound_metadata() {
+        let path =
+            std::env::temp_dir().join(format!("phi-session-info-{}.lua", uuid::Uuid::new_v4()));
+        std::fs::write(
+            &path,
+            include_str!("../../../../examples/extensions/session-info.lua"),
+        )
+        .unwrap();
+        let runtime = Arc::new(ExtensionRuntime::try_load_with_paths(vec![path.clone()]).unwrap());
+        runtime.bind_session_readers(
+            || {
+                Box::pin(async {
+                    Ok(crate::extension::ExtensionSessionMetadata::new(
+                        "test-session".into(),
+                        1,
+                        Some("Current session".into()),
+                        None,
+                        std::env::temp_dir(),
+                    ))
+                })
+            },
+            || panic!("metadata-only tools must not read history"),
+        );
+        let toolset = crate::tools::ToolSet::from_dynamic_tools(
+            agent_tools(runtime)
+                .into_iter()
+                .map(|registration| registration.tool)
+                .collect(),
+        );
+        let mut context = rig::tool::ToolContext::new();
+        let result = toolset.execute("session_info", "{}", &mut context).await;
+        let output = result.output().render();
+        let info: serde_json::Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(info["id"], "test-session");
+        assert_eq!(info["name"], "Current session");
+        assert_eq!(info["entry_count"], 1);
+        assert!(info.get("file").is_none());
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[tokio::test]
     async fn agent_tool_delegates_to_loaded_extension_runtime() {

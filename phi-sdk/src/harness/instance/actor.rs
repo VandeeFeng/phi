@@ -160,6 +160,9 @@ pub(crate) enum AgentInstanceCommand {
         event_boundary: Option<String>,
         reply: oneshot::Sender<AgentInstanceView>,
     },
+    HistoryEntryCount {
+        reply: oneshot::Sender<usize>,
+    },
     WaitForQuiescence {
         event_boundary: Option<String>,
         reply: oneshot::Sender<Result<AgentInstanceView, AgentInstanceError>>,
@@ -408,6 +411,9 @@ impl AgentInstanceActor {
                     let _ = self.event_tx.send(AgentInstanceEvent::ViewBoundary { id });
                 }
                 let _ = reply.send(view);
+            }
+            AgentInstanceCommand::HistoryEntryCount { reply } => {
+                let _ = reply.send(self.state.transcript().entries.len());
             }
             AgentInstanceCommand::WaitForQuiescence {
                 event_boundary,

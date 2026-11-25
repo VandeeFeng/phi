@@ -17,7 +17,9 @@ impl SessionSelection {
         query: &str,
     ) -> anyhow::Result<Vec<crate::session::discovery::SessionSummary>> {
         match self {
-            Self::Embedded(_) => crate::session::discovery::discover_sessions(query),
+            Self::Embedded(workflows) => {
+                crate::runtime::SessionManager::discover(workflows.startup_dir(), query)
+            }
             Self::Hosted => current.saved_session_choices(query).await,
         }
     }

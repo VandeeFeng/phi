@@ -9,12 +9,15 @@ use crate::core::lifecycle::{
 };
 use crate::hooks::{HookControl, HookMatcher, HookOptions, HookOutput, HookResponse};
 use crate::tools::canonical_tool_name;
+use crate::transcript::TranscriptEntry;
 use crate::utils::lua::{
     create_context, isolated_lua, json_to_lua, lua_table_to_json, lua_to_json,
 };
 use mlua::{Function, Lua, RegistryKey, Table, Value};
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -25,6 +28,7 @@ pub struct LuaRuntime {
     lua: Lua,
     runtime_id: u64,
     services: ExtensionRuntimeServices,
+    session_readers: std::sync::OnceLock<SessionReaders>,
     hooks: HashMap<String, Vec<LuaHandler>>,
     hook_controls: HashMap<String, Vec<HookControl>>,
     hook_timeout: Mutex<std::time::Duration>,
@@ -53,6 +57,7 @@ struct LuaCommand {
 struct LuaTool {
     spec: ExtensionToolSpec,
     handler: RegistryKey,
+    session_metadata: bool,
 }
 
 impl LuaRuntime {
@@ -94,6 +99,7 @@ impl LuaRuntime {
             lua,
             runtime_id: NEXT_RUNTIME_ID.fetch_add(1, Ordering::Relaxed),
             services,
+            session_readers: std::sync::OnceLock::new(),
             hooks: HashMap::new(),
             hook_controls: HashMap::new(),
             hook_timeout: Mutex::new(crate::hooks::HookTimeouts::default().hook_timeout),
@@ -317,7 +323,39 @@ impl LuaRuntime {
         specs
     }
 
-    pub fn call_tool(&self, name: &str, args: String) -> mlua::Result<String> {
+    pub(super) fn bind_session_readers(
+        &self,
+        metadata: Box<SessionReader<ExtensionSessionMetadata>>,
+        history: Arc<SessionReader<Vec<TranscriptEntry>>>,
+    ) {
+        let _ = self
+            .session_readers
+            .set(SessionReaders { metadata, history });
+    }
+
+    pub(super) async fn read_tool_session(
+        &self,
+        name: &str,
+    ) -> anyhow::Result<Option<ExtensionSessionMetadata>> {
+        if !self
+            .tools
+            .get(name)
+            .is_some_and(|tool| tool.session_metadata)
+        {
+            return Ok(None);
+        }
+        match self.session_readers.get() {
+            Some(readers) => (readers.metadata)().await.map(Some),
+            None => Ok(None),
+        }
+    }
+
+    pub(super) fn call_tool_with_session(
+        &self,
+        name: &str,
+        args: String,
+        session: Option<ExtensionSessionMetadata>,
+    ) -> mlua::Result<String> {
         let tool = self
             .tools
             .get(name)
@@ -326,6 +364,9 @@ impl LuaRuntime {
         let args = serde_json::from_str::<serde_json::Value>(&args)
             .unwrap_or(serde_json::Value::String(args));
         let ctx = create_context(&self.lua, self.pending_notifications.clone())?;
+        if let Some(session) = session {
+            ctx.set("sessionManager", session.into_lua(&self.lua)?)?;
+        }
         let output: Value = handler.call((json_to_lua(&self.lua, &args)?, ctx))?;
         Ok(match lua_to_json(output)? {
             serde_json::Value::String(text) => text,
@@ -432,6 +473,12 @@ impl LuaRuntime {
                 notifications.clone(),
                 rejected.clone(),
             )?;
+        }
+        if let Some(readers) = self.session_readers.get() {
+            let session = (readers.metadata)().await.map_err(mlua::Error::external)?;
+            let manager = session.into_lua(&self.lua)?;
+            readers.install_history(&self.lua, &manager, capability_lease.active.clone())?;
+            ctx.set("sessionManager", manager)?;
         }
         let call = handler.call_async::<()>((args.to_string(), ctx)).await;
         drop(capability_lease);
@@ -549,6 +596,9 @@ impl LuaRuntime {
                         parameters,
                         override_existing: spec.get::<bool>("__phi_override").unwrap_or(false),
                     },
+                    session_metadata: spec
+                        .get::<Option<bool>>("session_metadata")?
+                        .unwrap_or_default(),
                     handler: self
                         .lua
                         .create_registry_value(spec.get::<Function>("handler")?)?,
@@ -742,6 +792,100 @@ impl LuaRuntime {
             ctx.set("process", process)?;
         }
         Ok((ctx, capability_lease))
+    }
+}
+
+/// Read-only Session metadata without Transcript content.
+pub struct ExtensionSessionMetadata {
+    id: String,
+    entry_count: usize,
+    name: Option<String>,
+    file: Option<PathBuf>,
+    directory: PathBuf,
+}
+
+impl ExtensionSessionMetadata {
+    pub fn new(
+        id: String,
+        entry_count: usize,
+        name: Option<String>,
+        file: Option<PathBuf>,
+        directory: PathBuf,
+    ) -> Self {
+        Self {
+            id,
+            entry_count,
+            name,
+            file,
+            directory,
+        }
+    }
+
+    fn into_lua(self, lua: &Lua) -> mlua::Result<Table> {
+        let manager = lua.create_table()?;
+        let id = self.id;
+        manager.set(
+            "getSessionId",
+            lua.create_function(move |_, ()| Ok(id.clone()))?,
+        )?;
+        manager.set(
+            "getSessionName",
+            lua.create_function(move |_, ()| Ok(self.name.clone()))?,
+        )?;
+        let file = self.file.map(|path| path.to_string_lossy().into_owned());
+        manager.set(
+            "getSessionFile",
+            lua.create_function(move |_, ()| Ok(file.clone()))?,
+        )?;
+        let directory = self.directory.to_string_lossy().into_owned();
+        manager.set(
+            "getSessionDir",
+            lua.create_function(move |_, ()| Ok(directory.clone()))?,
+        )?;
+        manager.set(
+            "getEntryCount",
+            lua.create_function(move |_, ()| Ok(self.entry_count))?,
+        )?;
+        Ok(manager)
+    }
+}
+
+pub type ExtensionSessionFuture<T> = Pin<Box<dyn Future<Output = anyhow::Result<T>> + Send>>;
+
+type SessionReader<T> = dyn Fn() -> ExtensionSessionFuture<T> + Send + Sync;
+
+struct SessionReaders {
+    metadata: Box<SessionReader<ExtensionSessionMetadata>>,
+    history: Arc<SessionReader<Vec<TranscriptEntry>>>,
+}
+
+impl SessionReaders {
+    fn install_history(
+        &self,
+        lua: &Lua,
+        manager: &Table,
+        active: Arc<AtomicBool>,
+    ) -> mlua::Result<()> {
+        let history = self.history.clone();
+        manager.set(
+            "getEntries",
+            lua.create_async_function(move |lua, ()| {
+                let history = history.clone();
+                let active = active.clone();
+                async move {
+                    let expired = || mlua::Error::runtime("command history capability has expired");
+                    if !active.load(Ordering::Acquire) {
+                        return Err(expired());
+                    }
+                    let entries = history().await.map_err(mlua::Error::external)?;
+                    if !active.load(Ordering::Acquire) {
+                        return Err(expired());
+                    }
+                    let value = serde_json::to_value(entries).map_err(mlua::Error::external)?;
+                    json_to_lua(&lua, &value)
+                }
+            })?,
+        )
     }
 }
 
@@ -1963,7 +2107,7 @@ register_tool("counter", {
                 crate::core::lifecycle::LifecycleEventKind::SessionStart,
             ))
             .await?;
-        let output = runtime.call_tool("counter", "{}".to_string())?;
+        let output = runtime.call_tool_with_session("counter", "{}".to_string(), None)?;
 
         let output =
             serde_json::from_str::<serde_json::Value>(&output).map_err(mlua::Error::external)?;
@@ -2655,7 +2799,10 @@ register_keybinding("ctrl+e", {
         runtime
             .emit(&LifecycleEvent::new(LifecycleEventKind::AgentStart))
             .await?;
-        assert_eq!(runtime.call_tool("test", "{}".into())?, "tool output");
+        assert_eq!(
+            runtime.call_tool_with_session("test", "{}".into(), None)?,
+            "tool output"
+        );
         assert_eq!(
             runtime
                 .format_tool_display("test", "{}")?

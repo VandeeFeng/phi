@@ -4,7 +4,7 @@ use phi_sdk::transcript::Transcript;
 use phi_sdk::workspace::session_scope_dir;
 
 use super::workflow::{WorkflowRecord, WorkflowState};
-use super::{AgentMessage, Session, TranscriptEntryKind};
+use super::{AgentMessage, SavedBoundary, Session, TranscriptEntryKind};
 use crate::file_lock::FileLock;
 use crate::session::{discovery, journal};
 
@@ -36,14 +36,14 @@ fn session_file_name(session: &Session) -> String {
     format!("{timestamp}-{}.jsonl", session.id)
 }
 
-pub fn save_session(session: &Session) -> anyhow::Result<()> {
+pub(crate) fn save_session(session: &Session) -> anyhow::Result<Option<SavedBoundary>> {
     save_session_with_transcript(session, &session.transcript)
 }
 
-pub fn save_session_with_transcript(
+pub(crate) fn save_session_with_transcript(
     session: &Session,
     transcript: &Transcript,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<SavedBoundary>> {
     session.validate_storage()?;
     transcript.validate_switch_snapshots()?;
     anyhow::ensure!(
@@ -59,7 +59,7 @@ fn save_session_at_path(
     session: &Session,
     transcript: &Transcript,
     path: &Path,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<SavedBoundary>> {
     let retains_metadata = session.is_delegated()
         || !session.children.is_empty()
         || !session.workflow_run_ids.is_empty();
@@ -77,8 +77,7 @@ fn save_session_at_path(
         )
     });
     if !retains_metadata && !has_conversation {
-        journal::remove_empty_checkpoint(path)?;
-        return Ok(());
+        return journal::remove_empty_checkpoint(path);
     }
     if !retains_metadata
         && !path.exists()
@@ -93,12 +92,12 @@ fn save_session_at_path(
             )
         })
     {
-        return Ok(());
+        return Ok(None);
     }
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    journal::append_or_checkpoint_session(path, session, transcript)
+    journal::append_or_checkpoint_session(path, session, transcript).map(Some)
 }
 
 #[derive(Clone)]

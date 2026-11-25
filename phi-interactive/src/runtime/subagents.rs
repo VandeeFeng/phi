@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use crate::runtime::SessionManager;
 use crate::session::Session;
 #[cfg(test)]
 use phi_sdk::agent_instance::AgentInstanceId;
@@ -75,7 +76,7 @@ impl ChildRuntimePolicy {
             )
         })?;
         let parent_session = parent.session().await;
-        let mut child = crate::session::new(
+        let mut child = SessionManager::create(
             &parent_session.provider,
             &parent_session.model,
             parent_session.context_window,

@@ -225,4 +225,4 @@ Instance contracts and execution live together in `src/harness/instance/`; Manag
 | Definition and model-tool adaptation | [agent/custom.rs](../phi-sdk/src/agent/custom.rs), [tools/agent.rs](../phi-sdk/src/agent/tools/agent.rs) |
 | Application Session associations/transitions | [runtime/associations.rs](../phi-interactive/src/runtime/associations.rs), [session.rs](../phi-interactive/src/runtime/session.rs) |
 | Application runtime preparation and delegated association | [runtime/factory.rs](../phi-interactive/src/runtime/factory.rs), [subagents.rs](../phi-interactive/src/runtime/subagents.rs) |
-| Checkpoints and durable files | [runtime/save.rs](../phi-interactive/src/runtime/save.rs), [session/](../phi-interactive/src/session/) |
+| Checkpoints and durable files | [SessionManager](../phi-interactive/src/runtime/session_manager.rs), [SessionAssociations](../phi-interactive/src/runtime/associations.rs), [session/](../phi-interactive/src/session/) |

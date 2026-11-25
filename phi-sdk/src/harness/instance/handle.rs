@@ -451,6 +451,24 @@ impl AgentInstance {
         Ok(self.view().await?.transcript)
     }
 
+    /// Counts canonical history entries without copying the Transcript.
+    pub async fn history_entry_count(&self) -> Result<usize, AgentInstanceError> {
+        if let Some(view) = self.final_view.get() {
+            return Ok(view.transcript.entries.len());
+        }
+        match self
+            .request(|reply| AgentInstanceCommand::HistoryEntryCount { reply })
+            .await
+        {
+            Ok(count) => Ok(count),
+            Err(error) => self
+                .final_view
+                .get()
+                .map(|view| view.transcript.entries.len())
+                .ok_or(error),
+        }
+    }
+
     pub async fn view(&self) -> Result<AgentInstanceView, AgentInstanceError> {
         self.read_view(None).await
     }

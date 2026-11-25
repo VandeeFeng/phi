@@ -30,8 +30,8 @@ mod workspace;
 use components::panel::{activities, mcp};
 pub(crate) use components::permission::confirm_hook_workspace;
 pub(crate) use components::picker::session::{
-    RESUME_PICKER_MAX_VISIBLE, ResumeDeleteOutcome, ResumePickerAction, delete_resume_candidate,
-    handle_resume_picker_input, resume_picker, session_label, short_time,
+    RESUME_PICKER_MAX_VISIBLE, ResumePickerAction, handle_resume_picker_input,
+    resume_picker_from_summaries, session_label, short_time,
 };
 pub(crate) use memory::{MemoryAdministration, MemoryNotice, RewindAnnotations, TapeReview};
 pub(crate) use state::PickerState as UiPickerState;

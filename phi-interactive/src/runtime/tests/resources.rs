@@ -459,9 +459,11 @@ async fn saved_session_operations_share_process_policy_without_starting_agents()
     crate::session::storage::save_session(&session).unwrap();
     let path = crate::session::storage::session_path(&session);
     for query in ["", session.id.as_str()] {
-        let expected =
-            serde_json::to_value(crate::session::discovery::discover_sessions(query).unwrap())
-                .unwrap();
+        let expected = serde_json::to_value(
+            crate::runtime::SessionManager::discover(&std::env::current_dir().unwrap(), query)
+                .unwrap(),
+        )
+        .unwrap();
         assert!(
             expected
                 .as_array()
@@ -532,6 +534,21 @@ register_command("wait", {
   handler = function(args, ctx)
     ctx.wait_for_idle()
     ctx.agent.send_user_message(args)
+  end,
+})
+local read_entries
+register_command("entry-count", {
+  handler = function(_, ctx)
+    read_entries = ctx.sessionManager.getEntries
+    local count = #read_entries()
+    assert(count == ctx.sessionManager.getEntryCount())
+    assert(count > 0)
+  end,
+})
+register_command("check-expired", {
+  handler = function(_, ctx)
+    local ok, err = pcall(read_entries)
+    assert(not ok and tostring(err):find("history capability has expired", 1, true))
   end,
 })
 "#,
@@ -612,6 +629,20 @@ register_command("wait", {
             .await
             .unwrap(),
         Some(ExtensionCommandOutcome::Completed(None))
+    );
+    assert_eq!(
+        agent_session
+            .run_extension_command("entry-count", "")
+            .await
+            .unwrap(),
+        Some(ExtensionCommandOutcome::Completed(None)),
+    );
+    assert_eq!(
+        agent_session
+            .run_extension_command("check-expired", "")
+            .await
+            .unwrap(),
+        Some(ExtensionCommandOutcome::Completed(None)),
     );
     assert!(
         agent_session

@@ -2,24 +2,25 @@
 //! SDK membership remains owned by AgentManager.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 
-use phi_sdk::agent_instance::{AgentInstanceId, AgentInstanceStatus};
-use phi_sdk::agent_manager::AgentManager;
+use phi_sdk::PhiEvent;
+use phi_sdk::agent_instance::{AgentInstanceEvent, AgentInstanceId, AgentInstanceStatus};
+use phi_sdk::agent_manager::{AgentFinalizationStatus, AgentManager};
 use phi_sdk::lifecycle::SessionEndReason;
+use tokio::sync::{Notify, broadcast, watch};
 
+#[cfg(test)]
+use crate::runtime::SavedSessionLocator;
+use crate::runtime::SessionManager;
 use crate::session::{Session, storage};
 
-use super::save::{AgentSessions, SessionCheckpoints};
 #[cfg(test)]
 use super::session::AgentSessionSnapshot;
 use super::session::{AgentSession, SessionNotices};
+use super::session_manager::{SaveOperation, SessionPersistence};
 use super::{PreparedAgentRuntime, RuntimePreparation, RuntimeRebuildOptions};
-
-pub(crate) enum SavedSessionLocator<'a> {
-    Id(&'a str),
-    IdOrPath(&'a str),
-}
+use crate::session::SavedBoundary;
 
 #[derive(Debug)]
 pub(crate) struct ActiveSessionDeletion(AgentInstanceId);
@@ -36,12 +37,87 @@ impl std::fmt::Display for ActiveSessionDeletion {
 
 impl std::error::Error for ActiveSessionDeletion {}
 
+enum CheckpointTrigger {
+    Explicit,
+    Observer,
+}
+
+async fn checkpoint(
+    agent_session: &AgentSession,
+    trigger: CheckpointTrigger,
+) -> anyhow::Result<()> {
+    let _checkpoint = agent_session.checkpoint_guard().await;
+    let operation = SaveOperation::Checkpoint;
+    let attempt = agent_session.begin_save(operation).await;
+    let mut result = agent_session.checkpoint_history().await;
+    let mut attempts = 1;
+    if matches!(trigger, CheckpointTrigger::Observer) && result.is_err() {
+        tokio::task::yield_now().await;
+        attempts += 1;
+        result = agent_session.checkpoint_history().await;
+    }
+    agent_session
+        .complete_save(attempt, operation, attempts, result.as_ref())
+        .await;
+    result.map(|_| ())
+}
+
+async fn watch_checkpoints(
+    mut events: broadcast::Receiver<AgentInstanceEvent>,
+    agent_session: Weak<AgentSession>,
+    checkpoint_requested: Arc<Notify>,
+    mut finalization: watch::Receiver<AgentFinalizationStatus>,
+    associations: Weak<SessionAssociations>,
+) {
+    checkpoint_requested.notify_one();
+    loop {
+        let should_save = tokio::select! {
+            changed = finalization.changed() => {
+                if changed.is_err() { break; }
+                finalization.borrow_and_update();
+                true
+            },
+            _ = checkpoint_requested.notified() => true,
+            event = events.recv() => {
+                match event {
+                    Ok(AgentInstanceEvent::Phi(envelope)) => matches!(
+                        envelope.event,
+                        PhiEvent::TurnFinished { .. } | PhiEvent::TurnFailed { .. }
+                    ),
+                    Ok(AgentInstanceEvent::HistoryChanged | AgentInstanceEvent::RunCancelled { .. } | AgentInstanceEvent::Subagent(_))
+                    | Err(broadcast::error::RecvError::Lagged(_))
+                    | Ok(AgentInstanceEvent::Stopped) => true,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                    _ => false,
+                }
+            },
+        };
+        if should_save {
+            let Some(agent_session) = agent_session.upgrade() else {
+                break;
+            };
+            let Some(owner) = associations.upgrade() else {
+                break;
+            };
+            if agent_session.instance().finalization().is_some() {
+                if owner.finalize_agent_session(&agent_session).await.is_ok() {
+                    break;
+                }
+            } else {
+                drop(owner);
+                let _ = checkpoint(&agent_session, CheckpointTrigger::Observer).await;
+            }
+        }
+    }
+}
+
+type AgentSessions = RwLock<HashMap<AgentInstanceId, Arc<AgentSession>>>;
+
 pub(crate) struct SessionAssociations {
     manager: AgentManager,
     workflows: Arc<phi_sdk::workflow::WorkflowRuntime>,
     membership: tokio::sync::Mutex<()>,
     agent_sessions: Arc<AgentSessions>,
-    checkpoints: Arc<SessionCheckpoints>,
     session_locks: RwLock<HashMap<AgentInstanceId, crate::session::storage::SessionLock>>,
     retired_notices: Mutex<Vec<SessionNotices>>,
 }
@@ -82,8 +158,8 @@ impl SessionCreation {
 impl SessionAdmission {
     fn reserve(&mut self) -> anyhow::Result<()> {
         ensure_master_candidate(&mut self.session, &self.prepared)?;
-        if self.lock.is_none() && (self.persist || storage::session_path(&self.session).exists()) {
-            self.lock = Some(storage::lock_session(&self.session)?);
+        if self.lock.is_none() {
+            self.lock = SessionManager::reserve(&self.session, self.persist.into())?;
         }
         Ok(())
     }
@@ -217,8 +293,7 @@ impl SessionAccess {
         } else {
             let session_id = link.child_session_id.clone();
             let session =
-                tokio::task::spawn_blocking(move || storage::load_session_id(&session_id))
-                    .await??;
+                tokio::task::spawn_blocking(move || SessionManager::read(&session_id)).await??;
             super::SubagentView {
                 link,
                 session,
@@ -652,13 +727,9 @@ impl SessionAssociations {
         let session_lock = tokio::task::spawn_blocking({
             let session = session.clone();
             move || {
-                let path = storage::session_path(&session);
-                let lock = (persist || path.exists())
-                    .then(|| storage::lock_session(&session))
-                    .transpose()?;
-                if persist {
-                    storage::save_session(&session)?;
-                }
+                let persistence = SessionPersistence::from(persist);
+                let lock = SessionManager::reserve(&session, persistence)?;
+                SessionManager::save_if_persistent(&session, persistence)?;
                 Ok::<_, anyhow::Error>(lock)
             }
         })
@@ -694,7 +765,6 @@ impl SessionAssociations {
     ) -> Arc<Self> {
         let agent_sessions = Arc::new(RwLock::new(HashMap::new()));
         Arc::new(Self {
-            checkpoints: SessionCheckpoints::new(),
             manager,
             workflows,
             membership: tokio::sync::Mutex::new(()),
@@ -705,17 +775,24 @@ impl SessionAssociations {
     }
 
     async fn observe(self: &Arc<Self>, agent_session: &Arc<AgentSession>) {
-        self.checkpoints
-            .observe(agent_session, Arc::downgrade(self))
-            .await;
+        let task = tokio::spawn(watch_checkpoints(
+            agent_session.instance().subscribe(),
+            Arc::downgrade(agent_session),
+            agent_session.checkpoint_wakeup(),
+            agent_session
+                .instance()
+                .subscribe_finalization()
+                .expect("Session association requires SDK registration"),
+            Arc::downgrade(self),
+        ));
+        agent_session.install_checkpoint_observer(task).await;
     }
 
     async fn checkpoint_transcript(&self, id: &AgentInstanceId) -> anyhow::Result<()> {
         let agent_session = self
             .find(id)?
             .ok_or_else(|| anyhow::anyhow!("missing Session association for agent `{id}`"))?;
-        let checkpoints = self.checkpoints.clone();
-        tokio::spawn(async move { checkpoints.checkpoint(&agent_session).await })
+        tokio::spawn(async move { checkpoint(&agent_session, CheckpointTrigger::Explicit).await })
             .await
             .map_err(|error| anyhow::anyhow!("Session checkpoint task failed: {error}"))?
     }
@@ -725,7 +802,7 @@ impl SessionAssociations {
         if self.find(&id)?.is_some() {
             return Err(ActiveSessionDeletion(id).into());
         }
-        storage::delete_session(id.as_str())
+        SessionManager::delete(id.as_str())
     }
 
     fn register_agent_session(
@@ -862,24 +939,18 @@ impl SessionAssociations {
         {
             return Ok(None);
         }
-        let attempt = agent_session
-            .begin_save(super::save::SaveOperation::Finalization)
-            .await;
+        let operation = SaveOperation::Finalization;
+        let attempt = agent_session.begin_save(operation).await;
         let result = self.save_final_session(agent_session).await;
-        let boundary = result
-            .as_ref()
-            .map_err(|error| anyhow::anyhow!(error.to_string()))
-            .map(|session| agent_session.saved_boundary(session));
         agent_session
             .complete_save(
                 attempt,
-                super::save::SaveOperation::Finalization,
+                operation,
                 1,
-                &boundary,
+                result.as_ref().map(|(_, boundary)| boundary),
             )
             .await;
-        boundary?;
-        let session = result?;
+        let (session, _) = result?;
         {
             let mut notices = self
                 .retired_notices
@@ -892,7 +963,10 @@ impl SessionAssociations {
         Ok(Some(session))
     }
 
-    async fn save_final_session(&self, agent_session: &AgentSession) -> anyhow::Result<Session> {
+    async fn save_final_session(
+        &self,
+        agent_session: &AgentSession,
+    ) -> anyhow::Result<(Session, Option<SavedBoundary>)> {
         let instance = agent_session.instance();
         let finalization = instance
             .finalization()
@@ -902,11 +976,9 @@ impl SessionAssociations {
                 && finalization.instance_id == *instance.id(),
             "registration finalization identity mismatch"
         );
-        anyhow::ensure!(
-            finalization.cleanup_error.is_none(),
-            "SDK finalization failed: {}",
-            finalization.cleanup_error.unwrap_or_default()
-        );
+        if let Some(error) = finalization.cleanup_error {
+            anyhow::bail!("SDK finalization failed: {error}");
+        }
         let view = finalization
             .view
             .ok_or_else(|| anyhow::anyhow!("final canonical recovery is unavailable"))?;

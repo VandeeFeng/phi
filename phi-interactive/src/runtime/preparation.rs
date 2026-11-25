@@ -15,6 +15,7 @@ use crate::runtime::{
     AgentInstanceBuildOptions, AgentRuntimeFactory, PhiBuildOptions, PreparedAgentRuntime,
     RuntimePreparation, RuntimeRebuildOptions, RuntimeResources, SessionAccess,
 };
+use crate::runtime::{SavedSessionLocator, SessionManager};
 use crate::session::Session;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -118,6 +119,7 @@ pub(crate) struct ModelChoices {
     configuration: Arc<RuntimeConfiguration>,
 }
 
+/// Application Session workflows and read-only queries over accepted bindings.
 #[derive(Clone)]
 pub(crate) struct SessionWorkflows {
     sessions: Arc<super::associations::SessionAssociations>,
@@ -399,7 +401,7 @@ impl ConfigurationGeneration {
     }
 
     fn new_session(&self, current: &Session, runtime: &EffectiveSwitch) -> anyhow::Result<Session> {
-        let mut session = crate::session::new(
+        let mut session = SessionManager::create(
             &runtime.provider,
             &runtime.model,
             current.context_window,
@@ -876,6 +878,27 @@ impl RuntimePreparation {
 }
 
 impl SessionWorkflows {
+    pub(super) fn startup_dir(&self) -> &std::path::Path {
+        &self.configuration.startup_dir
+    }
+
+    async fn recover_saved(
+        &self,
+        locator: SavedSessionLocator<'_>,
+    ) -> anyhow::Result<(Session, Option<crate::session::storage::SessionLock>)> {
+        let saved = SessionManager::locate_saved(locator)?;
+        if let Some(agent) = self
+            .sessions
+            .open_existing(&AgentInstanceId::new(saved.id()))?
+        {
+            let session = agent.recovery().await?.session;
+            saved.validate(&session)?;
+            return Ok((session, None));
+        }
+        let (session, lock) = saved.open()?;
+        Ok((session, Some(lock)))
+    }
+
     pub(crate) fn remote_host(&self, persist: bool) -> impl phi_remote::RemoteHost + use<> {
         super::gateway::GatewaySessions::new(
             self.sessions.clone(),
@@ -897,30 +920,6 @@ impl SessionWorkflows {
         })
     }
 
-    async fn load_saved_session(
-        &self,
-        locator: crate::runtime::SavedSessionLocator<'_>,
-    ) -> anyhow::Result<(Session, Option<crate::session::storage::SessionLock>)> {
-        use crate::session::storage::SavedSessionPath;
-
-        let path = match locator {
-            crate::runtime::SavedSessionLocator::Id(id) => SavedSessionPath::resolve_id(id)?,
-            crate::runtime::SavedSessionLocator::IdOrPath(locator) => {
-                SavedSessionPath::resolve(locator)?
-            }
-        };
-        if let Some(agent) = self
-            .sessions
-            .open_existing(&AgentInstanceId::new(path.id()))?
-        {
-            let session = agent.recovery().await?.session;
-            path.validate(&session)?;
-            return Ok((session, None));
-        }
-        let (session, lock) = path.open()?;
-        Ok((session, Some(lock)))
-    }
-
     pub(crate) async fn start_saved_session(
         &self,
         id: &str,
@@ -934,8 +933,7 @@ impl SessionWorkflows {
         id: &str,
         persist: bool,
     ) -> anyhow::Result<super::associations::SessionCreation> {
-        let (mut session, lock) =
-            crate::session::storage::SavedSessionPath::resolve_id(id)?.open()?;
+        let (mut session, lock) = SessionManager::open(SavedSessionLocator::Id(id))?;
         let policy = self.configuration.snapshot();
         let source = policy.settings_manager.clone();
         let policy = policy.load_for_session(&session, &source)?;
@@ -997,7 +995,7 @@ impl SessionWorkflows {
             policy = policy.bind_settings(directory)?;
             policy.settings = policy.settings_manager.settings();
         }
-        let mut session = crate::session::new(
+        let mut session = SessionManager::create(
             &policy.cli.resolve_provider(&policy.settings),
             &policy.cli.resolve_model(&policy.settings),
             policy.settings.context_window.unwrap_or(128_000),
@@ -1189,7 +1187,7 @@ impl SessionWorkflows {
         }
         let policy = self.configuration.snapshot();
         let current = current_agent.session().await;
-        let (mut target, lock) = self.load_saved_session(target).await?;
+        let (mut target, lock) = self.recover_saved(target).await?;
         if target.id.as_str() == current_id.as_str() {
             return Ok(AcceptedTransition::capture(self, current_agent, None).await);
         }
@@ -1227,10 +1225,10 @@ impl SessionWorkflows {
         let (mut session, lock) = if same_session {
             (current.recovery().await?.session, None)
         } else {
-            self.load_saved_session(crate::runtime::SavedSessionLocator::Id(target_id))
+            self.recover_saved(SavedSessionLocator::Id(target_id))
                 .await?
         };
-        let entry_id = target_entry_for_anchor(&session, anchor_entry_id)
+        let entry_id = SessionManager::anchor_entry(&session, anchor_entry_id)
             .ok_or_else(|| anyhow::anyhow!("No assistant entry found for selected anchor."))?;
         if same_session {
             let accepted = self
@@ -1307,60 +1305,6 @@ impl AcceptedTransition {
             navigation_error,
         }
     }
-}
-
-fn target_entry_for_anchor(session: &Session, anchor_entry_id: &str) -> Option<String> {
-    if session
-        .entries
-        .iter()
-        .any(|entry| entry.id == anchor_entry_id && is_openable_assistant_entry(entry))
-    {
-        return Some(anchor_entry_id.to_string());
-    }
-    let mut roots = Vec::new();
-    let mut children =
-        std::collections::HashMap::<&str, Vec<&crate::session::TranscriptEntry>>::new();
-    for entry in &session.entries {
-        if let Some(parent) = entry.parent_id.as_deref() {
-            children.entry(parent).or_default().push(entry);
-        } else {
-            roots.push(entry);
-        }
-    }
-    let mut queue = if anchor_entry_id == session.id.as_str() {
-        roots
-    } else {
-        children.get(anchor_entry_id).cloned().unwrap_or_default()
-    };
-    let mut index = 0;
-    while index < queue.len() {
-        let entry = queue[index];
-        index += 1;
-        if is_openable_assistant_entry(entry) {
-            return Some(entry.id.to_string());
-        }
-        if let Some(descendants) = children.get(entry.id.as_str()) {
-            queue.extend(descendants);
-        }
-    }
-    None
-}
-
-fn is_openable_assistant_entry(entry: &crate::session::TranscriptEntry) -> bool {
-    let crate::session::TranscriptEntryKind::Message {
-        message:
-            crate::session::AgentMessage::Assistant {
-                content,
-                stop_reason,
-                ..
-            },
-    } = &entry.kind
-    else {
-        return false;
-    };
-    content.iter().any(|block| {
-        matches!(block, crate::session::ContentBlock::Text { text, ..  } if !text.trim().is_empty())
-    }) || stop_reason == "aborted"
 }
 
 #[cfg(test)]
@@ -1888,22 +1832,22 @@ pub(crate) mod tests {
         );
         let sibling = session.leaf_id.clone().unwrap();
         assert_eq!(
-            target_entry_for_anchor(&session, user.as_str()),
+            SessionManager::anchor_entry(&session, user.as_str()),
             Some(sibling.to_string())
         );
         assert_eq!(
-            target_entry_for_anchor(&session, session.id.as_str()),
+            SessionManager::anchor_entry(&session, session.id.as_str()),
             Some(sibling.to_string())
         );
         assert_eq!(
-            target_entry_for_anchor(&session, empty.as_str()),
+            SessionManager::anchor_entry(&session, empty.as_str()),
             Some(aborted.to_string())
         );
         assert_eq!(
-            target_entry_for_anchor(&session, aborted.as_str()),
+            SessionManager::anchor_entry(&session, aborted.as_str()),
             Some(aborted.to_string())
         );
-        assert_eq!(target_entry_for_anchor(&session, "missing"), None);
+        assert_eq!(SessionManager::anchor_entry(&session, "missing"), None);
     }
 
     mod configuration {

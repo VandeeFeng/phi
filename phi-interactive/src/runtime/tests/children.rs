@@ -601,8 +601,8 @@ async fn parent_checkpoints_child_link_and_canonical_history() {
     assert_eq!(saved_child.agent_kind, child.agent_kind);
     assert!(saved_child.transcript.entries.is_empty());
     let empty_saved = child_session.checkpoint_history().await.unwrap().unwrap();
-    assert_eq!(empty_saved.agent_kind, child.agent_kind);
-    assert!(empty_saved.transcript.entries.is_empty());
+    assert_eq!(empty_saved.leaf_id, None);
+    assert_eq!(empty_saved.entry_count, 0);
     child_session
         .instance()
         .submit(phi_sdk::turn::TurnPrompt {
@@ -631,7 +631,10 @@ async fn parent_checkpoints_child_link_and_canonical_history() {
     );
     let failed_final = child_session.save_observation().await;
     let done = failed_final.finalization.as_ref().unwrap();
-    assert_eq!(done.operation, super::save::SaveOperation::Finalization);
+    assert_eq!(
+        done.operation,
+        super::session_manager::SaveOperation::Finalization
+    );
     assert_eq!(done.attempts, 1);
     assert!(done.error.is_some());
     assert!(
@@ -680,7 +683,10 @@ async fn parent_checkpoints_child_link_and_canonical_history() {
     let finalized = child_session.save_observation().await;
     assert_eq!(finalized.association_id, failed_final.association_id);
     let done = finalized.finalization.unwrap();
-    assert_eq!(done.operation, super::save::SaveOperation::Finalization);
+    assert_eq!(
+        done.operation,
+        super::session_manager::SaveOperation::Finalization
+    );
     assert!(done.error.is_none());
     assert_eq!(
         done.saved_boundary.unwrap().leaf_id,

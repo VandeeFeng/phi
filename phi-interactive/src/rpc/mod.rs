@@ -456,8 +456,10 @@ impl RpcSession {
                     Ok(root) => {
                         self.attach(root.clone())?;
                         let view = root.current_runtime_view().await;
+                        let instance = root.instance();
+                        let session_id = instance.id().as_str();
                         self.root = Some(root.clone());
-                        self.emit(Outgoing::control(id, Ok(json!({"version":VERSION,"session_id":root.instance().id(),"runtime":controls::identity(&view)}))))
+                        self.emit(Outgoing::control(id, Ok(json!({"version":VERSION,"session_id":session_id,"runtime":controls::identity(&view)}))))
                     }
                     Err(error) => {
                         self.emit(Outgoing::control(id, Err(error.clone())))?;

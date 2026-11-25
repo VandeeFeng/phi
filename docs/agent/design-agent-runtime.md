@@ -12,7 +12,8 @@ main: configuration, composition and process finalization
   `-- gateway: hosted Sessions for local TUI/Web clients
           |
           v
-application runtime: preparation, Session associations, checkpoints
+application runtime: SessionWorkflows and live SessionAssociations
+  `-- SessionManager: Session initialization, recovery and persistence
           |
           v
 SDK AgentManager: harness management, relationships and inter-Agent communication
@@ -30,7 +31,9 @@ SDK ownership is defined in [harness responsibility boundaries](../design-harnes
 | --- | --- | --- |
 | AgentRuntimeFactory | Complete isolated candidates and matching resources | Active Session, scheduling or commit |
 | RuntimePreparation | Candidate preparation, accepted resource/default generations and child preparation policy | Universal operation forwarding or execution |
-| SessionAssociations | Application bindings, transitions, locks and finalization | A second SDK membership authority |
+| SessionManager | Session data initialization, saved lookup/open/delete, lock acquisition and checkpoint writes | Live lookup, lifecycle hooks or Agent startup/switch/stop |
+| SessionWorkflows | Resolve new/saved intent, select live or disk recovery and prepare transitions | SDK scheduling or persistence implementation |
+| SessionAssociations | Live bindings, transitions, lock lifetime, checkpoint triggers/retries and finalization | A second SDK membership authority |
 | AgentSession | Session metadata, matching resources, transition/checkpoint gates and persistence obligations | Another live Transcript or execution loop |
 | AgentAttachment / SessionAccess | Scoped internal access and coherent observations | Agent lifetime or implicit cancellation on drop |
 | Mode adapters | Admission/exit policy, wire conversion or presentation | Canonical execution/history or persistence authority |
@@ -85,7 +88,7 @@ The transition gate serializes replacement and coherent reads; the checkpoint ga
 
 ### Creation, open and resume
 
-SessionWorkflows resolves new/saved intent, validates origin/identity, prepares a complete candidate and acquires the applicable lock before registration. Association and checkpoint/finalization observers are installed before SessionStart. Failure after registration requires compensation; preparation alone is not ready access.
+SessionWorkflows resolves new/saved intent, choosing live recovery through SessionAssociations or disk open through SessionManager. It validates origin/identity and prepares a complete candidate. The applicable lock is acquired before registration and retained by SessionAssociations through successful finalization. Association and checkpoint/finalization observers are installed before SessionStart. Failure after registration requires compensation; preparation alone is not ready access.
 
 First process runtime emits Startup, whether fresh or restored. In-process new/resume use their own reasons. Stopped delegated Session execution remains rejected until validated reconstruction is supported; historical reads and scoped live child views remain available. Durable IDs identify data, not executable caller-authored Sessions.
 
@@ -176,7 +179,7 @@ Reload prepares/accepts one selected instance and publishes a new default genera
 
 ## Application Session and persistence
 
-AgentSession creates checkpoint representations from canonical SDK history. Each association writes only its own file. Automatic checkpoints retry once; explicit accepted checkpoints survive waiter loss. Permission and finalization retry obligations remain distinct.
+SessionAssociations schedules checkpoints from SDK events or explicit requests. AgentSession captures canonical SDK history under the transition gate; SessionManager writes the supplied data to that Session's file. Automatic checkpoints retry once; explicit accepted checkpoints survive waiter loss. Permission and finalization retry obligations remain distinct.
 
 The JSONL metadata requires `version`, validated against the journal's `SESSION_VERSION` during metadata deserialization, including discovery and append-cursor scanning. Unversioned and unsupported formats are rejected without implicit migration. Entries persist Phi-owned content, execution facts and supported replay metadata, not complete Rig assistant messages, Origin or fingerprints. Session format authority remains with the application journal; Rig wire adaptation is transient.
 
@@ -192,7 +195,7 @@ AllowAlways first commits SDK permission state, then application accounting reco
 
 Nonpersistent checkpoints update projections without claiming a saved file. Linked/delegated metadata-only Sessions can still require real files. Invocations retain the instance's creation file. Failed writes never rewrite outcomes or redeliver messages.
 
-See [checkpoints and save observations](../../phi-interactive/src/runtime/save.rs), [Session writes](../../phi-interactive/src/runtime/session.rs) and [storage](../../phi-interactive/src/session/storage.rs).
+See [checkpoint orchestration](../../phi-interactive/src/runtime/associations.rs), [Session capture](../../phi-interactive/src/runtime/session.rs), [SessionManager](../../phi-interactive/src/runtime/session_manager.rs) and [storage](../../phi-interactive/src/session/storage.rs).
 
 ### Stop, finalization and retry
 
@@ -266,7 +269,7 @@ UI consumes owned snapshots, coherent recovery and bounded events. It never owns
 | Candidate preparation and Session workflows | [preparation.rs](../../phi-interactive/src/runtime/preparation.rs) |
 | Candidate construction | [factory.rs](../../phi-interactive/src/runtime/factory.rs) |
 | Associations/transitions/cleanup | [associations.rs](../../phi-interactive/src/runtime/associations.rs) |
-| Session/resources/checkpoints | [session.rs](../../phi-interactive/src/runtime/session.rs), [save.rs](../../phi-interactive/src/runtime/save.rs) |
+| Session resources and checkpoints | [session.rs](../../phi-interactive/src/runtime/session.rs), [associations.rs](../../phi-interactive/src/runtime/associations.rs), [session_manager.rs](../../phi-interactive/src/runtime/session_manager.rs) |
 | Scoped access | [attachment.rs](../../phi-interactive/src/runtime/attachment.rs) |
 | Descendant preparation | [subagents.rs](../../phi-interactive/src/runtime/subagents.rs) |
 | RPC adapter | [rpc/](../../phi-interactive/src/rpc/) |

@@ -259,6 +259,12 @@ Command invocations can receive a scoped `ExtensionPromptSubmitter`. Lua exposes
 
 Extension process effects require trusted source, declared executable/context, command permission and sandbox policy together. Permission can restrict a capability, never expand it. Capabilities are invocation-scoped; display handlers stay side-effect free. See [extension implementation](../phi-sdk/src/extension/).
 
+### Lua Session access
+
+A host can bind separate metadata and history readers to a Lua generation. Bound commands and tools opting in with `session_metadata = true` receive a metadata snapshot. AgentInstance counts canonical entries without copying the Transcript. Hooks, keybindings and unbound invocations receive no Session manager.
+
+Only command contexts supply `getEntries()`. It reads live history on demand, and a retained getter stops working when the invocation ends or is cancelled. It returns a copy, not mutable access to the Transcript. Commands and tools share the generation VM, so already-returned Lua data is not isolated. See [extension authoring](../examples/extensions/README.md#read-the-current-session).
+
 ## MCP
 
 MCP is an optional extension capability under the same registry. There is no `MCP` model tool. The Phi-governed ToolSearch loads deferred tools for direct calls; Codemode independently discovers and calls them. MCP activation, discovery-tool availability, exposure and invocation permission are independent. Removing ToolSearch does not stop connections or withdraw loaded declarations. Delegated capability availability fails closed when matching metadata/settings remove authority.

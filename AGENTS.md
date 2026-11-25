@@ -10,7 +10,9 @@ hooks execute registered extension handlers at lifecycle boundaries and return o
 hook subsystem owns registration and local handler scheduling/execution
 Agent runtime applies hook outcomes and owns the main execution flow
 AgentManager owns SDK membership and Agent orchestration
-application runtime owns preparation, Session associations and persistence
+SessionManager owns application Session data and persistence
+SessionWorkflows owns preparation and transition intent
+SessionAssociations owns live bindings, lock lifetime and lifecycle coordination
 main owns process composition and finalization
 attachments own scoped access, never Agents
 UI state owns projection and interaction
@@ -47,7 +49,7 @@ Before modifying a crate, read its local `AGENTS.md`:
 - `phi-codemode` owns isolated JavaScript execution, host bridging, limits and cancellation, not Agents, Sessions, permissions or persistence.
 - MCP and Lua are always compiled. Runtime configuration controls capability activation and resource loading.
 - `AgentInstance` is the addressable live execution resource and the sole owner of mutable execution state and the canonical live Transcript.
-- SDK AgentManager owns instance membership/delegation. Application runtime modules own preparation, Session associations, boundaries and persistence; main owns process finalization. Do not recreate a universal application facade.
+- SDK AgentManager owns instance membership/delegation. Application SessionManager initializes and restores Session data, discovers saved Sessions and writes checkpoints; it never starts, switches or stops an Agent. SessionWorkflows prepares transitions; SessionAssociations coordinates live bindings, lock lifetime and lifecycle. Main owns process finalization. Do not recreate a universal application facade.
 - `AgentAttachment` and `SessionAccess` provide scoped internal access; dropping them never implicitly stops an Agent.
 - Keep SDK/application semantics independent of mode adapters; expose only supported workflows. See [transport and wire boundaries](docs/agent/design-agent-runtime.md#transport-adapters-and-access-boundary).
 - `AgentInstance` does not depend on TUI, Dashboard, transport, or any other attachment.
