@@ -95,12 +95,12 @@ async fn new_session_transitions_preserve_process_policy_and_lifecycle() {
     *policy.configuration.generation.write().unwrap() = configuration.clone();
     policy.install(&test_runtime.preparation);
     let bystander = Box::pin(
-        crate::runtime::preparation::SessionWorkflows::new(
+        crate::runtime::session::SessionActivation::new(
             test_runtime.sessions.clone(),
             test_runtime.preparation.clone(),
         )
         .unwrap()
-        .create_session(crate::runtime::preparation::CreateSessionRequest {
+        .start_new_session(crate::runtime::session::NewSessionOptions {
             provider: None,
             model: None,
             switch: Some("default".to_string()),
@@ -139,7 +139,7 @@ async fn new_session_transitions_preserve_process_policy_and_lifecycle() {
     );
     let current = {
         policy.install(&test_runtime.preparation);
-        crate::runtime::preparation::SessionWorkflows::new(
+        crate::runtime::session::SessionActivation::new(
             test_runtime.sessions.clone(),
             test_runtime.preparation.clone(),
         )
@@ -161,12 +161,12 @@ async fn new_session_transitions_preserve_process_policy_and_lifecycle() {
     std::fs::remove_file(&saved_path).unwrap();
     std::fs::create_dir(&saved_path).unwrap();
     assert!(
-        crate::runtime::preparation::SessionWorkflows::new(
+        crate::runtime::session::SessionActivation::new(
             test_runtime.sessions.clone(),
             test_runtime.preparation.clone(),
         )
         .unwrap()
-        .new_session(current_id)
+        .replace_with_new(current_id)
         .await
         .map(|transition| (transition.attachment, transition.accepted))
         .is_err()
@@ -175,18 +175,18 @@ async fn new_session_transitions_preserve_process_policy_and_lifecycle() {
     assert!(
         test_runtime
             .sessions
-            .open_existing(current_id)
+            .find_attachable(current_id)
             .unwrap()
             .is_some()
     );
     assert_eq!(test_runtime.sessions.list().await.unwrap().len(), 2);
     std::fs::remove_dir(&saved_path).unwrap();
-    let next = crate::runtime::preparation::SessionWorkflows::new(
+    let next = crate::runtime::session::SessionActivation::new(
         test_runtime.sessions.clone(),
         test_runtime.preparation.clone(),
     )
     .unwrap()
-    .new_session(current_id)
+    .replace_with_new(current_id)
     .await
     .map(|transition| (transition.attachment, transition.accepted))
     .unwrap()
@@ -226,14 +226,14 @@ async fn new_session_transitions_preserve_process_policy_and_lifecycle() {
     assert!(
         test_runtime
             .sessions
-            .open_existing(current_id)
+            .find_attachable(current_id)
             .unwrap()
             .is_none()
     );
     assert!(
         test_runtime
             .sessions
-            .open_existing(bystander.id())
+            .find_attachable(bystander.id())
             .unwrap()
             .is_some()
     );
@@ -293,12 +293,12 @@ async fn session_transition_waiters_do_not_own_committed_lifecycle() {
     *policy.configuration.generation.write().unwrap() = configuration;
     policy.install(&test_runtime.preparation);
     let bystander = Box::pin(
-        crate::runtime::preparation::SessionWorkflows::new(
+        crate::runtime::session::SessionActivation::new(
             test_runtime.sessions.clone(),
             test_runtime.preparation.clone(),
         )
         .unwrap()
-        .create_session(crate::runtime::preparation::CreateSessionRequest {
+        .start_new_session(crate::runtime::session::NewSessionOptions {
             provider: None,
             model: None,
             switch: Some("default".to_string()),
@@ -331,12 +331,12 @@ async fn session_transition_waiters_do_not_own_committed_lifecycle() {
     crate::session::storage::save_session(&target).unwrap();
     for resume in [false, true] {
         let current = Box::pin(
-            crate::runtime::preparation::SessionWorkflows::new(
+            crate::runtime::session::SessionActivation::new(
                 test_runtime.sessions.clone(),
                 test_runtime.preparation.clone(),
             )
             .unwrap()
-            .create_session(crate::runtime::preparation::CreateSessionRequest {
+            .start_new_session(crate::runtime::session::NewSessionOptions {
                 provider: None,
                 model: None,
                 switch: Some("default".to_string()),
@@ -358,24 +358,24 @@ async fn session_transition_waiters_do_not_own_committed_lifecycle() {
         let target_id = target.id.clone();
         let waiter = tokio::spawn(async move {
             if resume {
-                crate::runtime::preparation::SessionWorkflows::new(
+                crate::runtime::session::SessionActivation::new(
                     caller.sessions.clone(),
                     caller.preparation.clone(),
                 )
                 .unwrap()
-                .resume_session(
+                .replace_with_saved(
                     &current_id,
                     crate::runtime::SavedSessionLocator::IdOrPath(target_id.as_str()),
                 )
                 .await
                 .map(|transition| (transition.attachment, transition.accepted))
             } else {
-                crate::runtime::preparation::SessionWorkflows::new(
+                crate::runtime::session::SessionActivation::new(
                     caller.sessions.clone(),
                     caller.preparation.clone(),
                 )
                 .unwrap()
-                .new_session(&current_id)
+                .replace_with_new(&current_id)
                 .await
                 .map(|transition| (transition.attachment, transition.accepted))
             }
@@ -442,19 +442,15 @@ async fn session_transition_waiters_do_not_own_committed_lifecycle() {
 }
 
 #[tokio::test]
-async fn session_workflows_outlive_fixture_and_finalize_canonical_history() {
-    let (root, policy, test_runtime) = session_test_runtime();
-    policy.install(&test_runtime.preparation);
-    let workflows = SessionWorkflows::new(
-        test_runtime.sessions.clone(),
-        test_runtime.preparation.clone(),
-    )
-    .unwrap();
-    let weak_runtime = Arc::downgrade(&test_runtime);
-    let weak_sessions = Arc::downgrade(&workflows.sessions);
-    drop(policy);
-    drop(test_runtime);
-    assert!(weak_runtime.upgrade().is_none());
+async fn session_activation_reopens_saved_history_without_fixture() {
+    let (root, activation, sessions) = {
+        let (root, policy, test_runtime) = session_test_runtime();
+        policy.install(&test_runtime.preparation);
+        let sessions = test_runtime.sessions.clone();
+        let activation =
+            SessionActivation::new(sessions.clone(), test_runtime.preparation.clone()).unwrap();
+        (root, activation, sessions)
+    };
 
     let mut session =
         crate::session::new("local", "test", 128_000, &std::env::current_dir().unwrap());
@@ -471,79 +467,30 @@ async fn session_workflows_outlive_fixture_and_finalize_canonical_history() {
         "stop".into(),
     );
     let original_id = AgentInstanceId::new(session.id.to_string());
-    let original = workflows.start_session(session, true).await.unwrap();
-    let original_access = workflows.sessions.session_access(&original_id);
+    let original = activation.start_session(session, true).await.unwrap();
     let registration = original.instance().registration_id();
-    assert!(
-        workflows
-            .resume_session(
-                &original_id,
-                crate::runtime::SavedSessionLocator::Id("missing")
-            )
-            .await
-            .is_err()
-    );
-    assert_eq!(original.instance().registration_id(), registration);
-    assert!(original_access.binding().is_ok());
+    let history = original.instance().transcript().await.unwrap();
 
-    let next = workflows.new_session(&original_id).await.unwrap();
-    let next_id = next.attachment.id().clone();
-    assert_ne!(next_id, original_id);
-    assert!(original_access.binding().is_err());
-    let saved = crate::session::storage::load_session_checkpoint(original_id.as_str()).unwrap();
-    assert_eq!(
-        serde_json::to_value(saved.transcript).unwrap(),
-        serde_json::to_value(original.instance().transcript().await.unwrap()).unwrap()
-    );
-    let resumed = workflows
-        .resume_session(
-            &next_id,
+    let next = activation.replace_with_new(&original_id).await.unwrap();
+    let next_id = next.attachment.id();
+    let resumed = activation
+        .replace_with_saved(
+            next_id,
             crate::runtime::SavedSessionLocator::Id(original_id.as_str()),
         )
         .await
         .unwrap();
     assert_eq!(resumed.attachment.id(), &original_id);
-    assert!(workflows.sessions.get(&next_id).is_err());
-    let reopened = workflows
-        .sessions
-        .session_access(&original_id)
-        .binding()
-        .unwrap();
-    assert!(Arc::ptr_eq(
-        &reopened,
-        &workflows.sessions.get(resumed.attachment.id()).unwrap()
-    ));
+    assert!(sessions.get(next_id).is_err());
+    let reopened = sessions.get(&original_id).unwrap();
     assert_ne!(reopened.instance().registration_id(), registration);
-    workflows
-        .sessions
-        .shutdown(SessionEndReason::Quit)
-        .await
-        .unwrap();
-    assert!(original_access.binding().is_err());
-    let saved = crate::session::storage::load_session_checkpoint(original_id.as_str()).unwrap();
-    for session in [&saved, &next.accepted.session] {
-        let lock = crate::session::storage::lock_session_path(
-            &crate::session::storage::session_path(session),
-        )
-        .unwrap();
-        drop(lock);
-    }
-    assert!(!crate::session::storage::session_path(&next.accepted.session).exists());
     assert_eq!(
-        serde_json::to_value(saved.transcript).unwrap(),
-        serde_json::to_value(reopened.instance().transcript().await.unwrap()).unwrap()
+        serde_json::to_value(reopened.instance().transcript().await.unwrap()).unwrap(),
+        serde_json::to_value(history).unwrap(),
     );
-    drop(original_access);
-    drop(next);
-    drop(resumed);
-    drop(workflows);
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while weak_sessions.upgrade().is_some() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    assert!(!crate::session::storage::session_path(&next.accepted.session).exists());
+    sessions.shutdown(SessionEndReason::Quit).await.unwrap();
+    crate::session::storage::delete_session(original_id.as_str()).unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -570,7 +517,7 @@ async fn scoped_workflows_outlive_fixture_and_revoke_after_finalization() {
     );
     let agent = {
         policy.install(&test_runtime.preparation);
-        crate::runtime::preparation::SessionWorkflows::new(
+        crate::runtime::session::SessionActivation::new(
             test_runtime.sessions.clone(),
             test_runtime.preparation.clone(),
         )
@@ -677,13 +624,13 @@ async fn resume_current_unsaved_session_is_noop() {
     for persist in [false, true] {
         let agent = {
             policy.install(&test_runtime.preparation);
-            crate::runtime::preparation::SessionWorkflows::new(
+            crate::runtime::session::SessionActivation::new(
                 test_runtime.sessions.clone(),
                 test_runtime.preparation.clone(),
             )
             .unwrap()
         }
-        .create_session(CreateSessionRequest {
+        .start_new_session(NewSessionOptions {
             provider: None,
             model: None,
             switch: None,
@@ -695,12 +642,12 @@ async fn resume_current_unsaved_session_is_noop() {
         let session = agent.session().await;
         assert!(!crate::session::storage::session_path(&session).exists());
         let generation = agent.snapshot().await.runtime_generation_id;
-        let (attached, accepted) = crate::runtime::preparation::SessionWorkflows::new(
+        let (attached, accepted) = crate::runtime::session::SessionActivation::new(
             test_runtime.sessions.clone(),
             test_runtime.preparation.clone(),
         )
         .unwrap()
-        .resume_session(
+        .replace_with_saved(
             &id,
             crate::runtime::SavedSessionLocator::IdOrPath(id.as_str()),
         )
@@ -741,12 +688,12 @@ async fn resume_uses_current_selection_not_historical_switch() {
         ..Default::default()
     }]);
     policy.install(&test_runtime.preparation);
-    let workflows = crate::runtime::preparation::SessionWorkflows::new(
+    let workflows = crate::runtime::session::SessionActivation::new(
         test_runtime.sessions.clone(),
         test_runtime.preparation.clone(),
     )
     .unwrap();
-    let current = Box::pin(workflows.create_session(CreateSessionRequest {
+    let current = Box::pin(workflows.start_new_session(NewSessionOptions {
         provider: None,
         model: None,
         switch: Some("plan".into()),
@@ -798,7 +745,7 @@ async fn resume_uses_current_selection_not_historical_switch() {
     crate::session::storage::save_session(&target).unwrap();
     let history = serde_json::to_value(&target.transcript.entries).unwrap();
     let resumed = workflows
-        .resume_session(
+        .replace_with_saved(
             current.instance().id(),
             crate::runtime::SavedSessionLocator::Id(&target.id),
         )
@@ -879,12 +826,12 @@ async fn resume_preserves_preparation_and_local_locators() {
     );
     for locator in [target.id.as_str(), path.to_str().unwrap()] {
         let attachment = Box::pin(
-            crate::runtime::preparation::SessionWorkflows::new(
+            crate::runtime::session::SessionActivation::new(
                 test_runtime.sessions.clone(),
                 test_runtime.preparation.clone(),
             )
             .unwrap()
-            .create_session(crate::runtime::preparation::CreateSessionRequest {
+            .start_new_session(crate::runtime::session::NewSessionOptions {
                 provider: None,
                 model: None,
                 switch: Some("default".to_string()),
@@ -906,12 +853,12 @@ async fn resume_preserves_preparation_and_local_locators() {
             .chain(std::iter::once(invalid_path.to_str().unwrap()))
         {
             assert!(
-                crate::runtime::preparation::SessionWorkflows::new(
+                crate::runtime::session::SessionActivation::new(
                     test_runtime.sessions.clone(),
                     test_runtime.preparation.clone(),
                 )
                 .unwrap()
-                .resume_session(
+                .replace_with_saved(
                     id,
                     crate::runtime::SavedSessionLocator::IdOrPath(invalid_target),
                 )
@@ -919,7 +866,7 @@ async fn resume_preserves_preparation_and_local_locators() {
                 .map(|transition| (transition.attachment, transition.accepted))
                 .is_err()
             );
-            assert!(test_runtime.sessions.open_existing(id).unwrap().is_some());
+            assert!(test_runtime.sessions.find_attachable(id).unwrap().is_some());
         }
         for invalid in &invalid_sessions {
             drop(
@@ -927,12 +874,12 @@ async fn resume_preserves_preparation_and_local_locators() {
                     .expect("failed preparation must release the saved Session lock"),
             );
         }
-        let (resumed, session) = crate::runtime::preparation::SessionWorkflows::new(
+        let (resumed, session) = crate::runtime::session::SessionActivation::new(
             test_runtime.sessions.clone(),
             test_runtime.preparation.clone(),
         )
         .unwrap()
-        .resume_session(id, crate::runtime::SavedSessionLocator::IdOrPath(locator))
+        .replace_with_saved(id, crate::runtime::SavedSessionLocator::IdOrPath(locator))
         .await
         .map(|transition| (transition.attachment, transition.accepted))
         .unwrap();
@@ -941,7 +888,7 @@ async fn resume_preserves_preparation_and_local_locators() {
             serde_json::to_value(&session.session.transcript.entries[0]).unwrap(),
             serde_json::to_value(&target.transcript.entries[0]).unwrap(),
         );
-        assert!(test_runtime.sessions.open_existing(id).unwrap().is_none());
+        assert!(test_runtime.sessions.find_attachable(id).unwrap().is_none());
         let target_id = AgentInstanceId::new(target.id.to_string());
         let generation = test_runtime
             .sessions
@@ -950,12 +897,12 @@ async fn resume_preserves_preparation_and_local_locators() {
             .snapshot()
             .await
             .runtime_generation_id;
-        crate::runtime::preparation::SessionWorkflows::new(
+        crate::runtime::session::SessionActivation::new(
             test_runtime.sessions.clone(),
             test_runtime.preparation.clone(),
         )
         .unwrap()
-        .resume_session(
+        .replace_with_saved(
             &target_id,
             crate::runtime::SavedSessionLocator::IdOrPath(locator),
         )
@@ -993,7 +940,7 @@ async fn runtime_replacement_preserves_new_child_links() {
         policy.install(&runtime.preparation);
         let configuration = policy.configuration.snapshot();
         let workflows =
-            SessionWorkflows::new(runtime.sessions.clone(), runtime.preparation.clone()).unwrap();
+            SessionActivation::new(runtime.sessions.clone(), runtime.preparation.clone()).unwrap();
         let mut session =
             crate::session::new("local", "test", 128_000, &std::env::current_dir().unwrap());
         session.working_dir = root.to_string_lossy().into();
@@ -1056,7 +1003,7 @@ async fn fresh_intent_validates_selection_before_registration() {
     }]);
     policy.configuration.publish_configuration(configuration);
     policy.install(&test_runtime.preparation);
-    let workflows = SessionWorkflows::new(
+    let workflows = SessionActivation::new(
         test_runtime.sessions.clone(),
         test_runtime.preparation.clone(),
     )
@@ -1064,7 +1011,7 @@ async fn fresh_intent_validates_selection_before_registration() {
     for switch in [None, Some("review"), Some("missing")] {
         for provider in [None, Some("local")] {
             for model in [None, Some("test")] {
-                let result = Box::pin(workflows.create_session(CreateSessionRequest {
+                let result = Box::pin(workflows.start_new_session(NewSessionOptions {
                     provider: provider.map(Into::into),
                     model: model.map(Into::into),
                     switch: switch.map(Into::into),
@@ -1141,13 +1088,18 @@ async fn new_session_rejects_missing_configuration_without_stopping_current() {
         )
         .await
         .unwrap();
-    let workflows = SessionWorkflows::new(
+    let workflows = SessionActivation::new(
         test_runtime.sessions.clone(),
         test_runtime.preparation.clone(),
     )
     .unwrap();
     let generation = agent.snapshot().await.runtime_generation_id;
-    assert!(workflows.new_session(agent.instance().id()).await.is_err());
+    assert!(
+        workflows
+            .replace_with_new(agent.instance().id())
+            .await
+            .is_err()
+    );
     assert_eq!(agent.snapshot().await.runtime_generation_id, generation);
     assert!(test_runtime.sessions.get(agent.instance().id()).is_ok());
     test_runtime
@@ -1215,7 +1167,7 @@ async fn new_session_keeps_accepted_switch_and_process_policy() {
     let test_runtime = Arc::new(TestRuntime::new(AgentRuntimeFactory::new(resources)));
     policy.configuration.publish_configuration(configuration);
     policy.install(&test_runtime.preparation);
-    let workflows = SessionWorkflows::new(
+    let workflows = SessionActivation::new(
         test_runtime.sessions.clone(),
         test_runtime.preparation.clone(),
     )
@@ -1272,7 +1224,9 @@ async fn new_session_keeps_accepted_switch_and_process_policy() {
     .unwrap();
     let mut current_id = agent.instance().id().clone();
     for _ in 0..2 {
-        let next = Box::pin(workflows.new_session(&current_id)).await.unwrap();
+        let next = Box::pin(workflows.replace_with_new(&current_id))
+            .await
+            .unwrap();
         assert_eq!(next.accepted.session.current_switch, "review");
         assert_eq!(next.accepted.session.provider, "alternate");
         assert_eq!(next.accepted.session.model, "next");

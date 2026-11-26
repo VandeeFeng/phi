@@ -25,7 +25,7 @@ async fn delegated_system_prompt_hooks_reach_provider_on_initial_and_follow_up_r
     }
     let parent = fixture
         .manager
-        .insert(
+        .register_agent(
             phi.agent_instance_builder()
                 .working_dir(root.clone())
                 .build()
@@ -112,7 +112,7 @@ async fn delegated_system_prompt_hook_wait_remains_cancellable() {
         }));
     let parent = fixture
         .manager
-        .insert(
+        .register_agent(
             phi.agent_instance_builder()
                 .working_dir(root.clone())
                 .build()
@@ -560,7 +560,7 @@ async fn creation_and_submission_prepare_once_without_committing_intercepted_inp
         }));
     let parent = fixture
         .manager
-        .insert(phi.agent_instance_builder().build().await.unwrap())
+        .register_agent(phi.agent_instance_builder().build().await.unwrap())
         .unwrap();
     let (requests, mut received) = tokio::sync::mpsc::unbounded_channel();
     let server = tokio::spawn(mock_provider(listener, requests, completion));
@@ -896,7 +896,7 @@ async fn directed_modes_preserve_delivery_and_turn_scope() {
         phi.cfg.agent_background = forced_background;
         let instance = fixture
             .manager
-            .insert(
+            .register_agent(
                 phi.agent_instance_builder()
                     .working_dir(root.clone())
                     .team_capability(crate::agent_manager::TeamCapability::Enabled)

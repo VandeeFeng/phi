@@ -8,8 +8,8 @@ use crate::harness::instance::actor::{AgentInstanceActor, AgentInstanceCommand};
 use crate::harness::instance::child::{SubagentActivity, SubagentSnapshot, SubagentStatus};
 use crate::harness::instance::execution;
 use crate::harness::instance::execution::{PhiSubagentError, PhiTurnError};
-use crate::harness::manager::AgentManager;
 use crate::harness::manager::preparation::{AgentCreation, AgentSpawnRequest};
+use crate::harness::manager::{AgentManager, AgentManagerError};
 use crate::tools::ToolDisplayRegistry;
 use crate::transcript::Transcript;
 use serde::{Deserialize, Serialize};
@@ -1243,16 +1243,18 @@ impl<'a> Query<'a> {
     }
 
     pub async fn stream(self) -> Result<PhiStream, PhiQueryError> {
-        let prepared = self
-            .phi
-            .prepare_agent_instance_with_options(self.options)
-            .await?;
         let manager = AgentManager::new();
-        let instance = manager.insert(prepared).map_err(|source| {
-            PhiQueryError::Stream(PhiStreamError::Operation {
-                source: anyhow::Error::new(source),
-            })
-        })?;
+        let instance = manager
+            .create_agent(self.phi, self.options)
+            .await
+            .map_err(|error| match error {
+                AgentManagerError::InstancePreparation { source } => {
+                    PhiQueryError::InstanceBuild(source)
+                }
+                source => PhiQueryError::Stream(PhiStreamError::Operation {
+                    source: anyhow::Error::new(source),
+                }),
+            })?;
         let events = instance.subscribe();
         match instance
             .submit(crate::core::turn::TurnPrompt {

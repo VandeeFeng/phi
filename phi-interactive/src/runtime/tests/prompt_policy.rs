@@ -118,7 +118,7 @@ async fn rejected_or_handled_prompt_policy_never_grants_or_saves_permissions() {
     let agent = Box::pin(
         {
             policy.install(&test_runtime.preparation);
-            crate::runtime::preparation::SessionWorkflows::new(
+            crate::runtime::session::SessionActivation::new(
                 test_runtime.sessions.clone(),
                 test_runtime.preparation.clone(),
             )
@@ -289,7 +289,7 @@ async fn prompt_policy_survives_waiter_loss_and_expires_before_followup() {
         let agent_session = Box::pin(
             {
                 policy.install(&test_runtime.preparation);
-                crate::runtime::preparation::SessionWorkflows::new(
+                crate::runtime::session::SessionActivation::new(
                     test_runtime.sessions.clone(),
                     test_runtime.preparation.clone(),
                 )
@@ -600,7 +600,7 @@ async fn settings_hooks_share_lifecycle_gates_without_lua() {
     let mut session =
         crate::session::new("local", "test", 128_000, &std::env::current_dir().unwrap());
     session.working_dir = root.to_string_lossy().into();
-    let agent = SessionWorkflows::new(
+    let agent = SessionActivation::new(
         test_runtime.sessions.clone(),
         test_runtime.preparation.clone(),
     )
@@ -734,7 +734,7 @@ async fn rewind_branches_keep_history_and_current_switch_independent() {
     let test_runtime = Arc::new(TestRuntime::new(AgentRuntimeFactory::new(resources)));
     policy.configuration.publish_configuration(configuration);
     policy.install(&test_runtime.preparation);
-    let workflows = SessionWorkflows::new(
+    let workflows = SessionActivation::new(
         test_runtime.sessions.clone(),
         test_runtime.preparation.clone(),
     )
@@ -1049,7 +1049,7 @@ async fn session_grants_survive_replacement_branch_reload_and_saved_resume() {
     let agent = Box::pin(
         {
             policy.install(&test_runtime.preparation);
-            crate::runtime::preparation::SessionWorkflows::new(
+            crate::runtime::session::SessionActivation::new(
                 test_runtime.sessions.clone(),
                 test_runtime.preparation.clone(),
             )
@@ -1150,13 +1150,13 @@ async fn session_grants_survive_replacement_branch_reload_and_saved_resume() {
     let fresh = Box::pin(
         {
             policy.install(&test_runtime.preparation);
-            crate::runtime::preparation::SessionWorkflows::new(
+            crate::runtime::session::SessionActivation::new(
                 test_runtime.sessions.clone(),
                 test_runtime.preparation.clone(),
             )
             .unwrap()
         }
-        .create_session(CreateSessionRequest {
+        .start_new_session(NewSessionOptions {
             provider: Some("local".into()),
             model: Some("test".into()),
             persist: false,
@@ -1175,7 +1175,7 @@ async fn session_grants_survive_replacement_branch_reload_and_saved_resume() {
     assert_eq!(stopped.permission_allowlist, grants);
     for startup in [false, true] {
         let resumed = if startup {
-            SessionWorkflows::new(
+            SessionActivation::new(
                 test_runtime.sessions.clone(),
                 test_runtime.preparation.clone(),
             )
@@ -1186,12 +1186,12 @@ async fn session_grants_survive_replacement_branch_reload_and_saved_resume() {
             .session()
             .await
         } else {
-            crate::runtime::preparation::SessionWorkflows::new(
+            crate::runtime::session::SessionActivation::new(
                 test_runtime.sessions.clone(),
                 test_runtime.preparation.clone(),
             )
             .unwrap()
-            .resume_session(
+            .replace_with_saved(
                 fresh.instance().id(),
                 crate::runtime::SavedSessionLocator::IdOrPath(id.as_str()),
             )

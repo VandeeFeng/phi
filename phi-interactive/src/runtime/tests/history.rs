@@ -1,5 +1,6 @@
 use super::*;
-use crate::runtime::preparation::{SessionWorkflows, tests::session_test_runtime};
+use crate::runtime::preparation::tests::session_test_runtime;
+use crate::runtime::session::SessionActivation;
 use phi_sdk::transcript::TranscriptEntryKind;
 
 #[tokio::test]
@@ -22,7 +23,7 @@ async fn history_changes_checkpoint_without_a_turn() {
         Default::default(),
         "stop".into(),
     );
-    let agent = SessionWorkflows::new(runtime.sessions.clone(), runtime.preparation.clone())
+    let agent = SessionActivation::new(runtime.sessions.clone(), runtime.preparation.clone())
         .unwrap()
         .start_session(session, true)
         .await
@@ -82,7 +83,7 @@ async fn saved_bash_history_recovers_once_without_starting_work() {
         let (root, policy, runtime) = session_test_runtime();
         policy.install(&runtime.preparation);
         let workflows =
-            SessionWorkflows::new(runtime.sessions.clone(), runtime.preparation.clone()).unwrap();
+            SessionActivation::new(runtime.sessions.clone(), runtime.preparation.clone()).unwrap();
         let mut session =
             crate::session::new("local", "test", 128_000, &std::env::current_dir().unwrap());
         session.working_dir = root.display().to_string().into();

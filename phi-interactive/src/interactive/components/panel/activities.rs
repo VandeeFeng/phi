@@ -2290,7 +2290,7 @@ mod tests {
             let mut session = crate::session::new("local", "test", 128_000, &std::env::current_dir().unwrap());
             session.working_dir = root.to_string_lossy().into();
             let session_id = session.id.clone();
-            let sessions = crate::runtime::preparation::SessionWorkflows::new(runtime.sessions.clone(), runtime.preparation.clone()).unwrap();
+            let sessions = crate::runtime::session::SessionActivation::new(runtime.sessions.clone(), runtime.preparation.clone()).unwrap();
             let binding = sessions.start_session(session, true).await.unwrap();
             let attachment = AgentAttachment::new(&binding, runtime.sessions.session_access(binding.instance().id()), runtime.preparation.clone());
             let run = binding.launch_workflow(runtime.workflows.clone(), WorkflowRequest::parse(
@@ -2400,8 +2400,8 @@ mod tests {
             });
             crate::interactive::overlays::close_active(&mut state);
             run.stop().await.unwrap();
-            let outgoing = sessions.new_session(binding.instance().id()).await.unwrap();
-            let resumed = sessions.resume_session(outgoing.attachment.id(), crate::runtime::SavedSessionLocator::Id(&session_id)).await.unwrap();
+            let outgoing = sessions.replace_with_new(binding.instance().id()).await.unwrap();
+            let resumed = sessions.replace_with_saved(outgoing.attachment.id(), crate::runtime::SavedSessionLocator::Id(&session_id)).await.unwrap();
             let mut restored_state = UiState::default();
             let mut projection = crate::interactive::agent::SubagentProjection::default();
             projection.settle(&resumed.attachment, &mut restored_state).await.unwrap();

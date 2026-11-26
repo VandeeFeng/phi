@@ -504,7 +504,7 @@ mod tests {
                 .with_runtime_services(PhiRuntimeServices::new().model_catalog(Arc::new(catalog)));
             let manager = AgentManager::new();
             let lead = manager
-                .insert(
+                .register_agent(
                     phi.agent_instance_builder()
                         .task_list(TaskListBinding::new(root.join("tasks"), "shared").unwrap())
                         .build()
@@ -698,7 +698,7 @@ mod tests {
         transcript.id = fixture.lead.id().as_str().into();
         let successor = fixture
             .manager
-            .insert(
+            .register_agent(
                 fixture
                     .phi
                     .agent_instance_builder()
@@ -755,7 +755,7 @@ mod tests {
         assert_eq!(fixture.details("1").await.task.status, TaskStatus::Pending);
         let peer = fixture
             .manager
-            .insert(
+            .register_agent(
                 fixture
                     .phi
                     .agent_instance_builder()
@@ -788,7 +788,7 @@ mod tests {
         .unwrap();
         let outsider = fixture
             .manager
-            .insert(
+            .register_agent(
                 fixture
                     .phi
                     .agent_instance_builder()
@@ -862,7 +862,7 @@ mod tests {
             fixture.call(create("Review")).await;
             let owner = fixture
                 .manager
-                .insert(
+                .register_agent(
                     fixture
                         .phi
                         .agent_instance_builder()
@@ -914,7 +914,7 @@ mod tests {
                 transcript.id = owner.id().as_str().into();
                 fixture
                     .manager
-                    .insert(
+                    .register_agent(
                         fixture
                             .phi
                             .agent_instance_builder()

@@ -774,7 +774,7 @@ mod tests {
         let binding =
             crate::tasks::TaskListBinding::new("/tmp/phi-team-registry", "shared").unwrap();
         let lead = manager
-            .insert(test_bound_client(None, Some(binding)).await)
+            .register_agent(test_bound_client(None, Some(binding)).await)
             .unwrap();
         let team = manager
             .initialize_team(lead.id(), team_storage())
@@ -934,8 +934,8 @@ mod tests {
     #[tokio::test]
     async fn ordinary_aliases_resolve_within_creation_family_only() {
         let manager = AgentManager::new();
-        let lead = manager.insert(test_client(None).await).unwrap();
-        let unrelated = manager.insert(test_client(None).await).unwrap();
+        let lead = manager.register_agent(test_client(None).await).unwrap();
+        let unrelated = manager.register_agent(test_client(None).await).unwrap();
         let mut first = creation(&manager, lead.id(), Some("probe"));
         manager
             .lock_live()
@@ -1104,7 +1104,7 @@ mod tests {
     #[tokio::test]
     async fn capability_gates_future_spawns_without_granting_membership_or_nested_teams() {
         let manager = AgentManager::new();
-        let uninitialized = manager.insert(test_client(None).await).unwrap();
+        let uninitialized = manager.register_agent(test_client(None).await).unwrap();
         let mut ordinary = creation(&manager, uninitialized.id(), Some("named"));
         manager
             .lock_live()
@@ -1211,7 +1211,9 @@ mod tests {
         assert!(replacement.transcript().await.unwrap().entries.is_empty());
         assert_eq!(receipt.message().recipient, *workers[1].id());
         let history = manager.stop(workers[0].id()).await.unwrap();
-        let reused = manager.insert(test_client(Some(history)).await).unwrap();
+        let reused = manager
+            .register_agent(test_client(Some(history)).await)
+            .unwrap();
         assert!(
             access
                 .send_message(&AgentInstanceId::new("performance"), "stale sender")
@@ -1284,7 +1286,7 @@ mod tests {
         let binding =
             crate::tasks::TaskListBinding::new(directory.join("tasks"), "shared").unwrap();
         let lead = manager
-            .insert(test_bound_client(None, Some(binding)).await)
+            .register_agent(test_bound_client(None, Some(binding)).await)
             .unwrap();
         let id = manager
             .initialize_team(
@@ -1379,7 +1381,7 @@ mod tests {
             std::env::temp_dir().join(format!("phi-member-cleanup-{}", uuid::Uuid::new_v4()));
         let manager = AgentManager::new();
         let lead = manager
-            .insert(
+            .register_agent(
                 test_bound_client(
                     None,
                     Some(
@@ -1472,7 +1474,7 @@ mod tests {
         let binding =
             crate::tasks::TaskListBinding::new(directory.join("tasks"), "shared").unwrap();
         let lead = manager
-            .insert(test_bound_client(None, Some(binding.clone())).await)
+            .register_agent(test_bound_client(None, Some(binding.clone())).await)
             .unwrap();
         let storage = TeamStorageRoot::new(directory.join("teams")).unwrap();
         manager
@@ -1509,7 +1511,7 @@ mod tests {
         assert!(record["messages"].as_array().unwrap().is_empty());
         let history = manager.stop(lead.id()).await.unwrap();
         let replacement = manager
-            .insert(test_bound_client(Some(history), Some(binding)).await)
+            .register_agent(test_bound_client(Some(history), Some(binding)).await)
             .unwrap();
         assert_eq!(replacement.id(), lead.id());
         manager
@@ -1616,7 +1618,7 @@ mod tests {
     #[tokio::test]
     async fn namespace_collisions_and_missing_bindings_fail_before_membership_changes() {
         let manager = AgentManager::new();
-        let unbound = manager.insert(test_client(None).await).unwrap();
+        let unbound = manager.register_agent(test_client(None).await).unwrap();
         assert!(
             manager
                 .initialize_team(unbound.id(), team_storage())
@@ -1631,7 +1633,9 @@ mod tests {
             transcript.id = id.into();
             roots.push(
                 manager
-                    .insert(test_bound_client(Some(transcript), Some(binding.clone())).await)
+                    .register_agent(
+                        test_bound_client(Some(transcript), Some(binding.clone())).await,
+                    )
                     .unwrap(),
             );
         }
@@ -1673,7 +1677,7 @@ mod tests {
         std::fs::write(tasks.join("unrelated"), "keep").unwrap();
         let manager = AgentManager::new();
         let lead = manager
-            .insert(
+            .register_agent(
                 test_bound_client(
                     None,
                     Some(crate::tasks::TaskListBinding::new(&tasks, "selected").unwrap()),
@@ -1720,7 +1724,7 @@ mod tests {
         let mut transcript = Transcript::new();
         transcript.id = format!("{}-collision", &lead.id().as_str()[..8]).into();
         let rival = other
-            .insert(test_bound_client(Some(transcript), lead.task_list().cloned()).await)
+            .register_agent(test_bound_client(Some(transcript), lead.task_list().cloned()).await)
             .unwrap();
         assert!(matches!(
             other.initialize_team(rival.id(), storage).await,
@@ -1763,6 +1767,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn register_with_new_team_survives_waiter_loss() {
+        use std::time::Duration;
+
+        let directory =
+            std::env::temp_dir().join(format!("phi-team-register-{}", uuid::Uuid::new_v4()));
+        let store_root = directory.join("teams");
+        let store = super::super::team::TeamStore::lock(&store_root).unwrap();
+        let binding =
+            crate::tasks::TaskListBinding::new(directory.join("tasks"), "selected").unwrap();
+        let candidate = test_bound_client(None, Some(binding)).await;
+        let manager = AgentManager::new();
+        let registration = tokio::spawn({
+            let manager = manager.clone();
+            async move {
+                manager
+                    .register_agent_with_new_team(
+                        candidate,
+                        TeamStorageRoot::new(store_root).unwrap(),
+                    )
+                    .await
+            }
+        });
+        let deadline = Duration::from_secs(5);
+        let lead = tokio::time::timeout(deadline, async {
+            loop {
+                if let Some(agent) = manager.list().unwrap().pop() {
+                    break manager.get(&agent.id).unwrap();
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!registration.is_finished());
+        registration.abort();
+        assert!(matches!(registration.await, Err(error) if error.is_cancelled()));
+        drop(store);
+
+        tokio::time::timeout(deadline, async {
+            loop {
+                if manager
+                    .lock()
+                    .unwrap()
+                    .member(lead.id())
+                    .unwrap()
+                    .team
+                    .is_some()
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            manager.get(lead.id()).unwrap().registration_id(),
+            lead.registration_id()
+        );
+        manager.shutdown().await.unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
     async fn team_initialization_reservation_survives_waiter_loss_and_stop_races() {
         for stop_during_io in [false, true] {
             let directory = std::env::temp_dir()
@@ -1773,7 +1841,7 @@ mod tests {
             let binding =
                 crate::tasks::TaskListBinding::new(directory.join("tasks"), "selected").unwrap();
             let lead = manager
-                .insert(test_bound_client(None, Some(binding)).await)
+                .register_agent(test_bound_client(None, Some(binding)).await)
                 .unwrap();
             let captured = manager.clone();
             let id = lead.id().clone();
@@ -1970,7 +2038,7 @@ mod tests {
             TeamCapability::Enabled
         );
         let uninitialized = manager
-            .insert(test_bound_client(None, binding.clone()).await)
+            .register_agent(test_bound_client(None, binding.clone()).await)
             .unwrap();
         let candidate = test_policy_client(
             Some(uninitialized.transcript().await.unwrap()),
@@ -1998,10 +2066,10 @@ mod tests {
         let manager = AgentManager::new();
         let binding = crate::tasks::TaskListBinding::new("/tmp/phi-task-scopes", "shared").unwrap();
         let parent = manager
-            .insert(test_bound_client(None, Some(binding.clone())).await)
+            .register_agent(test_bound_client(None, Some(binding.clone())).await)
             .unwrap();
         let unrelated = manager
-            .insert(test_bound_client(None, Some(binding.clone())).await)
+            .register_agent(test_bound_client(None, Some(binding.clone())).await)
             .unwrap();
         let access = manager.for_agent(parent.id()).unwrap();
         let child = access.register_child(test_client(None).await).unwrap();
@@ -2031,9 +2099,9 @@ mod tests {
         use crate::harness::task::TaskAccessError;
 
         let manager = AgentManager::new();
-        let unbound = manager.insert(test_client(None).await).unwrap();
+        let unbound = manager.register_agent(test_client(None).await).unwrap();
         let bound = manager
-            .insert(
+            .register_agent(
                 test_bound_client(
                     None,
                     Some(
@@ -2068,7 +2136,7 @@ mod tests {
                 let manager = AgentManager::new();
                 let transcript = Transcript::new();
                 let original = manager
-                    .insert(
+                    .register_agent(
                         test_bound_client(Some(transcript.clone()), Some(binding.clone())).await,
                     )
                     .unwrap();
@@ -2103,7 +2171,9 @@ mod tests {
 
                 let selected = crate::tasks::TaskListBinding::new(storage, list).unwrap();
                 let replacement = manager
-                    .insert(test_bound_client(Some(transcript), Some(selected.clone())).await)
+                    .register_agent(
+                        test_bound_client(Some(transcript), Some(selected.clone())).await,
+                    )
                     .unwrap();
                 assert_eq!(replacement.id(), original.id());
                 assert!(matches!(
@@ -2139,7 +2209,7 @@ mod tests {
         let manager = AgentManager::new();
         let binding = crate::tasks::TaskListBinding::new("/tmp/phi-task-scopes", "shared").unwrap();
         let parent = manager
-            .insert(test_bound_client(None, Some(binding)).await)
+            .register_agent(test_bound_client(None, Some(binding)).await)
             .unwrap();
         let access = manager.for_agent(parent.id()).unwrap();
         for (root, list) in [
@@ -2161,7 +2231,7 @@ mod tests {
                 Err(AgentManagerError::Unknown { .. })
             ));
         }
-        let unbound = manager.insert(test_client(None).await).unwrap();
+        let unbound = manager.register_agent(test_client(None).await).unwrap();
         let candidate = test_bound_client(
             None,
             Some(crate::tasks::TaskListBinding::new("/tmp/phi-task-scopes", "shared").unwrap()),
@@ -2183,7 +2253,7 @@ mod tests {
         let manager = AgentManager::new();
         let binding = crate::tasks::TaskListBinding::new("/tmp/phi-task-scopes", "shared").unwrap();
         let instance = manager
-            .insert(test_bound_client(None, Some(binding.clone())).await)
+            .register_agent(test_bound_client(None, Some(binding.clone())).await)
             .unwrap();
         let transcript = instance.transcript().await.unwrap();
         let replacement = test_bound_client(Some(transcript.clone()), Some(binding.clone())).await;
@@ -2214,10 +2284,10 @@ mod tests {
     #[tokio::test]
     async fn master_access_is_relationship_scoped_and_registration_bound() {
         let manager = AgentManager::new();
-        let ordinary = manager.insert(test_client(None).await).unwrap();
+        let ordinary = manager.register_agent(test_client(None).await).unwrap();
         let ordinary_access = manager.for_agent(ordinary.id()).unwrap();
         assert!(ordinary_access.list().is_ok());
-        let master = manager.insert(test_client(None).await).unwrap();
+        let master = manager.register_agent(test_client(None).await).unwrap();
         let access = manager.for_agent(master.id()).unwrap();
         for operation in [AgentOperation::Stop, AgentOperation::Interrupt] {
             let registry = manager.lock_live().unwrap();
@@ -2245,7 +2315,9 @@ mod tests {
         ));
         access.stop(&child.instance.id).await.unwrap();
         let history = manager.stop(master.id()).await.unwrap();
-        let reused = manager.insert(test_client(Some(history)).await).unwrap();
+        let reused = manager
+            .register_agent(test_client(Some(history)).await)
+            .unwrap();
         assert!(matches!(
             access.list(),
             Err(AgentManagerError::Denied { .. })
@@ -2264,8 +2336,8 @@ mod tests {
     #[tokio::test]
     async fn review_and_communication_grants_remain_separate() {
         let manager = AgentManager::new();
-        let reviewer = manager.insert(test_client(None).await).unwrap();
-        let target = manager.insert(test_client(None).await).unwrap();
+        let reviewer = manager.register_agent(test_client(None).await).unwrap();
+        let target = manager.register_agent(test_client(None).await).unwrap();
         let access = manager.for_agent(reviewer.id()).unwrap();
         assert_eq!(access.list().unwrap().len(), 1);
         assert!(access.transcript(target.id()).await.is_err());
@@ -2299,7 +2371,9 @@ mod tests {
         let view = access.view(target.id()).await.unwrap();
         assert_eq!(view.transcript.id.as_str(), view.snapshot.id.as_str());
         let transcript = manager.stop(target.id()).await.unwrap();
-        let replacement = manager.insert(test_client(Some(transcript)).await).unwrap();
+        let replacement = manager
+            .register_agent(test_client(Some(transcript)).await)
+            .unwrap();
         assert!(matches!(
             access.view(replacement.id()).await,
             Err(AgentManagerError::Denied {
@@ -2320,7 +2394,7 @@ mod tests {
     #[tokio::test]
     async fn subtree_stop_is_shared_by_manager_access_and_instance_handles() {
         let manager = AgentManager::new();
-        let root = manager.insert(test_client(None).await).unwrap();
+        let root = manager.register_agent(test_client(None).await).unwrap();
         let access = manager.for_agent(root.id()).unwrap();
         let child = access.register_child(test_client(None).await).unwrap();
         let grandchild = manager
@@ -2330,10 +2404,10 @@ mod tests {
             .unwrap();
         let child_handle = manager.get(&child.instance.id).unwrap();
         let grandchild_handle = manager.get(&grandchild.instance.id).unwrap();
-        let peer = manager.insert(test_client(None).await).unwrap();
+        let peer = manager.register_agent(test_client(None).await).unwrap();
         let mut finalization = grandchild_handle.subscribe_finalization().unwrap();
         assert!(matches!(
-            manager.insert(test_client_with_id(child.instance.id.as_str()).await),
+            manager.register_agent(test_client_with_id(child.instance.id.as_str()).await),
             Err(AgentManagerError::Duplicate { .. })
         ));
         let transcript = access.stop(&child.instance.id).await.unwrap();
@@ -2415,7 +2489,7 @@ mod tests {
     async fn abandoned_stop_and_shutdown_finish_the_captured_subtree() {
         for shutdown in [false, true] {
             let manager = AgentManager::new();
-            let root = manager.insert(test_client(None).await).unwrap();
+            let root = manager.register_agent(test_client(None).await).unwrap();
             let child = manager
                 .for_agent(root.id())
                 .unwrap()
@@ -2447,7 +2521,7 @@ mod tests {
             drop(stop);
             if shutdown {
                 assert!(matches!(
-                    manager.insert(test_client(None).await),
+                    manager.register_agent(test_client(None).await),
                     Err(AgentManagerError::ShuttingDown)
                 ));
             }
@@ -2476,7 +2550,7 @@ mod tests {
     #[tokio::test]
     async fn failed_stop_retains_registration_evidence_and_does_not_skip_peers() {
         let manager = AgentManager::new();
-        let root = manager.insert(test_client(None).await).unwrap();
+        let root = manager.register_agent(test_client(None).await).unwrap();
         let access = manager.for_agent(root.id()).unwrap();
         let failed = access.register_child(test_client(None).await).unwrap();
         let failed = manager.get(&failed.instance.id).unwrap();
@@ -2498,7 +2572,7 @@ mod tests {
         assert!(manager.lock().unwrap().member(failed.id()).unwrap().closing);
         assert_eq!(manager.list().unwrap().len(), 1);
         assert!(matches!(
-            manager.insert(test_client_with_id(failed.id().as_str()).await),
+            manager.register_agent(test_client_with_id(failed.id().as_str()).await),
             Err(AgentManagerError::Duplicate { .. })
         ));
         failed.stop_local().await.unwrap();
@@ -2517,7 +2591,7 @@ mod tests {
     #[tokio::test]
     async fn removes_instances_stopped_through_a_handle() {
         let manager = AgentManager::new();
-        let instance = manager.insert(test_client(None).await).unwrap();
+        let instance = manager.register_agent(test_client(None).await).unwrap();
         let id = instance.id().clone();
 
         instance.stop().await.unwrap();
@@ -2529,7 +2603,7 @@ mod tests {
         ));
         let finalization = instance.finalization().unwrap();
         let replacement = manager
-            .insert(test_client_with_id(id.as_str()).await)
+            .register_agent(test_client_with_id(id.as_str()).await)
             .unwrap();
         assert_ne!(
             Some(finalization.registration_id),

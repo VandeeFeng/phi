@@ -126,7 +126,7 @@ mod tests {
                 .try_into()
                 .unwrap(),
         );
-        let workflows = crate::runtime::preparation::SessionWorkflows::new(
+        let workflows = crate::runtime::session::SessionActivation::new(
             runtime.sessions.clone(),
             runtime.preparation.clone(),
         )

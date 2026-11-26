@@ -359,13 +359,13 @@ mod tests {
         policy.install(&test_runtime.preparation);
         let binding = {
             policy.install(&test_runtime.preparation);
-            crate::runtime::preparation::SessionWorkflows::new(
+            crate::runtime::session::SessionActivation::new(
                 test_runtime.sessions.clone(),
                 test_runtime.preparation.clone(),
             )
             .unwrap()
         }
-        .create_session(crate::runtime::preparation::CreateSessionRequest {
+        .start_new_session(crate::runtime::session::NewSessionOptions {
             provider: None,
             model: None,
             switch: Some("default".into()),

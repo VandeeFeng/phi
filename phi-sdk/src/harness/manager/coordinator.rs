@@ -716,7 +716,7 @@ mod tests {
             let storage = std::path::PathBuf::from("/tmp")
                 .join(format!("phi-mode-admission-{}", uuid::Uuid::new_v4()));
             let parent = manager
-                .insert(
+                .register_agent(
                     phi.agent_instance_builder()
                         .task_list(crate::tasks::TaskListBinding::new(&storage, "shared").unwrap())
                         .build()
@@ -791,7 +791,7 @@ mod tests {
         let phi = test_phi();
         let manager = AgentManager::new();
         let parent = manager
-            .insert(phi.agent_instance_builder().build().await.unwrap())
+            .register_agent(phi.agent_instance_builder().build().await.unwrap())
             .unwrap();
         let creation = super::AgentCreation::new(
             parent.id().clone(),
@@ -886,7 +886,9 @@ mod tests {
                 builder = builder
                     .task_list(crate::tasks::TaskListBinding::new(&storage, list_id).unwrap());
             }
-            let parent = manager.insert(builder.build().await.unwrap()).unwrap();
+            let parent = manager
+                .register_agent(builder.build().await.unwrap())
+                .unwrap();
             let creation = super::AgentCreation::new(
                 parent.id().clone(),
                 &AgentSpawnRequest::new("reviewer", "Review auth and return findings."),
@@ -961,7 +963,7 @@ mod tests {
             .join(format!("phi-creation-scope-{}", uuid::Uuid::new_v4()));
         let binding = crate::tasks::TaskListBinding::new(&root, "shared").unwrap();
         let parent = manager
-            .insert(
+            .register_agent(
                 phi.agent_instance_builder()
                     .task_list(binding.clone())
                     .build()
@@ -1042,7 +1044,7 @@ mod tests {
             }));
         let manager = AgentManager::new();
         let parent = manager
-            .insert(phi.agent_instance_builder().build().await.unwrap())
+            .register_agent(phi.agent_instance_builder().build().await.unwrap())
             .unwrap();
         let started = parent
             .spawn_subagent(crate::agent_manager::AgentSpawnRequest::new(
@@ -1168,7 +1170,7 @@ mod tests {
             }));
         let manager = AgentManager::new();
         let parent = manager
-            .insert(phi.agent_instance_builder().build().await.unwrap())
+            .register_agent(phi.agent_instance_builder().build().await.unwrap())
             .unwrap();
         let mut admission = reserve(
             &manager,
@@ -1273,7 +1275,7 @@ mod tests {
             );
         let manager = AgentManager::new();
         let root = manager
-            .insert(phi.agent_instance_builder().build().await.unwrap())
+            .register_agent(phi.agent_instance_builder().build().await.unwrap())
             .unwrap();
         let request = AgentSpawnRequest::new("reviewer", "early failure");
         let mut admission = reserve(&manager, &root, &request);
@@ -1316,7 +1318,7 @@ mod tests {
         {
             let manager = AgentManager::new();
             let root = manager
-                .insert(phi.agent_instance_builder().build().await.unwrap())
+                .register_agent(phi.agent_instance_builder().build().await.unwrap())
                 .unwrap();
             let task = manager
                 .spawn_agent(
@@ -1440,7 +1442,7 @@ mod tests {
                     .unwrap()
             );
             let outsider = manager
-                .insert(phi.agent_instance_builder().build().await.unwrap())
+                .register_agent(phi.agent_instance_builder().build().await.unwrap())
                 .unwrap();
             assert!(
                 !outsider
@@ -1471,7 +1473,7 @@ mod tests {
                 let sender = candidate.install_test_agent_channel();
                 let _events =
                     tool_origin.then(|| candidate.install_test_main_run("directory-turn"));
-                let parent = manager.insert(candidate).unwrap();
+                let parent = manager.register_agent(candidate).unwrap();
                 let replacement = phi
                     .agent_instance_builder()
                     .transcript(parent.transcript().await.unwrap())
@@ -1710,7 +1712,7 @@ mod tests {
             std::env::temp_dir().join(format!("phi-member-association-{}", uuid::Uuid::new_v4()));
         let manager = AgentManager::new();
         let parent = manager
-            .insert(
+            .register_agent(
                 phi.agent_instance_builder()
                     .task_list(
                         crate::tasks::TaskListBinding::new(directory.join("tasks"), "shared")
@@ -1778,7 +1780,7 @@ mod tests {
         let phi = test_phi();
         let manager = AgentManager::new();
         let parent = manager
-            .insert(phi.agent_instance_builder().build().await.unwrap())
+            .register_agent(phi.agent_instance_builder().build().await.unwrap())
             .unwrap();
         for mode in 0..9 {
             let association = std::sync::Arc::new(TestAssociation {
@@ -1956,7 +1958,7 @@ mod tests {
                 }));
             let manager = AgentManager::new();
             let lead = manager
-                .insert(
+                .register_agent(
                     phi.agent_instance_builder()
                         .task_list(
                             crate::tasks::TaskListBinding::new(directory.join("tasks"), "shared")
@@ -2150,7 +2152,7 @@ mod tests {
                 }));
             let manager = AgentManager::new();
             let lead = manager
-                .insert(
+                .register_agent(
                     phi.agent_instance_builder()
                         .task_list(
                             crate::tasks::TaskListBinding::new(directory.join("tasks"), "shared")
@@ -2282,10 +2284,10 @@ mod tests {
         let mut candidate = phi.agent_instance_builder().build().await.unwrap();
         let sender = candidate.install_test_agent_channel();
         let _source_events = candidate.install_test_main_run("message-turn");
-        let source = manager.insert(candidate).unwrap();
+        let source = manager.register_agent(candidate).unwrap();
         let mut candidate = phi.agent_instance_builder().build().await.unwrap();
         let _target_events = candidate.install_test_main_run("held-turn");
-        let target = manager.insert(candidate).unwrap();
+        let target = manager.register_agent(candidate).unwrap();
         manager
             .grant_communication(source.id(), target.id())
             .unwrap();
@@ -2330,9 +2332,9 @@ mod tests {
         let mut candidate = phi.agent_instance_builder().build().await.unwrap();
         let sender = candidate.install_test_agent_channel();
         let _events = candidate.install_test_main_run("message-turn");
-        let source = manager.insert(candidate).unwrap();
+        let source = manager.register_agent(candidate).unwrap();
         let target = manager
-            .insert(
+            .register_agent(
                 phi.agent_instance_builder()
                     .task_list(
                         crate::tasks::TaskListBinding::new(directory.join("tasks"), "shared")
@@ -2391,7 +2393,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
         let replacement = manager
-            .insert(
+            .register_agent(
                 phi.agent_instance_builder()
                     .transcript(transcript)
                     .build()
@@ -2428,7 +2430,7 @@ mod tests {
         let binding =
             crate::tasks::TaskListBinding::new("/tmp/phi-named-startup", "shared").unwrap();
         let lead = manager
-            .insert(
+            .register_agent(
                 phi.agent_instance_builder()
                     .task_list(binding.clone())
                     .build()
@@ -2505,7 +2507,7 @@ mod tests {
             assert_eq!(registry.team(&team).unwrap().config.members().len(), 1);
         }
         let outsider = manager
-            .insert(
+            .register_agent(
                 phi.agent_instance_builder()
                     .task_list(binding)
                     .build()
@@ -2585,7 +2587,7 @@ mod tests {
         let phi = test_phi();
         let manager = AgentManager::new();
         let parent = manager
-            .insert(
+            .register_agent(
                 phi.agent_instance_builder()
                     .working_dir(directory.clone())
                     .task_list(
@@ -2651,7 +2653,7 @@ mod tests {
         );
         assert!(!parent.transcript().await.unwrap().has_user_message());
         let outsider = manager
-            .insert(phi.agent_instance_builder().build().await.unwrap())
+            .register_agent(phi.agent_instance_builder().build().await.unwrap())
             .unwrap();
         assert!(matches!(
             manager
@@ -2706,7 +2708,7 @@ mod tests {
         let phi = test_phi();
         let manager = AgentManager::new();
         let parent = manager
-            .insert(phi.agent_instance_builder().build().await.unwrap())
+            .register_agent(phi.agent_instance_builder().build().await.unwrap())
             .unwrap();
         assert!(
             manager
@@ -2780,7 +2782,7 @@ mod tests {
             }));
         let manager = AgentManager::new();
         let parent = manager
-            .insert(phi.agent_instance_builder().build().await.unwrap())
+            .register_agent(phi.agent_instance_builder().build().await.unwrap())
             .unwrap();
         let request = AgentSpawnRequest::new("reviewer", "inspect");
         for _ in 0..super::super::policy::MAX_CHILD_WORKERS_PER_PARENT {
@@ -2837,14 +2839,14 @@ mod tests {
         let mut reservations = Vec::new();
         while reservations.len() < capacity {
             let parent = manager
-                .insert(phi.agent_instance_builder().build().await.unwrap())
+                .register_agent(phi.agent_instance_builder().build().await.unwrap())
                 .unwrap();
             for _ in 0..super::super::policy::MAX_CHILD_WORKERS_PER_PARENT {
                 reservations.push(reserve(&manager, &parent, &request));
             }
         }
         let parent = manager
-            .insert(phi.agent_instance_builder().build().await.unwrap())
+            .register_agent(phi.agent_instance_builder().build().await.unwrap())
             .unwrap();
         let members = manager.list().unwrap().len();
         assert!(matches!(
@@ -2883,7 +2885,7 @@ mod tests {
         let phi = test_phi();
         let manager = AgentManager::new();
         let parent = manager
-            .insert(phi.agent_instance_builder().build().await.unwrap())
+            .register_agent(phi.agent_instance_builder().build().await.unwrap())
             .unwrap();
         let access = manager.for_agent(parent.id()).unwrap();
         let request = AgentSpawnRequest::new("reviewer", "inspect");
@@ -2929,7 +2931,7 @@ mod tests {
         let mut admission = reserve(&manager, &parent, &request);
         let transcript = manager.stop(parent.id()).await.unwrap();
         let replacement = manager
-            .insert(
+            .register_agent(
                 phi.agent_instance_builder()
                     .transcript(transcript)
                     .build()

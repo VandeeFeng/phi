@@ -699,10 +699,10 @@ impl AgentInstanceActor {
         Ok(self.view(snapshot))
     }
 
-    fn replace_runtime(
-        &mut self,
-        candidate: RuntimeCandidate,
-    ) -> Result<Transcript, AgentInstanceError> {
+    fn validate_replacement(
+        &self,
+        candidate: &RuntimeCandidate,
+    ) -> Result<Option<Transcript>, AgentInstanceError> {
         let actual = AgentInstanceId::new(&candidate.instance_id);
         let expected = self.snapshot_tx.borrow().id.clone();
         if actual != expected {
@@ -728,15 +728,21 @@ impl AgentInstanceActor {
         {
             return Err(AgentInstanceError::Busy);
         }
-        let transcript = if let Some(branch) = candidate.branch {
-            let mut transcript = self.state.transcript().clone();
-            transcript
-                .select_branch(branch.leaf_id.as_deref())
-                .map_err(|source| AgentInstanceError::Operation { source })?;
-            Some(transcript)
-        } else {
-            None
+        let Some(branch) = &candidate.branch else {
+            return Ok(None);
         };
+        let mut transcript = self.state.transcript().clone();
+        transcript
+            .select_branch(branch.leaf_id.as_deref())
+            .map_err(|source| AgentInstanceError::Operation { source })?;
+        Ok(Some(transcript))
+    }
+
+    fn replace_runtime(
+        &mut self,
+        candidate: RuntimeCandidate,
+    ) -> Result<Transcript, AgentInstanceError> {
+        let transcript = self.validate_replacement(&candidate)?;
         self.state.replace_runtime(candidate.generation)?;
         self.teammate.suspend();
         if let Some(transcript) = transcript {

@@ -21,7 +21,7 @@ async fn codemode_reload_accepts_valid_config_and_preserves_generation_on_error(
     let mut session =
         crate::session::new("local", "test", 128_000, &std::env::current_dir().unwrap());
     session.working_dir = root.to_string_lossy().into();
-    let agent = SessionWorkflows::new(
+    let agent = SessionActivation::new(
         test_runtime.sessions.clone(),
         test_runtime.preparation.clone(),
     )
@@ -148,12 +148,12 @@ async fn codemode_reload_accepts_valid_config_and_preserves_generation_on_error(
             .unwrap()
             .enabled
     );
-    let workflows = SessionWorkflows::new(
+    let workflows = SessionActivation::new(
         test_runtime.sessions.clone(),
         test_runtime.preparation.clone(),
     )
     .unwrap();
-    let next = Box::pin(workflows.new_session(agent.instance().id()))
+    let next = Box::pin(workflows.replace_with_new(agent.instance().id()))
         .await
         .unwrap();
     assert_eq!(

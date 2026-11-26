@@ -14,9 +14,9 @@ use phi_sdk::lifecycle::{SessionEndReason, SessionStartReason};
 use phi_sdk::sandbox::Sandbox;
 use tokio::sync::{Mutex, Notify};
 
-use super::session_manager::{SaveCompletion, SaveObservation, SaveOperation, SavedBoundary};
-use super::{AgentRuntime, PreparedAgentRuntime};
+use super::manager::{SaveCompletion, SaveObservation, SaveOperation, SavedBoundary};
 use crate::runtime::SessionManager;
+use crate::runtime::{AgentRuntime, PreparedAgentRuntime};
 use crate::session::{ChildSessionLink, PermissionAllowEntry, Session, SubagentChildLink};
 
 use crate::session::SubagentOutcome;
@@ -44,7 +44,7 @@ pub(crate) struct SessionNotices {
 }
 
 impl SessionNotices {
-    pub(super) fn take(
+    pub(in crate::runtime) fn take(
         agent_id: AgentInstanceId,
         resources: &phi_sdk::agent_instance::AgentRuntimeResources,
     ) -> anyhow::Result<Self> {
@@ -122,10 +122,10 @@ pub(crate) struct AgentCapabilities {
     pub(crate) supported_thinking_levels: Vec<phi_sdk::models::ThinkingLevel>,
 }
 
-pub(super) struct RuntimeConfigurationSeed {
-    pub(super) session: Session,
-    pub(super) source_settings: Arc<crate::config::Settings>,
-    pub(super) runtime: AgentRuntime,
+pub(in crate::runtime) struct RuntimeConfigurationSeed {
+    pub(in crate::runtime) session: Session,
+    pub(in crate::runtime) source_settings: Arc<crate::config::Settings>,
+    pub(in crate::runtime) runtime: AgentRuntime,
 }
 
 pub(crate) struct AgentSession {
@@ -146,8 +146,9 @@ pub(crate) struct AgentSession {
     checkpoint_observer: Mutex<Option<tokio::task::JoinHandle<()>>>,
     checkpoint_requested: Arc<Notify>,
     checkpoint_gate: Mutex<()>,
-    pub(super) runtime_changed: Arc<Notify>,
-    pub(super) mcp_events: tokio::sync::broadcast::Sender<phi_sdk::extension::mcp::McpRuntimeEvent>,
+    pub(in crate::runtime) runtime_changed: Arc<Notify>,
+    pub(in crate::runtime) mcp_events:
+        tokio::sync::broadcast::Sender<phi_sdk::extension::mcp::McpRuntimeEvent>,
 }
 
 struct SessionState {
@@ -363,7 +364,9 @@ impl AgentSession {
         Some(self.mcp_events.subscribe())
     }
 
-    pub(super) fn mcp_manager(&self) -> Option<phi_sdk::extension::mcp::McpClientManager> {
+    pub(in crate::runtime) fn mcp_manager(
+        &self,
+    ) -> Option<phi_sdk::extension::mcp::McpClientManager> {
         self.runtime().mcp_manager()
     }
 
@@ -577,12 +580,14 @@ impl AgentSession {
         }
     }
 
-    pub(super) async fn runtime_seed(&self) -> (Session, AgentRuntime) {
+    pub(in crate::runtime) async fn runtime_seed(&self) -> (Session, AgentRuntime) {
         let _transition = self.transition.lock().await;
         (self.session().await, self.runtime().clone())
     }
 
-    pub(super) async fn configuration_seed(&self) -> anyhow::Result<RuntimeConfigurationSeed> {
+    pub(in crate::runtime) async fn configuration_seed(
+        &self,
+    ) -> anyhow::Result<RuntimeConfigurationSeed> {
         let _transition = self.transition.lock().await;
         let transcript = self.instance.transcript().await?;
         let mut session = self.session().await;
@@ -642,7 +647,7 @@ impl AgentSession {
         .await
     }
 
-    pub(super) async fn replace_runtime_if_generation(
+    pub(in crate::runtime) async fn replace_runtime_if_generation(
         self: &Arc<Self>,
         prepared: PreparedAgentRuntime,
         mut session: Session,
@@ -820,15 +825,18 @@ impl AgentSession {
         self.persist_permission_allows(tools).await
     }
 
-    pub(super) fn checkpoint_wakeup(&self) -> Arc<Notify> {
+    pub(in crate::runtime) fn checkpoint_wakeup(&self) -> Arc<Notify> {
         self.checkpoint_requested.clone()
     }
 
-    pub(super) async fn install_checkpoint_observer(&self, task: tokio::task::JoinHandle<()>) {
+    pub(in crate::runtime) async fn install_checkpoint_observer(
+        &self,
+        task: tokio::task::JoinHandle<()>,
+    ) {
         *self.checkpoint_observer.lock().await = Some(task);
     }
 
-    pub(super) async fn checkpoint_guard(&self) -> tokio::sync::MutexGuard<'_, ()> {
+    pub(in crate::runtime) async fn checkpoint_guard(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.checkpoint_gate.lock().await
     }
 
@@ -836,11 +844,11 @@ impl AgentSession {
         self.session.lock().await.save_observation.clone()
     }
 
-    pub(super) async fn begin_save(&self, operation: SaveOperation) -> u64 {
+    pub(in crate::runtime) async fn begin_save(&self, operation: SaveOperation) -> u64 {
         self.session.lock().await.save_observation.begin(operation)
     }
 
-    pub(super) async fn complete_save(
+    pub(in crate::runtime) async fn complete_save(
         &self,
         attempt: u64,
         operation: SaveOperation,
@@ -860,11 +868,11 @@ impl AgentSession {
         }
     }
 
-    pub(super) async fn set_persistence_error(&self, error: Option<String>) {
+    pub(in crate::runtime) async fn set_persistence_error(&self, error: Option<String>) {
         self.session.lock().await.persistence_error = error;
     }
 
-    pub(super) async fn request_session_end(
+    pub(in crate::runtime) async fn request_session_end(
         &self,
         reason: SessionEndReason,
         related_session: Option<&str>,
@@ -879,13 +887,13 @@ impl AgentSession {
             });
     }
 
-    pub(super) async fn stop_checkpoint_observer(&self) {
+    pub(in crate::runtime) async fn stop_checkpoint_observer(&self) {
         if let Some(task) = self.checkpoint_observer.lock().await.take() {
             task.abort();
         }
     }
 
-    pub(super) async fn end_and_save_session(
+    pub(in crate::runtime) async fn end_and_save_session(
         &self,
         transcript: phi_sdk::transcript::Transcript,
     ) -> anyhow::Result<(Session, Option<SavedBoundary>)> {
@@ -952,7 +960,9 @@ impl AgentSession {
         Ok(links)
     }
 
-    pub(super) async fn checkpoint_history(&self) -> anyhow::Result<Option<SavedBoundary>> {
+    pub(in crate::runtime) async fn checkpoint_history(
+        &self,
+    ) -> anyhow::Result<Option<SavedBoundary>> {
         let _transition = self.transition.lock().await;
         let view = self.instance.view().await?;
         let mut state = self.session.lock().await;
@@ -983,7 +993,7 @@ impl AgentSession {
         SessionManager::save_if_persistent(&session.session, self.persist.into()).map(|_| ())
     }
 
-    pub(super) fn runtime(&self) -> std::sync::RwLockReadGuard<'_, AgentRuntime> {
+    pub(in crate::runtime) fn runtime(&self) -> std::sync::RwLockReadGuard<'_, AgentRuntime> {
         self.runtime
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1028,7 +1038,7 @@ fn apply_child_status(
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(in crate::runtime) mod tests {
     use super::*;
 
     #[test]
@@ -1404,7 +1414,7 @@ pub(super) mod tests {
         let mut session =
             crate::session::new("local", "test", 128_000, &std::env::current_dir().unwrap());
         session.working_dir = root.display().to_string().into();
-        let agent = crate::runtime::preparation::SessionWorkflows::new(
+        let agent = crate::runtime::session::SessionActivation::new(
             test_runtime.sessions.clone(),
             test_runtime.preparation.clone(),
         )
@@ -1517,7 +1527,7 @@ pub(super) mod tests {
         });
         let agent = {
             policy.install(&test_runtime.preparation);
-            crate::runtime::preparation::SessionWorkflows::new(
+            crate::runtime::session::SessionActivation::new(
                 test_runtime.sessions.clone(),
                 test_runtime.preparation.clone(),
             )
@@ -1658,7 +1668,7 @@ pub(super) mod tests {
                 session.working_dir = root.display().to_string().into();
                 let agent = {
                     policy.install(&test_runtime.preparation);
-                    crate::runtime::preparation::SessionWorkflows::new(
+                    crate::runtime::session::SessionActivation::new(
                         test_runtime.sessions.clone(),
                         test_runtime.preparation.clone(),
                     )
@@ -1749,7 +1759,7 @@ pub(super) mod tests {
         session.working_dir = root.display().to_string().into();
         let agent = {
             policy.install(&test_runtime.preparation);
-            crate::runtime::preparation::SessionWorkflows::new(
+            crate::runtime::session::SessionActivation::new(
                 test_runtime.sessions.clone(),
                 test_runtime.preparation.clone(),
             )
@@ -1995,7 +2005,7 @@ pub(super) mod tests {
         let outgoing = Box::pin(
             {
                 policy.install(&test_runtime.preparation);
-                crate::runtime::preparation::SessionWorkflows::new(
+                crate::runtime::session::SessionActivation::new(
                     test_runtime.sessions.clone(),
                     test_runtime.preparation.clone(),
                 )
@@ -2031,7 +2041,7 @@ pub(super) mod tests {
         let target_id = AgentInstanceId::new(target.id.as_str());
         let workflows = {
             policy.install(&test_runtime.preparation);
-            crate::runtime::preparation::SessionWorkflows::new(
+            crate::runtime::session::SessionActivation::new(
                 test_runtime.sessions.clone(),
                 test_runtime.preparation.clone(),
             )
@@ -2104,7 +2114,7 @@ pub(super) mod tests {
         let agent = Box::pin(
             {
                 policy.install(&test_runtime.preparation);
-                crate::runtime::preparation::SessionWorkflows::new(
+                crate::runtime::session::SessionActivation::new(
                     test_runtime.sessions.clone(),
                     test_runtime.preparation.clone(),
                 )
@@ -2608,13 +2618,13 @@ impl WorkflowTool {
     }
 }
 
-pub(super) enum WorkflowAdmission {
+pub(in crate::runtime) enum WorkflowAdmission {
     Open,
     Closed,
 }
 
 #[derive(Clone)]
-pub(super) struct WorkflowDelivery {
+pub(in crate::runtime) struct WorkflowDelivery {
     run: WorkflowRun,
     storage: Option<WorkflowStorage>,
     completed: tokio::sync::watch::Sender<WorkflowCapture>,
@@ -2723,7 +2733,7 @@ fn settled(status: WorkflowStatus) -> bool {
 }
 
 impl AgentSession {
-    pub(super) fn inject_workflow_context(
+    pub(in crate::runtime) fn inject_workflow_context(
         &self,
         prompt: &mut phi_sdk::turn::TurnPrompt,
     ) -> anyhow::Result<()> {
@@ -2758,7 +2768,7 @@ impl AgentSession {
         Ok(())
     }
 
-    pub(super) fn apply_workflow_children(&self, children: &mut [SubagentChildLink]) {
+    pub(in crate::runtime) fn apply_workflow_children(&self, children: &mut [SubagentChildLink]) {
         let deliveries = self
             .workflow_deliveries
             .lock()
@@ -3166,7 +3176,7 @@ mod workflow_tests {
     async fn conflicting_history_keeps_ordinary_child_history() {
         let (root, policy, runtime) = crate::runtime::preparation::tests::session_test_runtime();
         policy.install(&runtime.preparation);
-        let sessions = crate::runtime::preparation::SessionWorkflows::new(
+        let sessions = crate::runtime::session::SessionActivation::new(
             runtime.sessions.clone(),
             runtime.preparation.clone(),
         )
@@ -3215,7 +3225,7 @@ mod workflow_tests {
     async fn recorded_worker_origin_survives_invalid_history() {
         let (root, policy, runtime) = crate::runtime::preparation::tests::session_test_runtime();
         policy.install(&runtime.preparation);
-        let sessions = crate::runtime::preparation::SessionWorkflows::new(
+        let sessions = crate::runtime::session::SessionActivation::new(
             runtime.sessions.clone(),
             runtime.preparation.clone(),
         )

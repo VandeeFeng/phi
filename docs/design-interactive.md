@@ -76,19 +76,19 @@ Human submissions, observations, scoped interactions and explicit controls prese
 
 ## Session data and runtime orchestration
 
-Factory prepares complete isolated candidates and retains their SDK generation resources for application effects and lifecycle. Factory services supply policy and initial grants, never live permission state. SessionAssociations binds accepted SDK instances with Session metadata and matching application resources; private bindings are not another layer of execution ownership.
+Factory prepares complete isolated candidates and retains their SDK generation resources for application effects and lifecycle. Factory services supply policy and initial grants, never live permission state. SessionBindings binds accepted SDK instances with Session metadata and matching application resources; private bindings are not another layer of execution ownership.
 
-SessionManager initializes Session data, locates and opens saved Sessions, and writes checkpoints from supplied data. It does not look up live Agents, invoke lifecycle hooks or start, switch or stop a runtime. SessionWorkflows chooses live recovery or disk open and prepares the candidate. SessionAssociations coordinates the accepted transition and retains the Session lock through finalization.
+SessionManager initializes Session data, locates and opens saved Sessions, and writes checkpoints from supplied data. SessionActivation resolves startup and replacement intent and prepares the target. Independent saved startup opens the journal; local replacement can recover an attachable binding. SessionBindings coordinates startup and replacement and retains each binding and Session lock through successful finalization.
 
-New/different-ID workflows create instances; same-ID changes replace complete generations. Application/UI state changes only after acceptance. Failed preparation/admission preserves active state, while failed post-commit save is a persistence warning, not rollback. SessionAssociations triggers and retries checkpoints from SDK events, independently of mode observers. AgentSession captures canonical history for the write; main owns process finalization.
+A fresh target starts an instance; local replacement can reuse an attachable target. Same-ID runtime configuration changes replace the generation. Local replacement prepares and validates the target before stopping the source. Failures after source stop leave it stopped. Application/UI installs accepted target state; post-commit save failures surface as persistence warnings. SessionBindings triggers and retries checkpoints from SDK events, independently of mode observers. AgentSession captures canonical history for the write; main owns process finalization.
 
-The authoritative chain, generation isolation, recovery and save/lock protocol are in [Agent runtime design](agent/design-agent-runtime.md). Implementation: [Factory](../phi-interactive/src/runtime/factory.rs), [preparation](../phi-interactive/src/runtime/preparation.rs), [associations](../phi-interactive/src/runtime/associations.rs), [SessionManager](../phi-interactive/src/runtime/session_manager.rs) and [AgentSession](../phi-interactive/src/runtime/session.rs).
+The authoritative chain, generation isolation, recovery and save/lock protocol are in [Agent runtime design](agent/design-agent-runtime.md). Implementation: [Factory](../phi-interactive/src/runtime/factory.rs), [preparation](../phi-interactive/src/runtime/preparation.rs), [Session lifecycle](../phi-interactive/src/runtime/session/lifecycle.rs), [SessionManager](../phi-interactive/src/runtime/session/manager.rs) and [AgentSession](../phi-interactive/src/runtime/session/binding.rs).
 
 ## Mode adapters
 
 ### Print
 
-Print starts through SessionWorkflows, submits one prompt and waits for SDK quiescence plus the matching ordered event boundary, including delegated continuation. It returns the final root response; main finalizes/persists before printing it. Errors also pass through cleanup. The adapter never runs a private Agent loop.
+Print starts through SessionActivation, submits one prompt and waits for SDK quiescence plus the matching ordered event boundary, including delegated continuation. It returns the final root response; main finalizes/persists before printing it. Errors also pass through cleanup. The adapter never runs a private Agent loop.
 
 ### RPC execution stream
 
@@ -207,7 +207,7 @@ Local and Gateway consume the same module-defined capabilities. The table record
 | Module capability selection | Enable shared interaction, administration, Activities, extension handlers, shell, Agent mentions and Workflow observation | Enable shared interaction and runtime/Session selection; omit the administrative, activity-control, extension-handler, shell, Agent-mention and Workflow-observation capabilities |
 | Picker capability selection | Inject catalog updates/default initialization, Switch editing and Session deletion separately | Omit those capabilities; inject runtime catalog and saved-Session discovery without placeholder configuration |
 | Session choices | Saved Session discovery | Gateway-side saved Session discovery; excludes unsaved hosted Sessions |
-| New/resume | SessionWorkflows replaces/finalizes the outgoing root | Selects another attachment; outgoing Session keeps running |
+| New/resume | SessionActivation prepares the target; SessionBindings stops and finalizes the outgoing root on replacement | Selects another attachment; outgoing Session keeps running |
 | Exit | Cleans up owned execution | Disconnects; service retains execution ownership |
 
 ##### Interaction and acceptance
@@ -269,13 +269,13 @@ Session wraps SDK history with application provider/model/switch/mode, directory
 
 TUI retains Session metadata, not a second full history alongside ConversationView. Controller construction performs no Transcript read. Rewind picker and Rewind extension tool-exchange events read history only when consumed and release it after labels/event capture. Accepted navigation captures editor text before replay/release; configure/reload discard unneeded accepted payload. MCP Save produces no accepted runtime payload. Startup/recovery and child detail release source history after projection. Temporary child-identity observations remain consumer-scoped. Metadata synchronization remains separate from save observation.
 
-[SessionManager](../phi-interactive/src/runtime/session_manager.rs) is the application entry point for saved data operations. Below it, storage owns file paths and lock mechanics, discovery owns bounded lookup, and the journal owns JSONL append/recovery. Journals persist canonical Transcript entries, including Compaction/Reset markers and their heads, not duplicate text messages or a second app context-boundary list. Context-token metadata is derived from the SDK effective projection, never an execution authority; TUI retains that display value after releasing history. Legacy text-only message and compaction records are unsupported. Canonical Compaction entries require a valid head; journal loading does not infer or migrate context boundaries. Metadata-only delegated Sessions can require files even without conversation; ordinary empty-root omission is separate policy. Later invocations retain the instance's creation file. See [storage](../phi-interactive/src/session/storage.rs), [discovery](../phi-interactive/src/session/discovery.rs) and [journal](../phi-interactive/src/session/journal.rs).
+[SessionManager](../phi-interactive/src/runtime/session/manager.rs) is the application entry point for saved data operations. Below it, storage owns file paths and lock mechanics, discovery owns bounded lookup, and the journal owns JSONL append/recovery. Journals persist canonical Transcript entries, including Compaction/Reset markers and their heads, not duplicate text messages or a second app context-boundary list. Context-token metadata is derived from the SDK effective projection, never an execution authority; TUI retains that display value after releasing history. Legacy text-only message and compaction records are unsupported. Canonical Compaction entries require a valid head; journal loading does not infer or migrate context boundaries. Metadata-only delegated Sessions can require files even without conversation; ordinary empty-root omission is separate policy. Later invocations retain the instance's creation file. See [storage](../phi-interactive/src/session/storage.rs), [discovery](../phi-interactive/src/session/discovery.rs) and [journal](../phi-interactive/src/session/journal.rs).
 
 Journals preserve Failure entries and their structured payloads, including failures without assistant output or turn identity. These entries qualify for saving under the empty-root policy. See [SDK failure semantics](design-sdk.md#durable-execution-failures).
 
 Runtime checkpoint/finalization policy and retry obligations are defined in [application persistence](agent/design-agent-runtime.md#application-session-and-persistence). UI never writes parent/child files. Saved projections do not restore execution, authority or mailbox replay.
 
-Application delegation, discovery and messaging validate Session associations and use SDK admission, not an application scheduler. Human additions normally enter as Session prompt submissions; the Agent decides whether to execute or delegate. Admission, completion, message delivery and persistence remain distinct. See [parallel Agent design](agent/design-parallel-agent.md) and [application associations](../phi-interactive/src/runtime/associations.rs).
+Application delegation, discovery and messaging validate Session associations and use SDK admission, not an application scheduler. Human additions normally enter as Session prompt submissions; the Agent decides whether to execute or delegate. Admission, completion, message delivery and persistence remain distinct. See [parallel Agent design](agent/design-parallel-agent.md) and [application associations](../phi-interactive/src/runtime/session/lifecycle.rs).
 
 Print (`-p`) finalization cancels unfinished background hooks for each associated generation before running its bounded SessionEnd handlers. Cancelled tasks report `cancelled`, not timeout or success. It does not wait for background work to finish naturally; Session persistence and resource cleanup still complete before successful output. See [hook task ownership](design-hook.md#session-boundaries-and-hook-tasks).
 
@@ -405,7 +405,7 @@ Streaming does not deep-copy canonical history per delta. The interactive adapte
 
 Instance owns execution/history and child admission/completion observations. Application SubagentProjection owns presentation/navigation only.
 
-Child views validate the parent/child association and wrap coherent live recovery or saved history. Live views include the instance's current history, including later invocations. See [application child views](../phi-interactive/src/runtime/associations.rs).
+Child views validate the parent/child association and wrap coherent live recovery or saved history. Live views include the instance's current history, including later invocations. See [application child views](../phi-interactive/src/runtime/session/lifecycle.rs).
 
 ### Main view: child projection only
 

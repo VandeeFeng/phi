@@ -8,7 +8,7 @@ use crate::session::Session;
 use phi_sdk::agent_instance::AgentInstanceId;
 
 use super::session::AgentSession;
-use super::{AgentRuntime, PreparedAgentRuntime, associations::SessionAssociations};
+use super::{AgentRuntime, PreparedAgentRuntime, session::lifecycle::SessionBindings};
 
 #[derive(Debug, Clone)]
 pub(crate) struct SubagentView {
@@ -21,7 +21,7 @@ pub(crate) struct SubagentView {
 
 #[derive(Clone)]
 pub(super) struct ChildRuntimePolicy {
-    pub(super) sessions: std::sync::Weak<SessionAssociations>,
+    pub(super) sessions: std::sync::Weak<SessionBindings>,
 }
 
 impl phi_sdk::agents::SubagentPreparation for ChildRuntimePolicy {
@@ -105,7 +105,7 @@ impl ChildRuntimePolicy {
 }
 
 struct ChildAssociation {
-    sessions: Arc<SessionAssociations>,
+    sessions: Arc<SessionBindings>,
     parent: Arc<AgentSession>,
     cancellation: tokio::sync::watch::Receiver<bool>,
     prepared: std::sync::Mutex<Option<(Session, AgentRuntime)>>,
@@ -200,7 +200,7 @@ impl ChildAssociation {
 }
 
 #[cfg(test)]
-impl super::associations::SessionAccess {
+impl super::session::lifecycle::SessionAccess {
     pub(super) async fn child_completion(
         &self,
         instance_id: &phi_sdk::agent_instance::AgentInstanceId,
@@ -469,7 +469,7 @@ mod tests {
                 tool: "bash".into(),
                 pattern: "printf parent-only".into(),
             });
-        let parent = super::super::preparation::SessionWorkflows::new(
+        let parent = super::super::session::SessionActivation::new(
             test_runtime.sessions.clone(),
             test_runtime.preparation.clone(),
         )
@@ -712,7 +712,7 @@ mod tests {
             Vec::new(),
             catalog.clone(),
         );
-        let parent = crate::runtime::preparation::SessionWorkflows::new(
+        let parent = crate::runtime::session::SessionActivation::new(
             test_runtime.sessions.clone(),
             test_runtime.preparation.clone(),
         )

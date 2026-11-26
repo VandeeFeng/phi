@@ -38,7 +38,7 @@ async fn task_tools_use_registry_policy_and_preserve_unfinished_work() {
         ));
         let instance = base
             .manager
-            .insert(
+            .register_agent(
                 phi.agent_instance_builder()
                     .task_list(base.task_list().unwrap().clone())
                     .working_dir(root.clone())
@@ -235,7 +235,7 @@ async fn task_tool_interrupt_keeps_actor_responsive_and_rejects_stale_effects() 
         );
         let instance = base
             .manager
-            .insert(
+            .register_agent(
                 phi.agent_instance_builder()
                     .task_list(base.task_list().unwrap().clone())
                     .working_dir(root.clone())

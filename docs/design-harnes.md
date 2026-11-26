@@ -199,11 +199,23 @@ AgentManager exposes one semantic Agent API for membership, creation/delegation,
 
 Tool parsing/action dispatch/JSON presentation belong to [Agent adapter](../phi-sdk/src/agent/tools/agent.rs) and [initiating instance](../phi-sdk/src/harness/instance/execution/delegation.rs). Manager accepts typed intent. Instance-local submissions, interaction replies and coherent views do not need Manager wrappers.
 
+### Creation and registration
+
+| Operation | Contract |
+| --- | --- |
+| `create_agent(phi, options)` | Prepare an independent candidate through `Phi`, register it, and return its `AgentInstance`. Preparation and registration have distinct error variants. |
+| `register_agent(candidate)` | Register a prepared independent candidate and return its `AgentInstance`. |
+| `register_agent_with_new_team(candidate, root)` | Register the candidate and initialize a new Team with that Agent as lead. |
+| `initialize_team(lead, root)` | Initialize a new Team for an existing registration. |
+| `spawn_agent(parent, phi, request)` | Admit and start a delegated child and return its startup receipt. |
+
+Independent creation and registration leave prompt submission to the caller. Team initialization prepares storage and publishes the lead-only Team. `register_agent_with_new_team` registers the Agent and reserves the Team under one registry lock. The Agent becomes visible at registration; the Team becomes ready after storage initialization and identity checks. Cancellation after registration ends the wait; Manager completes initialization or compensates the captured registration. `initialize_team` checks caller cancellation at publication and cleans up the reservation on failure.
+
 ### Team and access contracts
 
 Trusted registration binds capabilities to current registration, not just instance ID. Master names the primary conversation Agent; ordinary registration grants it no privileged bypass or legacy AgentRole authority. Definitions, aliases, creation lineage and Team membership are distinct; reused IDs inherit no grants. Caller-bound policy separates collaboration, history and control. Prompt claims and tool availability never manufacture authority.
 
-Creation reserves identity/capacity and any Team or creator-scoped ordinary child alias, validates candidates, associates where applicable, starts, then accepts. Caller-bound follow-up work uses `AgentAccess::send_message`; the model adapter exposes `action="message"` and `action="list"`, not a separate invocation or receipt-wait action. Messages preserve instance configuration; acceptance, canonical delivery and completed processing remain distinct. Trusted instance-local submissions remain available without a Manager invocation wrapper. Closure/epochs are revalidated across asynchronous boundaries; failed startup compensates captured obligations before release.
+Delegated creation reserves identity/capacity and any Team or creator-scoped ordinary child alias, validates candidates, associates where applicable, starts, then accepts. Caller-bound follow-up work uses `AgentAccess::send_message`; the model adapter exposes `action="message"` and `action="list"`, not a separate invocation or receipt-wait action. Messages preserve instance configuration; acceptance, canonical delivery and completed processing remain distinct. Trusted instance-local submissions remain available without a Manager invocation wrapper. Closure/epochs are revalidated across asynchronous boundaries; failed startup compensates captured obligations before release.
 
 See [authority](agent/design-parallel-agent.md#authority), [validation](agent/design-parallel-agent.md#manager-admission-and-internal-validation), [communication](agent/design-parallel-agent.md#general-inter-agent-communication-protocol) and [Task and Team design](agent/design-agent-task.md).
 
@@ -214,8 +226,9 @@ Instance contracts and execution live together in `src/harness/instance/`; Manag
 | Responsibility | Source |
 | --- | --- |
 | Curated public facades: `agent_manager`, `agent_instance`, `agents` | [SDK exports](../phi-sdk/src/lib.rs) |
-| Membership, Teams, registration epochs and explicit grants | [manager/registry.rs](../phi-sdk/src/harness/manager/registry.rs) |
-| Creation, preparation/association, compensation | [manager/coordinator.rs](../phi-sdk/src/harness/manager/coordinator.rs), [preparation.rs](../phi-sdk/src/harness/manager/preparation.rs) |
+| SDK registration and Team startup | [manager/api.rs](../phi-sdk/src/harness/manager/api.rs), [manager/team.rs](../phi-sdk/src/harness/manager/team.rs) |
+| Membership, registration epochs and explicit grants | [manager/registry.rs](../phi-sdk/src/harness/manager/registry.rs) |
+| Delegated creation, preparation/association, compensation | [manager/coordinator.rs](../phi-sdk/src/harness/manager/coordinator.rs), [preparation.rs](../phi-sdk/src/harness/manager/preparation.rs) |
 | Access, messaging and control | [policy.rs](../phi-sdk/src/harness/manager/policy.rs), [message.rs](../phi-sdk/src/harness/manager/message.rs), [control.rs](../phi-sdk/src/harness/manager/control.rs) |
 | Instance control, observation, progression and canonical history | [instance/handle.rs](../phi-sdk/src/harness/instance/handle.rs), [actor.rs](../phi-sdk/src/harness/instance/actor.rs), [execution/mod.rs](../phi-sdk/src/harness/instance/execution/mod.rs) |
 | Child admission, cancellation and immutable initial completion | [instance/child.rs](../phi-sdk/src/harness/instance/child.rs) |
@@ -223,6 +236,6 @@ Instance contracts and execution live together in `src/harness/instance/`; Manag
 | Teammate permission/continuation, idle reporting and managed stop wiring | [execution/teammate.rs](../phi-sdk/src/harness/instance/execution/teammate.rs) |
 | Retained teammate idle episode and worker invalidation | [actor.rs](../phi-sdk/src/harness/instance/actor.rs) |
 | Definition and model-tool adaptation | [agent/custom.rs](../phi-sdk/src/agent/custom.rs), [tools/agent.rs](../phi-sdk/src/agent/tools/agent.rs) |
-| Application Session associations/transitions | [runtime/associations.rs](../phi-interactive/src/runtime/associations.rs), [session.rs](../phi-interactive/src/runtime/session.rs) |
+| Application Session activation, transitions and bindings | [Session lifecycle](../phi-interactive/src/runtime/session/lifecycle.rs), [AgentSession](../phi-interactive/src/runtime/session/binding.rs) |
 | Application runtime preparation and delegated association | [runtime/factory.rs](../phi-interactive/src/runtime/factory.rs), [subagents.rs](../phi-interactive/src/runtime/subagents.rs) |
-| Checkpoints and durable files | [SessionManager](../phi-interactive/src/runtime/session_manager.rs), [SessionAssociations](../phi-interactive/src/runtime/associations.rs), [session/](../phi-interactive/src/session/) |
+| Checkpoints and durable files | [SessionManager](../phi-interactive/src/runtime/session/manager.rs), [SessionBindings](../phi-interactive/src/runtime/session/lifecycle.rs), [session/](../phi-interactive/src/session/) |

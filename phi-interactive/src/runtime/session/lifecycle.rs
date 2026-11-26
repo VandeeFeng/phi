@@ -7,19 +7,19 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 use phi_sdk::PhiEvent;
 use phi_sdk::agent_instance::{AgentInstanceEvent, AgentInstanceId, AgentInstanceStatus};
 use phi_sdk::agent_manager::{AgentFinalizationStatus, AgentManager};
-use phi_sdk::lifecycle::SessionEndReason;
+use phi_sdk::lifecycle::{SessionEndEvent, SessionEndReason, SessionStartReason};
 use tokio::sync::{Notify, broadcast, watch};
 
-#[cfg(test)]
-use crate::runtime::SavedSessionLocator;
-use crate::runtime::SessionManager;
+use crate::runtime::preparation::{BranchNavigation, RuntimeConfiguration};
 use crate::session::{Session, storage};
 
 #[cfg(test)]
-use super::session::AgentSessionSnapshot;
-use super::session::{AgentSession, SessionNotices};
-use super::session_manager::{SaveOperation, SessionPersistence};
-use super::{PreparedAgentRuntime, RuntimePreparation, RuntimeRebuildOptions};
+use super::binding::AgentSessionSnapshot;
+use super::binding::{AgentSession, RuntimeView, SessionNotices};
+use super::manager::{SaveOperation, SavedSessionLocator, SessionManager};
+#[cfg(test)]
+use crate::runtime::RuntimeRebuildOptions;
+use crate::runtime::{PreparedAgentRuntime, RuntimePreparation, ensure_master_session};
 use crate::session::SavedBoundary;
 
 #[derive(Debug)]
@@ -67,7 +67,7 @@ async fn watch_checkpoints(
     agent_session: Weak<AgentSession>,
     checkpoint_requested: Arc<Notify>,
     mut finalization: watch::Receiver<AgentFinalizationStatus>,
-    associations: Weak<SessionAssociations>,
+    associations: Weak<SessionBindings>,
 ) {
     checkpoint_requested.notify_one();
     loop {
@@ -113,7 +113,8 @@ async fn watch_checkpoints(
 
 type AgentSessions = RwLock<HashMap<AgentInstanceId, Arc<AgentSession>>>;
 
-pub(crate) struct SessionAssociations {
+/// Owns process-local bindings until finalization succeeds.
+pub(crate) struct SessionBindings {
     manager: AgentManager,
     workflows: Arc<phi_sdk::workflow::WorkflowRuntime>,
     membership: tokio::sync::Mutex<()>,
@@ -124,25 +125,83 @@ pub(crate) struct SessionAssociations {
 
 struct SessionAdmission {
     session: Session,
-    prepared: PreparedAgentRuntime,
+    // Keep the candidate out of nested startup and replacement futures.
+    prepared: Box<PreparedAgentRuntime>,
     persist: bool,
     lock: Option<storage::SessionLock>,
 }
 
-pub(super) struct SessionCreation {
-    associations: Arc<SessionAssociations>,
+pub(in crate::runtime) struct PreparedSession {
+    associations: Arc<SessionBindings>,
     admission: SessionAdmission,
     reason: phi_sdk::lifecycle::SessionStartReason,
 }
 
-impl SessionCreation {
-    pub(super) async fn start(self) -> anyhow::Result<Arc<AgentSession>> {
+impl PreparedSession {
+    pub(in crate::runtime) fn new(
+        associations: Arc<SessionBindings>,
+        session: Session,
+        prepared: PreparedAgentRuntime,
+        reason: phi_sdk::lifecycle::SessionStartReason,
+        persist: bool,
+        lock: Option<storage::SessionLock>,
+    ) -> Self {
+        Self {
+            associations,
+            admission: SessionAdmission {
+                session,
+                prepared: Box::new(prepared),
+                persist,
+                lock,
+            },
+            reason,
+        }
+    }
+
+    pub(in crate::runtime) fn replace(
+        self,
+        outgoing: &AgentInstanceId,
+        previous_session: Option<String>,
+        end: phi_sdk::lifecycle::SessionEndEvent,
+    ) -> impl Future<Output = anyhow::Result<Arc<AgentSession>>> + '_ {
+        let start = phi_sdk::lifecycle::SessionStartEvent {
+            reason: self.reason,
+            related_session: previous_session,
+        };
+        // Keep the admission and nested transition off the caller's async stack.
+        Box::pin(async move {
+            self.associations
+                .replace_session(outgoing, self.admission, start, end)
+                .await
+        })
+    }
+
+    async fn replace_linked(
+        self,
+        outgoing: &AgentInstanceId,
+        previous: &Session,
+        reason: SessionEndReason,
+    ) -> anyhow::Result<Arc<AgentSession>> {
+        let previous_path = storage::session_path(previous);
+        let target_path = storage::session_path(&self.admission.session);
+        self.replace(
+            outgoing,
+            Some(previous_path.to_string_lossy().into_owned()),
+            SessionEndEvent {
+                reason,
+                related_session: Some(target_path.to_string_lossy().into_owned()),
+            },
+        )
+        .await
+    }
+
+    pub(in crate::runtime) async fn start(self) -> anyhow::Result<Arc<AgentSession>> {
         self.associations
             .insert_prepared(self.admission, self.reason, None)
             .await
     }
 
-    pub(super) async fn start_with_publication(
+    pub(in crate::runtime) async fn start_with_publication(
         self,
         publish: impl FnOnce(&Arc<AgentSession>) -> anyhow::Result<()> + Send + 'static,
     ) -> anyhow::Result<Arc<AgentSession>> {
@@ -168,7 +227,7 @@ impl SessionAdmission {
 #[derive(Clone)]
 pub(crate) struct SessionAccess {
     id: AgentInstanceId,
-    associations: Arc<SessionAssociations>,
+    associations: Arc<SessionBindings>,
 }
 
 impl SessionAccess {
@@ -182,7 +241,7 @@ impl SessionAccess {
             .ok_or_else(|| anyhow::anyhow!("missing Session association for agent `{}`", self.id))
     }
 
-    pub(super) fn retain_notices(
+    pub(in crate::runtime) fn retain_notices(
         &self,
         resources: &phi_sdk::agent_instance::AgentRuntimeResources,
     ) -> anyhow::Result<()> {
@@ -255,7 +314,7 @@ impl SessionAccess {
             .await?)
     }
 
-    pub(super) fn child_view_source_changed(
+    pub(in crate::runtime) fn child_view_source_changed(
         &self,
         id: &str,
         generation: Option<&str>,
@@ -270,7 +329,7 @@ impl SessionAccess {
     pub(crate) async fn subagent_view(
         &self,
         instance_id: &str,
-    ) -> anyhow::Result<super::SubagentView> {
+    ) -> anyhow::Result<crate::runtime::SubagentView> {
         let parent = self.binding()?;
         let link = parent
             .subagents()
@@ -283,7 +342,7 @@ impl SessionAccess {
             .find(&AgentInstanceId::new(&link.child_agent_id))?
         {
             let recovery = child.recovery().await?;
-            super::SubagentView {
+            crate::runtime::SubagentView {
                 link,
                 session: recovery.session,
                 live_run: recovery.snapshot.instance.live_run,
@@ -294,7 +353,7 @@ impl SessionAccess {
             let session_id = link.child_session_id.clone();
             let session =
                 tokio::task::spawn_blocking(move || SessionManager::read(&session_id)).await??;
-            super::SubagentView {
+            crate::runtime::SubagentView {
                 link,
                 session,
                 live_run: None,
@@ -311,7 +370,7 @@ impl SessionAccess {
     }
 }
 
-impl SessionAssociations {
+impl SessionBindings {
     pub(crate) fn running_hook_count(&self) -> anyhow::Result<usize> {
         Ok(self
             .agent_sessions()?
@@ -345,7 +404,7 @@ impl SessionAssociations {
         }
     }
 
-    pub(super) async fn start_agent_session(
+    pub(in crate::runtime) async fn start_agent_session(
         self: &Arc<Self>,
         agent_session: &Arc<AgentSession>,
         reason: phi_sdk::lifecycle::SessionStartReason,
@@ -364,7 +423,7 @@ impl SessionAssociations {
     }
 }
 
-impl SessionAssociations {
+impl SessionBindings {
     #[cfg(test)]
     pub(crate) async fn create(
         self: &Arc<Self>,
@@ -374,48 +433,15 @@ impl SessionAssociations {
         reason: phi_sdk::lifecycle::SessionStartReason,
         persist: bool,
     ) -> anyhow::Result<Arc<AgentSession>> {
-        self.prepare_creation(preparation, session, options, reason, persist, None)
-            .await?
+        ensure_master_session(&session)?;
+        let prepared = preparation.prepare_initial(options).await?;
+        PreparedSession::new(self.clone(), session, prepared, reason, persist, None)
             .start()
             .await
     }
 
-    pub(super) async fn prepare_creation(
-        self: &Arc<Self>,
-        preparation: &RuntimePreparation,
-        session: Session,
-        options: RuntimeRebuildOptions<'_>,
-        reason: phi_sdk::lifecycle::SessionStartReason,
-        persist: bool,
-        lock: Option<storage::SessionLock>,
-    ) -> anyhow::Result<SessionCreation> {
-        ensure_master_session(&session)?;
-        let prepared = preparation.prepare_initial(options).await?;
-        self.prepared_creation(session, prepared, reason, persist, lock)
-    }
-
-    pub(super) fn prepared_creation(
-        self: &Arc<Self>,
-        session: Session,
-        prepared: PreparedAgentRuntime,
-        reason: phi_sdk::lifecycle::SessionStartReason,
-        persist: bool,
-        lock: Option<storage::SessionLock>,
-    ) -> anyhow::Result<SessionCreation> {
-        ensure_master_session(&session)?;
-        Ok(SessionCreation {
-            associations: self.clone(),
-            admission: SessionAdmission {
-                session,
-                prepared,
-                persist,
-                lock,
-            },
-            reason,
-        })
-    }
-
-    pub(crate) fn open_existing(
+    /// An absent binding allows disk fallback; a closing binding does not.
+    pub(crate) fn find_attachable(
         &self,
         id: &AgentInstanceId,
     ) -> anyhow::Result<Option<Arc<AgentSession>>> {
@@ -519,22 +545,16 @@ fn workflow_ids(
         .collect()
 }
 
-impl SessionAssociations {
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn transition_prepared(
+impl SessionBindings {
+    async fn replace_session(
         self: &Arc<Self>,
         current_id: &AgentInstanceId,
-        session: Session,
-        prepared: PreparedAgentRuntime,
-        start_reason: phi_sdk::lifecycle::SessionStartReason,
-        start_related_session: Option<&str>,
-        end_reason: phi_sdk::lifecycle::SessionEndReason,
-        end_related_session: Option<&str>,
-        persist: bool,
-        lock: Option<storage::SessionLock>,
+        mut admission: SessionAdmission,
+        start: phi_sdk::lifecycle::SessionStartEvent,
+        end: phi_sdk::lifecycle::SessionEndEvent,
     ) -> anyhow::Result<Arc<AgentSession>> {
         let _membership = self.membership.lock().await;
-        let target_id = AgentInstanceId::new(session.id.to_string());
+        let target_id = AgentInstanceId::new(admission.session.id.to_string());
         if &target_id == current_id {
             anyhow::bail!("Session transition requires a different Session ID");
         }
@@ -542,30 +562,22 @@ impl SessionAssociations {
         if let Some(agent_session) = &existing {
             ensure_attachable(agent_session)?;
         }
-        let mut admission = SessionAdmission {
-            session,
-            prepared,
-            persist,
-            lock,
-        };
         if existing.is_none() {
             admission.reserve()?;
         }
         drop(_membership);
         let associations = self.clone();
         let current = self.get(current_id)?;
-        let start_related_session = start_related_session.map(ToString::to_string);
-        let end_related_session = end_related_session.map(ToString::to_string);
         tokio::spawn(async move {
             associations
-                .stop_agent_session(current, end_reason, end_related_session.as_deref())
+                .stop_agent_session(current, end.reason, end.related_session.as_deref())
                 .await?;
             if let Some(agent_session) = existing {
                 ensure_attachable(&agent_session)?;
                 return Ok(agent_session);
             }
             associations
-                .insert_prepared(admission, start_reason, start_related_session.as_deref())
+                .insert_prepared(admission, start.reason, start.related_session.as_deref())
                 .await
         })
         .await?
@@ -623,7 +635,7 @@ impl SessionAssociations {
     }
 }
 
-impl SessionAssociations {
+impl SessionBindings {
     async fn insert_prepared(
         self: &Arc<Self>,
         admission: SessionAdmission,
@@ -671,26 +683,17 @@ impl SessionAssociations {
                 .map_err(anyhow::Error::from)
             })
             .transpose()?;
-        let instance = self.manager.insert(prepared_instance)?;
-        if let Some(root) = team_root {
-            if let Err(cause) = self.manager.initialize_team(instance.id(), root).await {
-                return match self.manager.stop(&expected_id).await {
-                    Ok(_) => Err(cause.into()),
-                    Err(cleanup) => Err(anyhow::anyhow!(
-                        "Team startup failed: {cause}; cleanup failed: {cleanup}"
-                    )),
-                };
+        let instance = match team_root {
+            Some(root) => {
+                self.manager
+                    .register_agent_with_new_team(prepared_instance, root)
+                    .await?
             }
-        }
+            None => self.manager.register_agent(prepared_instance)?,
+        };
         let agent_session = AgentSession::new(instance, session, runtime, persist);
-        agent_session
-            .runtime()
-            .workflow_tool
-            .bind(&agent_session, &self.workflows);
-        if let Err(error) =
-            self.register_agent_session(expected_id.clone(), agent_session.clone(), session_lock)
-        {
-            return match self.manager.stop(&expected_id).await {
+        if let Err(error) = self.register_agent_session(&agent_session, session_lock) {
+            return match agent_session.instance().stop().await {
                 Ok(_) => Err(error),
                 Err(cleanup) => Err(anyhow::anyhow!(
                     "Session association failed: {error}; cleanup failed: {cleanup}"
@@ -701,12 +704,12 @@ impl SessionAssociations {
     }
 }
 
-impl SessionAssociations {
-    pub(super) async fn associate_child_session(
+impl SessionBindings {
+    pub(in crate::runtime) async fn associate_child_session(
         &self,
         creator_id: &AgentInstanceId,
         mut session: Session,
-        runtime: super::AgentRuntime,
+        runtime: crate::runtime::AgentRuntime,
         instance: phi_sdk::agent_instance::AgentInstance,
         cancellation: &mut tokio::sync::watch::Receiver<bool>,
     ) -> anyhow::Result<Arc<AgentSession>> {
@@ -726,12 +729,7 @@ impl SessionAssociations {
         let persist = parent.persists();
         let session_lock = tokio::task::spawn_blocking({
             let session = session.clone();
-            move || {
-                let persistence = SessionPersistence::from(persist);
-                let lock = SessionManager::reserve(&session, persistence)?;
-                SessionManager::save_if_persistent(&session, persistence)?;
-                Ok::<_, anyhow::Error>(lock)
-            }
+            move || SessionManager::reserve_and_save(&session, persist.into())
         })
         .await??;
         let membership = tokio::select! {
@@ -746,19 +744,14 @@ impl SessionAssociations {
             )
         })?;
         ensure_attachable(&current_parent)?;
-        let id = instance.id().clone();
         let agent_session = AgentSession::new(instance, session, runtime, persist);
-        agent_session
-            .runtime()
-            .workflow_tool
-            .bind(&agent_session, &self.workflows);
-        self.register_agent_session(id, agent_session.clone(), session_lock)?;
+        self.register_agent_session(&agent_session, session_lock)?;
         drop(membership);
         Ok(agent_session)
     }
 }
 
-impl SessionAssociations {
+impl SessionBindings {
     pub(crate) fn new(
         manager: AgentManager,
         workflows: Arc<phi_sdk::workflow::WorkflowRuntime>,
@@ -807,10 +800,10 @@ impl SessionAssociations {
 
     fn register_agent_session(
         &self,
-        id: AgentInstanceId,
-        agent_session: Arc<AgentSession>,
+        agent_session: &Arc<AgentSession>,
         session_lock: Option<crate::session::storage::SessionLock>,
     ) -> anyhow::Result<()> {
+        let id = agent_session.instance().id().clone();
         let mut agents = self
             .agent_sessions
             .write()
@@ -823,19 +816,23 @@ impl SessionAssociations {
             !agents.contains_key(&id),
             "Session association for agent `{id}` already exists"
         );
+        agent_session
+            .runtime()
+            .workflow_tool
+            .bind(agent_session, &self.workflows);
         agents.insert(id.clone(), agent_session.clone());
         if let Some(lock) = session_lock {
             locks.insert(id, lock);
         }
         drop(locks);
         drop(agents);
-        super::mcp::observe(&agent_session);
+        crate::runtime::mcp::observe(agent_session);
         Ok(())
     }
 }
 
-impl SessionAssociations {
-    pub(super) async fn discard_child_session(
+impl SessionBindings {
+    pub(in crate::runtime) async fn discard_child_session(
         &self,
         child: &Arc<AgentSession>,
     ) -> anyhow::Result<()> {
@@ -847,7 +844,7 @@ impl SessionAssociations {
     }
 }
 
-impl SessionAssociations {
+impl SessionBindings {
     async fn stop_agent_session(
         &self,
         agent_session: Arc<AgentSession>,
@@ -886,7 +883,7 @@ impl SessionAssociations {
     }
 }
 
-impl SessionAssociations {
+impl SessionBindings {
     fn agent_sessions(&self) -> anyhow::Result<Vec<Arc<AgentSession>>> {
         let mut agent_sessions = self
             .agent_sessions
@@ -925,7 +922,7 @@ impl SessionAssociations {
         Ok(sessions)
     }
 
-    pub(super) async fn finalize_agent_session(
+    pub(in crate::runtime) async fn finalize_agent_session(
         &self,
         agent_session: &Arc<AgentSession>,
     ) -> anyhow::Result<Option<Session>> {
@@ -1010,7 +1007,10 @@ impl SessionAssociations {
         Ok(())
     }
 
-    pub(super) fn find(&self, id: &AgentInstanceId) -> anyhow::Result<Option<Arc<AgentSession>>> {
+    pub(in crate::runtime) fn find(
+        &self,
+        id: &AgentInstanceId,
+    ) -> anyhow::Result<Option<Arc<AgentSession>>> {
         Ok(self
             .agent_sessions
             .read()
@@ -1067,19 +1067,351 @@ fn finalization_result(
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct NewSessionOptions {
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub switch: Option<String>,
+    pub persist: bool,
+}
+
+pub(crate) struct AcceptedTransition {
+    pub(crate) attachment: crate::runtime::attachment::AgentAttachment,
+    pub(crate) accepted: RuntimeView,
+    pub(crate) navigation_error: Option<String>,
+}
+
+/// Prepares and activates a Session for independent startup or local replacement.
+#[derive(Clone)]
+pub(crate) struct SessionActivation {
+    sessions: Arc<SessionBindings>,
+    preparation: Arc<RuntimePreparation>,
+    configuration: Arc<RuntimeConfiguration>,
+}
+
+impl SessionActivation {
+    pub(in crate::runtime) fn startup_dir(&self) -> &std::path::Path {
+        self.configuration.session_startup_dir()
+    }
+
+    async fn recover_saved(
+        &self,
+        locator: SavedSessionLocator<'_>,
+    ) -> anyhow::Result<(Session, Option<crate::session::storage::SessionLock>)> {
+        let saved = SessionManager::locate_saved(locator)?;
+        if let Some(agent) = self
+            .sessions
+            .find_attachable(&AgentInstanceId::new(saved.id()))?
+        {
+            let session = agent.recovery().await?.session;
+            saved.validate(&session)?;
+            return Ok((session, None));
+        }
+        let (session, lock) = saved.open()?;
+        Ok((session, Some(lock)))
+    }
+
+    pub(crate) fn new(
+        sessions: Arc<SessionBindings>,
+        preparation: Arc<RuntimePreparation>,
+    ) -> anyhow::Result<Self> {
+        let configuration = preparation.configuration()?.clone();
+        Ok(Self {
+            sessions,
+            preparation,
+            configuration,
+        })
+    }
+
+    pub(crate) async fn start_saved_session(
+        &self,
+        id: &str,
+        persist: bool,
+    ) -> anyhow::Result<Arc<AgentSession>> {
+        self.prepare_saved_session(id, persist).await?.start().await
+    }
+
+    pub(in crate::runtime) async fn prepare_saved_session(
+        &self,
+        id: &str,
+        persist: bool,
+    ) -> anyhow::Result<PreparedSession> {
+        let (mut session, lock) = SessionManager::open(SavedSessionLocator::Id(id))?;
+        let prepared = self
+            .configuration
+            .prepare_saved_runtime(&self.preparation, &mut session)
+            .await?;
+        ensure_master_session(&session)?;
+        Ok(PreparedSession::new(
+            self.sessions.clone(),
+            session,
+            prepared,
+            SessionStartReason::Startup,
+            persist,
+            Some(lock),
+        ))
+    }
+
+    pub(crate) async fn start_new_session(
+        &self,
+        params: NewSessionOptions,
+    ) -> anyhow::Result<Arc<AgentSession>> {
+        self.prepare_new_session(params).await?.start().await
+    }
+
+    pub(in crate::runtime) async fn prepare_new_session(
+        &self,
+        params: NewSessionOptions,
+    ) -> anyhow::Result<PreparedSession> {
+        self.prepare_new_session_in(params, None).await
+    }
+
+    pub(in crate::runtime) async fn prepare_new_session_in(
+        &self,
+        params: NewSessionOptions,
+        working_dir: Option<std::path::PathBuf>,
+    ) -> anyhow::Result<PreparedSession> {
+        let persist = params.persist;
+        let (session, prepared) = self
+            .configuration
+            .prepare_fresh_runtime(&self.preparation, params, working_dir)
+            .await?;
+        Ok(PreparedSession::new(
+            self.sessions.clone(),
+            session,
+            prepared,
+            SessionStartReason::Startup,
+            persist,
+            None,
+        ))
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn start_session(
+        &self,
+        session: Session,
+        persist: bool,
+    ) -> anyhow::Result<Arc<AgentSession>> {
+        self.start_from_session(session, persist, None).await
+    }
+
+    pub(crate) async fn start_from_session(
+        &self,
+        session: Session,
+        persist: bool,
+        lock: Option<crate::session::storage::SessionLock>,
+    ) -> anyhow::Result<Arc<AgentSession>> {
+        self.prepare_from_session(session, persist, lock)
+            .await?
+            .start()
+            .await
+    }
+
+    pub(in crate::runtime) async fn prepare_from_session(
+        &self,
+        session: Session,
+        persist: bool,
+        lock: Option<crate::session::storage::SessionLock>,
+    ) -> anyhow::Result<PreparedSession> {
+        let prepared = self
+            .configuration
+            .prepare_initial_runtime(&self.preparation, &session)
+            .await?;
+        Ok(PreparedSession::new(
+            self.sessions.clone(),
+            session,
+            prepared,
+            SessionStartReason::Startup,
+            persist,
+            lock,
+        ))
+    }
+
+    pub(in crate::runtime) async fn prepare_new_from(
+        &self,
+        current_id: &AgentInstanceId,
+        persist: bool,
+    ) -> anyhow::Result<PreparedSession> {
+        let (session, prepared) = self
+            .configuration
+            .prepare_inherited_runtime(&self.preparation, self.sessions.get(current_id)?.as_ref())
+            .await?;
+        ensure_master_session(&session)?;
+        Ok(PreparedSession::new(
+            self.sessions.clone(),
+            session,
+            prepared,
+            SessionStartReason::New,
+            persist,
+            None,
+        ))
+    }
+
+    pub(crate) async fn replace_with_new(
+        &self,
+        current_id: &AgentInstanceId,
+    ) -> anyhow::Result<AcceptedTransition> {
+        let target = self.prepare_new_from(current_id, true).await?;
+        self.sessions
+            .session_access(current_id)
+            .checkpoint()
+            .await?;
+        let current = self.sessions.get(current_id)?.session().await;
+        let agent = target
+            .replace_linked(current_id, &current, SessionEndReason::New)
+            .await?;
+        Ok(AcceptedTransition::capture(self, agent, None).await)
+    }
+
+    /// Resume a saved Session under the explicit stop-current policy; selecting current is a no-op.
+    /// Validation precedes stop, but failures after stop do not resurrect the outgoing Agent.
+    pub(crate) async fn replace_with_saved(
+        &self,
+        current_id: &AgentInstanceId,
+        target: SavedSessionLocator<'_>,
+    ) -> anyhow::Result<AcceptedTransition> {
+        let current_agent = self.sessions.get(current_id)?;
+        let locator = match target {
+            SavedSessionLocator::Id(id) | SavedSessionLocator::IdOrPath(id) => id,
+        };
+        if locator == current_id.as_str() {
+            return Ok(AcceptedTransition::capture(self, current_agent, None).await);
+        }
+        let resume = self.configuration.capture_resume();
+        let current = current_agent.session().await;
+        let (mut target, lock) = self.recover_saved(target).await?;
+        if target.id.as_str() == current_id.as_str() {
+            return Ok(AcceptedTransition::capture(self, current_agent, None).await);
+        }
+        let seed = current_agent.configuration_seed().await?;
+        let prepared = resume.prepare(&self.preparation, &mut target, seed).await?;
+        let agent = PreparedSession::new(
+            self.sessions.clone(),
+            target,
+            prepared,
+            SessionStartReason::Resume,
+            true,
+            lock,
+        )
+        .replace_linked(current_id, &current, SessionEndReason::Resume)
+        .await?;
+        Ok(AcceptedTransition::capture(self, agent, None).await)
+    }
+
+    /// Resolve an anchor entry before switching, then navigate without an immediate checkpoint.
+    /// After admission the workflow retains both steps; failure returns the accepted target Agent.
+    pub(crate) async fn jump_anchor(
+        &self,
+        current_id: &AgentInstanceId,
+        target_id: &str,
+        anchor_entry_id: &str,
+    ) -> anyhow::Result<AcceptedTransition> {
+        let current = self.sessions.get(current_id)?;
+        let same_session = target_id.is_empty() || target_id == current_id.as_str();
+        let (mut session, lock) = if same_session {
+            (current.recovery().await?.session, None)
+        } else {
+            self.recover_saved(SavedSessionLocator::Id(target_id))
+                .await?
+        };
+        let entry_id = SessionManager::anchor_entry(&session, anchor_entry_id)
+            .ok_or_else(|| anyhow::anyhow!("No assistant entry found for selected anchor."))?;
+        if same_session {
+            let accepted = self
+                .preparation
+                .navigate_branch(
+                    &self.sessions.session_access(current_id),
+                    BranchNavigation::Entry { entry_id },
+                )
+                .await?;
+            return Ok(AcceptedTransition::new(self, &current, accepted, None));
+        }
+        let seed = current.configuration_seed().await?;
+        let prepared = self
+            .configuration
+            .capture_resume()
+            .prepare(&self.preparation, &mut session, seed)
+            .await?;
+        let activation = self.clone();
+        let current_id = current_id.clone();
+        tokio::spawn(async move {
+            let agent = PreparedSession::new(
+                activation.sessions.clone(),
+                session,
+                prepared,
+                SessionStartReason::Resume,
+                true,
+                lock,
+            )
+            .replace(
+                &current_id,
+                None,
+                SessionEndEvent {
+                    reason: SessionEndReason::Resume,
+                    related_session: None,
+                },
+            )
+            .await?;
+            let navigation = activation
+                .preparation
+                .navigate_branch(
+                    &activation.sessions.session_access(agent.instance().id()),
+                    BranchNavigation::Entry { entry_id },
+                )
+                .await;
+            Ok(match navigation {
+                Ok(accepted) => AcceptedTransition::new(&activation, &agent, accepted, None),
+                Err(error) => {
+                    AcceptedTransition::capture(&activation, agent, Some(error.to_string())).await
+                }
+            })
+        })
+        .await?
+    }
+}
+
+impl AcceptedTransition {
+    async fn capture(
+        activation: &SessionActivation,
+        agent: Arc<AgentSession>,
+        navigation_error: Option<String>,
+    ) -> Self {
+        let accepted = agent.current_runtime_view().await;
+        Self::new(activation, &agent, accepted, navigation_error)
+    }
+
+    fn new(
+        activation: &SessionActivation,
+        agent: &Arc<AgentSession>,
+        accepted: RuntimeView,
+        navigation_error: Option<String>,
+    ) -> Self {
+        Self {
+            attachment: crate::runtime::attachment::AgentAttachment::new(
+                agent,
+                activation.sessions.session_access(agent.instance().id()),
+                activation.preparation.clone(),
+            ),
+            accepted,
+            navigation_error,
+        }
+    }
+}
+
 #[cfg(test)]
 mod association_tests {
     use super::*;
 
     #[tokio::test]
     async fn saved_start_holds_lock_while_waiting_for_registration() {
-        use super::super::preparation::{SessionWorkflows, tests::session_test_runtime};
+        use crate::runtime::preparation::tests::session_test_runtime;
+        use crate::runtime::session::SessionActivation;
 
         for persist in [false, true] {
             let (root, policy, runtime) = session_test_runtime();
             policy.install(&runtime.preparation);
             let workflows =
-                SessionWorkflows::new(runtime.sessions.clone(), runtime.preparation.clone())
+                SessionActivation::new(runtime.sessions.clone(), runtime.preparation.clone())
                     .unwrap();
             let mut session =
                 crate::session::new("local", "test", 128_000, &std::env::current_dir().unwrap());
@@ -1118,13 +1450,14 @@ mod association_tests {
 
     #[tokio::test]
     async fn locked_resume_target_preserves_current_session() {
-        use super::super::preparation::{SessionWorkflows, tests::session_test_runtime};
+        use crate::runtime::preparation::tests::session_test_runtime;
+        use crate::runtime::session::SessionActivation;
 
         for persist in [false, true] {
             let (root, policy, runtime) = session_test_runtime();
             policy.install(&runtime.preparation);
             let workflows =
-                SessionWorkflows::new(runtime.sessions.clone(), runtime.preparation.clone())
+                SessionActivation::new(runtime.sessions.clone(), runtime.preparation.clone())
                     .unwrap();
             let mut current =
                 crate::session::new("local", "test", 128_000, &std::env::current_dir().unwrap());
@@ -1150,14 +1483,14 @@ mod association_tests {
                     .await
                     .err(),
                 workflows
-                    .resume_session(
+                    .replace_with_saved(
                         agent.instance().id(),
                         SavedSessionLocator::Id(target.id.as_str()),
                     )
                     .await
                     .err(),
                 workflows
-                    .resume_session(
+                    .replace_with_saved(
                         agent.instance().id(),
                         SavedSessionLocator::IdOrPath(path.to_str().unwrap()),
                     )
@@ -1196,7 +1529,7 @@ mod association_tests {
 
             drop(lock);
             let transition = workflows
-                .resume_session(
+                .replace_with_saved(
                     agent.instance().id(),
                     SavedSessionLocator::Id(target.id.as_str()),
                 )
@@ -1227,7 +1560,7 @@ mod association_tests {
         tokio::time::timeout(Duration::from_secs(15), async {
             for journal in [ParentJournal::Writable, ParentJournal::Unwritable] {
                 let (root, _, runtime) =
-                    super::super::preparation::tests::session_test_runtime();
+                    crate::runtime::preparation::tests::session_test_runtime();
                 std::fs::create_dir_all(root.join(".phi/agents")).unwrap();
                 std::fs::write(
                     root.join(".phi/agents/probe.md"),
@@ -1263,8 +1596,8 @@ mod association_tests {
                     .create(
                         &runtime.preparation,
                         session.clone(),
-                        super::super::RuntimeRebuildOptions {
-                            phi: super::super::PhiBuildOptions {
+                        crate::runtime::RuntimeRebuildOptions {
+                            phi: crate::runtime::PhiBuildOptions {
                                 cli: &cli,
                                 provider: "local",
                                 model: "test",
@@ -1279,7 +1612,7 @@ mod association_tests {
                                 hooks: Vec::new(),
                             },
                             instance: {
-                                let mut instance = super::super::AgentInstanceBuildOptions::from_session(&session);
+                                let mut instance = crate::runtime::AgentInstanceBuildOptions::from_session(&session);
                                 instance.settings_manager = Some(settings_manager.clone());
                                 instance.resource_settings = Some(Arc::new(settings.clone()));
                                 instance
@@ -1382,13 +1715,13 @@ mod association_tests {
 
     #[tokio::test]
     async fn noninteractive_sessions_disable_configured_teams_across_rebuilds() {
-        use super::super::factory::{
+        use crate::runtime::factory::{
             AgentInstanceBuildOptions, PhiBuildOptions, RuntimeRebuildOptions,
         };
         use clap::Parser;
         use phi_sdk::agent_manager::{TeamCapability, team_namespace};
 
-        let (root, _, test_runtime) = super::super::preparation::tests::session_test_runtime();
+        let (root, _, test_runtime) = crate::runtime::preparation::tests::session_test_runtime();
         let catalog = phi_sdk::models::ModelCatalog::load(phi_sdk::models::ModelCatalogOptions {
             store_path: root.join("store.json"),
             user_paths: vec![root.join("models.json")],
@@ -1472,12 +1805,12 @@ mod association_tests {
 
     #[tokio::test]
     async fn sequential_teams_reject_prefix_collision() {
-        use super::super::factory::{
+        use crate::runtime::factory::{
             AgentInstanceBuildOptions, PhiBuildOptions, RuntimeRebuildOptions,
         };
         use clap::Parser;
 
-        let (root, _, runtime) = super::super::preparation::tests::session_test_runtime();
+        let (root, _, runtime) = crate::runtime::preparation::tests::session_test_runtime();
         let catalog = Arc::new(
             phi_sdk::models::ModelCatalog::load(phi_sdk::models::ModelCatalogOptions {
                 store_path: root.join("store.json"),
@@ -1539,6 +1872,10 @@ mod association_tests {
                     result.is_err(),
                     "another Session adopted retained Tasks through a shortened namespace"
                 );
+                assert!(matches!(
+                    runtime.manager.get(&AgentInstanceId::new(id.as_str())),
+                    Err(phi_sdk::agent_manager::AgentManagerError::Unknown { .. })
+                ));
                 break;
             }
             let agent = result.unwrap();
@@ -1578,12 +1915,12 @@ mod association_tests {
 
     #[tokio::test]
     async fn team_startup_precedes_ready_access_and_preserves_existing_records() {
-        use super::super::factory::{
+        use crate::runtime::factory::{
             AgentInstanceBuildOptions, PhiBuildOptions, RuntimeRebuildOptions,
         };
         use clap::Parser;
         use phi_sdk::agent_manager::{TeamCapability, team_namespace};
-        let (root, _, test_runtime) = super::super::preparation::tests::session_test_runtime();
+        let (root, _, test_runtime) = crate::runtime::preparation::tests::session_test_runtime();
         let catalog = Arc::new(
             phi_sdk::models::ModelCatalog::load(phi_sdk::models::ModelCatalogOptions {
                 store_path: root.join("store.json"),
@@ -1719,14 +2056,15 @@ mod association_tests {
 
     #[tokio::test]
     async fn persistence_owner_finalizes_without_fixture_and_releases_session_lock() {
-        let (root, policy, test_runtime) = super::super::preparation::tests::session_test_runtime();
+        let (root, policy, test_runtime) =
+            crate::runtime::preparation::tests::session_test_runtime();
         let mut session =
             crate::session::new("local", "test", 128_000, &std::env::current_dir().unwrap());
         session.working_dir = root.to_string_lossy().into();
         let binding = Box::pin(
             {
                 policy.install(&test_runtime.preparation);
-                crate::runtime::preparation::SessionWorkflows::new(
+                crate::runtime::session::SessionActivation::new(
                     test_runtime.sessions.clone(),
                     test_runtime.preparation.clone(),
                 )
@@ -1794,14 +2132,6 @@ fn ensure_master_candidate(
     );
     session.bind_task_list(prepared.instance.task_list())?;
     Ok(())
-}
-
-fn ensure_master_session(session: &Session) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        !session.is_delegated(),
-        "resuming a delegated Session requires explicit validated execution configuration; read its saved history or attach to its live Agent instead"
-    );
-    session.validate_storage()
 }
 
 fn ensure_attachable(agent_session: &AgentSession) -> anyhow::Result<()> {

@@ -639,7 +639,7 @@ mod tests {
             .with_runtime_services(PhiRuntimeServices::new().model_catalog(Arc::new(catalog)));
         let manager = AgentManager::new();
         let lead = manager
-            .insert(
+            .register_agent(
                 phi.agent_instance_builder()
                     .task_list(
                         crate::tasks::TaskListBinding::new(root.join("tasks"), "inbox").unwrap(),
@@ -650,7 +650,7 @@ mod tests {
             )
             .unwrap();
         let noise = manager
-            .insert(phi.agent_instance_builder().build().await.unwrap())
+            .register_agent(phi.agent_instance_builder().build().await.unwrap())
             .unwrap();
         manager
             .initialize_team(lead.id(), TeamStorageRoot::new(root.join("teams")).unwrap())

@@ -122,7 +122,7 @@ async fn prompt_preparation_preserves_generation_and_raw_tape_evidence() {
     let mut session =
         crate::session::new("local", "test", 128_000, &std::env::current_dir().unwrap());
     session.working_dir = root.to_string_lossy().into();
-    let agent = crate::runtime::preparation::SessionWorkflows::new(
+    let agent = crate::runtime::session::SessionActivation::new(
         runtime.sessions.clone(),
         runtime.preparation.clone(),
     )
@@ -369,12 +369,12 @@ async fn prompt_preparation_preserves_generation_and_raw_tape_evidence() {
 async fn prepared_session_retains_model_discovery_services() {
     let (root, policy, runtime) = super::preparation::tests::session_test_runtime();
     policy.install(&runtime.preparation);
-    let agent = super::preparation::SessionWorkflows::new(
+    let agent = super::session::SessionActivation::new(
         runtime.sessions.clone(),
         runtime.preparation.clone(),
     )
     .unwrap()
-    .create_session(super::preparation::CreateSessionRequest {
+    .start_new_session(super::session::NewSessionOptions {
         provider: None,
         model: None,
         switch: None,
@@ -824,7 +824,7 @@ async fn prompt_resources_follow_their_committed_generation() {
         agents.push(
             {
                 policy.install(&test_runtime.preparation);
-                crate::runtime::preparation::SessionWorkflows::new(
+                crate::runtime::session::SessionActivation::new(
                     test_runtime.sessions.clone(),
                     test_runtime.preparation.clone(),
                 )

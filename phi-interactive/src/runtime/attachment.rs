@@ -20,7 +20,7 @@ use crate::resources::AgentDefinitionView;
 use crate::resources::prompts::PromptExpandResult;
 use crate::runtime::session::SessionInteractionAnswer as InteractionAnswer;
 use crate::runtime::session::SessionSubmission;
-use crate::runtime::session_manager::SaveObservation;
+use crate::runtime::session::manager::SaveObservation;
 use crate::runtime::{RuntimePreparation, SessionAccess};
 use crate::session::Session;
 
@@ -246,7 +246,7 @@ fn operation_error(source: anyhow::Error) -> AgentInstanceError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::session_manager::{SaveCompletion, SaveOperation};
+    use crate::runtime::session::manager::{SaveCompletion, SaveOperation};
 
     fn failed() -> SaveObservation {
         let mut observation = SaveObservation {
@@ -356,7 +356,7 @@ mod recovery_tests {
         let binding = Box::pin(
             {
                 policy.install(&test_runtime.preparation);
-                crate::runtime::preparation::SessionWorkflows::new(
+                crate::runtime::session::SessionActivation::new(
                     test_runtime.sessions.clone(),
                     test_runtime.preparation.clone(),
                 )

@@ -92,26 +92,29 @@ async fn associated_child_reload_preserves_scope_and_rejects_unconfigured_recove
             .unwrap();
         target.id = uuid::Uuid::new_v4().to_string().into();
         assert!(
-            test_runtime
-                .sessions
-                .transition_prepared(
-                    parent.instance().id(),
-                    target.clone(),
-                    prepared,
-                    phi_sdk::lifecycle::SessionStartReason::Resume,
-                    None,
-                    SessionEndReason::Resume,
-                    None,
-                    true,
-                    None,
-                )
-                .await
-                .is_err()
+            crate::runtime::session::lifecycle::PreparedSession::new(
+                test_runtime.sessions.clone(),
+                target.clone(),
+                prepared,
+                phi_sdk::lifecycle::SessionStartReason::Resume,
+                true,
+                None,
+            )
+            .replace(
+                parent.instance().id(),
+                None,
+                phi_sdk::lifecycle::SessionEndEvent {
+                    reason: SessionEndReason::Resume,
+                    related_session: None,
+                },
+            )
+            .await
+            .is_err()
         );
         assert!(
             test_runtime
                 .sessions
-                .open_existing(parent.instance().id())
+                .find_attachable(parent.instance().id())
                 .unwrap()
                 .is_some()
         );
@@ -323,26 +326,29 @@ async fn associated_child_reload_preserves_scope_and_rejects_unconfigured_recove
             .await
             .unwrap();
         assert!(
-            test_runtime
-                .sessions
-                .transition_prepared(
-                    parent.instance().id(),
-                    saved,
-                    prepared,
-                    phi_sdk::lifecycle::SessionStartReason::Resume,
-                    None,
-                    SessionEndReason::Resume,
-                    None,
-                    true,
-                    None,
-                )
-                .await
-                .is_err()
+            crate::runtime::session::lifecycle::PreparedSession::new(
+                test_runtime.sessions.clone(),
+                saved,
+                prepared,
+                phi_sdk::lifecycle::SessionStartReason::Resume,
+                true,
+                None,
+            )
+            .replace(
+                parent.instance().id(),
+                None,
+                phi_sdk::lifecycle::SessionEndEvent {
+                    reason: SessionEndReason::Resume,
+                    related_session: None,
+                },
+            )
+            .await
+            .is_err()
         );
         assert!(
             test_runtime
                 .sessions
-                .open_existing(parent.instance().id())
+                .find_attachable(parent.instance().id())
                 .unwrap()
                 .is_some()
         );
@@ -574,7 +580,7 @@ async fn parent_checkpoints_child_link_and_canonical_history() {
         .unwrap();
     let (_cancel, mut cancellation) = tokio::sync::watch::channel(false);
     let (candidate, runtime) = prepared.into_parts();
-    let instance = test_runtime.manager.insert(candidate).unwrap();
+    let instance = test_runtime.manager.register_agent(candidate).unwrap();
     let child_session = test_runtime
         .sessions
         .associate_child_session(
@@ -633,7 +639,7 @@ async fn parent_checkpoints_child_link_and_canonical_history() {
     let done = failed_final.finalization.as_ref().unwrap();
     assert_eq!(
         done.operation,
-        super::session_manager::SaveOperation::Finalization
+        super::session::manager::SaveOperation::Finalization
     );
     assert_eq!(done.attempts, 1);
     assert!(done.error.is_some());
@@ -655,7 +661,7 @@ async fn parent_checkpoints_child_link_and_canonical_history() {
     assert!(
         test_runtime
             .sessions
-            .open_existing(child_session.instance().id())
+            .find_attachable(child_session.instance().id())
             .is_err()
     );
     std::fs::remove_dir(&child_path).unwrap();
@@ -685,7 +691,7 @@ async fn parent_checkpoints_child_link_and_canonical_history() {
     let done = finalized.finalization.unwrap();
     assert_eq!(
         done.operation,
-        super::session_manager::SaveOperation::Finalization
+        super::session::manager::SaveOperation::Finalization
     );
     assert!(done.error.is_none());
     assert_eq!(

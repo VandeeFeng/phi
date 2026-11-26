@@ -1605,7 +1605,8 @@ mod tests {
     async fn verify_live_child_permission(phase: PermissionPhase) {
         use crate::cli::Cli;
         use crate::config::Settings;
-        use crate::runtime::preparation::{SessionWorkflows, tests::TestConfiguration};
+        use crate::runtime::preparation::tests::TestConfiguration;
+        use crate::runtime::session::SessionActivation;
         use crate::runtime::{AgentRuntimeFactory, RuntimeResources, TestRuntime};
         use clap::Parser;
         use phi_sdk::agent_manager::DelegationMode;
@@ -1734,7 +1735,7 @@ mod tests {
         let mut session =
             crate::session::new("local", "test", 128_000, &std::env::current_dir().unwrap());
         session.working_dir = root.to_string_lossy().into();
-        let parent = SessionWorkflows::new(runtime.sessions.clone(), runtime.preparation.clone())
+        let parent = SessionActivation::new(runtime.sessions.clone(), runtime.preparation.clone())
             .unwrap()
             .start_session(session, phase == PermissionPhase::CancelledForeground)
             .await

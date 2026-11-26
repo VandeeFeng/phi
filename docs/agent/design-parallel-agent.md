@@ -233,13 +233,13 @@ Child delegation with Session persistence:
 
 | Stage | Business contract | Implementation |
 | --- | --- | --- |
-| Application creation | Application runtime stages metadata/resources; registration establishes live identity; association precedes ready access | [Session associations](../../phi-interactive/src/runtime/associations.rs), [factory](../../phi-interactive/src/runtime/factory.rs) |
+| Application creation | Application runtime stages metadata/resources; registration establishes live identity; association precedes ready access | [Session associations](../../phi-interactive/src/runtime/session/lifecycle.rs), [factory](../../phi-interactive/src/runtime/factory.rs) |
 | New-child delegation | Resolve directory, reserve IDs/capacity, prepare candidate, register, associate, start, then accept | [Coordinator](../../phi-sdk/src/harness/manager/coordinator.rs), [application child integration](../../phi-interactive/src/runtime/subagents.rs) |
 | Execution and interaction | Each actor owns its loop/history; authorized attachments answer existing interactions; initial prompt is submitted once | [Actor](../../phi-sdk/src/harness/instance/actor.rs), [delegated execution](../../phi-sdk/src/harness/instance/execution/delegation.rs) |
 | Follow-up message | Capture an authorized recipient and submit work through its ordered mailbox | [Manager API](../../phi-sdk/src/harness/manager/api.rs), [message routing](../../phi-sdk/src/harness/manager/message.rs) |
 | Completion and feedback | Preserve the initial invocation result and continue the creator through ordinary execution | [Instance outcome handling](../../phi-sdk/src/harness/instance/execution/delegation.rs) |
-| Checkpoint | Save each association's canonical history and metadata | [application checkpoints](../../phi-interactive/src/runtime/checkpoints.rs) |
-| Stop and release | Close admission first; actors finalize; retain final evidence through persistence failures | [SDK control](../../phi-sdk/src/harness/manager/control.rs), [AgentSession](../../phi-interactive/src/runtime/session.rs) |
+| Checkpoint | Save each binding's canonical history and metadata | [application checkpoints](../../phi-interactive/src/runtime/session/lifecycle.rs) |
+| Stop and release | Close admission first; actors finalize; retain final evidence through persistence failures | [SDK control](../../phi-sdk/src/harness/manager/control.rs), [AgentSession](../../phi-interactive/src/runtime/session/binding.rs) |
 
 Cross-layer registration is compensating coordination, not an atomic database transaction. A partially prepared/associated child is not accepted work. Application runtime prepares resources and establishes Session boundaries; it cannot take over startup, cancellation, or completion.
 
@@ -253,7 +253,7 @@ Task completion does not stop its instance or end its Session. A finished master
 | Read saved history | Load data only; no runtime, task replay, or delivery |
 | Explicitly resume a stopped Session | Prepare a new actor through Manager using saved identity; reject duplicate live identity according to application resume policy |
 
-Saved lineage is metadata, not authority. Stopped delegated Session execution is currently rejected until validated reconstruction is supported; passive reads and live-child attachment remain available. See [application open/rebuild rules](../../phi-interactive/src/runtime/associations.rs).
+Saved lineage is metadata, not authority. Stopped delegated Session execution is currently rejected until validated reconstruction is supported; passive reads and live-child attachment remain available. See [application lifecycle](../../phi-interactive/src/runtime/session/lifecycle.rs).
 
 ## General inter-Agent communication protocol
 
@@ -328,7 +328,7 @@ UI cannot use stale links or TurnFinished events to invent outcomes. Application
 
 Snapshot subscriptions return owned latest values; consumer retention cannot block publication or shutdown. Coherent reads use `AgentInstanceView`; marked reads correlate `ViewBoundary` with the bounded event stream.
 
-See [Instance control and owned observation](../../phi-sdk/src/harness/instance/handle.rs) and [application child views](../../phi-interactive/src/runtime/associations.rs).
+See [Instance control and owned observation](../../phi-sdk/src/harness/instance/handle.rs) and [application child views](../../phi-interactive/src/runtime/session/lifecycle.rs).
 
 ## Session storage, retention, and recovery
 
@@ -342,7 +342,7 @@ Each persisted instance has its own Session journal. Root and teammate journals 
 
 Session establishment/persistence enablement remains application policy, not a side effect of SDK identity. Stopping membership, detaching, releasing a binding/file lock, and deleting saved history are distinct. Restart reads saved data but does not replay mailbox delivery or rerun tools. Missing worktrees do not delete history or silently alter execution paths.
 
-See [Session envelope](../../phi-interactive/src/session/model.rs), [storage policy](../../phi-interactive/src/session/storage.rs), [JSONL journal](../../phi-interactive/src/session/journal.rs), and [application checkpoints](../../phi-interactive/src/runtime/checkpoints.rs).
+See [Session envelope](../../phi-interactive/src/session/model.rs), [storage policy](../../phi-interactive/src/session/storage.rs), [JSONL journal](../../phi-interactive/src/session/journal.rs), and [application checkpoints](../../phi-interactive/src/runtime/session/lifecycle.rs).
 
 ## Module and directory architecture
 

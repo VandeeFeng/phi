@@ -6,8 +6,6 @@ use anyhow::{Context, ensure};
 use phi_remote::{Gateway, RemoteClient, deployment as gateway};
 use phi_sdk::agent_manager::AgentManager;
 
-use crate::runtime::preparation::SessionWorkflows;
-
 pub(crate) fn gateway_directory() -> PathBuf {
     std::env::var_os("PHI_GATEWAY_DIR")
         .map(PathBuf::from)
@@ -41,10 +39,9 @@ async fn existing_in(directory: &Path) -> anyhow::Result<Option<GatewayEntry>> {
 }
 
 impl GatewayEntry {
-    async fn start(
+    async fn start<Host: phi_remote::RemoteHost>(
         manager: &AgentManager,
-        workflows: &SessionWorkflows,
-        persist: bool,
+        host: impl Fn() -> Host,
         port: Option<u16>,
     ) -> anyhow::Result<Self> {
         let directory = gateway_directory();
@@ -56,7 +53,7 @@ impl GatewayEntry {
             match gateway::start(
                 &directory,
                 manager.clone(),
-                workflows.remote_host(persist),
+                host(),
                 web_directory().join("dist/public"),
                 port,
             )
@@ -248,16 +245,16 @@ pub(crate) async fn manage(action: &super::GatewayCommand) -> anyhow::Result<()>
     Ok(())
 }
 
-pub(crate) async fn prepare(
+pub(crate) async fn prepare<Host: phi_remote::RemoteHost>(
     manager: AgentManager,
-    workflows: SessionWorkflows,
+    host: impl Fn() -> Host,
     cli: &super::Cli,
 ) -> anyhow::Result<GatewayEntry> {
     let port = match cli.command {
         Some(super::Command::Gateway { port, .. }) => port,
         _ => None,
     };
-    GatewayEntry::start(&manager, &workflows, !cli.no_session, port).await
+    GatewayEntry::start(&manager, host, port).await
 }
 
 pub(crate) async fn run(service: &mut GatewayEntry) -> anyhow::Result<()> {

@@ -27,7 +27,7 @@ async fn edited_switch_definitions_apply_without_reload_and_reject_invalid_model
     policy.install(&test_runtime.preparation);
     let mut session = crate::session::new("local", "test", 128_000, &root);
     session.transcript.append_user_message("preserved history");
-    let agent = SessionWorkflows::new(
+    let agent = SessionActivation::new(
         test_runtime.sessions.clone(),
         test_runtime.preparation.clone(),
     )
@@ -177,7 +177,7 @@ async fn temporary_thinking_and_model_selection_record_actual_switch_snapshots()
     let mut session =
         crate::session::new("local", "test", 128_000, &std::env::current_dir().unwrap());
     session.working_dir = root.to_string_lossy().into();
-    let agent = SessionWorkflows::new(
+    let agent = SessionActivation::new(
         test_runtime.sessions.clone(),
         test_runtime.preparation.clone(),
     )
@@ -436,7 +436,7 @@ async fn semantic_runtime_selection_preserves_identity_grants_and_branch_setting
     let agent = Box::pin(
         {
             policy.install(&test_runtime.preparation);
-            crate::runtime::preparation::SessionWorkflows::new(
+            crate::runtime::session::SessionActivation::new(
                 test_runtime.sessions.clone(),
                 test_runtime.preparation.clone(),
             )
@@ -638,7 +638,7 @@ async fn accepted_reload_result_survives_a_newer_generation_before_response() {
     let agent = Box::pin(
         {
             policy.install(&test_runtime.preparation);
-            crate::runtime::preparation::SessionWorkflows::new(
+            crate::runtime::session::SessionActivation::new(
                 test_runtime.sessions.clone(),
                 test_runtime.preparation.clone(),
             )
@@ -738,7 +738,7 @@ async fn selections_keep_loaded_switch_definitions() {
     }]);
     policy.configuration.publish_configuration(configuration);
     policy.install(&test_runtime.preparation);
-    let workflows = SessionWorkflows::new(
+    let workflows = SessionActivation::new(
         test_runtime.sessions.clone(),
         test_runtime.preparation.clone(),
     )
@@ -788,7 +788,7 @@ async fn selections_keep_loaded_switch_definitions() {
         agent.runtime().phi().agent_mode(),
         phi_sdk::config::AgentMode::Default
     );
-    let fresh = Box::pin(workflows.new_session(agent.instance().id()))
+    let fresh = Box::pin(workflows.replace_with_new(agent.instance().id()))
         .await
         .unwrap();
     assert_loaded_arguments(&fresh.accepted.declarations);
@@ -836,7 +836,7 @@ async fn selections_keep_loaded_switch_definitions() {
             .as_deref(),
         Some("accepted prompt")
     );
-    let next = Box::pin(workflows.new_session(agent.instance().id()))
+    let next = Box::pin(workflows.replace_with_new(agent.instance().id()))
         .await
         .unwrap();
     assert_loaded_arguments(&next.accepted.declarations);

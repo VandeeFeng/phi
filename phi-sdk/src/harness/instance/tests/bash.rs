@@ -57,7 +57,7 @@ async fn bash_timing_excludes_permission_waiting_and_unstarted_calls() {
             .build()
             .await
             .unwrap();
-        let instance = fixture.manager.insert(candidate).unwrap();
+        let instance = fixture.manager.register_agent(candidate).unwrap();
         let mut events = instance.subscribe();
         let mut snapshots = instance.subscribe_snapshots();
         let (requests, _received) = mpsc::unbounded_channel();
@@ -372,7 +372,7 @@ async fn bash_lifetime_follows_resolved_subagent_mode() {
         ]);
         let parent = fixture
             .manager
-            .insert(
+            .register_agent(
                 phi.agent_instance_builder()
                     .working_dir(root.clone())
                     .build()

@@ -3,20 +3,19 @@ use std::sync::Arc;
 use phi_sdk::agent_instance::AgentInstanceId;
 use serde_json::{Value, json};
 
-use crate::runtime::preparation::{
-    CreateSessionRequest, ModelChoices, RuntimeSelection, SessionWorkflows,
-};
+use crate::runtime::preparation::{ModelChoices, RuntimeSelection};
 use crate::runtime::session::AgentSession;
-use crate::runtime::{RuntimePreparation, RuntimeView, SessionAssociations};
+use crate::runtime::session::{NewSessionOptions, SessionActivation};
+use crate::runtime::{RuntimePreparation, RuntimeView, SessionBindings};
 
 use super::messages::{Code, Control, Fault, Selection, Startup};
 
 pub(super) async fn initialize(
-    sessions: Arc<SessionAssociations>,
+    sessions: Arc<SessionBindings>,
     preparation: Arc<RuntimePreparation>,
     startup: Startup,
 ) -> Result<Arc<AgentSession>, Fault> {
-    let workflows = SessionWorkflows::new(sessions, preparation).map_err(Fault::operation)?;
+    let workflows = SessionActivation::new(sessions, preparation).map_err(Fault::operation)?;
     match startup {
         Startup::New {
             persistence,
@@ -25,7 +24,7 @@ pub(super) async fn initialize(
             switch,
         } => {
             workflows
-                .create_session(CreateSessionRequest {
+                .start_new_session(NewSessionOptions {
                     provider,
                     model,
                     switch,
@@ -57,7 +56,7 @@ fn accepted(view: RuntimeView) -> Value {
 
 pub(super) async fn execute(
     root: Arc<AgentSession>,
-    sessions: Arc<SessionAssociations>,
+    sessions: Arc<SessionBindings>,
     preparation: Arc<RuntimePreparation>,
     models: ModelChoices,
     control: Control,
@@ -159,7 +158,7 @@ pub(super) async fn execute(
 
 async fn find_task(
     root: &Arc<AgentSession>,
-    sessions: &Arc<SessionAssociations>,
+    sessions: &Arc<SessionBindings>,
     task_id: &str,
 ) -> Result<(Arc<AgentSession>, AgentInstanceId), Fault> {
     let mut parents = vec![root.clone()];

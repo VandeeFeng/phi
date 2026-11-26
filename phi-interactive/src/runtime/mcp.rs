@@ -297,7 +297,7 @@ for line in sys.stdin:
             Box::pin(
                 {
                     self.policy.install(&self.test_runtime.preparation);
-                    crate::runtime::preparation::SessionWorkflows::new(
+                    crate::runtime::session::SessionActivation::new(
                         self.test_runtime.sessions.clone(),
                         self.test_runtime.preparation.clone(),
                     )
@@ -824,7 +824,7 @@ for line in sys.stdin:
         let fixture = Fixture::new();
         seed_reload_files(&fixture);
         fixture.manager.refresh_metadata("fixture").await.unwrap();
-        let workflows = crate::runtime::preparation::SessionWorkflows::new(
+        let workflows = crate::runtime::session::SessionActivation::new(
             fixture.test_runtime.sessions.clone(),
             fixture.test_runtime.preparation.clone(),
         )

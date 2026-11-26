@@ -94,7 +94,7 @@ async fn quiescence_waits_for_preparing_descendants() {
     use crate::hooks::Hook;
 
     let manager = AgentManager::new();
-    let root = manager.insert(test_client().await).unwrap();
+    let root = manager.register_agent(test_client().await).unwrap();
     let candidate = test_client().await;
     let child = manager
         .lock_live()
@@ -235,7 +235,7 @@ async fn stop_invalidates_quiescence_wait_without_successor_identity_reuse() {
     let manager = crate::harness::manager::AgentManager::new();
     let mut candidate = test_client().await;
     let _events = candidate.install_test_main_run("old-turn");
-    let instance = manager.insert(candidate).unwrap();
+    let instance = manager.register_agent(candidate).unwrap();
     let old_scope = {
         let registry = manager.lock().unwrap();
         crate::harness::manager::policy::InstanceAgentScope::new(
@@ -250,7 +250,7 @@ async fn stop_invalidates_quiescence_wait_without_successor_identity_reuse() {
     let transcript = instance.stop().await.unwrap();
     assert!(matches!(wait.await, Err(AgentInstanceError::Stopped)));
     let successor = manager
-        .insert(test_prepare_agent_instance_with_transcript(Some(transcript), false).await)
+        .register_agent(test_prepare_agent_instance_with_transcript(Some(transcript), false).await)
         .unwrap();
     assert_eq!(instance.id(), successor.id());
     assert_ne!(instance.registration_id(), successor.registration_id());

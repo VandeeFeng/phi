@@ -17,7 +17,7 @@ use phi_sdk::sandbox::Sandbox;
 
 pub(crate) struct TestRuntime {
     pub(crate) preparation: Arc<RuntimePreparation>,
-    pub(crate) sessions: Arc<SessionAssociations>,
+    pub(crate) sessions: Arc<SessionBindings>,
     pub(crate) manager: AgentManager,
     pub(crate) workflows: Arc<phi_sdk::workflow::WorkflowRuntime>,
 }
@@ -28,7 +28,7 @@ impl TestRuntime {
         let workflows = Arc::new(phi_sdk::workflow::WorkflowRuntime::default());
         Self {
             preparation: RuntimePreparation::new(factory),
-            sessions: SessionAssociations::new(manager.clone(), workflows.clone()),
+            sessions: SessionBindings::new(manager.clone(), workflows.clone()),
             manager,
             workflows,
         }

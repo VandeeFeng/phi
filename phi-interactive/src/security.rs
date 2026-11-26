@@ -451,7 +451,7 @@ mod tests {
             let agent = Box::pin(
                 {
                     policy.install(&test_runtime.preparation);
-                    crate::runtime::preparation::SessionWorkflows::new(
+                    crate::runtime::session::SessionActivation::new(
                         test_runtime.sessions.clone(),
                         test_runtime.preparation.clone(),
                     )

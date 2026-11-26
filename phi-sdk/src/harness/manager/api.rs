@@ -1,5 +1,8 @@
 use super::team;
-use crate::harness::instance::builder::AgentInstanceCandidate;
+use crate::factory::Phi;
+use crate::harness::instance::builder::{
+    AgentInstanceBuildError, AgentInstanceCandidate, AgentInstanceOptions,
+};
 use crate::harness::instance::{
     AgentInstance, AgentInstanceError, AgentInstanceId, AgentInstanceSnapshot, AgentInstanceStatus,
     AgentInstanceView,
@@ -134,6 +137,11 @@ impl From<AgentMemberSnapshot> for AgentDiscovery {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum AgentManagerError {
+    #[error("agent instance preparation failed: {source}")]
+    InstancePreparation {
+        #[source]
+        source: AgentInstanceBuildError,
+    },
     #[error("agent instance `{id}` already exists")]
     Duplicate { id: String },
     #[error("unknown agent instance `{id}`")]
@@ -224,7 +232,21 @@ impl AgentManager {
         Self::default()
     }
 
-    pub fn insert(
+    /// Prepare and register an independent agent without submitting a prompt.
+    pub async fn create_agent(
+        &self,
+        phi: &Phi,
+        options: AgentInstanceOptions,
+    ) -> Result<AgentInstance, AgentManagerError> {
+        let candidate = phi
+            .prepare_agent_instance_with_options(options)
+            .await
+            .map_err(|source| AgentManagerError::InstancePreparation { source })?;
+        self.register_agent(candidate)
+    }
+
+    /// Register an already prepared independent Agent without submitting a prompt.
+    pub fn register_agent(
         &self,
         candidate: AgentInstanceCandidate,
     ) -> Result<AgentInstance, AgentManagerError> {
@@ -486,6 +508,49 @@ pub struct AgentFinalization {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn create_agent_registers_without_submitting() {
+        use crate::harness::tests::support::instance_for_provider;
+
+        let root = std::env::temp_dir().join(format!("phi-create-agent-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fixture = instance_for_provider(&root, listener.local_addr().unwrap(), false).await;
+        let manager = AgentManager::new();
+
+        let invalid = AgentInstanceOptions {
+            model: Some(" ".into()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            manager.create_agent(&fixture.phi, invalid).await,
+            Err(AgentManagerError::InstancePreparation { .. })
+        ));
+        assert!(manager.list().unwrap().is_empty());
+
+        let agent = manager
+            .create_agent(&fixture.phi, AgentInstanceOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            manager.get(agent.id()).unwrap().registration_id(),
+            agent.registration_id()
+        );
+        assert!(agent.registration_id().is_some());
+        assert_eq!(agent.snapshot().status, AgentInstanceStatus::Idle);
+        assert_eq!(agent.history_entry_count().await.unwrap(), 0);
+
+        manager.shutdown().await.unwrap();
+        assert!(matches!(
+            manager
+                .create_agent(&fixture.phi, AgentInstanceOptions::default())
+                .await,
+            Err(AgentManagerError::ShuttingDown)
+        ));
+        fixture.manager.shutdown().await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn aliases_validate_at_construction_and_deserialization() {

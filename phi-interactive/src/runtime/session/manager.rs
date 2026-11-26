@@ -3,7 +3,7 @@ use std::path::Path;
 use phi_sdk::transcript::Transcript;
 use serde::{Deserialize, Serialize};
 
-pub(super) use crate::session::SavedBoundary;
+pub(in crate::runtime) use crate::session::SavedBoundary;
 use crate::session::Session;
 use crate::session::discovery::{self, SessionSummary};
 use crate::session::storage::{self, SavedSessionPath, SessionLock};
@@ -16,7 +16,7 @@ pub(crate) enum SavedSessionLocator<'a> {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum SessionPersistence {
+pub(in crate::runtime) enum SessionPersistence {
     Durable,
     InMemory,
 }
@@ -44,7 +44,7 @@ impl SessionManager {
         crate::session::new(provider, model, context_window, working_dir)
     }
 
-    pub(super) fn locate_saved(
+    pub(in crate::runtime) fn locate_saved(
         locator: SavedSessionLocator<'_>,
     ) -> anyhow::Result<SavedSessionPath> {
         match locator {
@@ -57,7 +57,7 @@ impl SessionManager {
         Self::locate_saved(locator)?.open()
     }
 
-    pub(super) fn reserve(
+    pub(in crate::runtime) fn reserve(
         session: &Session,
         persistence: SessionPersistence,
     ) -> anyhow::Result<Option<SessionLock>> {
@@ -67,7 +67,16 @@ impl SessionManager {
         .transpose()
     }
 
-    pub(super) fn update_checkpoint(
+    pub(in crate::runtime) fn reserve_and_save(
+        session: &Session,
+        persistence: SessionPersistence,
+    ) -> anyhow::Result<Option<SessionLock>> {
+        let lock = Self::reserve(session, persistence)?;
+        Self::save_if_persistent(session, persistence)?;
+        Ok(lock)
+    }
+
+    pub(in crate::runtime) fn update_checkpoint(
         session: &mut Session,
         transcript: Transcript,
         persistence: SessionPersistence,
@@ -82,7 +91,7 @@ impl SessionManager {
         Ok(boundary)
     }
 
-    pub(super) fn save_if_persistent(
+    pub(in crate::runtime) fn save_if_persistent(
         session: &Session,
         persistence: SessionPersistence,
     ) -> anyhow::Result<Option<SavedBoundary>> {
@@ -100,7 +109,10 @@ impl SessionManager {
         storage::delete_session(id)
     }
 
-    pub(super) fn anchor_entry(session: &Session, anchor_entry_id: &str) -> Option<String> {
+    pub(in crate::runtime) fn anchor_entry(
+        session: &Session,
+        anchor_entry_id: &str,
+    ) -> Option<String> {
         if session
             .entries
             .iter()
@@ -199,7 +211,7 @@ pub(crate) struct SaveObservation {
 }
 
 impl SaveObservation {
-    pub(super) fn new(persistent: bool) -> Self {
+    pub(in crate::runtime) fn new(persistent: bool) -> Self {
         Self {
             association_id: uuid::Uuid::new_v4().to_string(),
             persistent,
@@ -210,13 +222,13 @@ impl SaveObservation {
         }
     }
 
-    pub(super) fn begin(&mut self, operation: SaveOperation) -> u64 {
+    pub(in crate::runtime) fn begin(&mut self, operation: SaveOperation) -> u64 {
         self.attempt += 1;
         self.pending = Some(operation);
         self.attempt
     }
 
-    pub(super) fn complete(&mut self, completion: SaveCompletion) -> bool {
+    pub(in crate::runtime) fn complete(&mut self, completion: SaveCompletion) -> bool {
         if completion.attempt != self.attempt || self.pending != Some(completion.operation) {
             return false;
         }

@@ -12,22 +12,22 @@ use crate::runtime::session::AgentSession;
 use crate::session;
 
 pub(crate) async fn run_print(
-    workflows: crate::runtime::preparation::SessionWorkflows,
-    sessions: Arc<crate::runtime::SessionAssociations>,
+    workflows: crate::runtime::session::SessionActivation,
+    sessions: Arc<crate::runtime::SessionBindings>,
     session: &session::Session,
     message: String,
     persist: bool,
     lock: Option<session::storage::SessionLock>,
 ) -> anyhow::Result<String> {
     let agent = workflows
-        .start_with_lock(session.clone(), persist, lock)
+        .start_from_session(session.clone(), persist, lock)
         .await?;
     query_text(&agent, &sessions, message).await
 }
 
 async fn query_text(
     agent: &Arc<AgentSession>,
-    sessions: &crate::runtime::SessionAssociations,
+    sessions: &crate::runtime::SessionBindings,
     prompt: String,
 ) -> anyhow::Result<String> {
     let instance = agent.instance();
@@ -89,7 +89,7 @@ async fn query_text(
 }
 
 pub(crate) fn finish_print(
-    sessions: &crate::runtime::SessionAssociations,
+    sessions: &crate::runtime::SessionBindings,
     mut result: anyhow::Result<Option<String>>,
 ) -> anyhow::Result<()> {
     if let Err(notice_error) = report_notices(sessions) {
@@ -104,7 +104,7 @@ pub(crate) fn finish_print(
     Ok(())
 }
 
-fn report_notices(sessions: &crate::runtime::SessionAssociations) -> anyhow::Result<()> {
+fn report_notices(sessions: &crate::runtime::SessionBindings) -> anyhow::Result<()> {
     for notices in sessions.take_notices()? {
         for notice in notices.hook_notices {
             if let phi_sdk::hooks::HookNotice::Warning { message } = notice {
@@ -257,7 +257,7 @@ mod tests {
             Sandbox::new(false, root.clone()).unwrap(),
             &root,
         );
-        let sessions = crate::runtime::SessionAssociations::new(
+        let sessions = crate::runtime::SessionBindings::new(
             phi_sdk::agent_manager::AgentManager::new(),
             Arc::new(phi_sdk::workflow::WorkflowRuntime::default()),
         );
@@ -274,14 +274,12 @@ mod tests {
             Vec::new(),
             catalog,
         );
-        let agent_session = crate::runtime::preparation::SessionWorkflows::new(
-            sessions.clone(),
-            preparation.clone(),
-        )
-        .unwrap()
-        .start_session(session, true)
-        .await
-        .unwrap();
+        let agent_session =
+            crate::runtime::session::SessionActivation::new(sessions.clone(), preparation.clone())
+                .unwrap()
+                .start_session(session, true)
+                .await
+                .unwrap();
         let mut events = agent_session.instance().subscribe();
         let mut query = Box::pin(query_text(
             &agent_session,

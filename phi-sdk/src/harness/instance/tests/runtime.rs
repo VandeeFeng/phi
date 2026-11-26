@@ -9,7 +9,7 @@ async fn runtime_replacement_invalidates_waits_for_manager_admission() {
     use std::sync::atomic::Ordering;
 
     let manager = crate::harness::manager::AgentManager::new();
-    let instance = manager.insert(test_client().await).unwrap();
+    let instance = manager.register_agent(test_client().await).unwrap();
     let transcript = instance.transcript().await.unwrap();
     let replacement = test_prepare_agent_instance_with_transcript(Some(transcript), false)
         .await
@@ -66,7 +66,7 @@ async fn context_edit_is_an_idle_canonical_commit_without_runtime_replacement() 
     let target = transcript.leaf_id.clone().unwrap();
     let manager = crate::harness::manager::AgentManager::new();
     let instance = manager
-        .insert(test_prepare_agent_instance_with_transcript(Some(transcript), false).await)
+        .register_agent(test_prepare_agent_instance_with_transcript(Some(transcript), false).await)
         .unwrap();
     let before = instance.view().await.unwrap();
     let mut events = instance.subscribe();
@@ -120,7 +120,7 @@ async fn context_edit_is_an_idle_canonical_commit_without_runtime_replacement() 
 #[tokio::test]
 async fn context_reset_rejects_closed_registration_without_mutation() {
     let manager = crate::harness::manager::AgentManager::new();
-    let instance = manager.insert(test_client().await).unwrap();
+    let instance = manager.register_agent(test_client().await).unwrap();
     let before = instance.view().await.unwrap();
     instance.close_registration();
     let result = instance.reset_context(Some("handoff".into())).await;

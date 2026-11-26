@@ -1,22 +1,18 @@
 //! Application runtime preparation, Session associations and canonical persistence.
 //! Execution and delegation remain SDK-owned; modes select concrete capabilities.
 
-mod associations;
 mod factory;
 mod gateway;
+pub(crate) use gateway::gateway_host;
 mod mcp;
 pub(crate) mod preparation;
 pub(crate) mod selection;
 pub(crate) mod session;
-pub(crate) mod session_manager;
 mod subagents;
 #[cfg(test)]
 mod tests;
 mod workspace;
 
-#[cfg(test)]
-pub(crate) use associations::ActiveSessionDeletion;
-pub(crate) use associations::{SessionAccess, SessionAssociations};
 pub(crate) use factory::{
     AgentInstanceBuildOptions, AgentRuntime, AgentRuntimeFactory, PhiBuildOptions,
     PreparedAgentRuntime, RuntimeRebuildOptions, RuntimeResources,
@@ -26,8 +22,11 @@ pub(crate) use mcp::{McpReconnectResult, McpServerView};
 pub(crate) use preparation::tests::TestConfiguration;
 #[cfg(test)]
 pub(crate) use session::AgentSessionSnapshot;
+#[cfg(test)]
+pub(crate) use session::lifecycle::ActiveSessionDeletion;
+pub(crate) use session::lifecycle::{SessionAccess, SessionBindings};
+pub(crate) use session::manager::{SavedSessionLocator, SessionManager};
 pub(crate) use session::{AgentSessionRecovery, RuntimeDeclarations, RuntimeView};
-pub(crate) use session_manager::{SavedSessionLocator, SessionManager};
 pub(crate) use subagents::SubagentView;
 #[cfg(test)]
 pub(crate) use tests::TestRuntime;
@@ -39,6 +38,14 @@ use crate::session::Session;
 use std::sync::{Arc, OnceLock, RwLock};
 use subagents::ChildRuntimePolicy;
 
+fn ensure_master_session(session: &Session) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !session.is_delegated(),
+        "resuming a delegated Session requires explicit validated execution configuration; read its saved history or attach to its live Agent instead"
+    );
+    session.validate_storage()
+}
+
 pub(crate) struct RuntimePreparation {
     configuration: OnceLock<Arc<self::preparation::RuntimeConfiguration>>,
     runtime_factory: RwLock<Arc<AgentRuntimeFactory>>,
@@ -46,7 +53,7 @@ pub(crate) struct RuntimePreparation {
 }
 
 impl RuntimePreparation {
-    pub(crate) fn enable_subagents(&self, sessions: &Arc<SessionAssociations>) {
+    pub(crate) fn enable_subagents(&self, sessions: &Arc<SessionBindings>) {
         self.set_child_policy(ChildRuntimePolicy {
             sessions: Arc::downgrade(sessions),
         });

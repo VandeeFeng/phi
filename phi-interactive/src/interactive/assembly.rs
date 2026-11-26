@@ -146,7 +146,7 @@ pub(super) struct InteractiveComponents<'a> {
     pub(super) switches: switch::SwitchPicker,
     pub(super) sessions: session::SessionPicker,
     pub(super) memory: Option<&'a super::memory::MemoryAdministration>,
-    pub(super) navigation: Option<&'a crate::runtime::preparation::SessionWorkflows>,
+    pub(super) navigation: Option<&'a crate::runtime::session::SessionActivation>,
     pub(super) mcp_auth: Option<&'a crate::config::McpAuthDiagnostics>,
     pub(super) mcp_read_only: bool,
     pub(super) mcp_show_status: bool,
@@ -213,10 +213,10 @@ impl<'a> InteractiveComponents<'a> {
 }
 
 pub async fn run_interactive(
-    sessions: std::sync::Arc<crate::runtime::SessionAssociations>,
+    sessions: std::sync::Arc<crate::runtime::SessionBindings>,
     memory: super::memory::MemoryAdministration,
     mcp_auth: crate::config::McpAuthDiagnostics,
-    workflows: crate::runtime::preparation::SessionWorkflows,
+    workflows: crate::runtime::session::SessionActivation,
     models: crate::runtime::preparation::ModelChoices,
     agent_instance: AgentAttachment,
     cli: &Cli,
@@ -284,7 +284,7 @@ mod tests {
     use super::super::components::input::UiAction;
     use super::super::state::{PickerKind, UiState};
     use super::*;
-    use crate::runtime::preparation::SessionWorkflows;
+    use crate::runtime::session::SessionActivation;
 
     #[test]
     fn gateway_features_keep_shared_commands_without_local_administration() {
@@ -426,7 +426,7 @@ mod tests {
         let (root, policy, runtime) = crate::runtime::preparation::tests::session_test_runtime();
         policy.install(&runtime.preparation);
         let workflows =
-            SessionWorkflows::new(runtime.sessions.clone(), runtime.preparation.clone()).unwrap();
+            SessionActivation::new(runtime.sessions.clone(), runtime.preparation.clone()).unwrap();
         let memory = policy.memory_administration();
         let auth = policy.mcp_auth_diagnostics();
         for capability_mask in 0..(1 << CAPABILITY_COUNT) {
@@ -549,7 +549,7 @@ mod tests {
         policy.install(&runtime.preparation);
         let models = policy.model_choices_owner();
         let workflows =
-            SessionWorkflows::new(runtime.sessions.clone(), runtime.preparation.clone()).unwrap();
+            SessionActivation::new(runtime.sessions.clone(), runtime.preparation.clone()).unwrap();
         let mut session =
             crate::session::new("local", "test", 128_000, &std::env::current_dir().unwrap());
         session.working_dir = root.to_string_lossy().into();

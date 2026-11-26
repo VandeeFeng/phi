@@ -16,7 +16,7 @@ use tokio::task::JoinSet;
 
 use crate::runtime::preparation::ModelChoices;
 use crate::runtime::session::{AgentSession, SessionInteractionAnswer};
-use crate::runtime::{RuntimePreparation, SessionAssociations};
+use crate::runtime::{RuntimePreparation, SessionBindings};
 
 use io::{Connection, Frame};
 use messages::{CloseMode, Code, Control, Dispatch, Fault, Incoming, Outgoing, VERSION};
@@ -49,7 +49,7 @@ enum Completion {
 
 pub(crate) struct RpcSession {
     connection: Connection,
-    sessions: Arc<SessionAssociations>,
+    sessions: Arc<SessionBindings>,
     preparation: Arc<RuntimePreparation>,
     models: ModelChoices,
     root: Option<Arc<AgentSession>>,
@@ -82,7 +82,7 @@ pub(crate) struct RpcSession {
 
 impl RpcSession {
     pub(crate) fn open(
-        sessions: Arc<SessionAssociations>,
+        sessions: Arc<SessionBindings>,
         preparation: Arc<RuntimePreparation>,
         models: ModelChoices,
     ) -> anyhow::Result<Self> {
@@ -91,7 +91,7 @@ impl RpcSession {
 
     fn new(
         connection: Connection,
-        sessions: Arc<SessionAssociations>,
+        sessions: Arc<SessionBindings>,
         preparation: Arc<RuntimePreparation>,
         models: ModelChoices,
     ) -> anyhow::Result<Self> {
@@ -1248,7 +1248,7 @@ mod tests {
                 let mut session = crate::session::new("local", "test", 128_000, &std::env::current_dir().unwrap());
                 session.working_dir = directory.to_string_lossy().into();
                 let models = runtime.preparation.initialize(&directory, Arc::new(cli.clone()), settings, settings_manager, Vec::new(), catalog);
-                let workflows = crate::runtime::preparation::SessionWorkflows::new(runtime.sessions.clone(), runtime.preparation.clone()).unwrap();
+                let workflows = crate::runtime::session::SessionActivation::new(runtime.sessions.clone(), runtime.preparation.clone()).unwrap();
                 let root = workflows.start_session(session, true).await.unwrap();
                 let unrelated = if policy == "stop" {
                     let mut session = crate::session::new("local", "test", 128_000, &std::env::current_dir().unwrap());

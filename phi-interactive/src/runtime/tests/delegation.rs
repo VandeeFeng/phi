@@ -375,7 +375,7 @@ async fn directory_delegation_persists_child_and_parent_failure() {
         let phi = agent_session.runtime().phi().clone();
         let unassociated = test_runtime
             .manager
-            .insert(
+            .register_agent(
                 phi.with_runtime_services(PhiRuntimeServices::new().model_catalog(catalog.clone()))
                     .agent_instance_builder()
                     .build()

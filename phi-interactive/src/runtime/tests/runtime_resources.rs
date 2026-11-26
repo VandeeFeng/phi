@@ -145,7 +145,7 @@ async fn unloaded_builtin_mcp_does_not_inherit_a_shared_pool() {
     let mut session =
         crate::session::new("local", "test", 128_000, &std::env::current_dir().unwrap());
     session.working_dir = root.to_string_lossy().into();
-    let agent = SessionWorkflows::new(
+    let agent = SessionActivation::new(
         test_runtime.sessions.clone(),
         test_runtime.preparation.clone(),
     )
@@ -208,7 +208,7 @@ async fn protected_url_mcp_is_blocked_before_connection() {
     let agent = Box::pin(
         {
             policy.install(&test_runtime.preparation);
-            crate::runtime::preparation::SessionWorkflows::new(
+            crate::runtime::session::SessionActivation::new(
                 test_runtime.sessions.clone(),
                 test_runtime.preparation.clone(),
             )
@@ -269,13 +269,13 @@ async fn mcp_save_enforces_process_write_policy() {
     assert!(error.to_string().contains("read-only"), "{error}");
     let _agent = {
         policy.install(&test_runtime.preparation);
-        crate::runtime::preparation::SessionWorkflows::new(
+        crate::runtime::session::SessionActivation::new(
             test_runtime.sessions.clone(),
             test_runtime.preparation.clone(),
         )
         .unwrap()
     }
-    .create_session(CreateSessionRequest {
+    .start_new_session(NewSessionOptions {
         provider: None,
         model: None,
         switch: None,
@@ -319,7 +319,7 @@ async fn reload_rejects_invalid_target_config_without_changing_generations() {
     let agent = Box::pin(
         {
             policy.install(&test_runtime.preparation);
-            crate::runtime::preparation::SessionWorkflows::new(
+            crate::runtime::session::SessionActivation::new(
                 test_runtime.sessions.clone(),
                 test_runtime.preparation.clone(),
             )
@@ -410,7 +410,7 @@ async fn startup_admission_owns_preparation_and_preserves_loaded_grants() {
             let agent = Box::pin(
                 {
                     policy.install(&test_runtime.preparation);
-                    crate::runtime::preparation::SessionWorkflows::new(
+                    crate::runtime::session::SessionActivation::new(
                         test_runtime.sessions.clone(),
                         test_runtime.preparation.clone(),
                     )
@@ -428,7 +428,7 @@ async fn startup_admission_owns_preparation_and_preserves_loaded_grants() {
                 Box::pin(
                     {
                         policy.install(&test_runtime.preparation);
-                        crate::runtime::preparation::SessionWorkflows::new(
+                        crate::runtime::session::SessionActivation::new(
                             test_runtime.sessions.clone(),
                             test_runtime.preparation.clone(),
                         )
@@ -472,7 +472,7 @@ async fn startup_admission_owns_preparation_and_preserves_loaded_grants() {
             Box::pin(
                 {
                     policy.install(&test_runtime.preparation);
-                    crate::runtime::preparation::SessionWorkflows::new(
+                    crate::runtime::session::SessionActivation::new(
                         test_runtime.sessions.clone(),
                         test_runtime.preparation.clone(),
                     )
@@ -492,7 +492,7 @@ async fn startup_admission_owns_preparation_and_preserves_loaded_grants() {
             Box::pin(
                 {
                     policy.install(&test_runtime.preparation);
-                    crate::runtime::preparation::SessionWorkflows::new(
+                    crate::runtime::session::SessionActivation::new(
                         test_runtime.sessions.clone(),
                         test_runtime.preparation.clone(),
                     )
@@ -669,7 +669,7 @@ async fn runtime_changes_respect_refresh_boundaries() {
         "stop".into(),
     );
     let entry_id = session.leaf_id.clone().unwrap();
-    let agent = SessionWorkflows::new(
+    let agent = SessionActivation::new(
         test_runtime.sessions.clone(),
         test_runtime.preparation.clone(),
     )
@@ -833,7 +833,7 @@ async fn runtime_changes_respect_refresh_boundaries() {
         Some(0.75)
     );
     assert_eq!(agent.runtime().runtime_config().temperature, Some(0.75));
-    let workflows = SessionWorkflows::new(
+    let workflows = SessionActivation::new(
         test_runtime.sessions.clone(),
         test_runtime.preparation.clone(),
     )
@@ -873,7 +873,7 @@ async fn new_session_keeps_target_scope_resources() {
     let mut session =
         crate::session::new("local", "test", 128_000, &std::env::current_dir().unwrap());
     session.working_dir = target.to_string_lossy().into();
-    let workflows = SessionWorkflows::new(
+    let workflows = SessionActivation::new(
         test_runtime.sessions.clone(),
         test_runtime.preparation.clone(),
     )
@@ -921,7 +921,10 @@ async fn new_session_keeps_target_scope_resources() {
         .unwrap(),
     );
     policy.configuration.publish_configuration(replacement);
-    let accepted = workflows.new_session(agent.instance().id()).await.unwrap();
+    let accepted = workflows
+        .replace_with_new(agent.instance().id())
+        .await
+        .unwrap();
     let next = test_runtime.sessions.get(accepted.attachment.id()).unwrap();
     assert_eq!(
         next.session().await.context_window,
@@ -961,7 +964,10 @@ async fn new_session_keeps_target_scope_resources() {
     *test_runtime.preparation.runtime_factory.write().unwrap() =
         Arc::new(AgentRuntimeFactory::new(resources));
     policy.configuration.publish_configuration(replacement);
-    let accepted = workflows.new_session(next.instance().id()).await.unwrap();
+    let accepted = workflows
+        .replace_with_new(next.instance().id())
+        .await
+        .unwrap();
     let final_agent = test_runtime.sessions.get(accepted.attachment.id()).unwrap();
     assert_eq!(
         final_agent.session().await.context_window,
@@ -986,7 +992,7 @@ async fn model_selection_uses_latest_catalog_not_retained_snapshot() {
     let mut session =
         crate::session::new("local", "test", 128_000, &std::env::current_dir().unwrap());
     session.working_dir = root.to_string_lossy().into();
-    let workflows = SessionWorkflows::new(
+    let workflows = SessionActivation::new(
         test_runtime.sessions.clone(),
         test_runtime.preparation.clone(),
     )

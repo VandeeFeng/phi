@@ -1,12 +1,12 @@
 //! Client selection policy is separate from hosted Session lifetime.
 
 use super::attachment::AgentAttachment;
-use super::preparation::{AcceptedTransition, SessionWorkflows};
+use super::session::{AcceptedTransition, SessionActivation};
 use super::{RuntimeView, SavedSessionLocator};
 use phi_sdk::agent_instance::AgentInstanceStatus;
 
 pub(crate) enum SessionSelection {
-    Embedded(SessionWorkflows),
+    Embedded(SessionActivation),
     Hosted,
 }
 
@@ -31,7 +31,7 @@ impl SessionSelection {
         match self {
             Self::Embedded(workflows) => {
                 ensure_idle(current)?;
-                workflows.new_session(current.id()).await
+                workflows.replace_with_new(current.id()).await
             }
             Self::Hosted => hosted_transition(current.new_hosted_session().await?).await,
         }
@@ -46,7 +46,7 @@ impl SessionSelection {
             Self::Embedded(workflows) => {
                 ensure_idle(current)?;
                 workflows
-                    .resume_session(current.id(), SavedSessionLocator::IdOrPath(id))
+                    .replace_with_saved(current.id(), SavedSessionLocator::IdOrPath(id))
                     .await
             }
             Self::Hosted => hosted_transition(current.resume_hosted_session(id).await?).await,

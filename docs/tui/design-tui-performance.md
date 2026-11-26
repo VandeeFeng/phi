@@ -48,7 +48,7 @@ AgentInstance is the sole mutable Transcript owner. Large committed payloads use
 
 Application checkpointing reads canonical history. Full Session/Transcript representations are permitted at explicit boundaries such as recovery, checkpoint/save evidence, load, branch/candidate construction and shutdown. These copies must not become continuously synchronized per-event UI state. This is a performance boundary, not a claim that current checkpoint reads are zero-copy.
 
-See [Transcript/shared content](../../phi-sdk/src/transcript/types.rs), [application checkpoints](../../phi-interactive/src/runtime/checkpoints.rs), and [AgentSession snapshots/writes](../../phi-interactive/src/runtime/session.rs).
+See [Transcript/shared content](../../phi-sdk/src/transcript/types.rs), [application checkpoints](../../phi-interactive/src/runtime/session/lifecycle.rs), and [AgentSession snapshots/writes](../../phi-interactive/src/runtime/session/binding.rs).
 
 ### UI projection and display views
 
@@ -58,7 +58,7 @@ Indexed block/tool lookup avoids scanning old blocks for every delta. The applic
 
 After successful paint acknowledges the retained boundary, application retires complete unpinned groups and rebuilds lookup indexes. Retirement must not split groups or lose live routes. Pinned routing state outside the display range does not expand Ctrl+O scope. Compaction/rebuild removes unreachable projection/cache identities.
 
-Implementation: [UI state](../../phi-interactive/src/interactive/state.rs), [blocks](../../phi-interactive/src/interactive/blocks.rs), [render composition](../../phi-interactive/src/interactive/render.rs), and [display transcript](../../phi-tui/src/widgets/transcript.rs).
+Implementation: [UI state](../../phi-interactive/src/interactive/state.rs), [blocks](../../phi-interactive/src/interactive/components/blocks.rs), [render composition](../../phi-interactive/src/interactive/render.rs), and [display transcript](../../phi-tui/src/widgets/transcript.rs).
 
 ## Default transcript model: bounded history buffer
 

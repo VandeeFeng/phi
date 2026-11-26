@@ -12,7 +12,7 @@ main: configuration, composition and process finalization
   `-- gateway: hosted Sessions for local TUI/Web clients
           |
           v
-application runtime: SessionWorkflows and live SessionAssociations
+application runtime: SessionActivation and SessionBindings
   `-- SessionManager: Session initialization, recovery and persistence
           |
           v
@@ -32,8 +32,8 @@ SDK ownership is defined in [harness responsibility boundaries](../design-harnes
 | AgentRuntimeFactory | Complete isolated candidates and matching resources | Active Session, scheduling or commit |
 | RuntimePreparation | Candidate preparation, accepted resource/default generations and child preparation policy | Universal operation forwarding or execution |
 | SessionManager | Session data initialization, saved lookup/open/delete, lock acquisition and checkpoint writes | Live lookup, lifecycle hooks or Agent startup/switch/stop |
-| SessionWorkflows | Resolve new/saved intent, select live or disk recovery and prepare transitions | SDK scheduling or persistence implementation |
-| SessionAssociations | Live bindings, transitions, lock lifetime, checkpoint triggers/retries and finalization | A second SDK membership authority |
+| SessionActivation | Resolve new/saved intent, prepare targets and request startup or replacement | SDK scheduling or persistence implementation |
+| SessionBindings | Process-local bindings, transitions, lock lifetime, checkpoint triggers/retries and finalization | A second SDK membership authority |
 | AgentSession | Session metadata, matching resources, transition/checkpoint gates and persistence obligations | Another live Transcript or execution loop |
 | AgentAttachment / SessionAccess | Scoped internal access and coherent observations | Agent lifetime or implicit cancellation on drop |
 | Mode adapters | Admission/exit policy, wire conversion or presentation | Canonical execution/history or persistence authority |
@@ -58,7 +58,7 @@ Interactive recovery subscribes before requesting a marked view, installs recove
 
 Pending interaction reads are lightweight and side-effect-free. Replies return actual SDK answer status and confirmed AllowAlways deltas; queuing a reply is not approval. Stale or wrongly scoped request IDs fail.
 
-RPC does not expose a generic snapshot/history/recovery service. Its internal ordered observation and quiescence boundaries remain necessary for correct output and drain. See [SDK views](../../phi-sdk/src/harness/instance/handle.rs), [application recovery](../../phi-interactive/src/runtime/session.rs) and [attachments](../../phi-interactive/src/runtime/attachment.rs).
+RPC does not expose a generic snapshot/history/recovery service. Its internal ordered observation and quiescence boundaries remain necessary for correct output and drain. See [SDK views](../../phi-sdk/src/harness/instance/handle.rs), [application recovery](../../phi-interactive/src/runtime/session/binding.rs) and [attachments](../../phi-interactive/src/runtime/attachment.rs).
 
 ## SDK AgentManager and parallel orchestration boundary
 
@@ -88,11 +88,13 @@ The transition gate serializes replacement and coherent reads; the checkpoint ga
 
 ### Creation, open and resume
 
-SessionWorkflows resolves new/saved intent, choosing live recovery through SessionAssociations or disk open through SessionManager. It validates origin/identity and prepares a complete candidate. The applicable lock is acquired before registration and retained by SessionAssociations through successful finalization. Association and checkpoint/finalization observers are installed before SessionStart. Failure after registration requires compensation; preparation alone is not ready access.
+SessionActivation prepares fresh, inherited or saved targets. Independent saved startup opens the journal through SessionManager. Local replacement can recover an attachable target through SessionBindings or open its journal. A closing target blocks replacement; selecting the current Session on resume is a no-op. `PreparedSession` carries the candidate, lifecycle reason and any acquired lock to startup or replacement.
 
-First process runtime emits Startup, whether fresh or restored. In-process new/resume use their own reasons. Stopped delegated Session execution remains rejected until validated reconstruction is supported; historical reads and scoped live child views remain available. Durable IDs identify data, not executable caller-authored Sessions.
+Startup acquires any required lock before registration. SessionBindings retains the lock for the registered binding through successful finalization, including retries. Local replacement checks target eligibility and reserves a lock when needed before stopping the source, then reuses an attachable target or starts the prepared candidate. New bindings and checkpoint/finalization observers are installed before SessionStart. Registration compensation uses the captured Agent identity.
 
-Interactive can transition serially between roots. RPC initializes one root, fresh or saved-ID, and never accepts another root or arbitrary live attachment. See [workflows](../../phi-interactive/src/runtime/preparation.rs) and [associations](../../phi-interactive/src/runtime/associations.rs).
+Fresh and saved startup use `Startup`; inherited creation uses `New`; local resume uses `Resume` when it starts a target. Stopped delegated Session execution remains rejected until validated reconstruction is supported; historical reads and scoped live child views remain available. Durable IDs identify data, not executable caller-authored Sessions.
+
+Interactive can transition serially between roots. RPC initializes one root, fresh or saved-ID, and never accepts another root or arbitrary live attachment. See [Session lifecycle](../../phi-interactive/src/runtime/session/lifecycle.rs) and [runtime preparation](../../phi-interactive/src/runtime/preparation.rs).
 
 ## Candidate-first runtime replacement
 
@@ -179,7 +181,7 @@ Reload prepares/accepts one selected instance and publishes a new default genera
 
 ## Application Session and persistence
 
-SessionAssociations schedules checkpoints from SDK events or explicit requests. AgentSession captures canonical SDK history under the transition gate; SessionManager writes the supplied data to that Session's file. Automatic checkpoints retry once; explicit accepted checkpoints survive waiter loss. Permission and finalization retry obligations remain distinct.
+SessionBindings schedules checkpoints from SDK events or explicit requests. AgentSession captures canonical SDK history under the transition gate; SessionManager writes the supplied data to that Session's file. Automatic checkpoints retry once; explicit accepted checkpoints survive waiter loss. Permission and finalization retry obligations remain distinct.
 
 The JSONL metadata requires `version`, validated against the journal's `SESSION_VERSION` during metadata deserialization, including discovery and append-cursor scanning. Unversioned and unsupported formats are rejected without implicit migration. Entries persist Phi-owned content, execution facts and supported replay metadata, not complete Rig assistant messages, Origin or fingerprints. Session format authority remains with the application journal; Rig wire adaptation is transient.
 
@@ -195,7 +197,7 @@ AllowAlways first commits SDK permission state, then application accounting reco
 
 Nonpersistent checkpoints update projections without claiming a saved file. Linked/delegated metadata-only Sessions can still require real files. Invocations retain the instance's creation file. Failed writes never rewrite outcomes or redeliver messages.
 
-See [checkpoint orchestration](../../phi-interactive/src/runtime/associations.rs), [Session capture](../../phi-interactive/src/runtime/session.rs), [SessionManager](../../phi-interactive/src/runtime/session_manager.rs) and [storage](../../phi-interactive/src/session/storage.rs).
+See [checkpoint orchestration](../../phi-interactive/src/runtime/session/lifecycle.rs), [Session capture](../../phi-interactive/src/runtime/session/binding.rs), [SessionManager](../../phi-interactive/src/runtime/session/manager.rs) and [storage](../../phi-interactive/src/session/storage.rs).
 
 ### Stop, finalization and retry
 
@@ -236,11 +238,11 @@ Automatic Memory build failure warns and continues with its attempt consumed. Ex
 
 ### TUI transition behavior
 
-New/resume prepares the target and checkpoints before ending the outgoing root. Selecting the current identity is a no-op. Same-ID reload replaces a generation; Quit explicitly stops before process exit. Preparation/checkpoint failure preserves the old root; failure after stop does not promise resurrection. UI installs only accepted Session/declarations, restoring editor text for rewind. These workflows do not imply independent-root RPC creation.
+Local `/new` prepares the target and requests a source checkpoint before replacement. Local `/resume` prepares the target and treats selection of the current identity as a no-op. Replacement finalizes the outgoing root before accepting the target. Preparation failure or failure of the `/new` checkpoint preserves the outgoing root. A target failure after source stop leaves the source stopped. Same-ID reload replaces a generation; Quit explicitly stops before process exit. UI installs only accepted Session/declarations, restoring editor text for rewind. These workflows do not imply independent-root RPC creation.
 
 ## Client contract and deployment modes
 
-Modes call concrete capabilities directly: SessionWorkflows for creation/transitions, RuntimePreparation for candidates, AgentSession/attachments for scoped work and SessionAssociations for binding/finalization. No mandatory forwarding chain or transport is imposed on interactive/print. RPC is a mode adapter, not the application's internal API.
+Modes call concrete capabilities directly: SessionActivation for startup/replacement, RuntimePreparation for candidates, AgentSession/attachments for scoped work and SessionBindings for binding/finalization. No mandatory forwarding chain or transport is imposed on interactive/print. RPC is a mode adapter, not the application's internal API.
 
 ### Transport adapters and access boundary
 
@@ -266,10 +268,10 @@ UI consumes owned snapshots, coherent recovery and bounded events. It never owns
 | --- | --- |
 | SDK execution and orchestration | [instance/](../../phi-sdk/src/harness/instance/), [manager/](../../phi-sdk/src/harness/manager/) |
 | Process composition/finalization | [main.rs](../../phi-interactive/src/main.rs) |
-| Candidate preparation and Session workflows | [preparation.rs](../../phi-interactive/src/runtime/preparation.rs) |
+| Runtime configuration and candidate preparation | [preparation.rs](../../phi-interactive/src/runtime/preparation.rs) |
 | Candidate construction | [factory.rs](../../phi-interactive/src/runtime/factory.rs) |
-| Associations/transitions/cleanup | [associations.rs](../../phi-interactive/src/runtime/associations.rs) |
-| Session resources and checkpoints | [session.rs](../../phi-interactive/src/runtime/session.rs), [associations.rs](../../phi-interactive/src/runtime/associations.rs), [session_manager.rs](../../phi-interactive/src/runtime/session_manager.rs) |
+| Startup and replacement intent, bindings and finalization | [lifecycle.rs](../../phi-interactive/src/runtime/session/lifecycle.rs) |
+| Session resources and checkpoints | [binding.rs](../../phi-interactive/src/runtime/session/binding.rs), [manager.rs](../../phi-interactive/src/runtime/session/manager.rs) |
 | Scoped access | [attachment.rs](../../phi-interactive/src/runtime/attachment.rs) |
 | Descendant preparation | [subagents.rs](../../phi-interactive/src/runtime/subagents.rs) |
 | RPC adapter | [rpc/](../../phi-interactive/src/rpc/) |

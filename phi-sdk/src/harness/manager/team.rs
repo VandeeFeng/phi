@@ -1,6 +1,7 @@
 use super::AgentTeamId;
-use super::{AgentAlias, LEAD_ALIAS};
-use crate::harness::instance::AgentInstanceId;
+use super::{AgentAlias, AgentManagerError, LEAD_ALIAS};
+use crate::harness::instance::builder::AgentInstanceCandidate;
+use crate::harness::instance::{AgentInstance, AgentInstanceId};
 use crate::harness::manager::message::{AgentMessageEnvelope, AgentMessageId};
 use crate::tasks::TaskListBinding;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -289,6 +290,49 @@ fn storage_error(error: TeamStoreError) -> super::AgentManagerError {
 }
 
 impl super::AgentManager {
+    /// Register an Agent and initialize a new Team with it as lead.
+    ///
+    /// The Agent is visible before the Team is ready. After registration, dropping
+    /// this future only cancels the wait. On startup failure, the Manager stops
+    /// that registration and reports any compensation failure separately.
+    pub async fn register_agent_with_new_team(
+        &self,
+        candidate: AgentInstanceCandidate,
+        root: TeamStorageRoot,
+    ) -> Result<AgentInstance, AgentManagerError> {
+        let (instance, epoch, reservation) = {
+            let mut registry = self.lock_live()?;
+            let instance = registry.register(candidate, None)?;
+            let epoch = registry.member(instance.id())?.epoch;
+            let reservation = registry.reserve_team(instance.id(), root);
+            (instance, epoch, reservation)
+        };
+        // Once registered, Team startup or its compensation must finish.
+        let manager = self.clone();
+        tokio::spawn(async move {
+            let result = match reservation {
+                Ok((team, files, lane)) => {
+                    manager.initialize_reserved_team(team, files, lane).await
+                }
+                Err(error) => Err(error),
+            };
+            match result {
+                Ok(_) => Ok(instance),
+                Err(cause) => match manager.stop_registered(instance, epoch).await {
+                    Ok(_) => Err(cause),
+                    Err(cleanup) => Err(AgentManagerError::Compensation {
+                        cause: Box::new(cause),
+                        cleanup: Box::new(cleanup),
+                    }),
+                },
+            }
+        })
+        .await
+        .map_err(|error| AgentManagerError::TeamStorage {
+            message: error.to_string(),
+        })?
+    }
+
     /// Initializes files before publishing one fixed-lead Team; creates no workers.
     pub async fn initialize_team(
         &self,
@@ -296,6 +340,15 @@ impl super::AgentManager {
         root: TeamStorageRoot,
     ) -> Result<AgentTeamId, super::AgentManagerError> {
         let (team, files, lane) = self.lock_live()?.reserve_team(lead, root)?;
+        self.initialize_reserved_team(team, files, lane).await
+    }
+
+    async fn initialize_reserved_team(
+        &self,
+        team: AgentTeam,
+        files: Arc<TeamFiles>,
+        lane: tokio::sync::OwnedMutexGuard<()>,
+    ) -> Result<AgentTeamId, AgentManagerError> {
         let manager = self.clone();
         let (sender, receiver) = tokio::sync::oneshot::channel();
         // The reservation must survive caller loss until IO and compensation finish.

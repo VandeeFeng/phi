@@ -1,21 +1,28 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+#[cfg(test)]
 use phi_sdk::agent_instance::AgentInstanceId;
 use phi_sdk::context::ContextFiles;
 use phi_sdk::hooks::Hook;
+#[cfg(test)]
 use phi_sdk::lifecycle::{SessionEndReason, SessionStartReason};
+
+use super::ensure_master_session;
+use super::session::NewSessionOptions;
+#[cfg(test)]
+use super::session::SessionActivation;
 use phi_sdk::models::ModelCatalog;
 use serde::{Deserialize, Serialize};
 
 use crate::cli::Cli;
 use crate::config::Settings;
+use crate::runtime::SessionManager;
 use crate::runtime::session::{AgentSession, RuntimeView};
 use crate::runtime::{
     AgentInstanceBuildOptions, AgentRuntimeFactory, PhiBuildOptions, PreparedAgentRuntime,
     RuntimePreparation, RuntimeRebuildOptions, RuntimeResources, SessionAccess,
 };
-use crate::runtime::{SavedSessionLocator, SessionManager};
 use crate::session::Session;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -43,20 +50,6 @@ pub(crate) enum RuntimeSelection {
 pub(crate) enum BranchNavigation {
     Rewind { entry_id: String },
     Entry { entry_id: String },
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct CreateSessionRequest {
-    pub provider: Option<String>,
-    pub model: Option<String>,
-    pub switch: Option<String>,
-    pub persist: bool,
-}
-
-pub(crate) struct AcceptedTransition {
-    pub(crate) attachment: crate::runtime::attachment::AgentAttachment,
-    pub(crate) accepted: super::session::RuntimeView,
-    pub(crate) navigation_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -116,14 +109,6 @@ pub(crate) struct RuntimeCatalog {
 pub(crate) struct ModelChoices {
     picker_seed: Arc<crate::config::SwitchSettings>,
     model_picker_config: Arc<phi_sdk::config::RuntimeConfig>,
-    configuration: Arc<RuntimeConfiguration>,
-}
-
-/// Application Session workflows and read-only queries over accepted bindings.
-#[derive(Clone)]
-pub(crate) struct SessionWorkflows {
-    sessions: Arc<super::associations::SessionAssociations>,
-    preparation: Arc<super::RuntimePreparation>,
     configuration: Arc<RuntimeConfiguration>,
 }
 
@@ -877,108 +862,37 @@ impl RuntimePreparation {
     }
 }
 
-impl SessionWorkflows {
-    pub(super) fn startup_dir(&self) -> &std::path::Path {
-        &self.configuration.startup_dir
-    }
-
-    async fn recover_saved(
+impl RuntimeConfiguration {
+    pub(super) async fn prepare_saved_runtime(
         &self,
-        locator: SavedSessionLocator<'_>,
-    ) -> anyhow::Result<(Session, Option<crate::session::storage::SessionLock>)> {
-        let saved = SessionManager::locate_saved(locator)?;
-        if let Some(agent) = self
-            .sessions
-            .open_existing(&AgentInstanceId::new(saved.id()))?
-        {
-            let session = agent.recovery().await?.session;
-            saved.validate(&session)?;
-            return Ok((session, None));
-        }
-        let (session, lock) = saved.open()?;
-        Ok((session, Some(lock)))
-    }
-
-    pub(crate) fn remote_host(&self, persist: bool) -> impl phi_remote::RemoteHost + use<> {
-        super::gateway::GatewaySessions::new(
-            self.sessions.clone(),
-            self.clone(),
-            self.preparation.clone(),
-            persist,
-        )
-    }
-
-    pub(crate) fn new(
-        sessions: Arc<crate::runtime::SessionAssociations>,
-        preparation: Arc<crate::runtime::RuntimePreparation>,
-    ) -> anyhow::Result<Self> {
-        let configuration = preparation.configuration()?.clone();
-        Ok(Self {
-            sessions,
-            preparation,
-            configuration,
-        })
-    }
-
-    pub(crate) async fn start_saved_session(
-        &self,
-        id: &str,
-        persist: bool,
-    ) -> anyhow::Result<Arc<crate::runtime::session::AgentSession>> {
-        self.prepare_saved_session(id, persist).await?.start().await
-    }
-
-    pub(super) async fn prepare_saved_session(
-        &self,
-        id: &str,
-        persist: bool,
-    ) -> anyhow::Result<super::associations::SessionCreation> {
-        let (mut session, lock) = SessionManager::open(SavedSessionLocator::Id(id))?;
-        let policy = self.configuration.snapshot();
+        preparation: &RuntimePreparation,
+        session: &mut Session,
+    ) -> anyhow::Result<PreparedAgentRuntime> {
+        let policy = self.snapshot();
         let source = policy.settings_manager.clone();
-        let policy = policy.load_for_session(&session, &source)?;
-        let mut runtime = EffectiveSwitch::for_session_switch(&session, &policy.settings);
+        let policy = policy.load_for_session(session, &source)?;
+        let mut runtime = EffectiveSwitch::for_session_switch(session, &policy.settings);
         runtime.provider = policy.cli.provider.clone().unwrap_or(runtime.provider);
         runtime.model = policy.cli.model.clone().unwrap_or(runtime.model);
-        runtime.apply_validated(&mut session, &policy.settings, &policy.model_catalog)?;
+        runtime.apply_validated(session, &policy.settings, &policy.model_catalog)?;
         let resources = policy
             .prepare_resources_for(std::path::Path::new(&session.working_dir))
             .await?;
-        let options = policy.build_options_for(&session, &runtime);
-        let prepared = AgentRuntimeFactory::prepare_with_resources(
-            self.preparation.with_child_preparation(options),
+        let options = policy.build_options_for(session, &runtime);
+        AgentRuntimeFactory::prepare_with_resources(
+            preparation.with_child_preparation(options),
             resources,
         )
-        .await?;
-        self.sessions.prepared_creation(
-            session,
-            prepared,
-            SessionStartReason::Startup,
-            persist,
-            Some(lock),
-        )
+        .await
     }
 
-    pub(crate) async fn create_session(
+    pub(super) async fn prepare_fresh_runtime(
         &self,
-        params: CreateSessionRequest,
-    ) -> anyhow::Result<Arc<crate::runtime::session::AgentSession>> {
-        self.prepare_new_session(params).await?.start().await
-    }
-
-    pub(super) async fn prepare_new_session(
-        &self,
-        params: CreateSessionRequest,
-    ) -> anyhow::Result<super::associations::SessionCreation> {
-        self.prepare_new_session_in(params, None).await
-    }
-
-    pub(super) async fn prepare_new_session_in(
-        &self,
-        params: CreateSessionRequest,
+        preparation: &RuntimePreparation,
+        params: NewSessionOptions,
         working_dir: Option<std::path::PathBuf>,
-    ) -> anyhow::Result<super::associations::SessionCreation> {
-        let mut policy = self.configuration.snapshot();
+    ) -> anyhow::Result<(Session, PreparedAgentRuntime)> {
+        let mut policy = self.snapshot();
         let target_dir = working_dir
             .map(|directory| {
                 anyhow::ensure!(
@@ -999,9 +913,7 @@ impl SessionWorkflows {
             &policy.cli.resolve_provider(&policy.settings),
             &policy.cli.resolve_model(&policy.settings),
             policy.settings.context_window.unwrap_or(128_000),
-            target_dir
-                .as_deref()
-                .unwrap_or(&self.configuration.startup_dir),
+            target_dir.as_deref().unwrap_or(&self.startup_dir),
         );
         let previous = EffectiveSwitch::for_session_switch(&session, &policy.settings);
         let mut runtime = match params.switch {
@@ -1021,84 +933,40 @@ impl SessionWorkflows {
         runtime.apply_validated(&mut session, &policy.settings, &policy.model_catalog)?;
         let policy = policy.bind_settings(std::path::Path::new(&session.working_dir))?;
         let options = policy.build_options_for(&session, &runtime);
-        if let Some(directory) = &target_dir {
+        ensure_master_session(&session)?;
+        let prepared = if let Some(directory) = &target_dir {
             let resources = policy.prepare_resources_for(directory).await?;
-            let prepared = AgentRuntimeFactory::prepare_with_resources(
-                self.preparation.with_child_preparation(options),
+            AgentRuntimeFactory::prepare_with_resources(
+                preparation.with_child_preparation(options),
                 resources,
             )
-            .await?;
-            return self.sessions.prepared_creation(
-                session,
-                prepared,
-                SessionStartReason::Startup,
-                params.persist,
-                None,
-            );
-        }
-        self.sessions
-            .prepare_creation(
-                &self.preparation,
-                session.clone(),
-                options,
-                SessionStartReason::Startup,
-                params.persist,
-                None,
-            )
-            .await
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn start_session(
-        &self,
-        session: Session,
-        persist: bool,
-    ) -> anyhow::Result<Arc<crate::runtime::session::AgentSession>> {
-        self.start_with_lock(session, persist, None).await
-    }
-
-    pub(crate) async fn start_with_lock(
-        &self,
-        session: Session,
-        persist: bool,
-        lock: Option<crate::session::storage::SessionLock>,
-    ) -> anyhow::Result<Arc<crate::runtime::session::AgentSession>> {
-        self.prepare_session(session, persist, lock)
             .await?
-            .start()
-            .await
+        } else {
+            preparation.prepare_initial(options).await?
+        };
+        Ok((session, prepared))
     }
 
-    pub(super) async fn prepare_session(
+    pub(super) async fn prepare_initial_runtime(
         &self,
-        session: Session,
-        persist: bool,
-        lock: Option<crate::session::storage::SessionLock>,
-    ) -> anyhow::Result<super::associations::SessionCreation> {
+        preparation: &RuntimePreparation,
+        session: &Session,
+    ) -> anyhow::Result<PreparedAgentRuntime> {
         let policy = self
-            .configuration
             .snapshot()
             .bind_settings(std::path::Path::new(&session.working_dir))?;
-        let options = policy.runtime_build_options(&session);
-        self.sessions
-            .prepare_creation(
-                &self.preparation,
-                session.clone(),
-                options,
-                SessionStartReason::Startup,
-                persist,
-                lock,
-            )
-            .await
+        let options = policy.runtime_build_options(session);
+        ensure_master_session(session)?;
+        preparation.prepare_initial(options).await
     }
 
-    async fn prepare_new_runtime(
+    pub(super) async fn prepare_inherited_runtime(
         &self,
-        current_id: &AgentInstanceId,
+        preparation: &RuntimePreparation,
+        source: &AgentSession,
     ) -> anyhow::Result<(Session, PreparedAgentRuntime)> {
-        let mut policy = self.configuration.snapshot();
-        let current_agent = self.sessions.get(current_id)?;
-        let seed = current_agent.configuration_seed().await?;
+        let mut policy = self.snapshot();
+        let seed = source.configuration_seed().await?;
         let current = seed.session;
         policy.settings = (*seed.source_settings).clone();
         policy.settings_manager = seed.runtime.settings_manager()?.clone();
@@ -1110,200 +978,39 @@ impl SessionWorkflows {
         let mut options = policy.build_options_for(&target, &runtime);
         options.phi.runtime_cfg.custom_providers = accepted_config.custom_providers;
         let prepared = AgentRuntimeFactory::new(seed.runtime.resources.clone())
-            .prepare(self.preparation.with_child_preparation(options))
+            .prepare(preparation.with_child_preparation(options))
             .await?;
         Ok((target, prepared))
     }
 
-    pub(super) async fn prepare_new_from(
-        &self,
-        current_id: &AgentInstanceId,
-        persist: bool,
-    ) -> anyhow::Result<super::associations::SessionCreation> {
-        let (session, prepared) = self.prepare_new_runtime(current_id).await?;
-        self.sessions
-            .prepared_creation(session, prepared, SessionStartReason::New, persist, None)
+    pub(super) fn capture_resume(&self) -> ResumeRuntime {
+        ResumeRuntime(self.snapshot())
     }
-
-    pub(crate) async fn new_session(
-        &self,
-        current_id: &AgentInstanceId,
-    ) -> anyhow::Result<AcceptedTransition> {
-        let (target, prepared) = self.prepare_new_runtime(current_id).await?;
-        self.sessions
-            .session_access(current_id)
-            .checkpoint()
-            .await?;
-        let current = self.sessions.get(current_id)?.session().await;
-        let previous_path = crate::session::storage::session_path(&current);
-        let target_path = crate::session::storage::session_path(&target);
-        let agent = self
-            .sessions
-            .transition_prepared(
-                current_id,
-                target,
-                prepared,
-                SessionStartReason::New,
-                Some(&previous_path.to_string_lossy()),
-                SessionEndReason::New,
-                Some(&target_path.to_string_lossy()),
-                true,
-                None,
-            )
-            .await?;
-        Ok(AcceptedTransition::capture(self, agent, None).await)
+    pub(super) fn session_startup_dir(&self) -> &std::path::Path {
+        &self.startup_dir
     }
+}
 
-    async fn prepare_resume(
-        &self,
+/// Captures the configuration before Session recovery can yield.
+pub(super) struct ResumeRuntime(ConfigurationGeneration);
+
+impl ResumeRuntime {
+    pub(super) async fn prepare(
+        self,
+        preparation: &RuntimePreparation,
         target: &mut Session,
         seed: super::session::RuntimeConfigurationSeed,
-        policy: ConfigurationGeneration,
     ) -> anyhow::Result<PreparedAgentRuntime> {
         let accepted_config = seed.runtime.runtime_config();
         let runtime = EffectiveSwitch::from_runtime(&seed.session, &accepted_config);
-        let mut policy = policy.load_for_session(target, seed.runtime.settings_manager()?)?;
+        let mut policy = self
+            .0
+            .load_for_session(target, seed.runtime.settings_manager()?)?;
         policy.model_catalog = seed.runtime.model_catalog();
         runtime.apply_validated(target, &policy.settings, &policy.model_catalog)?;
         let mut options = policy.build_options_for(target, &runtime);
         options.phi.runtime_cfg.custom_providers = accepted_config.custom_providers;
-        self.preparation.prepare(options).await
-    }
-
-    /// Resume a saved Session under the explicit stop-current policy; selecting current is a no-op.
-    /// Validation precedes stop, but failures after stop do not resurrect the outgoing Agent.
-    pub(crate) async fn resume_session(
-        &self,
-        current_id: &AgentInstanceId,
-        target: crate::runtime::SavedSessionLocator<'_>,
-    ) -> anyhow::Result<AcceptedTransition> {
-        let current_agent = self.sessions.get(current_id)?;
-        let locator = match target {
-            crate::runtime::SavedSessionLocator::Id(id)
-            | crate::runtime::SavedSessionLocator::IdOrPath(id) => id,
-        };
-        if locator == current_id.as_str() {
-            return Ok(AcceptedTransition::capture(self, current_agent, None).await);
-        }
-        let policy = self.configuration.snapshot();
-        let current = current_agent.session().await;
-        let (mut target, lock) = self.recover_saved(target).await?;
-        if target.id.as_str() == current_id.as_str() {
-            return Ok(AcceptedTransition::capture(self, current_agent, None).await);
-        }
-        let seed = current_agent.configuration_seed().await?;
-        let prepared = self.prepare_resume(&mut target, seed, policy).await?;
-        let previous_path = crate::session::storage::session_path(&current);
-        let target_path = crate::session::storage::session_path(&target);
-        let agent = self
-            .sessions
-            .transition_prepared(
-                current_id,
-                target,
-                prepared,
-                SessionStartReason::Resume,
-                Some(&previous_path.to_string_lossy()),
-                SessionEndReason::Resume,
-                Some(&target_path.to_string_lossy()),
-                true,
-                lock,
-            )
-            .await?;
-        Ok(AcceptedTransition::capture(self, agent, None).await)
-    }
-
-    /// Resolve an anchor entry before switching, then navigate without an immediate checkpoint.
-    /// After admission the workflow retains both steps; failure returns the accepted target Agent.
-    pub(crate) async fn jump_anchor(
-        &self,
-        current_id: &AgentInstanceId,
-        target_id: &str,
-        anchor_entry_id: &str,
-    ) -> anyhow::Result<AcceptedTransition> {
-        let current = self.sessions.get(current_id)?;
-        let same_session = target_id.is_empty() || target_id == current_id.as_str();
-        let (mut session, lock) = if same_session {
-            (current.recovery().await?.session, None)
-        } else {
-            self.recover_saved(SavedSessionLocator::Id(target_id))
-                .await?
-        };
-        let entry_id = SessionManager::anchor_entry(&session, anchor_entry_id)
-            .ok_or_else(|| anyhow::anyhow!("No assistant entry found for selected anchor."))?;
-        if same_session {
-            let accepted = self
-                .preparation
-                .navigate_branch(
-                    &self.sessions.session_access(current_id),
-                    BranchNavigation::Entry { entry_id },
-                )
-                .await?;
-            return Ok(AcceptedTransition::new(self, &current, accepted, None));
-        }
-        let seed = current.configuration_seed().await?;
-        let prepared = self
-            .prepare_resume(&mut session, seed, self.configuration.snapshot())
-            .await?;
-        let workflows = self.clone();
-        let current_id = current_id.clone();
-        tokio::spawn(async move {
-            let agent = workflows
-                .sessions
-                .transition_prepared(
-                    &current_id,
-                    session,
-                    prepared,
-                    SessionStartReason::Resume,
-                    None,
-                    SessionEndReason::Resume,
-                    None,
-                    true,
-                    lock,
-                )
-                .await?;
-            let navigation = workflows
-                .preparation
-                .navigate_branch(
-                    &workflows.sessions.session_access(agent.instance().id()),
-                    BranchNavigation::Entry { entry_id },
-                )
-                .await;
-            Ok(match navigation {
-                Ok(accepted) => AcceptedTransition::new(&workflows, &agent, accepted, None),
-                Err(error) => {
-                    AcceptedTransition::capture(&workflows, agent, Some(error.to_string())).await
-                }
-            })
-        })
-        .await?
-    }
-}
-
-impl AcceptedTransition {
-    async fn capture(
-        workflows: &SessionWorkflows,
-        agent: Arc<AgentSession>,
-        navigation_error: Option<String>,
-    ) -> Self {
-        let accepted = agent.current_runtime_view().await;
-        Self::new(workflows, &agent, accepted, navigation_error)
-    }
-
-    fn new(
-        workflows: &SessionWorkflows,
-        agent: &Arc<AgentSession>,
-        accepted: RuntimeView,
-        navigation_error: Option<String>,
-    ) -> Self {
-        Self {
-            attachment: crate::runtime::attachment::AgentAttachment::new(
-                agent,
-                workflows.sessions.session_access(agent.instance().id()),
-                workflows.preparation.clone(),
-            ),
-            accepted,
-            navigation_error,
-        }
+        preparation.prepare(options).await
     }
 }
 
@@ -1632,9 +1339,9 @@ pub(crate) mod tests {
             configuration.model_catalog,
         );
         let workflows =
-            SessionWorkflows::new(runtime.sessions.clone(), runtime.preparation.clone()).unwrap();
+            SessionActivation::new(runtime.sessions.clone(), runtime.preparation.clone()).unwrap();
         let binding = workflows
-            .create_session(CreateSessionRequest {
+            .start_new_session(NewSessionOptions {
                 provider: None,
                 model: None,
                 switch: None,
@@ -1660,7 +1367,7 @@ pub(crate) mod tests {
     async fn model_catalog_maintenance_is_independent_without_publishing_generation() {
         let (root, policy, test_runtime) = session_test_runtime();
         assert!(
-            SessionWorkflows::new(
+            SessionActivation::new(
                 test_runtime.sessions.clone(),
                 test_runtime.preparation.clone()
             )
@@ -1675,7 +1382,7 @@ pub(crate) mod tests {
             startup.hooks.clone(),
             startup.model_catalog.clone(),
         );
-        SessionWorkflows::new(
+        SessionActivation::new(
             test_runtime.sessions.clone(),
             test_runtime.preparation.clone(),
         )
@@ -1928,12 +1635,12 @@ pub(crate) mod tests {
         async fn created_session_keeps_selection_out_of_history() {
             let (root, policy, test_runtime) = session_test_runtime();
             policy.install(&test_runtime.preparation);
-            let agent = SessionWorkflows::new(
+            let agent = SessionActivation::new(
                 test_runtime.sessions.clone(),
                 test_runtime.preparation.clone(),
             )
             .unwrap()
-            .create_session(CreateSessionRequest {
+            .start_new_session(NewSessionOptions {
                 provider: None,
                 model: None,
                 switch: None,

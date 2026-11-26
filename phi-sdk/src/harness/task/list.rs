@@ -810,7 +810,7 @@ mod tests {
             .build()
             .await
             .unwrap();
-        let instance = manager.insert(candidate).unwrap();
+        let instance = manager.register_agent(candidate).unwrap();
         let access = manager
             .for_agent(instance.id())
             .unwrap()
@@ -1272,7 +1272,7 @@ mod tests {
         transcript.id = security.id().as_str().into();
         let phi = test_phi();
         let replacement = manager
-            .insert(
+            .register_agent(
                 phi.agent_instance_builder()
                     .transcript(transcript)
                     .task_list(lead.task_list().unwrap().clone())

@@ -31,11 +31,11 @@ impl SessionFeatures {
 }
 
 pub(in crate::interactive) struct SessionDeletion {
-    sessions: Arc<crate::runtime::SessionAssociations>,
+    sessions: Arc<crate::runtime::SessionBindings>,
 }
 
 impl SessionDeletion {
-    pub(in crate::interactive) fn new(sessions: Arc<crate::runtime::SessionAssociations>) -> Self {
+    pub(in crate::interactive) fn new(sessions: Arc<crate::runtime::SessionBindings>) -> Self {
         Self { sessions }
     }
 }

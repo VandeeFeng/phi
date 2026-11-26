@@ -142,7 +142,7 @@ async fn child_permissions_survive_view_changes_and_clear_on_stop() {
         catalog,
     );
     policy.install(&test_runtime.preparation);
-    let remote_workflows = super::preparation::SessionWorkflows::new(
+    let remote_workflows = super::session::SessionActivation::new(
         test_runtime.sessions.clone(),
         test_runtime.preparation.clone(),
     )
@@ -248,7 +248,7 @@ async fn child_permissions_survive_view_changes_and_clear_on_stop() {
     .await
     .expect("native root must refresh a child-only permission");
     assert_eq!(agent_session.instance().snapshot().revision, root_revision);
-    let workflows = super::preparation::SessionWorkflows::new(
+    let workflows = super::session::SessionActivation::new(
         test_runtime.sessions.clone(),
         test_runtime.preparation.clone(),
     )
@@ -789,7 +789,7 @@ async fn child_permissions_survive_view_changes_and_clear_on_stop() {
     let reused = Box::pin(
         {
             policy.install(&test_runtime.preparation);
-            crate::runtime::preparation::SessionWorkflows::new(
+            crate::runtime::session::SessionActivation::new(
                 test_runtime.sessions.clone(),
                 test_runtime.preparation.clone(),
             )

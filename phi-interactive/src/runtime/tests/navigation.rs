@@ -30,7 +30,7 @@ async fn anchor_jump_preserves_two_commit_boundary() {
         let outgoing = Box::pin(
             {
                 policy.install(&test_runtime.preparation);
-                crate::runtime::preparation::SessionWorkflows::new(
+                crate::runtime::session::SessionActivation::new(
                     test_runtime.sessions.clone(),
                     test_runtime.preparation.clone(),
                 )
@@ -75,7 +75,7 @@ async fn anchor_jump_preserves_two_commit_boundary() {
             (target.id.as_str(), "missing"),
         ] {
             assert!(
-                crate::runtime::preparation::SessionWorkflows::new(
+                crate::runtime::session::SessionActivation::new(
                     test_runtime.sessions.clone(),
                     test_runtime.preparation.clone(),
                 )
@@ -87,7 +87,7 @@ async fn anchor_jump_preserves_two_commit_boundary() {
             assert_eq!(outgoing.snapshot().await.runtime_generation_id, before);
             assert!(test_runtime.sessions.get(&current_id).is_ok());
         }
-        let crate::runtime::preparation::AcceptedTransition {
+        let crate::runtime::session::AcceptedTransition {
             attachment,
             accepted:
                 crate::runtime::RuntimeView {
@@ -99,7 +99,7 @@ async fn anchor_jump_preserves_two_commit_boundary() {
                     declarations,
                 },
             navigation_error,
-        } = crate::runtime::preparation::SessionWorkflows::new(
+        } = crate::runtime::session::SessionActivation::new(
             test_runtime.sessions.clone(),
             test_runtime.preparation.clone(),
         )
@@ -168,7 +168,7 @@ async fn anchor_jump_handles_current_live_and_rejected_saved_targets() {
     let live = Box::pin(
         {
             policy.install(&test_runtime.preparation);
-            crate::runtime::preparation::SessionWorkflows::new(
+            crate::runtime::session::SessionActivation::new(
                 test_runtime.sessions.clone(),
                 test_runtime.preparation.clone(),
             )
@@ -182,7 +182,7 @@ async fn anchor_jump_handles_current_live_and_rejected_saved_targets() {
     let registration = live.instance().registration_id();
     let factory = test_runtime.preparation.runtime_factory().unwrap();
     for target_name in ["", target.id.as_str()] {
-        let crate::runtime::preparation::AcceptedTransition {
+        let crate::runtime::session::AcceptedTransition {
             attachment,
             accepted:
                 crate::runtime::RuntimeView {
@@ -195,7 +195,7 @@ async fn anchor_jump_handles_current_live_and_rejected_saved_targets() {
                     ..
                 },
             navigation_error,
-        } = crate::runtime::preparation::SessionWorkflows::new(
+        } = crate::runtime::session::SessionActivation::new(
             test_runtime.sessions.clone(),
             test_runtime.preparation.clone(),
         )
@@ -214,7 +214,7 @@ async fn anchor_jump_handles_current_live_and_rejected_saved_targets() {
     let outgoing = Box::pin(
         {
             policy.install(&test_runtime.preparation);
-            crate::runtime::preparation::SessionWorkflows::new(
+            crate::runtime::session::SessionActivation::new(
                 test_runtime.sessions.clone(),
                 test_runtime.preparation.clone(),
             )
@@ -231,7 +231,7 @@ async fn anchor_jump_handles_current_live_and_rejected_saved_targets() {
     delegated.bind_test_parent(&target);
     crate::session::storage::save_session(&delegated).unwrap();
     assert!(
-        crate::runtime::preparation::SessionWorkflows::new(
+        crate::runtime::session::SessionActivation::new(
             test_runtime.sessions.clone(),
             test_runtime.preparation.clone(),
         )
@@ -244,7 +244,7 @@ async fn anchor_jump_handles_current_live_and_rejected_saved_targets() {
     let settings = root.join(".phi/settings.json");
     std::fs::write(&settings, r#"{"permission":{"bash":"invalid"}}"#).unwrap();
     assert!(
-        crate::runtime::preparation::SessionWorkflows::new(
+        crate::runtime::session::SessionActivation::new(
             test_runtime.sessions.clone(),
             test_runtime.preparation.clone(),
         )
@@ -260,7 +260,7 @@ async fn anchor_jump_handles_current_live_and_rejected_saved_targets() {
         &test_runtime.preparation.runtime_factory().unwrap()
     ));
     std::fs::remove_file(settings).unwrap();
-    let crate::runtime::preparation::AcceptedTransition {
+    let crate::runtime::session::AcceptedTransition {
         attachment,
         accepted:
             crate::runtime::RuntimeView {
@@ -273,7 +273,7 @@ async fn anchor_jump_handles_current_live_and_rejected_saved_targets() {
                 ..
             },
         navigation_error,
-    } = crate::runtime::preparation::SessionWorkflows::new(
+    } = crate::runtime::session::SessionActivation::new(
         test_runtime.sessions.clone(),
         test_runtime.preparation.clone(),
     )
@@ -366,7 +366,7 @@ async fn branch_navigation_stays_transient_through_checkpoint_and_stop() {
     let agent = Box::pin(
         {
             policy.install(&test_runtime.preparation);
-            crate::runtime::preparation::SessionWorkflows::new(
+            crate::runtime::session::SessionActivation::new(
                 test_runtime.sessions.clone(),
                 test_runtime.preparation.clone(),
             )
@@ -564,7 +564,7 @@ async fn branch_navigation_stays_transient_through_checkpoint_and_stop() {
         serde_json::to_value(&initial.session.entries).unwrap()
     );
     std::fs::write(&settings_path, br#"{"permission":{"bash":"ask"}}"#).unwrap();
-    let resumed = SessionWorkflows::new(
+    let resumed = SessionActivation::new(
         test_runtime.sessions.clone(),
         test_runtime.preparation.clone(),
     )

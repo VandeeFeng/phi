@@ -175,7 +175,7 @@ fn sync_transcript_projection(
 
 async fn run(
     mut components: InteractiveComponents<'_>,
-    owned_sessions: Option<std::sync::Arc<crate::runtime::SessionAssociations>>,
+    owned_sessions: Option<std::sync::Arc<crate::runtime::SessionBindings>>,
     mut agent_instance: AgentAttachment,
     session: &mut Session,
     startup_warning: Option<String>,
@@ -1426,7 +1426,7 @@ mod tests {
             false,
             None,
         );
-        let workflows = crate::runtime::preparation::SessionWorkflows::new(
+        let workflows = crate::runtime::session::SessionActivation::new(
             test_runtime.sessions.clone(),
             test_runtime.preparation.clone(),
         )
@@ -1681,7 +1681,7 @@ mod tests {
         let mut session =
             crate::session::new("local", "test", 128_000, &std::env::current_dir().unwrap());
         session.working_dir = std::env::current_dir().unwrap().to_string_lossy().into();
-        let workflows = crate::runtime::preparation::SessionWorkflows::new(
+        let workflows = crate::runtime::session::SessionActivation::new(
             test_runtime.sessions.clone(),
             test_runtime.preparation.clone(),
         )
@@ -2065,7 +2065,7 @@ mod tests {
     }
 
     struct CancellationUi {
-        sessions: Arc<crate::runtime::SessionAssociations>,
+        sessions: Arc<crate::runtime::SessionBindings>,
         attachment: AgentAttachment,
         events: tokio::sync::broadcast::Receiver<AgentEvent>,
         state: UiState,
@@ -2231,7 +2231,7 @@ mod tests {
             catalog.clone(),
             Sandbox::new(false, root.to_path_buf()).unwrap(),
         );
-        let sessions = crate::runtime::SessionAssociations::new(
+        let sessions = crate::runtime::SessionBindings::new(
             phi_sdk::agent_manager::AgentManager::new(),
             Arc::new(phi_sdk::workflow::WorkflowRuntime::default()),
         );

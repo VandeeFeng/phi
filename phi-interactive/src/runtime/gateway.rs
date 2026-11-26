@@ -9,12 +9,12 @@ use phi_remote::{
 use phi_sdk::agent_instance::{AgentInstanceId, AgentInstanceSnapshot};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, broadcast, mpsc, oneshot};
 
-use super::SessionAssociations;
+use super::SessionBindings;
 use super::attachment::AgentEvent;
-use super::preparation::{CreateSessionRequest, SessionWorkflows};
 use super::session::{
     AgentSession, AgentSessionRecovery, AgentSessionSnapshot, RuntimeDeclarations,
 };
+use super::session::{NewSessionOptions, SessionActivation};
 use crate::runtime::SessionManager;
 use crate::session::Session;
 use phi_sdk::interaction::{InteractionEnvelope, InteractionResponse};
@@ -29,7 +29,7 @@ pub(super) struct GatewayRecovery {
     current_switch: String,
     declarations: RuntimeDeclarations,
     persistence_error: Option<String>,
-    save_observation: super::session_manager::SaveObservation,
+    save_observation: super::session::manager::SaveObservation,
     #[serde(default)]
     workspace: Option<super::WorkspaceView>,
 }
@@ -405,7 +405,7 @@ impl GatewayAttachment {
             })
     }
 
-    pub(super) fn save_observation(&self) -> super::session_manager::SaveObservation {
+    pub(super) fn save_observation(&self) -> super::session::manager::SaveObservation {
         self.connection
             .snapshot
             .read()
@@ -478,7 +478,7 @@ impl HostedSession {
 
     fn schedule_expiry(
         self: &Arc<Self>,
-        associations: &Arc<SessionAssociations>,
+        associations: &Arc<SessionBindings>,
         roots: &Arc<Mutex<BTreeMap<String, Arc<HostedSession>>>>,
         lifecycle: &Arc<AsyncMutex<()>>,
         timeout: Duration,
@@ -518,8 +518,8 @@ impl HostedSession {
 }
 
 pub(super) struct GatewaySessions {
-    associations: Arc<SessionAssociations>,
-    workflows: SessionWorkflows,
+    associations: Arc<SessionBindings>,
+    workflows: SessionActivation,
     preparation: Arc<super::RuntimePreparation>,
     persist: bool,
     roots: Arc<Mutex<BTreeMap<String, Arc<HostedSession>>>>,
@@ -536,10 +536,19 @@ fn remote_session(session: &Session) -> RemoteSession {
     }
 }
 
+pub(crate) fn gateway_host(
+    sessions: Arc<SessionBindings>,
+    activation: SessionActivation,
+    preparation: Arc<super::RuntimePreparation>,
+    persist: bool,
+) -> impl RemoteHost + use<> {
+    GatewaySessions::new(sessions, activation, preparation, persist)
+}
+
 impl GatewaySessions {
     pub(super) fn new(
-        associations: Arc<SessionAssociations>,
-        workflows: SessionWorkflows,
+        associations: Arc<SessionBindings>,
+        workflows: SessionActivation,
         preparation: Arc<super::RuntimePreparation>,
         persist: bool,
     ) -> Self {
@@ -573,7 +582,7 @@ impl GatewaySessions {
 
     async fn accept(
         &self,
-        creation: super::associations::SessionCreation,
+        creation: super::session::lifecycle::PreparedSession,
         lifecycle: OwnedMutexGuard<()>,
         expiry: Option<Duration>,
     ) -> anyhow::Result<Arc<AgentSession>> {
@@ -603,7 +612,7 @@ impl GatewaySessions {
     }
 
     async fn close_root(
-        associations: &Arc<SessionAssociations>,
+        associations: &Arc<SessionBindings>,
         roots: &Mutex<BTreeMap<String, Arc<HostedSession>>>,
         root: &HostedSession,
     ) -> anyhow::Result<()> {
@@ -623,7 +632,7 @@ impl GatewaySessions {
 
 fn accepted_update(
     accepted: super::RuntimeView,
-    save_observation: super::session_manager::SaveObservation,
+    save_observation: super::session::manager::SaveObservation,
 ) -> phi_remote::RemoteRuntimeUpdate<GatewayRecovery> {
     phi_remote::RemoteRuntimeUpdate {
         session: remote_session(&accepted.session),
@@ -791,7 +800,7 @@ impl RemoteHost for GatewaySessions {
         let creation = self
             .workflows
             .prepare_new_session_in(
-                CreateSessionRequest {
+                NewSessionOptions {
                     provider: None,
                     model: None,
                     switch: None,
@@ -926,7 +935,8 @@ impl RemoteHost for GatewaySessions {
 mod tests {
     use super::*;
     use crate::runtime::attachment::AgentAttachment;
-    use crate::runtime::preparation::{SessionWorkflows, tests::session_test_runtime};
+    use crate::runtime::preparation::tests::session_test_runtime;
+    use crate::runtime::session::SessionActivation;
 
     async fn host_session(host: GatewaySessions, session: Session) -> GatewaySessions {
         let expiry = session
@@ -936,7 +946,7 @@ mod tests {
             .then_some(EMPTY_SESSION_TIMEOUT);
         let creation = host
             .workflows
-            .prepare_session(session, host.persist, None)
+            .prepare_from_session(session, host.persist, None)
             .await
             .unwrap();
         let lifecycle = host.lifecycle.clone().lock_owned().await;
@@ -956,7 +966,7 @@ mod tests {
         .unwrap();
         policy.install(&runtime.preparation);
         let workflows =
-            SessionWorkflows::new(runtime.sessions.clone(), runtime.preparation.clone()).unwrap();
+            SessionActivation::new(runtime.sessions.clone(), runtime.preparation.clone()).unwrap();
         let unknown_id = AgentInstanceId::new("unknown");
         let host = GatewaySessions::new(
             runtime.sessions.clone(),
@@ -1026,7 +1036,7 @@ mod tests {
         let (directory, policy, runtime) = session_test_runtime_with_hooks(vec![hook]);
         policy.install(&runtime.preparation);
         let workflows =
-            SessionWorkflows::new(runtime.sessions.clone(), runtime.preparation.clone()).unwrap();
+            SessionActivation::new(runtime.sessions.clone(), runtime.preparation.clone()).unwrap();
         let mut seed =
             crate::session::new("local", "test", 128_000, &std::env::current_dir().unwrap());
         seed.working_dir = directory.to_string_lossy().as_ref().into();
@@ -1094,7 +1104,7 @@ mod tests {
         let (directory, policy, runtime) = session_test_runtime();
         policy.install(&runtime.preparation);
         let workflows =
-            SessionWorkflows::new(runtime.sessions.clone(), runtime.preparation.clone()).unwrap();
+            SessionActivation::new(runtime.sessions.clone(), runtime.preparation.clone()).unwrap();
         let mut seed =
             crate::session::new("local", "test", 128_000, &std::env::current_dir().unwrap());
         seed.working_dir = directory.to_string_lossy().as_ref().into();
@@ -1167,7 +1177,7 @@ mod tests {
             .unwrap();
             policy.install(&runtime.preparation);
             let workflows =
-                SessionWorkflows::new(runtime.sessions.clone(), runtime.preparation.clone())
+                SessionActivation::new(runtime.sessions.clone(), runtime.preparation.clone())
                     .unwrap();
             let mut seed =
                 crate::session::new("local", "test", 128_000, &std::env::current_dir().unwrap());
@@ -1276,7 +1286,7 @@ mod tests {
         super::super::preparation::tests::install_reload_catalog(&root, &catalog);
         policy.install(&runtime.preparation);
         let workflows =
-            SessionWorkflows::new(runtime.sessions.clone(), runtime.preparation.clone()).unwrap();
+            SessionActivation::new(runtime.sessions.clone(), runtime.preparation.clone()).unwrap();
         let mut seed =
             crate::session::new("local", "test", 128_000, &std::env::current_dir().unwrap());
         seed.working_dir = root.to_string_lossy().as_ref().into();
@@ -1329,7 +1339,12 @@ mod tests {
         let (gateway, registration, endpoint) = phi_remote::deployment::start(
             &gateway_directory,
             runtime.manager.clone(),
-            workflows.remote_host(false),
+            gateway_host(
+                runtime.sessions.clone(),
+                workflows,
+                runtime.preparation.clone(),
+                false,
+            ),
             root.clone(),
             Some(0),
         )
@@ -1775,7 +1790,7 @@ mod tests {
         )
         .unwrap();
         let workflows =
-            SessionWorkflows::new(runtime.sessions.clone(), runtime.preparation.clone()).unwrap();
+            SessionActivation::new(runtime.sessions.clone(), runtime.preparation.clone()).unwrap();
         let host = GatewaySessions::new(
             runtime.sessions.clone(),
             workflows,
@@ -1882,7 +1897,7 @@ mod tests {
         let (directory, policy, runtime) = session_test_runtime();
         policy.install(&runtime.preparation);
         let workflows =
-            SessionWorkflows::new(runtime.sessions.clone(), runtime.preparation.clone()).unwrap();
+            SessionActivation::new(runtime.sessions.clone(), runtime.preparation.clone()).unwrap();
         let mut seed =
             crate::session::new("local", "test", 128_000, &std::env::current_dir().unwrap());
         seed.working_dir = directory.to_string_lossy().as_ref().into();
@@ -1952,7 +1967,7 @@ mod tests {
         let (root, policy, runtime) = session_test_runtime();
         policy.install(&runtime.preparation);
         let workflows =
-            SessionWorkflows::new(runtime.sessions.clone(), runtime.preparation.clone()).unwrap();
+            SessionActivation::new(runtime.sessions.clone(), runtime.preparation.clone()).unwrap();
         let mut seed =
             crate::session::new("local", "test", 128_000, &std::env::current_dir().unwrap());
         seed.working_dir = root.to_string_lossy().as_ref().into();
@@ -2061,12 +2076,12 @@ mod tests {
         binding.stop_checkpoint_observer().await;
         let revision = binding.instance().snapshot().revision;
         let attempt = binding
-            .begin_save(super::super::session_manager::SaveOperation::Checkpoint)
+            .begin_save(super::super::session::manager::SaveOperation::Checkpoint)
             .await;
         binding
             .complete_save(
                 attempt,
-                super::super::session_manager::SaveOperation::Checkpoint,
+                super::super::session::manager::SaveOperation::Checkpoint,
                 1,
                 Err(&anyhow::anyhow!("test save failure")),
             )
@@ -2099,12 +2114,12 @@ mod tests {
             Some(crate::runtime::attachment::SaveNotice::Warning(_))
         ));
         let attempt = binding
-            .begin_save(super::super::session_manager::SaveOperation::Checkpoint)
+            .begin_save(super::super::session::manager::SaveOperation::Checkpoint)
             .await;
         binding
             .complete_save(
                 attempt,
-                super::super::session_manager::SaveOperation::Checkpoint,
+                super::super::session::manager::SaveOperation::Checkpoint,
                 1,
                 Ok(&None),
             )

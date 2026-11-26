@@ -515,7 +515,7 @@ mod tests {
             root: instance,
         };
         let other = manager
-            .insert(
+            .register_agent(
                 phi.agent_instance_builder()
                     .working_dir(root.clone())
                     .build()

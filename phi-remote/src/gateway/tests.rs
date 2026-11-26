@@ -45,7 +45,7 @@ pub(super) async fn sdk_office(
         .unwrap();
     let manager = AgentManager::new();
     let instance = manager
-        .insert(
+        .register_agent(
             phi.agent_instance_builder()
                 .working_dir(root.to_path_buf())
                 .tools(Vec::<String>::new())
@@ -371,7 +371,7 @@ impl RemoteHost for TestHost {
     }
 
     async fn create(&self, working_dir: PathBuf) -> anyhow::Result<RemoteSession> {
-        let instance = self.manager.insert(
+        let instance = self.manager.register_agent(
             self.phi
                 .agent_instance_builder()
                 .working_dir(working_dir.clone())

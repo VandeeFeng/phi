@@ -856,7 +856,7 @@ mod task_tool_tests {
         };
         candidate.state.transcript = state.transcript.clone();
         candidate.state.task_list = Some(binding.clone());
-        let instance = manager.insert(candidate).unwrap();
+        let instance = manager.register_agent(candidate).unwrap();
         let epoch = manager
             .lock_live()
             .unwrap()

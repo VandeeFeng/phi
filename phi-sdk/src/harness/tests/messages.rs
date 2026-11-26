@@ -11,7 +11,7 @@ async fn withdrawal_excludes_agent_messages_in_both_queues() {
         let instance = instance_for_provider(&root, listener.local_addr().unwrap(), false).await;
         let sender = instance
             .manager
-            .insert(instance.phi.agent_instance_builder().build().await.unwrap())
+            .register_agent(instance.phi.agent_instance_builder().build().await.unwrap())
             .unwrap();
         let (requests, mut received) = tokio::sync::mpsc::unbounded_channel();
         let server = tokio::spawn(mock_provider_with_reply(listener, requests, |_| async {
@@ -107,11 +107,11 @@ async fn peer_messages_join_active_turn_at_safe_points() {
         }));
     instance.instance = instance
         .manager
-        .insert(phi.agent_instance_builder().build().await.unwrap())
+        .register_agent(phi.agent_instance_builder().build().await.unwrap())
         .unwrap();
     let sender = instance
         .manager
-        .insert(instance.phi.agent_instance_builder().build().await.unwrap())
+        .register_agent(instance.phi.agent_instance_builder().build().await.unwrap())
         .unwrap();
     let (requests, mut received) = tokio::sync::mpsc::unbounded_channel();
     let release = Arc::new(tokio::sync::Notify::new());
@@ -938,7 +938,7 @@ async fn ordinary_message_preparation_is_once_and_stop_interrupts_blocked_hooks(
         }));
     let recipient = instance
         .manager
-        .insert(
+        .register_agent(
             phi.agent_instance_builder()
                 .working_dir(root.clone())
                 .build()
@@ -1340,7 +1340,7 @@ async fn ordinary_messages_commit_in_order_without_tasks_and_stop_rejects_pendin
     let final_history = child.transcript().await.unwrap();
     let reopened = instance
         .manager
-        .insert(
+        .register_agent(
             instance
                 .phi
                 .agent_instance_builder()

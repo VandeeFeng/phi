@@ -135,7 +135,7 @@ async fn turn_end_context_edits_change_only_the_next_request_and_commit_atomical
             }));
         let instance = base
             .manager
-            .insert(
+            .register_agent(
                 phi.agent_instance_builder()
                     .working_dir(root.clone())
                     .build()
@@ -308,7 +308,7 @@ async fn tool_search_loads_without_codemode_and_restores_only_the_selected_branc
     );
     let instance = base
         .manager
-        .insert(
+        .register_agent(
             phi.agent_instance_builder()
                 .working_dir(root.clone())
                 .build()
@@ -390,7 +390,9 @@ async fn tool_search_loads_without_codemode_and_restores_only_the_selected_branc
         if scenario == "excluded" {
             builder = builder.tools(["ToolSearch"]);
         }
-        let instance = manager.insert(builder.build().await.unwrap()).unwrap();
+        let instance = manager
+            .register_agent(builder.build().await.unwrap())
+            .unwrap();
         let before = effects.load(Ordering::SeqCst);
         let history = submit_prompt(
             &instance,
@@ -469,7 +471,7 @@ for line in sys.stdin:
     phi.runtime_services = phi.runtime_services.mcp_manager(mcp.clone());
     let instance = base
         .manager
-        .insert(
+        .register_agent(
             phi.agent_instance_builder()
                 .working_dir(root.clone())
                 .build()
@@ -499,7 +501,7 @@ for line in sys.stdin:
     let restored: Transcript =
         serde_json::from_value(serde_json::to_value(history).unwrap()).unwrap();
     let instance = manager
-        .insert(
+        .register_agent(
             phi.agent_instance_builder()
                 .working_dir(root.clone())
                 .transcript(restored)
@@ -724,7 +726,7 @@ async fn canonical_compaction_and_request_retries_never_replay_tools() {
         );
         let instance = base
             .manager
-            .insert(
+            .register_agent(
                 phi.agent_instance_builder()
                     .working_dir(root.clone())
                     .transcript(transcript)
@@ -1018,7 +1020,7 @@ async fn overflow_compacts_canonical_context_once_before_retry() {
         transcript.append_user_message("retained input");
         let instance = base
             .manager
-            .insert(
+            .register_agent(
                 phi.agent_instance_builder()
                     .working_dir(root.clone())
                     .transcript(transcript)
@@ -1140,7 +1142,7 @@ async fn request_budget_rechecks_frozen_context_after_canonical_compaction() {
         transcript.append_user_message("retained input");
         let instance = base
             .manager
-            .insert(
+            .register_agent(
                 phi.agent_instance_builder()
                     .working_dir(root.clone())
                     .transcript(transcript)
@@ -1241,7 +1243,7 @@ async fn oversized_fixed_context_fails_without_sending_a_model_request() {
         }));
     let instance = base
         .manager
-        .insert(
+        .register_agent(
             phi.agent_instance_builder()
                 .working_dir(root.clone())
                 .build()
@@ -1373,7 +1375,7 @@ async fn completion_gate_commits_feedback_before_one_final_outcome() {
         }));
         let instance = base
             .manager
-            .insert(
+            .register_agent(
                 phi.agent_instance_builder()
                     .working_dir(root.clone())
                     .build()
@@ -1491,7 +1493,7 @@ async fn incomplete_responses_never_execute_tools_or_publish_success() {
         }));
         let instance = base
             .manager
-            .insert(
+            .register_agent(
                 phi.agent_instance_builder()
                     .working_dir(root.clone())
                     .build()
@@ -1564,7 +1566,7 @@ async fn bash_spills_output_before_canonical_commit_and_provider_request() {
     );
     let instance = base
         .manager
-        .insert(
+        .register_agent(
             phi.agent_instance_builder()
                 .working_dir(root.clone())
                 .build()
@@ -1717,7 +1719,7 @@ async fn read_image_from_submitted_path() {
     );
     let instance = base
         .manager
-        .insert(
+        .register_agent(
             phi.agent_instance_builder()
                 .working_dir(root.clone())
                 .build()
@@ -1859,7 +1861,7 @@ async fn codemode_read_images_allow_continuation_and_replay() {
         }));
         let instance = base
             .manager
-            .insert(
+            .register_agent(
                 phi.agent_instance_builder()
                     .working_dir(root.clone())
                     .build()
@@ -1967,7 +1969,7 @@ async fn codemode_declarations_require_opt_in_and_respect_no_tools() {
             phi.options.no_tools = no_tools;
             let instance = base
                 .manager
-                .insert(
+                .register_agent(
                     phi.agent_instance_builder()
                         .working_dir(root.clone())
                         .build()
@@ -2060,7 +2062,7 @@ async fn codemode_keeps_nested_data_out_of_history_and_restores_branch_store() {
     }));
     let instance = base
         .manager
-        .insert(
+        .register_agent(
             phi.agent_instance_builder()
                 .working_dir(root.clone())
                 .build()
@@ -2147,7 +2149,7 @@ async fn codemode_keeps_nested_data_out_of_history_and_restores_branch_store() {
         serde_json::from_value(serde_json::to_value(&first).unwrap()).unwrap();
     let restored_manager = crate::harness::manager::AgentManager::new();
     let restored = restored_manager
-        .insert(
+        .register_agent(
             phi.agent_instance_builder()
                 .working_dir(root.clone())
                 .transcript(restored)
@@ -2233,7 +2235,7 @@ async fn codemode_file_calls_overlap_and_await_dependent_reads() {
     }));
     let instance = base
         .manager
-        .insert(
+        .register_agent(
             phi.agent_instance_builder()
                 .working_dir(root.clone())
                 .build()
@@ -2280,7 +2282,7 @@ async fn codemode_script_batches_preserve_store_updates() {
     phi.cfg.extensions.codemode.enabled = true;
     let instance = base
         .manager
-        .insert(
+        .register_agent(
             phi.agent_instance_builder()
                 .working_dir(root.clone())
                 .build()
@@ -2389,7 +2391,10 @@ async fn codemode_inherits_permissions_removals_selection_and_plan_mode() {
         if scenario == "selection" {
             builder = builder.tools(["Codemode"]);
         }
-        let instance = base.manager.insert(builder.build().await.unwrap()).unwrap();
+        let instance = base
+            .manager
+            .register_agent(builder.build().await.unwrap())
+            .unwrap();
         instance
             .submit(TurnPrompt {
                 prompt: scenario.into(),
@@ -2477,7 +2482,7 @@ async fn codemode_keeps_original_bash_evidence_and_structured_results() {
         }));
     let instance = base
         .manager
-        .insert(
+        .register_agent(
             phi.agent_instance_builder()
                 .working_dir(root.clone())
                 .build()

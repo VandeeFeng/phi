@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use phi_sdk::agent_instance::{AgentInstanceEvent, AgentInstanceId, AgentInstanceStatus};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
-use crate::runtime::SessionAssociations;
+use crate::runtime::SessionBindings;
 use crate::runtime::session::AgentSession;
 
 use super::messages::{Code, Fault};
@@ -31,7 +31,7 @@ struct WorkflowObservations {
 
 pub(super) fn subscribe(
     agent: Arc<AgentSession>,
-    sessions: Arc<SessionAssociations>,
+    sessions: Arc<SessionBindings>,
     sender: mpsc::Sender<Observation>,
     stop: oneshot::Receiver<()>,
     visibility: Visibility,
@@ -61,7 +61,7 @@ fn publish(sender: &mpsc::Sender<Observation>, observation: Observation) -> Resu
 
 async fn observe(
     agent: Arc<AgentSession>,
-    sessions: Arc<SessionAssociations>,
+    sessions: Arc<SessionBindings>,
     sender: mpsc::Sender<Observation>,
     mut events: broadcast::Receiver<AgentInstanceEvent>,
     mut stop: oneshot::Receiver<()>,
@@ -138,7 +138,7 @@ async fn observe(
 
 fn workflows(
     agent: &Arc<AgentSession>,
-    sessions: &Arc<SessionAssociations>,
+    sessions: &Arc<SessionBindings>,
     sender: &mpsc::Sender<Observation>,
     previous: &mut WorkflowObservations,
     visibility: Visibility,
@@ -205,7 +205,7 @@ fn workflows(
 
 async fn discover(
     agent: &Arc<AgentSession>,
-    sessions: &Arc<SessionAssociations>,
+    sessions: &Arc<SessionBindings>,
     sender: &mpsc::Sender<Observation>,
     visibility: Visibility,
 ) -> Result<(), Fault> {

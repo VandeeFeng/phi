@@ -71,7 +71,7 @@ async fn system_prompt_waits_for_session_start_readiness() {
             .await
             .unwrap();
         let resources = candidate.resources();
-        let instance = base.manager.insert(candidate).unwrap();
+        let instance = base.manager.register_agent(candidate).unwrap();
         assert_eq!(builds.load(Ordering::SeqCst), 0);
         resources
             .session_started(SessionStartReason::Startup, None)
@@ -154,7 +154,7 @@ async fn system_prompt_once_waits_for_execution_and_survives_replacement() {
         .unwrap();
     drop(discarded);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
-    let instance = base.manager.insert(candidate).unwrap();
+    let instance = base.manager.register_agent(candidate).unwrap();
     let input = || TurnPrompt {
         prompt: "input".into(),
         source: UserPromptSubmitSource::Sdk,
@@ -206,7 +206,7 @@ async fn system_prompt_once_waits_for_execution_and_survives_replacement() {
     }
     let independent = base
         .manager
-        .insert(
+        .register_agent(
             phi.agent_instance_builder()
                 .working_dir(root.clone())
                 .build()
@@ -282,7 +282,7 @@ async fn slow_hook_preserves_queue_order() {
         }));
         let instance = base
             .manager
-            .insert(
+            .register_agent(
                 phi.agent_instance_builder()
                     .working_dir(root.clone())
                     .build()
@@ -423,7 +423,7 @@ async fn outer_turn_policy_survives_inner_rounds_and_retires_before_follow_up() 
     );
     let instance = base
         .manager
-        .insert(
+        .register_agent(
             phi.agent_instance_builder()
                 .working_dir(root.clone())
                 .build()
@@ -586,7 +586,7 @@ async fn failed_outer_turn_hands_unconsumed_steer_to_a_fresh_policy_scope() {
     );
     let instance = base
         .manager
-        .insert(
+        .register_agent(
             phi.agent_instance_builder()
                 .working_dir(root.clone())
                 .build()
@@ -693,7 +693,7 @@ async fn tape_finalization_and_memory_queries_use_instance_scope() {
     .unwrap();
     let instance = base
         .manager
-        .insert(
+        .register_agent(
             phi.agent_instance_builder()
                 .working_dir(root.clone())
                 .build()

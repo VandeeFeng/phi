@@ -237,7 +237,7 @@ mod tests {
         let (root, policy, runtime) =
             crate::runtime::preparation::tests::session_test_runtime_with_hooks(vec![hook]);
         policy.install(&runtime.preparation);
-        let workflows = crate::runtime::preparation::SessionWorkflows::new(
+        let workflows = crate::runtime::session::SessionActivation::new(
             runtime.sessions.clone(),
             runtime.preparation.clone(),
         )

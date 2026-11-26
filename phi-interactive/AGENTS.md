@@ -16,11 +16,11 @@ Architecture: [application](../docs/design-interactive.md), [runtime boundaries]
 - `src/config/manager.rs` — shared mutable SettingsManager; sole owner of settings loading/refresh and the global/project/merged in-memory source.
 - `src/config/` — typed configuration, shared Switch policy, manager-owned settings storage/paths and safe picker seeds.
 - `src/security.rs` — startup-captured RPC write/transport policy and optional file trust.
-- `src/runtime/preparation.rs` — candidate/configuration preparation, catalog reads and Session workflows, including selection of live or saved recovery.
+- `src/runtime/preparation.rs` — candidate/configuration preparation and catalog reads.
 - `src/runtime/factory.rs` — isolated SDK/application candidates.
-- `src/runtime/session_manager.rs` — Session initialization, saved lookup/open/delete, lock acquisition and checkpoint writes; no runtime orchestration.
-- `src/runtime/associations.rs` — live bindings, lock lifetime, transitions, checkpoint triggers/retries and finalization; not SDK membership.
-- `src/runtime/session.rs` — AgentSession metadata/resources, gates, Memory accounting, replacement and canonical checkpoint representations.
+- `src/runtime/session/manager.rs` — Session initialization, saved lookup/open/delete, lock acquisition and checkpoint writes; no runtime orchestration.
+- `src/runtime/session/lifecycle.rs` — `SessionActivation` prepares startup and replacement targets; `SessionBindings` coordinates process-local bindings, transitions, checkpoint retries and locks through finalization.
+- `src/runtime/session/binding.rs` — AgentSession metadata/resources, gates, Memory accounting, replacement and canonical checkpoint representations.
 - `src/runtime/attachment.rs` — scoped internal access, coherent recovery and save-warning cursor.
 - `src/runtime/mcp.rs` / `subagents.rs` — catalog-driven runtime acceptance and delegated application preparation.
 - `src/session/` — durable envelope, bounded discovery, locks, storage policy and JSONL journal.
@@ -33,7 +33,7 @@ Architecture: [application](../docs/design-interactive.md), [runtime boundaries]
 - `src/interactive/components/completion.rs` — presentation-only completion ranking and fuzzy matching shared by slash input, argument hints and mentions.
 - Under `src/interactive/`: `state.rs`, `components/conversation.rs`, `components/blocks.rs`, and `render.rs` own interaction state, display projection, indexed mutations and frame composition, respectively.
 - `src/interactive/components/panel/activities.rs` — Tasks overlay with Checklist (recorded work) and Activities (subagents/Bash); projection, refresh and panel state synchronization, not execution ownership.
-- `src/interactive/memory.rs` — process-local Memory administration shared by commands, Rewind and Review; `runtime/session.rs` coordinates generation-scoped hook notices and submission.
+- `src/interactive/memory.rs` — process-local Memory administration shared by commands, Rewind and Review; `runtime/session/binding.rs` coordinates generation-scoped hook notices and submission.
 - `src/interactive/components/panel/memory.rs` — Memory Review panel state, input and rendering.
 - `src/interactive/overlays.rs` — active-panel dispatch, mounting and dismissal; business modules own panel layout.
 - `src/interactive/components/`, `extensions.rs`, `mcp/` — input/picker/prompt surfaces, extension effects and MCP UX.
@@ -42,7 +42,7 @@ Architecture: [application](../docs/design-interactive.md), [runtime boundaries]
 ## Application boundaries
 
 - Keep main as the imperative shell. Modes call concrete owning capabilities; never recreate a universal application facade, including in tests.
-- AgentInstance alone owns mutable execution and canonical live Transcript, including branches and leaf. SDK AgentManager owns membership/delegation. SessionManager owns application Session data operations, not lifecycle hooks or Agent startup/switch/stop. SessionAssociations owns live bindings, lock lifetime and lifecycle coordination.
+- AgentInstance alone owns mutable execution and canonical live Transcript, including branches and leaf. SDK AgentManager owns membership/delegation. SessionManager owns Session data operations. SessionActivation resolves startup and replacement intent. SessionBindings owns binding transitions and retains process-local bindings and locks through finalization retries.
 - AgentAttachment and SessionAccess are scoped internal access; dropping them never implicitly stops an Agent. Runtime collaborators never appear in external wire payloads.
 - Use AgentRuntimeFactory for complete isolated candidates. Retain SDK resources from the candidate for live grants, extensions and Session boundaries; factory services contain policy/initial seeds, not live permission state. Validate before active/persisted mutation. SDK acceptance precedes non-fallible matching resource/metadata swap; post-commit save failure is a warning, not rollback.
 - Capture coherent Session/snapshot/declarations under the transition guard and install together. RuntimeView is observation, not acceptance authority. No follow-up declaration rereads to complete acceptance.
@@ -74,7 +74,7 @@ Architecture: [application](../docs/design-interactive.md), [runtime boundaries]
 - Ordinary tree/rewind navigation changes only the in-memory cursor, preserving live model/Switch/thinking/mode and accepted resources. No settings refresh, history deletion, checkpoint or fabricated configuration entry. Journal recovery selects the last appended entry, never metadata leaf_id; later checkpoints/finalization must not make navigation durable.
 - Continuation retains the current model/thinking/Switch/environment and appends actual provider/model plus Switch identity through the SDK reducer. On reopen, recover actual model/Switch; resolve that Switch's defined fields before historical fallback. Do not overwrite actual model attribution with the Switch model default; explicit `/reload` still reapplies strong Switch selection. No full execution snapshot or navigation configuration event. `session_tree` is notification only; summaries/labels require explicit operations. See [navigation and recovery](../docs/agent/design-agent-runtime.md#navigation-and-recovery).
 - UI polls save observations; finish/cancel events never request checkpoints. Missing observations are unknown, not success. Each association saves only its own canonical history and metadata.
-- Route saved data operations through SessionManager. SessionAssociations rejects deletion of live bindings. Storage owns paths and lock mechanics; discovery owns bounded lookup; journal owns JSONL mechanics. Preserve entry IDs, branches, usage, runtime config and delegation linkage.
+- Route saved data operations through SessionManager. SessionBindings rejects deletion of live bindings. Storage owns paths and lock mechanics; discovery owns bounded lookup; journal owns JSONL mechanics. Preserve entry IDs, branches, usage, runtime config and delegation linkage.
 - Same-ID reset is SDK idle-only admission, preserving history/configuration/grants and adding effective-context markers. Busy never queues/aborts. Accounting and checkpoint survive admitted waiter loss.
 - `working_dir`, `project_root` and `session_scope` follow workspace definitions. Resolve project scope once with `config::settings::project_scope_dir`; home has no separate project `.phi` scope.
 - Load Agent/Skill/Prompt roots via `resources::resource_roots`, project first. Instructions prefer nonempty AGENTS.md over CLAUDE.md. Builtin Skill links never overwrite real user files/directories. Loaders consume SDK extension availability declarations, not Memory/Tape configuration; applications retain discovery, priority and owned-link reconciliation.

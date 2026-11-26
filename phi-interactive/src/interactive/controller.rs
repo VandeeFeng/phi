@@ -13,7 +13,7 @@ use crate::commands::{BuiltinCommand, CommandInvocation, ModelCommand};
 
 pub(super) struct InteractiveController<'a> {
     pub memory: Option<&'a super::MemoryAdministration>,
-    pub navigation: Option<&'a crate::runtime::preparation::SessionWorkflows>,
+    pub navigation: Option<&'a crate::runtime::session::SessionActivation>,
     pub mcp_auth: Option<&'a crate::config::McpAuthDiagnostics>,
     pub mcp_read_only: bool,
     pub authentication: Option<&'a mut commands::Authentication>,
@@ -425,7 +425,7 @@ impl InteractiveController<'_> {
                 &anchor.session_entry_id,
             )
             .await;
-        let crate::runtime::preparation::AcceptedTransition {
+        let crate::runtime::session::AcceptedTransition {
             attachment,
             accepted,
             navigation_error,

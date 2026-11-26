@@ -305,7 +305,7 @@ async fn main() -> anyhow::Result<()> {
     .mcp_manager(mcp_manager.clone());
     let workflows = std::sync::Arc::new(phi_sdk::workflow::WorkflowRuntime::default());
     let agent_manager = phi_sdk::agent_manager::AgentManager::new();
-    let sessions = runtime::SessionAssociations::new(agent_manager.clone(), workflows);
+    let sessions = runtime::SessionBindings::new(agent_manager.clone(), workflows);
     let preparation =
         runtime::RuntimePreparation::new(runtime::AgentRuntimeFactory::new(resources));
     let cli = std::sync::Arc::new(cli);
@@ -340,7 +340,7 @@ async fn main() -> anyhow::Result<()> {
     let result = async {
         if cli.print {
             let workflows =
-                runtime::preparation::SessionWorkflows::new(sessions.clone(), preparation)?;
+                runtime::session::SessionActivation::new(sessions.clone(), preparation)?;
             cli::print::run_print(
                 workflows,
                 sessions.clone(),
@@ -359,9 +359,17 @@ async fn main() -> anyhow::Result<()> {
                 eprintln!("{error}");
             }
             let workflows =
-                runtime::preparation::SessionWorkflows::new(sessions.clone(), preparation)?;
-            let service = gateway_entry
-                .insert(cli::web::prepare(agent_manager.clone(), workflows, &cli).await?);
+                runtime::session::SessionActivation::new(sessions.clone(), preparation.clone())?;
+            let host = || {
+                runtime::gateway_host(
+                    sessions.clone(),
+                    workflows.clone(),
+                    preparation.clone(),
+                    !cli.no_session,
+                )
+            };
+            let service =
+                gateway_entry.insert(cli::web::prepare(agent_manager.clone(), host, &cli).await?);
             cli::web::run(service).await?;
             Ok(None)
         } else {
@@ -375,9 +383,9 @@ async fn main() -> anyhow::Result<()> {
             );
             let mcp_auth = config::McpAuthDiagnostics::new(&settings);
             let workflows =
-                runtime::preparation::SessionWorkflows::new(sessions.clone(), preparation.clone())?;
+                runtime::session::SessionActivation::new(sessions.clone(), preparation.clone())?;
             let binding = workflows
-                .start_with_lock(session.clone(), true, session_lock)
+                .start_from_session(session.clone(), true, session_lock)
                 .await?;
             let attachment = runtime::attachment::AgentAttachment::new(
                 &binding,
@@ -431,7 +439,7 @@ async fn with_mcp_shutdown<T>(
 }
 
 async fn finalize_sessions(
-    sessions: &std::sync::Arc<runtime::SessionAssociations>,
+    sessions: &std::sync::Arc<runtime::SessionBindings>,
     result: anyhow::Result<Option<String>>,
 ) -> anyhow::Result<Option<String>> {
     match (result, sessions.shutdown(SessionEndReason::Quit).await) {
@@ -562,7 +570,7 @@ mod tests {
         session.working_dir = root.to_string_lossy().into();
         let binding = {
             policy.install(&test_runtime.preparation);
-            crate::runtime::preparation::SessionWorkflows::new(
+            crate::runtime::session::SessionActivation::new(
                 test_runtime.sessions.clone(),
                 test_runtime.preparation.clone(),
             )
@@ -631,7 +639,7 @@ mod tests {
             session.working_dir = root.to_string_lossy().into();
             let binding = {
                 policy.install(&test_runtime.preparation);
-                crate::runtime::preparation::SessionWorkflows::new(
+                crate::runtime::session::SessionActivation::new(
                     test_runtime.sessions.clone(),
                     test_runtime.preparation.clone(),
                 )

@@ -177,7 +177,7 @@ pub(in crate::harness) async fn instance_for_provider(
     }
     let manager = crate::harness::manager::AgentManager::new();
     let candidate = builder.build().await.unwrap();
-    let instance = manager.insert(candidate).unwrap();
+    let instance = manager.register_agent(candidate).unwrap();
     RegisteredInstance {
         manager,
         instance,

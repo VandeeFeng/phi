@@ -178,7 +178,7 @@ impl TeamFixture {
             std::future::pending::<crate::hooks::HookResult<()>>().await
         }));
         let lead = manager
-            .insert(
+            .register_agent(
                 lead_phi
                     .agent_instance_builder()
                     .working_dir(root.clone())
