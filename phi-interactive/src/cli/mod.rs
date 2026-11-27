@@ -6,8 +6,16 @@ pub(crate) mod list;
 pub(crate) mod print;
 pub(crate) mod web;
 
-use clap::{Parser, Subcommand};
+use std::fs::File;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, ensure};
+use clap::{Parser, Subcommand, builder::TypedValueParser};
 use compact_str::CompactString;
+use phi_sdk::lifecycle::UserPromptSubmitSource;
+use phi_sdk::transcript::ContextSource;
+use phi_sdk::turn::{ImageInput, InjectedContext, TurnPrompt};
 use phi_tui::{
     CursorPosition, Frame, InputContext, InputOutcome, KeyInput, MountOptions, RenderArea,
     RenderContext, RuntimeEvent, StyledLine, TerminalGuard, Theme, ThemeColor, TuiRenderer,
@@ -31,7 +39,7 @@ use crate::interactive::{
     styles = clap::builder::Styles::styled()
         .header(clap::builder::styling::Style::new().bold())
         .usage(clap::builder::styling::Style::new().bold()),
-    after_help = "\x1b[1mExamples:\x1b[0m\n  # Interactive mode\n  phi\n\n  # Start with a prompt\n  phi \"Explain this repository\"\n\n  # Print a response and exit\n  phi -p \"Summarize this repository\"\n\n  # Prompt beginning with a dash\n  phi -p -- \"- Summarize these points\"\n\n  # Continue the most recent session\n  phi --continue\n\n  # Start a named session\n  phi --name \"Review phi staged files\"\n\n  # Machine control over stdin/stdout\n  phi --rpc"
+    after_help = "\x1b[1mExamples:\x1b[0m\n  # Interactive mode\n  phi\n\n  # Start with a prompt\n  phi \"Explain this repository\"\n\n  # Attach a text file and an image\n  phi @prompt.md @image.png \"Does the screenshot match the notes?\"\n\n  # Print a response and exit\n  phi -p \"Summarize this repository\"\n\n  # Allow only specific tools\n  phi --tools read,grep,glob -p \"Review the code in src/\"\n\n  # Exclude specific tools\n  phi --exclude-tools bash,edit \"Review this design\"\n\n  # Set the startup thinking level\n  phi --thinking high \"Analyze the trade-offs of this design\"\n\n  # Prompt beginning with a dash\n  phi -p -- \"- Summarize these points\"\n\n  # Continue the most recent session\n  phi --continue\n\n  # Start a named session\n  phi --name \"Review phi staged files\"\n\n  # Machine control over stdin/stdout\n  phi --rpc\n\n\x1b[1mEnvironment Variables:\x1b[0m\n  PHI_AUTH_DIR         Override the provider authentication directory\n  PHI_CLEAR_ON_SHRINK  Clear and redraw the TUI when rendered content shrinks\n  PHI_CONFIG_DIR       Override the global configuration directory\n  PHI_GATEWAY_DIR      Override the gateway directory\n  PHI_GLOB_HIDDEN      Control whether Glob includes hidden files\n  PHI_GLOB_NO_IGNORE   Make Glob disregard ignore rules\n  PHI_HYPERLINKS       Override terminal hyperlink detection\n  PHI_OFFLINE          Disable online model discovery and updates\n  PHI_SESSION_DIR      Override the saved session directory"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -88,11 +96,22 @@ pub struct Cli {
     #[arg(long = "no-session", help = "Ephemeral mode, do not save")]
     pub no_session: bool,
 
-    #[arg(long = "provider", env = "PHI_PROVIDER", help = "API provider")]
+    #[arg(
+        long = "provider",
+        requires = "model",
+        help = "API provider (requires --model)"
+    )]
     pub provider: Option<String>,
 
     #[arg(long = "model", help = "Model name")]
     pub model: Option<String>,
+
+    #[arg(
+        long,
+        value_delimiter = ',',
+        help = "Scope model choices to comma-separated patterns"
+    )]
+    pub models: Vec<String>,
 
     #[arg(
         long = "api-key",
@@ -106,8 +125,17 @@ pub struct Cli {
     #[arg(long = "temperature", help = "Model temperature (0.0 to 2.0)")]
     pub temperature: Option<f64>,
 
-    #[arg(short = 't', long = "tools", help = "Allowlist specific tools")]
+    #[arg(short = 't', long, value_delimiter = ',', value_parser = tool_filter_parser(), help = "Allow only these comma-separated tool names or '*' patterns")]
     pub tools: Vec<String>,
+
+    #[arg(long, value_delimiter = ',', value_parser = tool_filter_parser(), help = "Exclude these comma-separated tool names or '*' patterns")]
+    pub exclude_tools: Vec<String>,
+
+    #[arg(
+        long,
+        help = "Set startup thinking: off, minimal, low, medium, high, xhigh, max"
+    )]
+    thinking: Option<String>,
 
     #[arg(
         long = "codemode",
@@ -196,6 +224,107 @@ pub enum DeviceCommand {
     Revoke { device_id: Option<String> },
 }
 
+fn tool_filter_parser() -> impl TypedValueParser<Value = String> {
+    clap::builder::StringValueParser::new().map(|value| value.trim().to_owned())
+}
+
+const MAX_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
+
+pub(crate) fn prepare_cli_turn(
+    arguments: &[String],
+    startup_dir: &Path,
+    source: UserPromptSubmitSource,
+) -> anyhow::Result<TurnPrompt> {
+    let mut remaining = MAX_ATTACHMENT_BYTES;
+    let mut words = Vec::new();
+    let mut images = Vec::new();
+    let mut injected_context = Vec::new();
+    for argument in arguments {
+        let Some(path) = argument.strip_prefix('@') else {
+            words.push(argument.as_str());
+            continue;
+        };
+        let (path, bytes) = read_attachment(path, startup_dir, remaining)
+            .with_context(|| format!("cannot attach {argument:?}"))?;
+        remaining -= bytes.len();
+        if bytes.is_empty() {
+            continue;
+        }
+        if let Some(image) = ImageInput::from_bytes(&bytes)
+            .with_context(|| format!("invalid image attachment: {path:?}"))?
+        {
+            images.push(image);
+        } else {
+            let text = std::str::from_utf8(&bytes)
+                .ok()
+                .filter(|text| !text.contains('\0'))
+                .with_context(|| {
+                    format!("attachment is not UTF-8 text or a supported image: {path:?}")
+                })?;
+            let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+            injected_context.push(InjectedContext {
+                source: ContextSource::FileMention,
+                content: format!("File: {}\n\n{text}", path.display()),
+            });
+        }
+    }
+    Ok(TurnPrompt {
+        prompt: words.join(" "),
+        source,
+        injected_context,
+        images,
+        tool_policy: Default::default(),
+    })
+}
+
+fn read_attachment(
+    path: &str,
+    startup_dir: &Path,
+    remaining: usize,
+) -> anyhow::Result<(PathBuf, Vec<u8>)> {
+    ensure!(!path.is_empty(), "missing attachment path");
+    ensure!(
+        !path.contains(char::is_control),
+        "attachment path contains a control character"
+    );
+    let path = startup_dir.join(phi_sdk::workspace::expand_home_path(path));
+    let auth_dir = crate::config::settings::auth_dir();
+    ensure_shareable(&path, &auth_dir)?;
+    let resolved = path.canonicalize()?;
+    let auth_dir = auth_dir.canonicalize().unwrap_or(auth_dir);
+    ensure_shareable(&resolved, &auth_dir)?;
+    let metadata = resolved.metadata()?;
+    ensure!(metadata.is_file(), "attachment is not a regular file");
+    ensure!(
+        metadata.len() <= remaining as u64,
+        "attachments exceed the {MAX_ATTACHMENT_BYTES} byte total limit"
+    );
+    let mut bytes = Vec::new();
+    File::open(&resolved)?
+        .take(remaining as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() <= remaining,
+        "attachments exceed the {MAX_ATTACHMENT_BYTES} byte total limit"
+    );
+    Ok((path, bytes))
+}
+
+fn ensure_shareable(path: &Path, auth_dir: &Path) -> anyhow::Result<()> {
+    let protected = path.starts_with(auth_dir)
+        || path.iter().any(|part| {
+            part.to_str().is_some_and(|part| {
+                part.eq_ignore_ascii_case(".git")
+                    || part.eq_ignore_ascii_case(".env")
+                    || part
+                        .get(..".env.".len())
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(".env."))
+            })
+        });
+    ensure!(!protected, "protected file cannot be attached");
+    Ok(())
+}
+
 const SCREEN_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
 
 fn screen_input_timeout<A>(runtime: &TuiRuntime<A>) -> std::time::Duration {
@@ -209,6 +338,19 @@ fn screen_input_timeout<A>(runtime: &TuiRuntime<A>) -> std::time::Duration {
 }
 
 impl Cli {
+    pub(crate) fn thinking_level(&self) -> Option<phi_sdk::models::ThinkingLevel> {
+        self.thinking
+            .as_deref()
+            .and_then(phi_sdk::models::ThinkingLevel::parse)
+    }
+
+    pub(crate) fn thinking_warning(&self) -> Option<String> {
+        let value = self.thinking.as_deref()?;
+        self.thinking_level().is_none().then(|| {
+            format!("Invalid thinking level {value:?}. Valid values: off, minimal, low, medium, high, xhigh, max")
+        })
+    }
+
     pub fn resolve_model(&self, settings: &Settings) -> CompactString {
         self.model
             .as_deref()
@@ -376,8 +518,53 @@ impl Widget for ResumeScreen {
 mod tests {
     use clap::{CommandFactory, Parser};
 
-    use super::{Cli, Command, DeviceCommand, GatewayCommand, Settings};
+    use super::{
+        Cli, Command, DeviceCommand, GatewayCommand, Settings, UserPromptSubmitSource,
+        prepare_cli_turn,
+    };
     use crate::config::SandboxConfig;
+
+    #[test]
+    fn cli_attachments_reject_missing_files_and_directories() {
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        for path in ["@missing", "@."] {
+            let error =
+                prepare_cli_turn(&[path.into()], root.path(), UserPromptSubmitSource::Print)
+                    .unwrap_err();
+            assert!(error.to_string().contains(path));
+        }
+    }
+
+    #[test]
+    fn cli_attachments_allow_project_phi_files() {
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let project_config = root.path().join(".phi");
+        std::fs::create_dir(&project_config).unwrap();
+        std::fs::write(project_config.join("notes.md"), "project notes").unwrap();
+        let turn = prepare_cli_turn(
+            &["@.phi/notes.md".into()],
+            root.path(),
+            UserPromptSubmitSource::Print,
+        )
+        .unwrap();
+        assert!(turn.injected_context[0].content.ends_with("project notes"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_attachments_reject_protected_symlink_targets() {
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let protected = root.path().join(".env");
+        std::fs::File::create(&protected).unwrap();
+        std::os::unix::fs::symlink(protected, root.path().join("attachment.txt")).unwrap();
+        let error = prepare_cli_turn(
+            &["@attachment.txt".into()],
+            root.path(),
+            UserPromptSubmitSource::Print,
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("protected file cannot be attached"));
+    }
 
     #[test]
     fn permission_mode_resolves_cli_before_settings() {
@@ -561,15 +748,16 @@ mod tests {
     }
 
     #[test]
-    fn retired_loop_flags_are_rejected() {
+    fn unknown_options_are_rejected() {
         for flag in [
+            "--unknown-phi-option",
             "--loop",
             "--loop-prompt",
             "--loop-plan",
             "--loop-max",
             "--loop-run",
         ] {
-            let error = Cli::try_parse_from(["phi", flag]).unwrap_err();
+            let error = Cli::try_parse_from(["phi", "--print", flag]).unwrap_err();
             assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
         }
     }
@@ -588,12 +776,25 @@ mod tests {
 
     #[test]
     fn help_shows_prompt_and_command_usage_without_arguments_section() {
-        let help = Cli::command().render_help().to_string();
+        let rendered = Cli::command().render_help();
+        let help = rendered.to_string();
         assert!(help.contains("phi [OPTIONS] [--] [MESSAGE]..."));
         assert!(help.contains("phi <COMMAND> [OPTIONS]"));
         assert!(help.contains("Commands:\n"));
         assert!(help.contains("Options:\n"));
         assert!(!help.contains("Arguments:"));
+        assert!(help.contains("phi @prompt.md @image.png"));
+        assert!(help.contains("phi --rpc\n\nEnvironment Variables:\n"));
+        assert!(
+            rendered
+                .ansi()
+                .to_string()
+                .contains("\x1b[1mEnvironment Variables:\x1b[0m")
+        );
+        assert!(
+            help.trim_end()
+                .ends_with("PHI_SESSION_DIR      Override the saved session directory")
+        );
     }
 
     #[test]

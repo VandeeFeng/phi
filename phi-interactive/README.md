@@ -13,8 +13,13 @@
 
 | Command | Behavior |
 |---|---|
-| `phi` / `phi "prompt"` | Open a standalone interactive session, optionally with an initial prompt. |
+| `phi` / `phi "prompt"` | Open a standalone interactive session and submit the prompt if supplied. |
 | `phi -p "prompt"` | Run one prompt, print the response, and exit. |
+| `phi @notes.md "Summarize this"` | Include the text file in the first interactive turn. |
+| `phi -p @image.png "Describe this"` | Send the image, print the response, and exit. |
+| `phi @notes.md @summary.txt '@./screen capture.png' "Compare these"` | Attach multiple text files and an image to the first turn. |
+| `phi --tools read,grep,glob -p "Review the code in src/"` | Allow only Read, Grep, and Glob, then print the response. |
+| `phi --exclude-tools bash --thinking high "Review this design"` | Start an interactive turn with high reasoning and Bash disabled. |
 | `phi --rpc` | Run the machine-control protocol over stdin/stdout JSONL. |
 | `phi list` | List up to ten recent saved Sessions in the current working directory. |
 | `phi -c` / `phi -r` | Continue the most recent saved Session or choose one from the resume picker. |
@@ -23,6 +28,12 @@
 | `phi --log-file /path/to/diagnostics.log` | Append tracing diagnostics to a file, outside the conversation and RPC stdout. |
 
 Quote multi-word prompts so the shell passes them as one argument, e.g. `phi "Explain this repository"`. Single-word prompts need no quotes. For a prompt matching a subcommand, use `phi -- "list"`: quotes alone are removed by the shell before clap parses arguments.
+
+In interactive and print modes, positional `@file` arguments attach files to the first turn. For example, `phi @notes.md '@./screen capture.bmp' "Compare these"` includes the UTF-8 text and sends the image as a PNG. Paths may be absolute, relative to the launch directory, or start with `~/`. This does not change TUI file mentions or clipboard paste.
+
+`--tools` and `--exclude-tools` accept comma-separated names or `*` patterns. Patterns match the full registered name (for example, `--exclude-tools 'B*'`). Unmatched entries are ignored; exclusions win; `--no-tools` disables all tools.
+
+`--models 'provider/pattern,*model*'` scopes model choices. Unmatched patterns warn; an empty scope leaves model choices unchanged. `--provider` requires `--model` and does not filter `--models`. `--thinking` overrides startup reasoning. An unknown level warns and leaves the default unchanged; the selected model must support a valid override.
 
 Interactive, print and RPC modes use the same concrete preparation and Session persistence capabilities. The foreground process owns finalization; no shared client/server facade is required. Tracing is discarded unless `--log-file` is set; `RUST_LOG` controls its level (default: `warn,rig=off,rmcp=off`). Hook reports and explicit extension notifications remain separate from tracing: interactive shows notifications, print writes warnings and extension messages to stderr, and RPC emits `hook_notice` / `extension_notification` notices. For additional flags, use `phi --help`.
 

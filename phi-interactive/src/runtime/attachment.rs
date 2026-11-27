@@ -705,7 +705,6 @@ impl AgentAttachment {
         Ok(self.session_binding()?.ready_hook_notices().await)
     }
 
-    #[cfg(test)]
     pub(crate) async fn submit(
         &self,
         prompt: TurnPrompt,

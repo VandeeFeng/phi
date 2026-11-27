@@ -86,6 +86,7 @@ Availability resolves the tools usable in the current execution scope from the c
 ```text
 registered catalog
   + global tool switch
+  + runtime selection and exclusion
   + Agent selection and exclusion
   + execution mode restrictions
   + outer-turn removals
@@ -105,9 +106,10 @@ Exclusion is one cause of unavailability, not a separate peer state. A tool may 
 
 Internal availability predicates should use `is_available`, not `is_allowed`. A registration-existence predicate, if needed, must remain distinct. Selection and exclusion names belong here; Allow/Ask/Deny belong to permission decisions.
 
-Current policy boundaries remain unchanged:
+Policy boundaries:
 
 - `no_tools` disables tools across owners.
+- Runtime selection and exclusion (`RuntimeConfig.selected_tools` and `excluded_tools`) match exact names or `*` patterns across Phi-governed and delegated tools. Exclusion wins. A tool must also satisfy owner authority, exposure and invocation permission at their respective boundaries. See [CLI filters](design-interactive.md#cli-input-filters-and-diagnostics).
 - Plan removes canonical Write/Edit from availability; it is not general filesystem isolation.
 - Agent selection/exclusion narrows Phi-governed tools, not delegated MCP tools.
 - Outer-turn removals apply until their execution scope retires.

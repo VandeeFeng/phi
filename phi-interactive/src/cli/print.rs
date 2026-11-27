@@ -3,6 +3,7 @@ use std::sync::Arc;
 use phi_sdk::PhiEvent;
 #[cfg(test)]
 use phi_sdk::lifecycle::SessionEndReason;
+#[cfg(test)]
 use phi_sdk::lifecycle::UserPromptSubmitSource;
 use phi_sdk::turn::{SubmissionDisposition, TurnPrompt};
 
@@ -15,36 +16,24 @@ pub(crate) async fn run_print(
     workflows: crate::runtime::session::SessionActivation,
     sessions: Arc<crate::runtime::SessionBindings>,
     session: &session::Session,
-    message: String,
+    prompt: TurnPrompt,
     persist: bool,
     lock: Option<session::storage::SessionLock>,
 ) -> anyhow::Result<String> {
     let agent = workflows
         .start_from_session(session.clone(), persist, lock)
         .await?;
-    query_text(&agent, &sessions, message).await
+    query_text(&agent, &sessions, prompt).await
 }
 
 async fn query_text(
     agent: &Arc<AgentSession>,
     sessions: &crate::runtime::SessionBindings,
-    prompt: String,
+    prompt: TurnPrompt,
 ) -> anyhow::Result<String> {
     let instance = agent.instance();
     let mut events = instance.subscribe();
-    let submission = agent
-        .submit(
-            TurnPrompt {
-                tool_policy: Default::default(),
-                prompt,
-                source: UserPromptSubmitSource::Print,
-                injected_context: Vec::new(),
-                images: Vec::new(),
-            },
-            None,
-            None,
-        )
-        .await?;
+    let submission = agent.submit(prompt, None, None).await?;
     for notice in submission.notices {
         if let phi_sdk::hooks::HookNotice::Warning { message } = notice {
             eprintln!("[agent {}] {message}", instance.id());
@@ -284,7 +273,13 @@ mod tests {
         let mut query = Box::pin(query_text(
             &agent_session,
             &sessions,
-            "delegate inspection".into(),
+            TurnPrompt {
+                prompt: "delegate inspection".into(),
+                source: UserPromptSubmitSource::Print,
+                injected_context: Vec::new(),
+                images: Vec::new(),
+                tool_policy: Default::default(),
+            },
         ));
         let first = tokio::time::timeout(Duration::from_secs(10), async {
             loop {

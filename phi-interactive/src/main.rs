@@ -99,6 +99,9 @@ async fn ensure_model_catalog(
 async fn main() -> anyhow::Result<()> {
     let startup_dir = std::env::current_dir()?;
     let mut cli = cli::Cli::parse();
+    if let Some(warning) = cli.thinking_warning() {
+        eprintln!("{warning}");
+    }
     if matches!(cli.command, Some(cli::Command::Gateway { .. })) {
         cli.web = true;
     }
@@ -279,6 +282,11 @@ async fn main() -> anyhow::Result<()> {
         }
         missing_auth_message(session.provider.as_str())
     };
+    for warning in
+        runtime::preparation::model_scope_warnings(&cli, &model_catalog, &session.provider)
+    {
+        eprintln!("{warning}");
+    }
     if cli.rpc {
         let session_directory = phi_sdk::workspace::session_scope_dir(session.working_dir.as_str());
         session::storage::cleanup_stale_session_locks(&session_directory)?;
@@ -339,13 +347,18 @@ async fn main() -> anyhow::Result<()> {
     let mut gateway_entry = None;
     let result = async {
         if cli.print {
+            let startup_turn = cli::prepare_cli_turn(
+                &cli.message,
+                &startup_dir,
+                phi_sdk::lifecycle::UserPromptSubmitSource::Print,
+            )?;
             let workflows =
                 runtime::session::SessionActivation::new(sessions.clone(), preparation)?;
             cli::print::run_print(
                 workflows,
                 sessions.clone(),
                 &session,
-                cli.message.join(" "),
+                startup_turn,
                 !cli.no_session,
                 session_lock,
             )
@@ -373,10 +386,15 @@ async fn main() -> anyhow::Result<()> {
             cli::web::run(service).await?;
             Ok(None)
         } else {
-            let initial_message = cli.message.join(" ");
-            if !initial_message.is_empty() {
-                session.append_user_message(&initial_message);
-            }
+            let startup_turn = cli::prepare_cli_turn(
+                &cli.message,
+                &startup_dir,
+                phi_sdk::lifecycle::UserPromptSubmitSource::Interactive,
+            )?;
+            let startup_turn = (!startup_turn.prompt.trim().is_empty()
+                || !startup_turn.images.is_empty()
+                || !startup_turn.injected_context.is_empty())
+            .then_some(startup_turn);
             let memory = interactive::MemoryAdministration::new(
                 settings.effective_memory().as_ref(),
                 &startup_dir,
@@ -402,6 +420,7 @@ async fn main() -> anyhow::Result<()> {
                 &cli,
                 &mut settings,
                 &mut session,
+                startup_turn,
                 (!startup_warnings.is_empty()).then(|| startup_warnings.join("\n")),
                 startup_error,
             )

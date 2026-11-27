@@ -222,6 +222,7 @@ pub async fn run_interactive(
     cli: &Cli,
     settings: &mut Settings,
     session: &mut Session,
+    startup_turn: Option<phi_sdk::turn::TurnPrompt>,
     startup_warning: Option<String>,
     startup_error: Option<String>,
 ) -> anyhow::Result<()> {
@@ -259,6 +260,7 @@ pub async fn run_interactive(
         Some(sessions),
         agent_instance,
         session,
+        startup_turn,
         startup_warning,
         startup_error,
     )
@@ -276,7 +278,7 @@ pub(crate) async fn run_gateway(cli: &Cli) -> anyhow::Result<()> {
     let attachment = AgentAttachment::connect_gateway(client, &selected.id).await?;
     let mut session = attachment.session().await?;
     let components = InteractiveComponents::gateway();
-    run(components, None, attachment, &mut session, None, None).await
+    run(components, None, attachment, &mut session, None, None, None).await
 }
 
 #[cfg(test)]

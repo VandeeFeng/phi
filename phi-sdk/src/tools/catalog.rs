@@ -720,7 +720,14 @@ impl ToolRegistry {
     }
 
     pub fn with_policy(mut self, selected: Option<Vec<String>>, excluded: Vec<String>) -> Self {
-        self.availability.set_agent_policy(selected, excluded);
+        self.availability
+            .set_agent_policy(selected.as_deref(), &excluded);
+        self
+    }
+
+    pub(crate) fn with_runtime_policy(mut self, config: &crate::config::RuntimeConfig) -> Self {
+        self.availability
+            .set_runtime_policy(config.selected_tools.as_deref(), &config.excluded_tools);
         self
     }
 
@@ -1327,6 +1334,29 @@ mod runtime_tests {
             authority: Arc::new(authority),
         };
         registry
+    }
+
+    #[tokio::test]
+    async fn runtime_policy_limits_both_governance_types() {
+        let registry = delegated_registry(TestAuthority {
+            visible: true,
+            authorized: true,
+        })
+        .with_runtime_policy(&crate::config::RuntimeConfig {
+            selected_tools: Some(vec!["read".into(), "server_search".into()]),
+            excluded_tools: vec!["server_search".into()],
+            ..Default::default()
+        });
+        assert_eq!(tool_names(&registry), ["Read"]);
+        assert!(
+            registry
+                .call("server_search", "{}", ToolContext::new())
+                .await
+                .is_err()
+        );
+
+        let registry = registry.with_policy(Some(vec!["server_search".into()]), Vec::new());
+        assert!(tool_names(&registry).is_empty());
     }
 
     #[tokio::test]

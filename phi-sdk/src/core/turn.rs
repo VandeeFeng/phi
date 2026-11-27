@@ -3,7 +3,7 @@ use crate::core::lifecycle::UserPromptSubmitSource;
 use crate::transcript::UserContentBlock;
 use crate::utils::image::{
     MAX_IMAGE_BYTES, detect_image_mime_type, encode_base64, is_supported_image_mime_type,
-    validate_base64_image,
+    prepare_read_image, read_image_format, validate_base64_image,
 };
 use std::path::Path;
 
@@ -71,6 +71,11 @@ pub enum ImageInputError {
     },
     #[error("unsupported image format: {}", path.display())]
     UnsupportedFormat { path: std::path::PathBuf },
+    #[error("failed to convert image: {source}")]
+    Conversion {
+        #[source]
+        source: anyhow::Error,
+    },
     #[error("image URL is empty")]
     EmptyUrl,
     #[error("unsupported image MIME type: {mime_type}")]
@@ -135,11 +140,38 @@ impl ImageInput {
                 max_bytes: MAX_IMAGE_BYTES,
             });
         }
-        let mime_type =
-            detect_image_mime_type(&data).ok_or_else(|| ImageInputError::UnsupportedFormat {
-                path: path.to_path_buf(),
-            })?;
-        Ok(Self::base64(encode_base64(&data), mime_type))
+        Self::from_bytes(&data)?.ok_or_else(|| ImageInputError::UnsupportedFormat {
+            path: path.to_path_buf(),
+        })
+    }
+
+    /// Detect an image from its bytes and normalize its format without resizing.
+    /// Returns `None` when the bytes do not identify an image.
+    pub fn from_bytes(data: &[u8]) -> Result<Option<Self>, ImageInputError> {
+        let mime_type = detect_image_mime_type(data);
+        let conversion = if mime_type.is_none() {
+            read_image_format(data)
+                .filter(|format| !is_supported_image_mime_type(format.to_mime_type()))
+        } else {
+            None
+        };
+        if mime_type.is_none() && conversion.is_none() {
+            return Ok(None);
+        }
+        if data.len() > MAX_IMAGE_BYTES {
+            return Err(ImageInputError::TooLarge {
+                actual_bytes: data.len(),
+                max_bytes: MAX_IMAGE_BYTES,
+            });
+        }
+        let Some(format) = conversion else {
+            return Ok(mime_type.map(|mime_type| Self::base64(encode_base64(data), mime_type)));
+        };
+        let prepared = prepare_read_image(data, format, None)
+            .map_err(|source| ImageInputError::Conversion { source })?;
+        let image = Self::base64(prepared.data, prepared.mime_type);
+        image.validate()?;
+        Ok(Some(image))
     }
 
     pub(crate) fn validate(&self) -> Result<(), ImageInputError> {

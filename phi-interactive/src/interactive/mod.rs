@@ -83,19 +83,30 @@ enum InputBarrier {
     NewPrompt,
 }
 
-async fn next_round_event(
+enum RoundInput {
+    Startup(phi_sdk::turn::TurnPrompt),
+    Terminal(RuntimeEvent),
+}
+
+async fn next_round_input(
+    startup_turn: &mut Option<phi_sdk::turn::TurnPrompt>,
     events: &mut (impl futures_util::Stream<Item = std::io::Result<crossterm::event::Event>> + Unpin),
     wait: Duration,
     barrier: Option<InputBarrier>,
-) -> anyhow::Result<RuntimeEvent> {
-    if let Some(InputBarrier::NewPrompt) = barrier {
-        // A key already waiting belongs to the old focus, not the unpainted prompt.
-        return match next_terminal_event(events, Duration::ZERO).await? {
-            RuntimeEvent::Key(_) => Ok(RuntimeEvent::Idle),
-            event => Ok(event),
-        };
+) -> anyhow::Result<RoundInput> {
+    if let Some(prompt) = startup_turn.take() {
+        return Ok(RoundInput::Startup(prompt));
     }
-    next_terminal_event(events, wait).await
+    let event = if let Some(InputBarrier::NewPrompt) = barrier {
+        // A key already waiting belongs to the old focus, not the unpainted prompt.
+        match next_terminal_event(events, Duration::ZERO).await? {
+            RuntimeEvent::Key(_) => RuntimeEvent::Idle,
+            event => event,
+        }
+    } else {
+        next_terminal_event(events, wait).await?
+    };
+    Ok(RoundInput::Terminal(event))
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -178,6 +189,7 @@ async fn run(
     owned_sessions: Option<std::sync::Arc<crate::runtime::SessionBindings>>,
     mut agent_instance: AgentAttachment,
     session: &mut Session,
+    mut startup_turn: Option<phi_sdk::turn::TurnPrompt>,
     startup_warning: Option<String>,
     startup_error: Option<String>,
 ) -> anyhow::Result<()> {
@@ -458,31 +470,46 @@ async fn run(
         if prompt_opened {
             state.runtime.request_immediate_render();
         }
-        let event = next_round_event(
-            &mut terminal_events,
-            subagents.input_timeout(&state, Instant::now()),
-            prompt_opened.then_some(InputBarrier::NewPrompt),
-        )
-        .await?;
         'input: {
-            if matches!(event, RuntimeEvent::Idle) {
-                break 'input;
-            }
-            state.runtime.accept_event(&event);
-            if let Some(action) =
-                handle_active_subagent_input(&mut subagents, &agent_instance, &mut state, &event)
+            let input = next_round_input(
+                &mut startup_turn,
+                &mut terminal_events,
+                subagents.input_timeout(&state, Instant::now()),
+                prompt_opened.then_some(InputBarrier::NewPrompt),
+            )
+            .await?;
+            let action = match input {
+                RoundInput::Startup(prompt) => UiAction::Submit {
+                    display: prompt.prompt.trim().to_owned(),
+                    query_prompt: components::input::QueryPrompt {
+                        user_prompt: prompt.prompt,
+                        injected_context: prompt.injected_context,
+                        images: prompt.images,
+                        tool_policy: prompt.tool_policy,
+                    },
+                    editor_submission: None,
+                },
+                RoundInput::Terminal(RuntimeEvent::Idle) => break 'input,
+                RoundInput::Terminal(event) => {
+                    state.runtime.accept_event(&event);
+                    if let Some(action) = handle_active_subagent_input(
+                        &mut subagents,
+                        &agent_instance,
+                        &mut state,
+                        &event,
+                    )
                     .await?
-            {
-                match action {
-                    ActiveSubagentAction::Quit => break 'interactive,
-                    ActiveSubagentAction::Render => needs_render = true,
-                    ActiveSubagentAction::None => {}
+                    {
+                        match action {
+                            ActiveSubagentAction::Quit => break 'interactive,
+                            ActiveSubagentAction::Render => needs_render = true,
+                            ActiveSubagentAction::None => {}
+                        }
+                        break 'input;
+                    }
+                    handle_terminal_event(&mut state, &mut last_ctrl_c, supported_agents, event)?
                 }
-                break 'input;
-            }
-
-            let action =
-                handle_terminal_event(&mut state, &mut last_ctrl_c, supported_agents, event)?;
+            };
             if !features.action(&action) {
                 let message = match &action {
                     UiAction::DeletePick(value) if value.starts_with("resume:") => {
@@ -720,22 +747,34 @@ async fn run(
                 UiAction::Submit {
                     query_prompt,
                     display,
-                    history_entry,
-                    dispatch,
+                    editor_submission,
                 } => {
-                    if display.starts_with('!') && components.shell.is_none() {
-                        state.notify(
-                            NotifyKind::Warning,
-                            "Shell commands are unavailable in this interface.",
-                        );
-                        break 'input;
-                    }
-                    if let Some(shell) = &components.shell
-                        && shell.execute(&display, &mut state, &agent_instance).await
-                    {
-                        state.editor.add_history_entry(history_entry);
-                        needs_render = true;
-                        break 'input;
+                    let has_attachments = !query_prompt.images.is_empty()
+                        || (editor_submission.is_none()
+                            && !query_prompt.injected_context.is_empty());
+                    if editor_submission.is_some() && display.starts_with('!') {
+                        let Some(shell) = &components.shell else {
+                            state.notify(
+                                NotifyKind::Warning,
+                                "Shell commands are unavailable in this interface.",
+                            );
+                            break 'input;
+                        };
+                        if has_attachments {
+                            state.notify(
+                                NotifyKind::Warning,
+                                "Shell commands do not accept attachments.",
+                            );
+                            needs_render = true;
+                            break 'input;
+                        }
+                        if shell.execute(&display, &mut state, &agent_instance).await {
+                            if let Some((history_entry, _)) = editor_submission {
+                                state.editor.add_history_entry(history_entry);
+                            }
+                            needs_render = true;
+                            break 'input;
+                        }
                     }
                     let command = match CommandRegistry::new(&capabilities.extension_commands)
                         .resolve(&display)
@@ -748,6 +787,14 @@ async fn run(
                         }
                     };
                     if let Some(command) = command {
+                        if has_attachments {
+                            state.notify(
+                                NotifyKind::Warning,
+                                "This command does not accept attachments.",
+                            );
+                            needs_render = true;
+                            break 'input;
+                        }
                         let previous_session_id = session.id.clone();
                         interactive_controller!()
                             .execute_command(&display, command)
@@ -767,24 +814,28 @@ async fn run(
                         }
                         None => None,
                     };
-                    state.editor.add_history_entry(history_entry);
-                    let mut turn_prompt = phi_sdk::turn::TurnPrompt {
-                        prompt: query_prompt.user_prompt.clone(),
+                    let turn_prompt = phi_sdk::turn::TurnPrompt {
+                        prompt: if directed.is_some() {
+                            display.clone()
+                        } else {
+                            query_prompt.user_prompt.clone()
+                        },
                         source: phi_sdk::lifecycle::UserPromptSubmitSource::Interactive,
                         injected_context: query_prompt.injected_context,
-                        images: Vec::new(),
-                        tool_policy: Default::default(),
+                        images: query_prompt.images,
+                        tool_policy: query_prompt.tool_policy,
                     };
-                    if directed.is_some() {
-                        turn_prompt.prompt = display.clone();
-                    }
+                    let dispatch = editor_submission.map(|(history_entry, dispatch)| {
+                        state.editor.add_history_entry(history_entry);
+                        dispatch
+                    });
                     submit_prompt(
                         turn_prompt,
                         display,
                         query_prompt.user_prompt,
                         &mut state,
                         session,
-                        &mut agent_instance,
+                        &agent_instance,
                         dispatch,
                         directed,
                     )
@@ -1272,25 +1323,21 @@ mod tests {
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         let mut events = futures_util::stream::poll_fn(|cx| receiver.poll_recv(cx));
         sender.send(Ok(enter.clone())).unwrap();
-        assert_eq!(
-            next_round_event(&mut events, Duration::ZERO, Some(InputBarrier::NewPrompt))
-                .await
-                .unwrap(),
-            RuntimeEvent::Idle
-        );
-        assert_eq!(
-            next_round_event(&mut events, Duration::ZERO, None)
-                .await
-                .unwrap(),
-            RuntimeEvent::Idle
-        );
+        for barrier in [Some(InputBarrier::NewPrompt), None] {
+            assert!(matches!(
+                next_round_input(&mut None, &mut events, Duration::ZERO, barrier)
+                    .await
+                    .unwrap(),
+                RoundInput::Terminal(RuntimeEvent::Idle)
+            ));
+        }
         sender.send(Ok(enter)).unwrap();
-        assert_eq!(
-            next_round_event(&mut events, Duration::ZERO, None)
+        assert!(matches!(
+            next_round_input(&mut None, &mut events, Duration::ZERO, None)
                 .await
                 .unwrap(),
-            RuntimeEvent::Key(KeyInput::Enter)
-        );
+            RoundInput::Terminal(RuntimeEvent::Key(KeyInput::Enter))
+        ));
     }
 
     #[test]
@@ -2088,7 +2135,7 @@ mod tests {
                 &mut self.state,
                 &mut self.session,
                 &self.attachment,
-                phi_sdk::turn::SubmissionDispatch::FollowUp,
+                Some(phi_sdk::turn::SubmissionDispatch::FollowUp),
                 None,
             )
             .await;
@@ -2299,33 +2346,104 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn terminal_submission_projects_once_after_commit() {
-        let root = std::env::temp_dir().join(format!("phi-input-view-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&root).unwrap();
+    async fn startup_input_precedes_terminal_steer() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+
+        let root = tempfile::tempdir_in("/tmp").unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut ui = create_cancellation_ui(&root, listener.local_addr().unwrap(), 0).await;
-        ui.submit("terminal input").await;
+        let mut ui = create_cancellation_ui(root.path(), listener.local_addr().unwrap(), 0).await;
+        std::fs::write(root.path().join("notes.md"), "attached startup notes").unwrap();
+        let prompt = crate::cli::prepare_cli_turn(
+            &["@notes.md".into(), "startup input".into()],
+            root.path(),
+            phi_sdk::lifecycle::UserPromptSubmitSource::Interactive,
+        )
+        .unwrap();
+        let mut startup_turn = Some(prompt);
+        let mut events = futures_util::stream::iter([Ok(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )))]);
+        let RoundInput::Startup(prompt) =
+            next_round_input(&mut startup_turn, &mut events, Duration::ZERO, None)
+                .await
+                .unwrap()
+        else {
+            panic!("startup input must precede a waiting Enter");
+        };
+        let text = prompt.prompt.clone();
+        submit_prompt(
+            prompt,
+            text.clone(),
+            text,
+            &mut ui.state,
+            &mut ui.session,
+            &ui.attachment,
+            None,
+            None,
+        )
+        .await;
+        ui.drain_until(|ui| ui.state.conversation.run_status_view().active)
+            .await;
+        let transcript = ui.attachment.transcript().await.unwrap();
+        let saved = serde_json::to_string(&transcript.entries).unwrap();
+        assert_eq!(saved.matches("startup input").count(), 1);
+        assert!(saved.contains("attached startup notes"));
+        ui.state.editor.insert("terminal steer");
+        let RoundInput::Terminal(event) =
+            next_round_input(&mut startup_turn, &mut events, Duration::ZERO, None)
+                .await
+                .unwrap()
+        else {
+            panic!("startup input must be consumed only once");
+        };
+        let UiAction::Submit {
+            query_prompt,
+            display,
+            editor_submission: Some((_, dispatch)),
+        } = handle_terminal_event(&mut ui.state, &mut None, &Default::default(), event).unwrap()
+        else {
+            panic!("waiting Enter must still reach the editor after startup admission");
+        };
+        submit_prompt(
+            phi_sdk::turn::TurnPrompt {
+                prompt: query_prompt.user_prompt.clone(),
+                source: phi_sdk::lifecycle::UserPromptSubmitSource::Interactive,
+                injected_context: query_prompt.injected_context,
+                images: query_prompt.images,
+                tool_policy: query_prompt.tool_policy,
+            },
+            display,
+            query_prompt.user_prompt,
+            &mut ui.state,
+            &mut ui.session,
+            &ui.attachment,
+            Some(dispatch),
+            None,
+        )
+        .await;
+        assert_eq!(ui.state.queued_submissions.len(), 1);
+        assert_eq!(ui.state.queued_submissions[0].prompt, "terminal steer");
+        assert_eq!(
+            ui.state.queued_submissions[0].dispatch,
+            phi_sdk::turn::SubmissionDispatch::Steer
+        );
+        cancel_run(&ui.attachment, &mut ui.state).await;
         ui.drain_until(|ui| {
-            ui.state
-                .conversation
-                .blocks
-                .iter()
-                .any(|block| matches!(&block.block.body, BlockBody::Text(text) if text == "terminal input"))
+            !ui.state.conversation.run_status_view().active
+                && ui.state.queued_submissions.is_empty()
         })
         .await;
-        let input_count = ui
-            .state
-            .conversation
-            .blocks
-            .iter()
-            .filter(|block| matches!(&block.block.body, BlockBody::Text(text) if text == "terminal input"))
-            .count();
-        assert_eq!(input_count, 1);
+        let transcript = ui.attachment.transcript().await.unwrap();
+        assert!(
+            !serde_json::to_string(&transcript.entries)
+                .unwrap()
+                .contains("terminal steer")
+        );
         ui.sessions
             .shutdown(phi_sdk::lifecycle::SessionEndReason::Quit)
             .await
             .unwrap();
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

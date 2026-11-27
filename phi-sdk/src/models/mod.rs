@@ -145,7 +145,10 @@ pub fn available_providers(
             push_if_available(&mut providers, provider);
         }
     }
-    for name in cfg.custom_providers.keys() {
+    // Stabilize scoped model fallback without changing current or built-in provider priority.
+    let mut custom_providers: Vec<_> = cfg.custom_providers.keys().collect();
+    custom_providers.sort_unstable();
+    for name in custom_providers {
         if crate::provider::api_key_available(name, cfg) {
             push_if_available(&mut providers, name);
         }
@@ -202,5 +205,44 @@ fn cost_for_tokens(tokens: u64, price_per_million: f64) -> f64 {
 fn push_if_available(providers: &mut Vec<String>, provider: &str) {
     if !provider.is_empty() && !providers.iter().any(|known| known == provider) {
         providers.push(provider.to_string());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::CustomProviderConfig;
+    use crate::provider::ProviderApi;
+
+    #[test]
+    fn custom_provider_order_is_stable() {
+        let catalog = ModelCatalog::empty();
+        let expected = [
+            "zeta", "alpha", "beta", "delta", "epsilon", "eta", "gamma", "theta",
+        ];
+        let config = RuntimeConfig {
+            custom_providers: expected
+                .into_iter()
+                .rev()
+                .map(|name| {
+                    (
+                        name.to_owned(),
+                        CustomProviderConfig {
+                            api: ProviderApi::OpenAiCodexResponses,
+                            base_url: None,
+                            api_key: None,
+                        },
+                    )
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let providers = available_providers(&catalog, &config, "zeta");
+        assert_eq!(providers.first().map(String::as_str), Some("zeta"));
+        let custom: Vec<_> = providers
+            .iter()
+            .filter(|name| config.custom_providers.contains_key(*name))
+            .collect();
+        assert_eq!(custom, expected);
     }
 }

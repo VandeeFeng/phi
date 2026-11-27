@@ -9,7 +9,7 @@ Architecture: [application](../docs/design-interactive.md), [runtime boundaries]
 ## Code map
 
 - `src/main.rs` — configuration, concrete capability composition, mode dispatch and process finalization.
-- `src/cli/` — flags/precedence, pre-Agent Resume, config/list commands, print adapter and gateway composition.
+- `src/cli/` — flags/precedence, first-turn attachment preparation, pre-Agent Resume, config/list commands, print adapter and gateway composition.
 - `src/cli/web.rs` — gateway discovery/process lifecycle, browser opening and frontend setup.
 - `src/runtime/gateway.rs` — gateway host Session bindings and polling-based TUI access, submissions and permission persistence.
 - `src/rpc/` — strict tagged JSONL messages, bounded I/O, controls, observations and RPC lifecycle; sibling of `interactive/`, not beneath CLI parsing.
@@ -65,6 +65,7 @@ Architecture: [application](../docs/design-interactive.md), [runtime boundaries]
 ## Configuration, Session and persistence
 
 - Keep CLI precedence explicit; settings changes require parsing, defaults, validation and runtime/UI wiring.
+- Runtime preparation resolves `--models` against the SDK's ordered model catalog candidates. The scope feeds fresh startup and the TUI model picker. CLI tool filters feed SDK runtime availability. See [CLI input and filters](../docs/design-interactive.md#cli-input-filters-and-diagnostics).
 - SDK builtin configuration belongs to `RuntimeConfig.extensions`. Preparation resolves exclusions after CLI/runtime overrides and before resource preparation; `ExtensionConfig::is_enabled` determines effective builtin enablement. Settings files define an `extensions` selection array and top-level Memory/Codemode blocks; SettingsManager owns scoped merging.
 - Follow [settings ownership](../docs/design-interactive.md#settings-ownership): share one SettingsManager across application/resource consumers for the prepared scope. Keep raw global/project settings alongside merged settings; queries use memory only. Resource consumers reject missing managers/scope mismatches, never load settings as fallback.
 - Application owns Hook workspace trust; SettingsManager alone validates and persists it. Pass captured declarations and policy into SDK candidate preparation, never execute hooks in mode adapters. Agent permissions never substitute for workspace or Lua source trust. See [Hook trust design](../docs/design-hook.md#workspace-trust-and-process-authority).
@@ -110,6 +111,7 @@ Architecture: [application](../docs/design-interactive.md), [runtime boundaries]
 - Commands/components/background tasks never write directly to terminal. Use typed effects/channels and render in the main loop. Initial diagnostics go to stderr before terminal entry; protocol stdout is framing-only.
 - Use TuiRuntime focus/contexts/overlays/invalidation, TerminalGuard and explicit root Frame. Widgets emit typed UiAction; controllers retain reply authority. Preserve editor/overlay state during recovery.
 - Keep terminal input event-driven and single-owner; never mix stream consumption with synchronous terminal reads. Release input before terminal restoration. Clipboard reads run separately; pasted image paths do not grant tool access.
+- The standalone TUI consumes the prepared CLI turn once before polling terminal input. Submit it through interactive prompt routing; only editor submissions can trigger Shell commands.
 - Paint input mutations before the next observation round. Passive child/activity/catalog reads must not suspend input turns; cancel obsolete reads and reject stale-target results.
 - Separate observation freshness from visible invalidation: hidden data changes alone do not repaint the selected conversation or closed panels. See [event-loop design](../docs/design-interactive.md#interactive-event-loop).
 - MCP and Lua are always compiled; configuration controls loading/activation. Do not make phi-tui depend on SDK or application.

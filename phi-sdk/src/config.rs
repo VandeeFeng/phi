@@ -208,6 +208,10 @@ pub struct RuntimeConfig {
     pub max_tokens: Option<u64>,
     pub temperature: Option<f64>,
     pub no_tools: Option<bool>,
+    /// Runtime-wide tool allowlist by name or `*` pattern; `None` keeps catalog defaults.
+    pub selected_tools: Option<Vec<String>>,
+    /// Runtime-wide tool exclusions by name or `*` pattern; take precedence over selection.
+    pub excluded_tools: Vec<String>,
     pub images: ImageSettings,
     /// Forces new delegations to background without changing admitted work.
     pub agent_background: bool,

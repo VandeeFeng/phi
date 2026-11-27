@@ -245,10 +245,58 @@ impl<'de> serde::de::Visitor<'de> for RulesVisitor<'_> {
     }
 }
 
+#[derive(Clone, Default)]
+struct ToolSelection {
+    selected: Option<HashSet<String>>,
+    excluded: HashSet<String>,
+}
+
+impl ToolSelection {
+    fn new(selected: Option<&[String]>, excluded: &[String]) -> Self {
+        Self {
+            selected: selected.map(|names| names.iter().map(canonical_tool_name).collect()),
+            excluded: excluded.iter().map(canonical_tool_name).collect(),
+        }
+    }
+
+    fn allows(&self, matches: impl Fn(&HashSet<String>) -> bool) -> bool {
+        !matches(&self.excluded) && self.selected.as_ref().is_none_or(matches)
+    }
+
+    fn allows_runtime(&self, tool_name: &str) -> bool {
+        self.allows(|entries| {
+            entries.contains(tool_name)
+                || entries
+                    .iter()
+                    .any(|entry| matches_tool_pattern(entry, tool_name))
+        })
+    }
+}
+
+fn matches_tool_pattern(pattern: &str, tool_name: &str) -> bool {
+    let Some((prefix, rest)) = pattern.split_once('*') else {
+        return false;
+    };
+    let (middle, suffix) = rest.rsplit_once('*').unwrap_or(("", rest));
+    let Some(mut remaining) = tool_name
+        .strip_prefix(prefix)
+        .and_then(|name| name.strip_suffix(suffix))
+    else {
+        return false;
+    };
+    for part in middle.split('*').filter(|part| !part.is_empty()) {
+        let Some((_, rest)) = remaining.split_once(part) else {
+            return false;
+        };
+        remaining = rest;
+    }
+    true
+}
+
 #[derive(Clone)]
 pub(super) struct ToolAvailabilityPolicy {
-    selected_tools: Option<HashSet<String>>,
-    excluded_tools: HashSet<String>,
+    agent: ToolSelection,
+    runtime: ToolSelection,
     mode_excluded_tools: HashSet<String>,
     pub(super) globally_disabled: bool,
 }
@@ -256,21 +304,19 @@ pub(super) struct ToolAvailabilityPolicy {
 impl ToolAvailabilityPolicy {
     pub(super) fn new(globally_disabled: bool) -> Self {
         Self {
-            selected_tools: None,
-            excluded_tools: HashSet::new(),
+            agent: ToolSelection::default(),
+            runtime: ToolSelection::default(),
             mode_excluded_tools: HashSet::new(),
             globally_disabled,
         }
     }
 
-    pub(super) fn set_agent_policy(
-        &mut self,
-        selected: Option<Vec<String>>,
-        excluded: Vec<String>,
-    ) {
-        self.selected_tools =
-            selected.map(|tools| tools.into_iter().map(canonical_tool_name).collect());
-        self.excluded_tools = excluded.into_iter().map(canonical_tool_name).collect();
+    pub(super) fn set_agent_policy(&mut self, selected: Option<&[String]>, excluded: &[String]) {
+        self.agent = ToolSelection::new(selected, excluded);
+    }
+
+    pub(super) fn set_runtime_policy(&mut self, selected: Option<&[String]>, excluded: &[String]) {
+        self.runtime = ToolSelection::new(selected, excluded);
     }
 
     pub(super) fn set_mode(&mut self, mode: AgentMode) {
@@ -285,13 +331,16 @@ impl ToolAvailabilityPolicy {
         tool_name: &str,
         governance: &ResolvedToolGovernance,
     ) -> bool {
-        if self.globally_disabled || self.mode_excluded_tools.contains(tool_name) {
+        if self.globally_disabled
+            || self.mode_excluded_tools.contains(tool_name)
+            || !self.runtime.allows_runtime(tool_name)
+        {
             return false;
         }
         match governance {
             ResolvedToolGovernance::Phi { owner } => {
                 let _ = owner;
-                self.is_selected(tool_name)
+                self.agent.allows(|names| names.contains(tool_name))
             }
             ResolvedToolGovernance::Delegated {
                 owner,
@@ -302,14 +351,6 @@ impl ToolAvailabilityPolicy {
                 authority.is_available(capability)
             }
         }
-    }
-
-    fn is_selected(&self, tool_name: &str) -> bool {
-        !self.excluded_tools.contains(tool_name)
-            && self
-                .selected_tools
-                .as_ref()
-                .is_none_or(|selected| selected.contains(tool_name))
     }
 }
 
@@ -322,6 +363,23 @@ mod policy_tests {
     struct Header {
         #[serde(default, rename = "allowed-tools")]
         tools: ToolRules,
+    }
+
+    #[test]
+    fn runtime_patterns_match_entire_tool_name() {
+        for (pattern, name, expected) in [
+            ("*", "Bash", true),
+            ("B**a*h", "Bash", true),
+            ("Read*", "Read", true),
+            ("Read*", "myRead", false),
+            ("*Read", "ReadMore", false),
+            ("B*sh", "bash", false),
+            ("aa*aa", "aaa", false),
+            ("mcp.*?", "mcp.read?", true),
+            ("mcp.*?", "mcp.read", false),
+        ] {
+            assert_eq!(matches_tool_pattern(pattern, name), expected, "{pattern}");
+        }
     }
 
     #[test]

@@ -401,7 +401,7 @@ mod tests {
                 &mut state,
                 &mut session,
                 &attachment,
-                phi_sdk::turn::SubmissionDispatch::Steer,
+                Some(phi_sdk::turn::SubmissionDispatch::Steer),
                 directed,
             )
             .await;
@@ -446,7 +446,7 @@ mod tests {
                     &mut state,
                     &mut session,
                     &attachment,
-                    phi_sdk::turn::SubmissionDispatch::Steer,
+                    Some(phi_sdk::turn::SubmissionDispatch::Steer),
                     None,
                 ),
                 async {

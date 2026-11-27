@@ -5,7 +5,7 @@ use crate::session::Session;
 use phi_sdk::extension::memory::MemoryContextKind;
 use phi_sdk::hooks::HookNotice;
 use phi_sdk::transcript::ContextSource;
-use phi_sdk::turn::{DirectedDelegation, SubmissionDisposition, TurnPrompt};
+use phi_sdk::turn::{DirectedDelegation, SubmissionDispatch, SubmissionDisposition, TurnPrompt};
 use phi_tui::NotifyKind;
 
 pub(in crate::interactive) fn project_hook_notice(state: &mut UiState, notice: HookNotice) {
@@ -78,7 +78,7 @@ pub(in crate::interactive) async fn submit_prompt(
     state: &mut UiState,
     session: &mut Session,
     client: &AgentAttachment,
-    dispatch: phi_sdk::turn::SubmissionDispatch,
+    dispatch: Option<SubmissionDispatch>,
     directed: Option<DirectedDelegation>,
 ) {
     let foreground_overridden = state.features.agent_mentions
@@ -86,14 +86,14 @@ pub(in crate::interactive) async fn submit_prompt(
             constraint.mode == Some(phi_sdk::agent_manager::DelegationMode::Foreground)
         })
         && client.background_required().unwrap_or(false);
-    let observed_workflows = if state.features.workflow_observation {
-        state.workflows.observed_runs(client)
-    } else {
-        Default::default()
-    };
-    let submission = match directed {
-        Some(constraint) => client.submit_directed(turn_prompt, constraint).await,
-        None => client.dispatch(turn_prompt, dispatch).await,
+    let observed_workflows = state
+        .features
+        .workflow_observation
+        .then(|| state.workflows.observed_runs(client));
+    let submission = match (directed, dispatch) {
+        (Some(constraint), _) => client.submit_directed(turn_prompt, constraint).await,
+        (None, Some(dispatch)) => client.dispatch(turn_prompt, dispatch).await,
+        (None, None) => client.submit(turn_prompt).await,
     };
     let submission = match submission {
         Ok(submission) => submission,
@@ -108,13 +108,19 @@ pub(in crate::interactive) async fn submit_prompt(
     for notice in submission.notices {
         project_hook_notice(state, notice);
     }
-    let (accepted_prompt, queued) = match submission.disposition {
-        SubmissionDisposition::Started { prompt, .. } => (prompt, None),
+    let queued = match submission.disposition {
+        SubmissionDisposition::Started { .. } => None,
         SubmissionDisposition::Queued {
             submission_id,
             dispatch,
             prompt,
-        } => (prompt, Some((submission_id, dispatch))),
+        } => Some(state::QueuedSubmissionView {
+            submission_id,
+            prompt,
+            display: display_prompt,
+            editor_prompt,
+            dispatch,
+        }),
         SubmissionDisposition::Handled { reason } => {
             if let Some(reason) = reason {
                 state.notify(NotifyKind::Info, reason);
@@ -122,7 +128,7 @@ pub(in crate::interactive) async fn submit_prompt(
             return;
         }
     };
-    if state.features.workflow_observation {
+    if let Some(observed_workflows) = observed_workflows {
         state.workflows.dismiss_settled(client, &observed_workflows);
     }
     if foreground_overridden {
@@ -134,20 +140,12 @@ pub(in crate::interactive) async fn submit_prompt(
     if let Ok(transcript) = client.transcript().await {
         sync_transcript_projection(session, &mut state.conversation, &transcript);
     }
-    if let Some((submission_id, dispatch)) = queued {
-        state
-            .queued_submissions
-            .push_back(state::QueuedSubmissionView {
-                submission_id,
-                prompt: accepted_prompt,
-                display: display_prompt,
-                editor_prompt,
-                dispatch,
-            });
-        return;
+    if let Some(queued) = queued {
+        state.queued_submissions.push_back(queued);
+    } else if dispatch.is_some() {
+        state.conversation.reset_live_assistant_display();
+        state.conversation.reset_live_reasoning();
     }
-    state.conversation.reset_live_assistant_display();
-    state.conversation.reset_live_reasoning();
 }
 
 pub(in crate::interactive) async fn edit_queued_messages(
@@ -269,7 +267,7 @@ mod tests {
             &mut state,
             &mut session,
             &client,
-            SubmissionDispatch::Steer,
+            Some(SubmissionDispatch::Steer),
             None,
         )
         .await;
@@ -304,7 +302,7 @@ mod tests {
                 &mut state,
                 &mut session,
                 &client,
-                dispatch,
+                Some(dispatch),
                 None,
             )
             .await;
@@ -360,7 +358,7 @@ mod tests {
             &mut state,
             &mut session,
             &client,
-            SubmissionDispatch::FollowUp,
+            Some(SubmissionDispatch::FollowUp),
             None,
         )
         .await;
@@ -573,7 +571,7 @@ mod tests {
                     &mut state,
                     &mut session,
                     &attachment,
-                    phi_sdk::turn::SubmissionDispatch::Steer,
+                    Some(phi_sdk::turn::SubmissionDispatch::Steer),
                     Some(DirectedDelegation {
                         agent: agent.into(),
                         mode,

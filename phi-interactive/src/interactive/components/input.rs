@@ -133,6 +133,8 @@ fn hint_text(values: &[&str], selected: Option<usize>) -> String {
 pub(crate) struct QueryPrompt {
     pub user_prompt: String,
     pub injected_context: Vec<phi_sdk::turn::InjectedContext>,
+    pub images: Vec<phi_sdk::turn::ImageInput>,
+    pub tool_policy: phi_sdk::turn::TurnToolPolicy,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -294,8 +296,7 @@ pub(crate) enum UiAction {
     Submit {
         query_prompt: QueryPrompt,
         display: String,
-        history_entry: EditorHistoryEntry,
-        dispatch: phi_sdk::turn::SubmissionDispatch,
+        editor_submission: Option<(EditorHistoryEntry, phi_sdk::turn::SubmissionDispatch)>,
     },
     Pick(String),
     DeletePick(String),
@@ -1084,10 +1085,11 @@ fn submit(
                 })
                 .into_iter()
                 .collect(),
+            images: Vec::new(),
+            tool_policy: Default::default(),
         },
         display,
-        history_entry,
-        dispatch,
+        editor_submission: Some((history_entry, dispatch)),
     })
 }
 

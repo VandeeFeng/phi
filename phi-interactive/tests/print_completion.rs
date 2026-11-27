@@ -199,6 +199,147 @@ end)"#,
 }
 
 #[tokio::test]
+async fn print_sends_cli_attachments_in_the_first_request() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let directory = TestDirectory::new(
+        listener.local_addr().unwrap(),
+        json!({"no_tools":true,"memory":{"enabled":false}}),
+    );
+    let models_path = directory.0.join("config/models.json");
+    let mut models: Value = serde_json::from_slice(&std::fs::read(&models_path).unwrap()).unwrap();
+    models["providers"]["local"]["models"]["test"]["input"] = json!(["text", "image"]);
+    std::fs::write(models_path, models.to_string()).unwrap();
+    std::fs::write(
+        directory.0.join("notes with spaces.md"),
+        "\u{feff}CLI attachment body",
+    )
+    .unwrap();
+    let image = directory.0.join("screen without extension");
+    image::RgbImage::new(2, 1)
+        .save_with_format(&image, image::ImageFormat::Bmp)
+        .unwrap();
+    let child = directory
+        .command()
+        .args([
+            "@~/notes with spaces.md",
+            &format!("@{}", image.display()),
+            "compare @literal",
+        ])
+        .spawn()
+        .unwrap();
+    let served = tokio::spawn(async move {
+        let (mut connection, _) = listener.accept().await.unwrap();
+        let request = read_request(&mut connection).await;
+        let chunk = json!({"id":"completion","model":"test","choices":[{"delta":{"content":"attachments received"},"finish_reason":"stop"}]});
+        let body = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+        connection.write_all(format!("HTTP/1.1 {HTTP_STATUS_OK}\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+        request
+    });
+    let output = tokio::time::timeout(PROCESS_TIMEOUT, child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("attachments received"));
+    let request = served.await.unwrap();
+    let user = request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "user")
+        .collect::<Vec<_>>();
+    let [message] = user.as_slice() else {
+        panic!("expected one user message")
+    };
+    let content = message["content"].to_string();
+    assert!(content.contains("delegate inspection compare @literal"));
+    assert!(content.contains("CLI attachment body") && !content.contains('\u{feff}'));
+    assert!(content.contains("data:image/png;base64,iVBORw0KGgo"));
+}
+
+#[tokio::test]
+async fn print_applies_cli_tool_selection_and_exclusion() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let directory = TestDirectory::new(
+        listener.local_addr().unwrap(),
+        json!({"memory":{"enabled":false}}),
+    );
+    let child = directory
+        .command()
+        .args([
+            "--tools",
+            "read, bash, grep, Glo*, basch",
+            "--exclude-tools",
+            "G*ep, basch, missing*",
+            "--models",
+            "missing-model*",
+            "--thinking",
+            "hgh",
+        ])
+        .spawn()
+        .unwrap();
+    let (mut connection, _) = tokio::time::timeout(PROCESS_TIMEOUT, listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let request = tokio::time::timeout(PROCESS_TIMEOUT, read_request(&mut connection))
+        .await
+        .unwrap();
+    let names = request["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["function"]["name"].as_str().unwrap())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(names, ["Bash", "Glob", "Read"].into_iter().collect());
+    let system = request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "system")
+        .unwrap()["content"]
+        .to_string();
+    assert!(system.contains("Use Read") && system.contains("Use Glob"));
+    assert!(!system.contains("Use Grep"));
+    let chunk = json!({"id":"completion","model":"test","choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]});
+    let body = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+    connection.write_all(format!("HTTP/1.1 {HTTP_STATUS_OK}\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+    let output = tokio::time::timeout(PROCESS_TIMEOUT, child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("No models match pattern \"missing-model*\""));
+    assert!(stderr.contains("Invalid thinking level \"hgh\""));
+    assert!(!stderr.contains("basch") && !stderr.contains("missing*"));
+}
+
+#[tokio::test]
+async fn print_requires_model_with_explicit_provider() {
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_phi"))
+        .args([
+            "--print",
+            "--provider",
+            "chatgpt",
+            "--models",
+            "openai-codex/*",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("required arguments were not provided"));
+    assert!(stderr.contains("--model <MODEL>"));
+}
+
+#[tokio::test]
 async fn restored_session_reads_target_directory_settings() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let directory = TestDirectory::new(

@@ -132,7 +132,8 @@ pub(crate) fn model_reasoning(
 
 async fn build_tool_registry(build: ToolBuildContext<'_>) -> anyhow::Result<ToolRegistry> {
     let no_tools = build.options.no_tools;
-    let mode = build.cfg.agent_mode;
+    let config = build.cfg;
+    let mode = config.agent_mode;
     let codemode = build.cfg.extensions.codemode.clone();
     let permission = build.permission.clone();
     let mcp_manager = build.mcp_manager.cloned();
@@ -145,6 +146,7 @@ async fn build_tool_registry(build: ToolBuildContext<'_>) -> anyhow::Result<Tool
     }
     Ok(catalog
         .build()?
+        .with_runtime_policy(config)
         .with_mode(mode)
         .with_codemode_config(codemode)
         .with_mcp_manager(mcp_manager))
