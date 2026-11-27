@@ -100,6 +100,7 @@ impl RpcProcess {
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &root)
+            .env("TMPDIR", &root)
             .env("PHI_CONFIG_DIR", config)
             .env("PHI_SESSION_DIR", root.join("sessions"))
             .env("PHI_AUTH_DIR", root.join("auth"))
@@ -522,7 +523,7 @@ fn initialization_validates_intent_and_never_admits_a_second_root() {
     assert!(process.finish().0.success());
 }
 
-fn background_bash(process: &mut RpcProcess, provider: &Provider) -> PathBuf {
+fn background_bash(process: &mut RpcProcess, provider: &Provider) {
     process.input("bash", "immediate", "run a background command");
     process.until("admission");
     provider.request();
@@ -542,9 +543,11 @@ fn background_bash(process: &mut RpcProcess, provider: &Provider) -> PathBuf {
     )
     .unwrap();
     assert_eq!(receipt["status"], "background_started");
+    assert!(receipt["execution_id"].is_string());
+    assert_eq!(receipt["completion"], "resume");
+    assert!(receipt.get("output_path").is_none());
     provider.response("command launched");
     process.until("outcome");
-    PathBuf::from(receipt["output_path"].as_str().unwrap())
 }
 
 #[test]
@@ -552,7 +555,7 @@ fn eof_waits_for_background_bash_and_its_completion_turn() {
     let provider = Provider::start();
     let mut process = RpcProcess::with_provider(OutputMode::Read, &provider.url(), Tools::Enabled);
     process.initialize();
-    let output = background_bash(&mut process, &provider);
+    background_bash(&mut process, &provider);
     drop(process.child.stdin.take());
     let deadline = Instant::now() + Duration::from_millis(200);
     while Instant::now() < deadline {
@@ -580,7 +583,6 @@ fn eof_waits_for_background_bash_and_its_completion_turn() {
     assert_eq!(process.until("closed")["status"], "completed");
     assert!(process.root.join("project/completed").exists());
     assert!(process.finish().0.success());
-    std::fs::remove_file(output).unwrap();
 }
 
 #[test]
@@ -588,11 +590,10 @@ fn cancel_close_stops_background_bash_without_a_completion_turn() {
     let provider = Provider::start();
     let mut process = RpcProcess::with_provider(OutputMode::Read, &provider.url(), Tools::Enabled);
     process.initialize();
-    let output = background_bash(&mut process, &provider);
+    background_bash(&mut process, &provider);
     assert_eq!(process.close("cancel")["status"], "cancelled");
     assert!(!process.root.join("project/completed").exists());
     assert!(process.finish().0.success());
-    std::fs::remove_file(output).unwrap();
 }
 
 #[test]

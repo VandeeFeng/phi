@@ -14,7 +14,9 @@ pub(crate) use agent::{
     AgentArgs, AgentManagementArgs, AgentToolOutput, AgentToolRequest, AgentToolSender,
 };
 pub use bash::BashTool;
-pub(crate) use bash::run_managed_bash;
+pub(crate) use bash::{
+    BashOutputTail, BashRunEnd, ManagedBashOutput, read_bash_log_tail, run_managed_bash,
+};
 pub use edit::EditTool;
 pub use glob::GlobTool;
 pub use grep::GrepTool;

@@ -1,9 +1,12 @@
 use std::time::{Duration, Instant};
 
-use phi_sdk::tools::{NestedCallStatus, NestedToolCall, ToolDisplay, ToolResultDetails};
+use phi_sdk::tools::{
+    NestedCallStatus, NestedToolCall, ToolDisplay, ToolOutputDetails, ToolOutputTruncation,
+    ToolResultDetails,
+};
 use phi_tui::{
     BlockBody, BlockExpansion, BlockRole, BlockStatus, BlockText, DiffView, ImageBlock, NotifyKind,
-    NotifyMessage, StyledLine, ThemeColor, TranscriptBlock,
+    NotifyMessage, OutputPreview, StyledLine, ThemeColor, TranscriptBlock,
 };
 
 use super::conversation::{
@@ -16,6 +19,31 @@ use super::format::{
 };
 
 const TOOL_BODY_INDENT: &str = "   ";
+const BYTES_PER_KILOBYTE: f64 = 1024.0;
+
+fn bash_output_notice(details: &ToolOutputDetails) -> Option<String> {
+    let byte_warning = |retained_lines: usize, limit: usize| {
+        format!(
+            "Truncated: {retained_lines} lines shown ({:.1}KB limit)",
+            limit as f64 / BYTES_PER_KILOBYTE
+        )
+    };
+    let reason = match details.truncation? {
+        ToolOutputTruncation::Lines { retained_lines, .. } => format!(
+            "Truncated: showing {retained_lines} of {} lines",
+            details.total_lines
+        ),
+        ToolOutputTruncation::Bytes {
+            limit,
+            retained_lines,
+        } => byte_warning(retained_lines, limit),
+        ToolOutputTruncation::PartialLine { limit, .. } => byte_warning(1, limit),
+    };
+    Some(match details.full_output_path.as_deref() {
+        Some(path) => format!("[Full output: {}. {reason}]", path.display()),
+        None => format!("[{reason}]"),
+    })
+}
 
 fn elapsed_label(started_at: Instant, now: Instant) -> String {
     format!(
@@ -313,8 +341,10 @@ impl ConversationView {
                 title_suffix: None,
                 input: None,
                 body: BlockBody::Prompt(text.into()),
+                output_notice: None,
                 footer: None,
                 expansion: BlockExpansion::Collapsed,
+                output_preview: OutputPreview::Summary,
                 status: BlockStatus::Idle,
                 indent: 0,
             },
@@ -350,8 +380,10 @@ impl ConversationView {
                 title_suffix: None,
                 input: None,
                 body,
+                output_notice: None,
                 footer: None,
                 expansion: BlockExpansion::Fixed,
+                output_preview: OutputPreview::Summary,
                 status: BlockStatus::Idle,
                 indent: 0,
             },
@@ -390,8 +422,10 @@ impl ConversationView {
                 title_suffix: None,
                 input: None,
                 body: BlockBody::Thinking(text.into()),
+                output_notice: None,
                 footer: None,
                 expansion: BlockExpansion::Collapsed,
+                output_preview: OutputPreview::Summary,
                 status,
                 indent,
             },
@@ -411,8 +445,10 @@ impl ConversationView {
                 title_suffix: None,
                 input: None,
                 body: BlockBody::Output(BlockText::from(output.into())),
+                output_notice: None,
                 footer: None,
                 expansion: BlockExpansion::Collapsed,
+                output_preview: OutputPreview::Summary,
                 status,
                 indent: 0,
             },
@@ -574,16 +610,18 @@ impl ConversationView {
             input,
         } = self.resolve_tool_header(&name, &args, display);
         let title_suffix = display.title_suffix.clone();
+        let is_bash = name.eq_ignore_ascii_case("bash");
         let view = ToolBlockMeta {
             name: name.clone(),
             args,
             display,
             display_source: source,
-            tool_timer: name
-                .eq_ignore_ascii_case("bash")
-                .then_some(ToolTimer::Pending),
+            tool_timer: is_bash.then_some(ToolTimer::Pending),
         };
         let mut block = TranscriptBlock::output(title);
+        if is_bash {
+            block.output_preview = OutputPreview::Tail;
+        }
         block.input = input;
         block.title_suffix = title_suffix;
         block.set_expanded(view.display.expand || name == "Edit");
@@ -696,10 +734,9 @@ impl ConversationView {
         is_error: bool,
         details: Option<&ToolResultDetails>,
     ) {
+        let output_details = details.and_then(|details| details.output.as_ref());
         if !is_error
-            && details
-                .and_then(|details| details.output.as_ref())
-                .is_none()
+            && output_details.is_none()
             && let Some(meta) = self.tool_block_meta.get(&block_id)
             && meta.name.eq_ignore_ascii_case("bash")
             && let Ok(args) = serde_json::from_str::<serde_json::Value>(&meta.args)
@@ -727,7 +764,7 @@ impl ConversationView {
         if let Some(diff) = details.and_then(|details| details.diff.as_ref()) {
             self.set_tool_diff_view_status(block_id, tool_diff_view(diff), status);
         } else {
-            self.set_result_output(block_id, output.into(), status);
+            self.set_tool_output(block_id, output, status, output_details);
         }
         if let Some(calls) = details.and_then(|details| details.nested_calls.as_ref()) {
             for call in &calls.calls {
@@ -902,14 +939,21 @@ impl ConversationView {
     pub(in crate::interactive) fn set_tool_output(
         &mut self,
         id: BlockId,
-        output: impl Into<String>,
+        output: &str,
+        status: BlockStatus,
+        details: Option<&ToolOutputDetails>,
     ) {
-        self.set_result_output(id, output.into(), BlockStatus::Success);
-    }
-
-    fn set_result_output(&mut self, id: BlockId, output: String, status: BlockStatus) {
         self.stop_bash_timer(id);
         let view = self.tool_block_meta.get(&id);
+        let bash_details =
+            details.filter(|_| view.is_some_and(|meta| meta.name.eq_ignore_ascii_case("bash")));
+        let notice = bash_details.and_then(bash_output_notice);
+        let output = match status {
+            BlockStatus::Success => bash_details
+                .and_then(|details| details.strip_truncation_notice(output))
+                .unwrap_or(output),
+            _ => output,
+        };
         let is_codemode = view.is_some_and(|view| view.name == "Codemode");
         let expand = self.blocks_expanded.unwrap_or_else(|| {
             if is_codemode {
@@ -921,9 +965,10 @@ impl ConversationView {
         let content = view
             .filter(|_| status == BlockStatus::Success)
             .and_then(|view| view.display.content.as_deref());
-        let output = content
-            .map(|content| format!("{content}\n{output}"))
-            .unwrap_or(output);
+        let output = content.map_or_else(
+            || output.to_owned(),
+            |content| format!("{content}\n{output}"),
+        );
         if let Some(block) = self.touch_block(id) {
             let body = if is_codemode {
                 codemode_output_body(&output)
@@ -931,6 +976,7 @@ impl ConversationView {
                 BlockBody::Output(output.into())
             };
             block.block.set_body(body);
+            block.block.set_output_notice(notice);
             block.block.set_expanded(expand);
             block.block.set_status(status);
         }
@@ -957,6 +1003,7 @@ impl ConversationView {
                 let expanded =
                     !matches!(block.block.body, BlockBody::Diff(_)) || block.block.is_expanded();
                 block.block.set_body(BlockBody::Diff(diff));
+                block.block.set_output_notice(None);
                 block.block.set_expanded(expanded);
             }
             block.block.set_status(status);
@@ -1254,6 +1301,33 @@ mod tests {
     }
 
     #[test]
+    fn collapsed_codemode_hides_short_diagnostics() {
+        let mut view = ConversationView::default();
+        let id = view.project_tool_block("Codemode", r#"{"code":"throw 1"}"#);
+        view.project_tool_result(
+            id,
+            "Script failed\n<script_error>\nboom\n</script_error>",
+            true,
+            None,
+        );
+        let rendered = view.materialize(phi_tui::TranscriptRenderRequest {
+            width: 100,
+            row_budget: 128,
+            projection_revision: view.projection_revision,
+            theme_revision: 0,
+            expansion_key_hint: Some("ctrl+o"),
+            text_expansion_row_limit: None,
+        });
+        assert!(
+            rendered
+                .lines
+                .iter()
+                .any(|line| line.text.contains("+4 lines"))
+        );
+        assert!(!rendered.lines.iter().any(|line| line.text.contains("boom")));
+    }
+
+    #[test]
     fn nested_calls_keep_identity_status_and_visibility_under_collapsed_script() {
         let mut state = ConversationView::default();
         let parent = state.project_tool_call_started(
@@ -1411,12 +1485,108 @@ mod tests {
     }
 
     #[test]
+    fn bash_renders_result_and_separate_truncation_notice() {
+        let mut view = ConversationView::default();
+        let id = view.project_tool_block("Bash", r#"{"command":"example"}"#);
+        let path = "/tmp/bash-output.log";
+        let output = format!(
+            "one\ntwo\nthree\nfour\nfive\n\n[Showing lines 6-10 of 10 (50.0KB limit). Full output: {path}]"
+        );
+        let mut details = ToolResultDetails {
+            output: Some(phi_sdk::tools::ToolOutputDetails {
+                total_bytes: 100_000,
+                total_lines: 10,
+                truncation: Some(ToolOutputTruncation::Bytes {
+                    limit: 50 * 1024,
+                    retained_lines: 5,
+                }),
+                full_output_path: Some(path.into()),
+                exit_code: 0,
+            }),
+            ..Default::default()
+        };
+        view.project_tool_result(id, &output, false, Some(&details));
+        let block = &view.block(id).unwrap().block;
+        assert!(
+            matches!(&block.body, BlockBody::Output(text) if text == "one\ntwo\nthree\nfour\nfive")
+        );
+        assert!(block.output_notice.is_some());
+
+        let failed_output = format!("{output}\n\nCommand exited with code 1");
+        details.output.as_mut().unwrap().exit_code = 1;
+        view.project_tool_result(id, &failed_output, true, Some(&details));
+        view.set_tool_footer(id, Some("Took 1.2s".into()));
+        let rendered = view.materialize(phi_tui::TranscriptRenderRequest {
+            width: 120,
+            row_budget: 128,
+            projection_revision: view.projection_revision,
+            theme_revision: 0,
+            expansion_key_hint: Some("ctrl+o"),
+            text_expansion_row_limit: None,
+        });
+        let lines = rendered
+            .lines
+            .iter()
+            .map(|line| line.text.trim())
+            .collect::<Vec<_>>();
+        let result_notice =
+            "[Showing lines 6-10 of 10 (50.0KB limit). Full output: /tmp/bash-output.log]";
+        let ui_notice =
+            "[Full output: /tmp/bash-output.log. Truncated: 5 lines shown (50.0KB limit)]";
+        assert_eq!(
+            &lines[lines.len() - 5..],
+            [
+                result_notice,
+                "",
+                "Command exited with code 1",
+                ui_notice,
+                "Took 1.2s"
+            ]
+        );
+        let block = &view.block(id).unwrap().block;
+        assert!(matches!(&block.body, BlockBody::Output(text) if text == failed_output.as_str()));
+        assert!(
+            rendered.lines[rendered.lines.len() - 2]
+                .segments
+                .iter()
+                .any(|segment| {
+                    segment.text().starts_with("[Full output:")
+                        && segment.color() == ThemeColor::Warning
+                })
+        );
+
+        let partial = details.output.as_mut().unwrap();
+        partial.exit_code = 0;
+        partial.truncation = Some(ToolOutputTruncation::PartialLine {
+            limit: 50 * 1024,
+            retained_bytes: 4,
+            original_bytes: 80 * 1024,
+        });
+        let partial_output =
+            format!("tail\n\n[Showing last 4B of line 10 (line is 80.0KB). Full output: {path}]");
+        view.project_tool_result(id, &partial_output, false, Some(&details));
+        let block = &view.block(id).unwrap().block;
+        assert!(matches!(&block.body, BlockBody::Output(text) if text == "tail"));
+        assert_eq!(
+            block.output_notice.as_deref(),
+            Some("[Full output: /tmp/bash-output.log. Truncated: 1 lines shown (50.0KB limit)]")
+        );
+
+        let complete = details.output.as_mut().unwrap();
+        complete.truncation = None;
+        view.project_tool_result(id, &output, false, Some(&details));
+        let block = &view.block(id).unwrap().block;
+        assert!(matches!(&block.body, BlockBody::Output(text) if text == output.as_str()));
+        assert!(block.output_notice.is_none());
+    }
+
+    #[test]
     fn bash_handoff_projects_effective_mode() {
         let shell_output = ToolResultDetails {
             output: Some(phi_sdk::tools::ToolOutputDetails {
                 total_bytes: 100,
                 total_lines: 1,
-                truncated: false,
+                truncation: None,
                 full_output_path: None,
                 exit_code: 0,
             }),
@@ -1485,6 +1655,7 @@ mod tests {
                 assert_eq!(block.input.as_deref(), expected_input);
                 assert_eq!(block.title_suffix.as_deref(), suffix);
                 assert_eq!(block.status, status);
+                assert_eq!(block.output_preview, OutputPreview::Tail);
                 assert!(matches!(&block.body, BlockBody::Output(text) if text == expected_output));
             }
         }
@@ -1680,7 +1851,7 @@ mod tests {
         state.buffer_first_block = Some(retained);
 
         assert!(state.toggle_all_collapsible_blocks());
-        state.set_tool_output(retained, "result");
+        state.set_tool_output(retained, "result", BlockStatus::Success, None);
         let future = state.project_tool_block("Read", "{}");
         assert!(!state.block_is_expanded(retired));
         assert!(state.block_is_expanded(retained));

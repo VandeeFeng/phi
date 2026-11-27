@@ -1361,13 +1361,13 @@ impl BashDetails {
             return Vec::new();
         }
         let execution = &self.command.execution;
-        let mut lines = vec![
-            StyledLine::new(
-                format!("{} · {}", status_label(execution.status), execution.command),
-                ThemeColor::Title,
-            ),
-            StyledLine::new(execution.output_path.display().to_string(), ThemeColor::Dim),
-        ];
+        let mut lines = vec![StyledLine::new(
+            format!("{} · {}", status_label(execution.status), execution.command),
+            ThemeColor::Title,
+        )];
+        if let Some(path) = &execution.output_path {
+            lines.push(StyledLine::new(path.display().to_string(), ThemeColor::Dim));
+        }
         let output = phi_tui::text::wrap(&self.output, usize::from(width.saturating_sub(4)));
         let budget = height.saturating_sub(6);
         let offset = self.offset.min(output.len().saturating_sub(budget));
@@ -1731,7 +1731,7 @@ mod tests {
                 mode,
                 completion: Default::default(),
                 status: BashStatus::Running,
-                output_path: std::path::PathBuf::from("/tmp").join(id),
+                output_path: None,
                 exit_code: None,
                 error: None,
             },
@@ -2371,7 +2371,7 @@ mod tests {
             let foreground_command = child_owned_commands.iter().find(|execution| execution.mode == BashMode::Foreground).unwrap();
             background_bash(&attachment, ordinary.instance_id().as_str(), &foreground_command.id, BashCompletion::Passive, &mut state).await;
             let scoped_backgrounded = state.bash_selector.is_none()
-                && child_attachment.snapshot().bash_executions.iter().any(|execution|
+                && child_attachment.activities().await.unwrap().bash_executions.iter().any(|(_, execution)|
                     execution.id == foreground_command.id && execution.mode == BashMode::Background);
             crate::interactive::overlays::close_active(&mut state);
             state.subagent_views.clear();
@@ -2423,15 +2423,17 @@ mod tests {
             assert_eq!(ended_views.len(), expected.len());
             for owner in [attachment.id(), foreground.instance_id()] {
                 for status in [BashStatus::Completed, BashStatus::Failed, BashStatus::Stopped] {
-                    assert!(ended_commands.iter().any(|(id, execution)| id == owner && execution.mode == BashMode::Background && execution.status == status));
                     assert!(ended_views.iter().any(|command| command.owner == owner.as_str() && command.execution.mode == BashMode::Background && command.execution.status == status));
                 }
             }
             assert!(stopped_details);
             assert_eq!(background_link.mode, Some(phi_sdk::agent_manager::DelegationMode::Background));
-            assert_eq!(child_commands.len(), 2);
+            assert_eq!(child_commands.len(), 1);
             assert_eq!(child_owned_commands.len(), 2);
-            assert!(child_commands.iter().all(|(owner, execution)| owner == ordinary.instance_id() && execution.status == BashStatus::Running));
+            let (owner, execution) = &child_commands[0];
+            assert_eq!(owner, ordinary.instance_id());
+            assert_eq!(execution.mode, BashMode::Background);
+            assert_eq!(execution.status, BashStatus::Running);
             assert!(scoped_selector);
             assert!(scoped_backgrounded);
             assert_eq!(scoped_handoff, phi_tui::InputOutcome::Action(UiAction::BackgroundBash {

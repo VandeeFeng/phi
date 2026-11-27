@@ -161,9 +161,6 @@ async fn bash_timing_excludes_permission_waiting_and_unstarted_calls() {
             assert!(timings.is_empty());
         }
         fixture.manager.shutdown().await.unwrap();
-        for execution in instance.snapshot().bash_executions {
-            let _ = std::fs::remove_file(execution.output_path);
-        }
         server.abort();
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -192,7 +189,7 @@ async fn restored_bash_history_is_passive_and_idempotent() {
                 mode: BashMode::Background,
                 completion: Default::default(),
                 status,
-                output_path: "/tmp/phi-recovery-output.log".into(),
+                output_path: None,
                 exit_code: (status == BashStatus::Completed).then_some(0),
                 error: None,
             };
@@ -204,8 +201,7 @@ async fn restored_bash_history_is_passive_and_idempotent() {
                     tool_name: "Bash".into(),
                     content: vec![crate::transcript::ContentBlock::Text {
                         metadata: None,
-                        text: json!({ "status": "background_started", "execution_id": execution.id,
-                            "output_path": execution.output_path })
+                        text: json!({ "status": "background_started", "execution_id": execution.id, "completion": execution.completion })
                         .to_string()
                         .into(),
                     }],
@@ -288,7 +284,7 @@ async fn restored_bash_history_respects_selected_branch_and_reset() {
             name: "phi_sdk.bash_execution".into(),
             data: json!({ "id": "old-execution", "turn_id": "old-turn", "tool_call_id": "old-call",
                 "command": "printf result", "mode": "background", "status": "running",
-                "output_path": "/tmp/phi-recovery-output.log", "exit_code": null, "error": null }),
+                "exit_code": null, "error": null }),
         });
         match boundary {
             "unselected" => {
@@ -334,13 +330,29 @@ async fn foreground_bash_json_output_is_not_a_launch_receipt() {
     let mut transcript = Transcript::new();
     transcript.append_entry(TranscriptEntryKind::Message {
         message: AgentMessage::ToolResult {
-            tool_call_id: "foreground-call".into(), provider_call_id: None, provider_item_id: None,
-            tool_name: "Bash".into(), is_error: false,
-            content: vec![ContentBlock::Text { metadata: None,  text: json!({ "status": "background_started",
-                "execution_id": "printed-not-launched", "output_path": "/tmp/not-a-real-execution" }).to_string().into() }],
-            details: Some(ToolResultDetails { diff: None, output: Some(ToolOutputDetails {
-                total_bytes: 100, total_lines: 1, truncated: false, full_output_path: None, exit_code: 0,
-            }), ..Default::default() }),
+            tool_call_id: "foreground-call".into(),
+            provider_call_id: None,
+            provider_item_id: None,
+            tool_name: "Bash".into(),
+            is_error: false,
+            content: vec![ContentBlock::Text {
+                metadata: None,
+                text: json!({ "status": "background_started",
+                "execution_id": "printed-not-launched", "completion": "resume" })
+                .to_string()
+                .into(),
+            }],
+            details: Some(ToolResultDetails {
+                diff: None,
+                output: Some(ToolOutputDetails {
+                    total_bytes: 100,
+                    total_lines: 1,
+                    truncation: None,
+                    full_output_path: None,
+                    exit_code: 0,
+                }),
+                ..Default::default()
+            }),
         },
     });
     let original = serde_json::to_value(&transcript).unwrap();
@@ -452,7 +464,6 @@ async fn bash_lifetime_follows_resolved_subagent_mode() {
             BashStatus::Stopped
         );
         server.abort();
-        std::fs::remove_file(execution.output_path).unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
 }
@@ -632,7 +643,6 @@ async fn idle_bash_delivery_follows_completion_policy() {
         );
         instance.stop().await.unwrap();
         server.abort();
-        std::fs::remove_file(&view.snapshot.bash_executions[0].output_path).unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
 }
@@ -750,9 +760,6 @@ async fn bash_results_join_active_turn_at_request_boundary() {
         assert_eq!(history.matches("Bash execution outcome.").count(), 2);
         instance.stop().await.unwrap();
         server.abort();
-        for execution in view.snapshot.bash_executions {
-            std::fs::remove_file(execution.output_path).unwrap();
-        }
         std::fs::remove_dir_all(root).unwrap();
     }
 }
@@ -895,7 +902,6 @@ async fn bash_cancellation_is_passive() {
             .unwrap()
             .unwrap();
         server.abort();
-        std::fs::remove_file(execution.output_path).unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
 }

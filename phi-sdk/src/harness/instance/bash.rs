@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 
+use crate::agent::tools::{BashOutputTail, BashRunEnd, ManagedBashOutput};
 use crate::core::event::{CoreEvent, CoreEventEnvelope, CoreEventScope, ToolOutputDetails};
 
 const RECENT_EXECUTION_LIMIT: usize = 64;
@@ -53,7 +54,9 @@ pub struct BashExecution {
     #[serde(default)]
     pub completion: BashCompletion,
     pub status: BashStatus,
-    pub output_path: PathBuf,
+    /// Full-output file, created only when the output exceeds a preview limit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_path: Option<PathBuf>,
     pub exit_code: Option<i32>,
     pub error: Option<String>,
 }
@@ -72,6 +75,7 @@ pub(crate) struct BashRequest {
 #[derive(Debug)]
 pub(crate) enum BashReply {
     Finished(String, ToolOutputDetails),
+    Stopped { reason: String, output: String },
     Background(BashExecution),
     ManualHandoff(BashExecution),
 }
@@ -116,6 +120,7 @@ struct Execution {
     observed_status: Option<BashStatus>,
     auto_background: bool,
     cancellation: watch::Sender<Option<String>>,
+    output_tail: BashOutputTail,
     stop_reason: Option<BashStopReason>,
     worker: Option<tokio::task::JoinHandle<()>>,
 }
@@ -131,11 +136,11 @@ impl Execution {
 }
 
 enum WorkerMessage {
+    OutputSpilled(String, PathBuf),
     Started(String, (chrono::DateTime<chrono::Utc>, Instant)),
     Finished {
         id: String,
-        result: Result<(String, ToolOutputDetails), String>,
-        stopped: Option<String>,
+        result: Result<BashRunEnd, String>,
         finished_at: Instant,
     },
 }
@@ -224,16 +229,22 @@ impl BashExecutions {
             return;
         };
         let id = uuid::Uuid::new_v4().to_string();
-        let path = std::env::temp_dir().join(format!("phi-bash-{id}.log"));
         let (cancellation, cancelled) = watch::channel(None);
-        let sender = self.sender.clone();
+        let output_tail = BashOutputTail::default();
+        let spill_sender = self.sender.clone();
+        let spill_id = id.clone();
         let worker = tokio::spawn(run_execution(
             id.clone(),
             request.command,
-            path.clone(),
+            ManagedBashOutput {
+                tail: output_tail.clone(),
+                changes: self.output_changes.clone(),
+                on_spill: Some(Box::new(move |path| {
+                    let _ = spill_sender.send(WorkerMessage::OutputSpilled(spill_id, path));
+                })),
+            },
             cancelled,
-            sender,
-            self.output_changes.clone(),
+            self.sender.clone(),
         ));
         let background_limit = match request.lifetime {
             BashLifetime::Interactive => None,
@@ -258,7 +269,7 @@ impl BashExecutions {
                 mode: request.mode,
                 completion: request.completion,
                 status: BashStatus::Running,
-                output_path: path,
+                output_path: None,
                 exit_code: None,
                 error: None,
             },
@@ -270,6 +281,7 @@ impl BashExecutions {
             observed_status: None,
             auto_background,
             cancellation,
+            output_tail,
             stop_reason: None,
             worker: Some(worker),
         });
@@ -285,6 +297,13 @@ impl BashExecutions {
             .filter(|entry| entry.started_at.is_some() || entry.view.status != BashStatus::Running)
             .map(|entry| entry.view.clone())
             .collect()
+    }
+
+    pub(super) fn read_output(&self, id: &str) -> Option<String> {
+        self.executions
+            .iter()
+            .find(|entry| entry.view.id == id)
+            .map(|entry| entry.output_tail.text())
     }
 
     pub(crate) fn take_changes(&mut self) -> Vec<BashExecution> {
@@ -436,6 +455,15 @@ impl BashExecutions {
     pub(crate) fn poll(&mut self) {
         while let Ok(message) = self.receiver.try_recv() {
             match message {
+                WorkerMessage::OutputSpilled(id, path) => {
+                    if let Some(entry) =
+                        self.executions.iter_mut().find(|entry| entry.view.id == id)
+                    {
+                        entry.view.output_path = Some(path);
+                        // Persist the spill even if the command is still running.
+                        entry.observed_status = None;
+                    }
+                }
                 WorkerMessage::Started(id, started_at) => {
                     if let Some(entry) =
                         self.executions.iter_mut().find(|entry| entry.view.id == id)
@@ -452,7 +480,6 @@ impl BashExecutions {
                 WorkerMessage::Finished {
                     id,
                     result,
-                    stopped,
                     finished_at,
                 } => {
                     let Some(entry) = self.executions.iter_mut().find(|entry| entry.view.id == id)
@@ -464,37 +491,43 @@ impl BashExecutions {
                     {
                         self.timing_events.push(event);
                     }
-                    let (output, details) = match result {
-                        Ok((output, details)) => {
+                    match &result {
+                        Ok(BashRunEnd::Exited(_, details)) => {
                             entry.view.exit_code = Some(details.exit_code);
                             entry.view.status = if details.exit_code == 0 {
                                 BashStatus::Completed
                             } else {
                                 BashStatus::Failed
                             };
-                            (output, Some(details))
+                        }
+                        Ok(BashRunEnd::Stopped { reason, .. }) => {
+                            entry.view.status = BashStatus::Stopped;
+                            entry.view.error = Some(reason.clone());
                         }
                         Err(error) => {
-                            entry.view.status = if stopped.is_some() {
-                                BashStatus::Stopped
-                            } else {
-                                BashStatus::Failed
-                            };
+                            entry.view.status = BashStatus::Failed;
                             entry.view.error = Some(error.clone());
-                            (error, None)
                         }
-                    };
+                    }
                     if let Some(reply) = entry.reply.take() {
-                        let result = match details {
-                            Some(details) => Ok(BashReply::Finished(output, details)),
-                            None => Err(output),
-                        };
-                        let _ = reply.send(result);
+                        let _ = reply.send(result.map(|end| match end {
+                            BashRunEnd::Exited(output, details) => {
+                                BashReply::Finished(output, details)
+                            }
+                            BashRunEnd::Stopped { reason, output } => {
+                                BashReply::Stopped { reason, output }
+                            }
+                        }));
                     } else if entry.acknowledged {
+                        // Feedback already includes the execution's error field.
+                        let (output, stop_reason) = match result {
+                            Ok(BashRunEnd::Stopped { output, .. }) => (output, entry.stop_reason),
+                            Ok(BashRunEnd::Exited(output, _)) | Err(output) => (output, None),
+                        };
                         self.outcomes.push_back(BashOutcome {
                             execution: entry.view.clone(),
                             output,
-                            stop_reason: entry.stop_reason,
+                            stop_reason,
                         });
                     }
                 }
@@ -562,33 +595,25 @@ fn acknowledge_background(
 async fn run_execution(
     id: String,
     command: tokio::process::Command,
-    path: PathBuf,
+    output: ManagedBashOutput,
     cancellation: watch::Receiver<Option<String>>,
     sender: mpsc::UnboundedSender<WorkerMessage>,
-    output_changes: watch::Sender<()>,
 ) {
     let result = crate::agent::tools::run_managed_bash(
         command,
-        path,
+        output,
         || {
             let started_at = (chrono::Utc::now(), Instant::now());
             let _ = sender.send(WorkerMessage::Started(id.clone(), started_at));
         },
-        cancellation.clone(),
-        output_changes,
+        cancellation,
     )
     .await
     .map_err(|error| error.to_string());
-    let finished_at = Instant::now();
-    let stopped = result
-        .is_err()
-        .then(|| cancellation.borrow().clone())
-        .flatten();
     let _ = sender.send(WorkerMessage::Finished {
         id,
         result,
-        stopped,
-        finished_at,
+        finished_at: Instant::now(),
     });
 }
 
@@ -688,7 +713,9 @@ mod tests {
     impl Drop for Fixture {
         fn drop(&mut self) {
             for execution in self.executions.snapshots() {
-                let _ = std::fs::remove_file(execution.output_path);
+                if let Some(path) = execution.output_path {
+                    let _ = std::fs::remove_file(path);
+                }
             }
             let _ = std::fs::remove_dir_all(&self.root);
         }
@@ -709,7 +736,7 @@ mod tests {
                     mode: BashMode::Background,
                     completion,
                     status: BashStatus::Completed,
-                    output_path: "/tmp/phi-batch-output.log".into(),
+                    output_path: None,
                     exit_code: Some(0),
                     error: None,
                 },
@@ -780,7 +807,7 @@ mod tests {
                         mode: BashMode::Background,
                         completion: BashCompletion::Resume,
                         status: initial_status,
-                        output_path: "/tmp/phi-terminal-change.log".into(),
+                        output_path: None,
                         exit_code: None,
                         error: None,
                     },
@@ -792,6 +819,7 @@ mod tests {
                     observed_status: if starting { None } else { Some(initial_status) },
                     auto_background: true,
                     cancellation: watch::channel(None).0,
+                    output_tail: BashOutputTail::default(),
                     stop_reason: None,
                     worker: None,
                 });
@@ -808,14 +836,17 @@ mod tests {
                 .send(WorkerMessage::Finished {
                     id: "0".into(),
                     result: if status == BashStatus::Stopped {
-                        Err("execution stopped".into())
+                        Ok(BashRunEnd::Stopped {
+                            reason: "execution stopped".into(),
+                            output: String::new(),
+                        })
                     } else {
-                        Ok((
+                        Ok(BashRunEnd::Exited(
                             "result".into(),
                             ToolOutputDetails {
                                 total_bytes: 6,
                                 total_lines: 1,
-                                truncated: false,
+                                truncation: None,
                                 full_output_path: None,
                                 exit_code: if status == BashStatus::Completed {
                                     0
@@ -825,7 +856,6 @@ mod tests {
                             },
                         ))
                     },
-                    stopped: (status == BashStatus::Stopped).then(|| "execution stopped".into()),
                     finished_at: Instant::now(),
                 })
                 .unwrap();
@@ -844,6 +874,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn late_bash_stop_keeps_worker_outcome_resumable() {
+        let exited = BashRunEnd::Exited(
+            "done".into(),
+            ToolOutputDetails {
+                total_bytes: 4,
+                total_lines: 1,
+                truncation: None,
+                full_output_path: None,
+                exit_code: 0,
+            },
+        );
+        for (result, status) in [
+            (Ok(exited), BashStatus::Completed),
+            (Err("output capture failed".into()), BashStatus::Failed),
+        ] {
+            let mut fixture = Fixture::new();
+            let _reply = fixture.start("true", BashMode::Background);
+            let executions = &mut fixture.executions;
+            let entry = executions.executions.front().unwrap();
+            let id = entry.view.id.clone();
+            // Control when the actor sees the worker's terminal result.
+            entry.worker.as_ref().unwrap().abort();
+            executions
+                .sender
+                .send(WorkerMessage::Started(
+                    id.clone(),
+                    (chrono::Utc::now(), Instant::now()),
+                ))
+                .unwrap();
+            executions.stop(&id).unwrap();
+            executions
+                .sender
+                .send(WorkerMessage::Finished {
+                    id,
+                    result,
+                    finished_at: Instant::now(),
+                })
+                .unwrap();
+            executions.poll();
+
+            assert!(executions.take_control_outcomes().is_empty());
+            let outcome = executions.prepare_feedback_batch().front().unwrap();
+            assert_eq!(outcome.execution.status, status);
+            assert_eq!(outcome.execution.completion, BashCompletion::Resume);
+            assert!(outcome.stop_reason.is_none());
+            fixture.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
     async fn handoff_keeps_process_output_and_delivers_one_outcome() {
         let mut fixture = Fixture::new();
         let mut output = fixture.executions.subscribe_output();
@@ -856,11 +936,10 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        assert!(initial.output_path.is_none());
         assert_eq!(
-            tokio::fs::read_to_string(&initial.output_path)
-                .await
-                .unwrap(),
-            "ready"
+            fixture.executions.read_output(&initial.id).as_deref(),
+            Some("ready")
         );
         let background = fixture.executions.background(&initial.id, None).unwrap();
         let timing = fixture.executions.take_timing_events();
@@ -885,7 +964,7 @@ mod tests {
             } if handoff_id == id && handoff_start == started_at
         ));
         assert_eq!(background.id, initial.id);
-        assert_eq!(background.output_path, initial.output_path);
+        assert!(background.output_path.is_none());
         assert!(matches!(
             result.await.unwrap().unwrap(),
             BashReply::Background(_)
@@ -894,6 +973,10 @@ mod tests {
         assert_eq!(
             fixture.executions.snapshots()[0].status,
             BashStatus::Running
+        );
+        assert_eq!(
+            fixture.executions.read_output(&background.id).as_deref(),
+            Some("ready")
         );
         std::fs::write(fixture.root.join("release"), "").unwrap();
         tokio::time::timeout(Duration::from_secs(5), output.changed())
@@ -906,10 +989,7 @@ mod tests {
         let outcome = fixture.executions.take_outcome().unwrap();
         assert_eq!(outcome.execution.status, BashStatus::Completed);
         assert_eq!(outcome.output, "readydone");
-        assert_eq!(
-            std::fs::read_to_string(background.output_path).unwrap(),
-            "readydone"
-        );
+        assert!(outcome.execution.output_path.is_none());
         assert!(fixture.executions.take_outcome().is_none());
         assert!(!fixture.executions.pending());
         assert!(fixture.executions.take_timing_events().is_empty());
@@ -917,23 +997,90 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancelled_bash_preserves_spill_after_handoff() {
+        let mut fixture = Fixture::new();
+        let command = "printf 'ready\\n'; while ! test -f release; do sleep 0.05; done; for ((line=0; line<2000; line++)); do printf 'row\\n'; done; sleep 30";
+        let result = fixture.start(command, BashMode::Foreground);
+        fixture
+            .poll_until(|executions| {
+                executions.snapshots().first().is_some_and(|view| {
+                    executions.read_output(&view.id).as_deref() == Some("ready\n")
+                })
+            })
+            .await;
+        let id = fixture.executions.snapshots().remove(0).id;
+        let handoff = fixture.executions.background(&id, None).unwrap();
+        assert!(handoff.output_path.is_none());
+        assert!(matches!(
+            result.await.unwrap().unwrap(),
+            BashReply::Background(_)
+        ));
+
+        std::fs::write(fixture.root.join("release"), "").unwrap();
+        fixture
+            .poll_until(|executions| executions.snapshots()[0].output_path.is_some())
+            .await;
+        let running = fixture.executions.snapshots().remove(0);
+        assert_eq!(running.status, BashStatus::Running);
+        let path = running.output_path.unwrap();
+        fixture.executions.stop(&id).unwrap();
+        fixture
+            .poll_until(|executions| executions.next_outcome().is_some())
+            .await;
+        let outcome = fixture.executions.take_outcome().unwrap();
+        assert_eq!(outcome.execution.status, BashStatus::Stopped);
+        assert_eq!(
+            outcome.execution.error.as_deref(),
+            Some(BashStopReason::UserCancelled.message())
+        );
+        assert!(outcome.output.contains("row\n"));
+        assert!(
+            !outcome
+                .output
+                .contains(BashStopReason::UserCancelled.message())
+        );
+        assert_eq!(
+            outcome.execution.output_path.as_deref(),
+            Some(path.as_path())
+        );
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            format!("ready\n{}", "row\n".repeat(2000))
+        );
+        fixture.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn foreground_deadline_hands_off_except_sleep_commands() {
-        for command in [GATED_COMMAND, "sleep 30"] {
+        for command in [GATED_COMMAND, "sleep 0; printf '%060000d' 0; sleep 30"] {
             let mut fixture = Fixture::new();
             let result = fixture.start(command, BashMode::Foreground);
             fixture
-                .poll_until(|executions| !executions.snapshots().is_empty())
+                .poll_until(|executions| {
+                    executions
+                        .snapshots()
+                        .first()
+                        .is_some_and(|view| command == GATED_COMMAND || view.output_path.is_some())
+                })
                 .await;
             fixture.executions.executions.front_mut().unwrap().deadline = Some(Instant::now());
             fixture.executions.poll();
             if command == GATED_COMMAND {
-                assert!(matches!(
-                    result.await.unwrap().unwrap(),
-                    BashReply::Background(_)
-                ));
+                let BashReply::Background(execution) = result.await.unwrap().unwrap() else {
+                    panic!("expected automatic background handoff");
+                };
+                assert!(execution.output_path.is_none());
             } else {
                 fixture.poll_until(|executions| !executions.pending()).await;
-                assert!(result.await.unwrap().unwrap_err().contains("timed out"));
+                let execution = fixture.executions.snapshots().remove(0);
+                let path = execution.output_path.unwrap();
+                let BashReply::Stopped { reason, output } = result.await.unwrap().unwrap() else {
+                    panic!("expected stopped foreground Bash");
+                };
+                assert_eq!(execution.status, BashStatus::Stopped);
+                assert!(output.starts_with('0'));
+                assert!(output.contains(path.to_str().unwrap()));
+                assert_eq!(reason, BashStopReason::TimedOut.message());
             }
             fixture.shutdown().await;
             fixture.shutdown().await;
@@ -951,7 +1098,7 @@ mod tests {
         };
         assert!(text.contains("result"));
         assert_eq!(details.exit_code, 7);
-        assert!(!details.truncated);
+        assert!(details.truncation.is_none());
         let view = fixture.executions.snapshots().remove(0);
         assert_eq!(view.status, BashStatus::Failed);
         assert!(fixture.executions.background(&view.id, None).is_err());

@@ -13,7 +13,6 @@ const BASH_FEEDBACK_EVENT: &str = "phi_sdk.bash_feedback";
 enum BashReceipt {
     BackgroundStarted {
         execution_id: String,
-        output_path: std::path::PathBuf,
         #[serde(default)]
         completion: BashCompletion,
     },
@@ -48,7 +47,6 @@ impl AgentInstanceState {
                 && let [ContentBlock::Text { text, .. }] = content.as_slice()
                 && let Ok(BashReceipt::BackgroundStarted {
                     execution_id,
-                    output_path,
                     completion,
                 }) = serde_json::from_str(text)
             {
@@ -63,7 +61,7 @@ impl AgentInstanceState {
                             mode: BashMode::Background,
                             completion,
                             status: BashStatus::Running,
-                            output_path,
+                            output_path: None,
                             exit_code: None,
                             error: None,
                         },
@@ -156,6 +154,10 @@ impl AgentInstanceState {
 
     pub(crate) fn bash_executions(&self) -> Vec<BashExecution> {
         self.bash_executions.snapshots()
+    }
+
+    pub(in crate::harness::instance) fn read_bash_output(&self, id: &str) -> Option<String> {
+        self.bash_executions.read_output(id)
     }
 
     pub(crate) fn background_bash(
@@ -354,7 +356,6 @@ mod tests {
         };
         let settled = tokio::time::timeout(timeout, instance.wait_for_quiescence(None)).await;
         instance.stop().await.unwrap();
-        std::fs::remove_file(execution.output_path).unwrap();
         let view = settled
             .expect("failed Bash feedback never settled")
             .unwrap();
@@ -419,6 +420,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn running_bash_spill_is_recoverable() {
+        let mut state = super::super::tests::test_client().await;
+        state.set_bash_owner_mode(DelegationMode::Background);
+        let root = std::env::temp_dir().join(format!("phi-bash-recovery-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let (reply, mut result) = tokio::sync::oneshot::channel();
+        state.bash_executions.start(BashRequest {
+            command: Sandbox::new(false, &root).unwrap().wrap_command(
+                "until test -f release; do sleep 0.02; done; printf '%060000d' 0; sleep 30",
+            ),
+            description: "gated output".into(),
+            scope: CoreEventScope {
+                turn_id: Some("turn".into()),
+                parent_tool_call_id: Some("call".into()),
+                ..Default::default()
+            },
+            mode: BashMode::Background,
+            completion: BashCompletion::Passive,
+            timeout: None,
+            lifetime: BashLifetime::Interactive,
+            reply,
+        });
+        let timeout = Duration::from_secs(5);
+        let receipt = tokio::time::timeout(timeout, async {
+            loop {
+                state.poll_bash();
+                if let Ok(reply) = result.try_recv() {
+                    break reply.unwrap();
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let BashReply::Background(execution) = receipt else {
+            panic!("expected background receipt");
+        };
+        assert!(execution.output_path.is_none());
+        std::fs::write(root.join("release"), "").unwrap();
+        let running = tokio::time::timeout(timeout, async {
+            loop {
+                state.poll_bash();
+                if let Some(view) = state
+                    .bash_executions()
+                    .into_iter()
+                    .find(|view| view.id == execution.id && view.output_path.is_some())
+                {
+                    break view;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let checkpoint = serde_json::to_value(&state.transcript).unwrap();
+        state.shutdown_bash().await;
+        let path = running.output_path.unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(running.status, BashStatus::Running);
+
+        let mut restored = super::super::tests::test_client().await;
+        restored.transcript = serde_json::from_value(checkpoint).unwrap();
+        let original_count = restored.transcript.entries.len();
+        restored.recover_bash_history();
+        let feedback =
+            serde_json::to_string(&restored.transcript.entries[original_count..]).unwrap();
+        assert!(feedback.contains("terminal outcome is unknown"));
+        assert!(feedback.contains(path.to_str().unwrap()), "{feedback}");
+        assert!(restored.bash_executions().is_empty());
+    }
+
+    #[tokio::test]
     async fn shutdown_preserves_user_cancellation_without_waking() {
         for user_cancelled in [false, true] {
             let mut state = super::super::tests::test_client().await;
@@ -459,7 +533,6 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(5), state.shutdown_bash())
                 .await
                 .unwrap();
-            std::fs::remove_file(execution.output_path).unwrap();
             let history = serde_json::to_string(&state.transcript).unwrap();
             assert_eq!(history.contains("user_cancelled"), user_cancelled);
             assert_eq!(history.contains("phi_sdk.bash_feedback"), user_cancelled);

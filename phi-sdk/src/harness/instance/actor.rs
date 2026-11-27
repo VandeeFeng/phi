@@ -147,6 +147,10 @@ pub(crate) enum AgentInstanceCommand {
     Abort {
         reply: oneshot::Sender<()>,
     },
+    ReadBashOutput {
+        execution_id: String,
+        reply: oneshot::Sender<Option<String>>,
+    },
     BackgroundBash {
         execution_id: String,
         completion: Option<super::bash::BashCompletion>,
@@ -384,6 +388,12 @@ impl AgentInstanceActor {
                 let _ = reply.send(result);
             }
             AgentInstanceCommand::Abort { reply } => self.abort(reply),
+            AgentInstanceCommand::ReadBashOutput {
+                execution_id,
+                reply,
+            } => {
+                let _ = reply.send(self.state.read_bash_output(&execution_id));
+            }
             AgentInstanceCommand::BackgroundBash {
                 execution_id,
                 completion,

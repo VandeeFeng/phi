@@ -1536,9 +1536,6 @@ async fn incomplete_responses_never_execute_tools_or_publish_success() {
 }
 #[tokio::test]
 async fn bash_spills_output_before_canonical_commit_and_provider_request() {
-    const PREVIEW_BYTE_LIMIT: usize = 50 * 1024;
-    const PREVIEW_LINE_LIMIT: usize = 2_000;
-
     let root =
         std::path::Path::new("/tmp").join(format!("phi-bash-output-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&root).unwrap();
@@ -1554,7 +1551,7 @@ async fn bash_spills_output_before_canonical_commit_and_provider_request() {
         let delta = if replied {
             json!({"content":"finished"})
         } else {
-            json!({"tool_calls":[{"index":0,"id":"large-bash","type":"function","function":{"name":"Bash","arguments":json!({"command":"printf '%060000d\\n' 0; for ((index=0; index<2100; index++)); do printf 'stderr\\n' >&2; done"}).to_string()}}]})
+            json!({"tool_calls":[{"index":0,"id":"large-bash","type":"function","function":{"name":"Bash","arguments":json!({"command":"printf '%060000d\\n' 0; for ((index=0; index<2100; index++)); do printf 'stdout\\n'; done; exit 7"}).to_string()}}]})
         };
         json!({"id":"response","model":"test","choices":[{"delta":delta,"finish_reason":if replied {"stop"} else {"tool_calls"}}]})
     }));
@@ -1600,6 +1597,7 @@ async fn bash_spills_output_before_canonical_commit_and_provider_request() {
             AgentInstanceEvent::Phi(envelope) => match &envelope.event {
                 crate::PhiEvent::ToolCallFinished {
                     details: Some(details),
+                    is_error: true,
                     ..
                 } => details.output.as_ref(),
                 _ => None,
@@ -1607,21 +1605,13 @@ async fn bash_spills_output_before_canonical_commit_and_provider_request() {
             _ => None,
         })
         .unwrap();
-    assert!(details.truncated);
+    assert!(details.truncation.is_some());
     assert_eq!(details.total_bytes, 74_701);
     assert_eq!(details.total_lines, 2_101);
-    assert_eq!(details.exit_code, 0);
+    assert_eq!(details.exit_code, 7);
     let path = details.full_output_path.as_ref().unwrap();
     let full_output = std::fs::read(path).unwrap();
     assert_eq!(full_output.len(), details.total_bytes as usize);
-    assert_eq!(
-        full_output.iter().filter(|byte| **byte == b'0').count(),
-        60_000
-    );
-    assert_eq!(
-        full_output.iter().filter(|byte| **byte == b'\n').count(),
-        2_101
-    );
     let request = std::iter::from_fn(|| requests.try_recv().ok())
         .last()
         .unwrap();
@@ -1632,11 +1622,15 @@ async fn bash_spills_output_before_canonical_commit_and_provider_request() {
         .find(|message| message["role"] == "tool")
         .unwrap();
     let preview = tool_result["content"].as_str().unwrap();
-    let marker = format!("[Output truncated; full output: {}]\n", path.display());
-    let body = preview.strip_prefix(&marker).expect("missing output path");
-    assert!(body.len() <= PREVIEW_BYTE_LIMIT);
-    assert!(body.lines().count() <= PREVIEW_LINE_LIMIT);
-    assert!(full_output.ends_with(body.as_bytes()));
+    let marker = format!(
+        "\n\n[Showing lines 102-2101 of 2101. Full output: {}]\n\nCommand exited with code 7",
+        path.display()
+    );
+    let body = preview
+        .strip_suffix(&marker)
+        .expect("missing output range and path");
+    assert_eq!(body.lines().count(), 2_000);
+    assert!(full_output.ends_with(format!("{body}\n").as_bytes()));
     let content = view
         .transcript
         .entries
@@ -1647,6 +1641,7 @@ async fn bash_spills_output_before_canonical_commit_and_provider_request() {
                     AgentMessage::ToolResult {
                         tool_call_id,
                         content,
+                        is_error: true,
                         ..
                     },
             } if tool_call_id == "large-bash" => Some(content),
@@ -2458,7 +2453,20 @@ async fn codemode_keeps_original_bash_evidence_and_structured_results() {
     let server = tokio::spawn(mock_provider(listener, sender, |request| {
         codemode_response(
             request,
-            "let blocked = false; try { await tools.Bash({command:'printf original'}); } catch { blocked = true; } const result = await tools.Bash({command:'printf structured; exit 7'}); return {blocked, exit:result.exit_code, output:result.output};",
+            r#"
+let blocked = false;
+try { await tools.Bash({command: 'printf original'}); } catch { blocked = true; }
+const result = await tools.Bash({command: 'printf structured; exit 7'});
+const spilled = await tools.Bash({command: "printf '%060000d' 0"});
+return {
+    blocked, exit: result.exit_code, output: result.output,
+    truncated: result.truncated, hasPath: 'full_output_path' in result,
+    spilled: {
+        length: spilled.output.length, truncated: spilled.truncated,
+        hasPath: 'full_output_path' in spilled,
+    },
+};
+"#,
         )
     }));
     let mut phi = base.phi.clone();
@@ -2508,9 +2516,19 @@ async fn codemode_keeps_original_bash_evidence_and_structured_results() {
     assert!(!is_error, "{output}");
     let result: serde_json::Value =
         serde_json::from_str(output.split_once("Output:\n").unwrap().1).unwrap();
+    let spill_path = view
+        .snapshot
+        .bash_executions
+        .iter()
+        .find_map(|execution| execution.output_path.as_ref())
+        .expect("SDK still retains the spill file");
+    std::fs::remove_file(spill_path).unwrap();
     assert_eq!(
         result,
-        json!({"blocked":true,"exit":7,"output":"structured"})
+        json!({
+            "blocked": true, "exit": 7, "output": "structured", "truncated": false, "hasPath": false,
+            "spilled": {"length": 60000, "truncated": false, "hasPath": false},
+        })
     );
     base.manager.shutdown().await.unwrap();
     server.abort();

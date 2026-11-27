@@ -5,7 +5,7 @@ use std::sync::Arc;
 use futures_util::FutureExt;
 use phi_sdk::agent_instance::{
     AgentInstanceError, AgentInstanceEvent, AgentInstanceId, AgentInstanceSnapshot,
-    AgentSnapshotSubscription, BashExecution, BashMode, BashStatus,
+    AgentSnapshotSubscription, BashExecution, BashMode,
 };
 use phi_sdk::agent_manager::DelegationMode;
 use phi_sdk::interaction::{InteractionEnvelope, InteractionResponse};
@@ -773,10 +773,7 @@ impl AgentAttachment {
                     .snapshot()
                     .bash_executions
                     .into_iter()
-                    .filter(|execution| {
-                        execution.mode == BashMode::Background
-                            || execution.status == BashStatus::Running
-                    })
+                    .filter(|execution| execution.mode == BashMode::Background)
                     .map(move |execution| (owner.clone(), execution))
             })
             .collect();

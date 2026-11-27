@@ -2392,16 +2392,15 @@ mod tests {
         .await;
         assert_eq!(ui.attachment.snapshot().bash_executions, before);
         assert!(ui.state.active_overlay.is_none());
-        assert_eq!(
+        assert!(
             ui.attachment
                 .activities()
                 .await
                 .unwrap()
                 .bash_executions
-                .len(),
-            2
+                .is_empty()
         );
-        assert_eq!(ui.state.bash_views.len(), 2);
+        assert!(ui.state.bash_views.is_empty());
         let theme = phi_tui::Theme::default();
         let lines =
             components::status::render(&ui.state, &phi_tui::RenderContext::width(120, &theme));
@@ -2410,7 +2409,13 @@ mod tests {
                 .iter()
                 .any(|line| line.text.contains("Background Bash · resume"))
         );
-        ui.state.runtime.dispatch_key(KeyInput::Down);
+        let gated_index = before
+            .iter()
+            .position(|execution| execution.command == GATED_OUTPUT)
+            .unwrap();
+        if gated_index == 1 {
+            ui.state.runtime.dispatch_key(KeyInput::Down);
+        }
         let phi_tui::InputOutcome::Action(UiAction::BackgroundBash {
             owner,
             id,
@@ -2419,10 +2424,11 @@ mod tests {
         else {
             panic!("expected selected Bash handoff");
         };
-        assert_eq!(id, before[1].id);
+        assert_eq!(id, before[gated_index].id);
         assert_eq!(completion, BashCompletion::Resume);
         activities::background_bash(&ui.attachment, &owner, &id, completion, &mut ui.state).await;
-        assert_eq!(ui.state.bash_views.len(), 2);
+        assert_eq!(ui.state.bash_views.len(), 1);
+        assert_eq!(ui.state.bash_views[0].execution.id, id);
         assert!(ui.state.active_overlay.is_none());
         assert!(
             !components::status::render(&ui.state, &phi_tui::RenderContext::width(120, &theme))
@@ -2464,7 +2470,7 @@ mod tests {
                 .iter()
                 .filter(|line| line.text.contains("[bash]"))
                 .count(),
-            2
+            1
         );
         let mut refresh = activities::TaskRefresh::default();
         refresh
@@ -2501,13 +2507,6 @@ mod tests {
             }
         }).await.expect("Bash output notifications must refresh the open detail view");
         activities::stop_bash(&ui.attachment, &owner, &id, &mut ui.state).await;
-        assert!(
-            ui.attachment
-                .snapshot()
-                .bash_executions
-                .iter()
-                .any(|execution| { execution.id == id && execution.status == BashStatus::Stopped })
-        );
         let remaining = before.iter().find(|execution| execution.id != id).unwrap();
         activities::open_current_bash(
             &ui.attachment,
@@ -2527,16 +2526,19 @@ mod tests {
                         activities::TaskVisibility::Hidden,
                     )
                     .await;
-                if ui.state.bash_selector.is_none() && ui.state.bash_views.len() == 1 {
+                if ui.state.bash_selector.is_none()
+                    && ui.state.bash_views.iter().any(|view| {
+                        view.execution.id == id && view.execution.status == BashStatus::Stopped
+                    })
+                {
                     break;
                 }
                 tokio::task::yield_now().await;
             }
         })
         .await
-        .expect("finished foreground Bash must leave the list and close its selector");
-        assert_eq!(ui.state.bash_views[0].execution.id, id);
-        assert_eq!(ui.state.bash_views[0].execution.status, BashStatus::Stopped);
+        .expect("foreground selector closes and stopped background Bash stays visible");
+        assert_eq!(ui.state.bash_views.len(), 1);
         assert_eq!(ui.state.editor.text(), "retained Bash draft");
         ui.sessions
             .shutdown(phi_sdk::lifecycle::SessionEndReason::Quit)

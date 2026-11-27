@@ -56,24 +56,32 @@ pub struct TranscriptBlock {
     pub title_suffix: Option<String>,
     pub input: Option<String>,
     pub body: BlockBody,
+    pub output_notice: Option<String>,
     pub footer: Option<StyledLine>,
     pub expansion: BlockExpansion,
+    pub output_preview: OutputPreview,
     pub status: BlockStatus,
     pub indent: usize,
 }
 
 impl TranscriptBlock {
-    pub fn text(text: impl Into<BlockText>) -> Self {
+    fn with_body(body: BlockBody) -> Self {
         Self {
             title: String::new(),
             title_suffix: None,
             input: None,
-            body: BlockBody::Text(text.into()),
+            body,
+            output_notice: None,
             footer: None,
             expansion: BlockExpansion::Fixed,
+            output_preview: OutputPreview::Summary,
             status: BlockStatus::Idle,
             indent: 0,
         }
+    }
+
+    pub fn text(text: impl Into<BlockText>) -> Self {
+        Self::with_body(BlockBody::Text(text.into()))
     }
 
     pub fn collapsible_text(text: impl Into<BlockText>) -> Self {
@@ -84,28 +92,15 @@ impl TranscriptBlock {
     }
 
     pub fn image(image: ImageBlock) -> Self {
-        Self {
-            title: String::new(),
-            title_suffix: None,
-            input: None,
-            body: BlockBody::Image(image),
-            footer: None,
-            expansion: BlockExpansion::Fixed,
-            status: BlockStatus::Idle,
-            indent: 0,
-        }
+        Self::with_body(BlockBody::Image(image))
     }
 
     pub fn output(title: impl Into<String>) -> Self {
         Self {
             title: title.into(),
-            title_suffix: None,
-            input: None,
-            body: BlockBody::Output(String::new().into()),
-            footer: None,
             expansion: BlockExpansion::Collapsed,
             status: BlockStatus::Running,
-            indent: 0,
+            ..Self::with_body(BlockBody::Output(String::new().into()))
         }
     }
 
@@ -144,6 +139,12 @@ pub enum BlockExpansion {
     Fixed,
     Collapsed,
     Expanded,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputPreview {
+    Summary,
+    Tail,
 }
 
 #[derive(Debug, Clone)]
@@ -714,6 +715,7 @@ fn source_bytes(block: &TranscriptBlock) -> usize {
     body.saturating_add(block.title.len())
         .saturating_add(block.title_suffix.as_ref().map_or(0, String::len))
         .saturating_add(block.input.as_ref().map_or(0, String::len))
+        .saturating_add(block.output_notice.as_ref().map_or(0, String::len))
         .saturating_add(block.footer.as_ref().map_or(0, |footer| footer.text.len()))
 }
 
@@ -937,7 +939,7 @@ fn render_block_expansion(
     let inner_width = (width as usize)
         .saturating_sub(display_width(&prefix))
         .max(8) as u16;
-    let rendered = match &block.block.body {
+    let mut rendered = match &block.block.body {
         BlockBody::Output(output) => render_output(
             block.block,
             output,
@@ -1006,15 +1008,23 @@ fn render_block_expansion(
             row_budget,
         ),
     };
-    let rendered = if let Some(footer) = &block.block.footer {
-        let mut rendered = rendered;
+    if let Some(notice) = &block.block.output_notice {
+        let indent = block_indent();
+        let (rows, total) = wrap_tail(notice, block_body_width(inner_width) as usize, row_budget);
+        rendered.omitted_rows = rendered.omitted_rows.saturating_add(total - rows.len());
+        rendered.lines.extend(rows.into_iter().map(|row| {
+            StyledLine::new(row, ThemeColor::Warning)
+                .prepend_segment(indent.as_str(), ThemeColor::Default)
+                .fit(inner_width)
+        }));
+    }
+    if let Some(footer) = &block.block.footer {
         rendered.lines.push(footer.clone().fit(inner_width));
-        retain_render_tail(rendered, row_budget)
-    } else {
-        rendered
-    };
+    }
+    if block.block.output_notice.is_some() || block.block.footer.is_some() {
+        rendered = retain_render_tail(rendered, row_budget);
+    }
     if prefix.is_empty() {
-        let mut rendered = rendered;
         if inner_width != width {
             for line in &mut rendered.lines {
                 line.fit_mut(width);
@@ -1371,17 +1381,6 @@ fn render_output(
     if output.is_empty() {
         return retained.finish();
     }
-    if !expanded {
-        retained.extend(
-            wrap(
-                &collapsed_output(output, expansion_key_hint),
-                width as usize,
-            )
-            .into_iter()
-            .map(|line| StyledLine::new(line, ThemeColor::Dim).fit(width)),
-        );
-        return retained.finish();
-    }
     let output = output.trim_end();
     if output.is_empty() {
         retained.extend(
@@ -1396,20 +1395,54 @@ fn render_output(
     let content_width = (width as usize)
         .saturating_sub(display_width(&prefix))
         .max(1);
-    for (index, source) in output.lines().enumerate() {
-        for (wrapped_index, line) in wrap(source, content_width).into_iter().enumerate() {
-            let indent = if index == 0 && wrapped_index == 0 {
-                &prefix
-            } else {
-                &continuation
-            };
-            retained.push(
-                StyledLine::new(line, ThemeColor::Dim)
-                    .prepend_segment(indent, ThemeColor::Dim)
-                    .fit(width),
-            );
+    let sections = matches!(entry.body, BlockBody::OutputSections(_));
+    let tail_preview = !sections && entry.output_preview == OutputPreview::Tail;
+    let (rows, total_rows) = if expanded {
+        wrap_tail(output, content_width, row_budget.max(1))
+    } else if sections {
+        (
+            Vec::new(),
+            output
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .count(),
+        )
+    } else if tail_preview {
+        wrap_tail(output, content_width, OUTPUT_COLLAPSE_ROWS)
+    } else {
+        let (rows, total) = wrap_head(output, content_width, OUTPUT_COLLAPSE_ROWS - 1);
+        if total > rows.len() {
+            (Vec::new(), total)
+        } else {
+            (rows, total)
         }
+    };
+    let omitted_rows = total_rows.saturating_sub(rows.len());
+    if !expanded && omitted_rows > 0 {
+        let unit = if omitted_rows == 1 { "line" } else { "lines" };
+        let summary = format!(
+            "{prefix}+{omitted_rows} {unit}{}",
+            expansion_hint(false, expansion_key_hint)
+        );
+        retained.extend(
+            wrap(&summary, width as usize)
+                .into_iter()
+                .map(|line| StyledLine::new(line, ThemeColor::Dim).fit(width)),
+        );
     }
+    if expanded {
+        retained.omit_rows(omitted_rows);
+    }
+    retained.extend(rows.into_iter().enumerate().map(|(index, line)| {
+        let indent = if omitted_rows == 0 && index == 0 {
+            &prefix
+        } else {
+            &continuation
+        };
+        StyledLine::new(line, ThemeColor::Dim)
+            .prepend_segment(indent, ThemeColor::Dim)
+            .fit(width)
+    }));
     retained.finish()
 }
 
@@ -1539,7 +1572,8 @@ fn render_thinking(
     retained.finish()
 }
 
-const INPUT_PREVIEW_ROWS: usize = 3;
+const INPUT_PREVIEW_ROWS: usize = 5;
+const OUTPUT_COLLAPSE_ROWS: usize = 5;
 
 fn render_output_header(entry: &TranscriptBlock, width: u16, expanded: bool) -> Vec<StyledLine> {
     let indent = block_indent();
@@ -1644,22 +1678,6 @@ fn status_color(status: BlockStatus) -> ThemeColor {
 
 fn output_prefix() -> String {
     format!("{}└╴ ", block_indent())
-}
-
-fn collapsed_output(output: &str, expansion_key_hint: Option<&str>) -> String {
-    let line_count = output
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .count();
-    let prefix = output_prefix();
-    if line_count == 0 {
-        return format!("{prefix}done");
-    }
-    let suffix = if line_count == 1 { "line" } else { "lines" };
-    format!(
-        "{prefix}+{line_count} {suffix}{}",
-        expansion_hint(false, expansion_key_hint)
-    )
 }
 
 fn expansion_hint(expanded: bool, key_hint: Option<&str>) -> String {
@@ -2311,7 +2329,7 @@ mod tests {
         let input = format!("[{}return value;]", "const value = '第二行';\n".repeat(12));
         entry.input = Some(input.clone());
         for width in [16, 40, 80] {
-            for output in ["", "script result"] {
+            for output in ["", "script\nresult\nwith\nfive\nlines"] {
                 let collapsed =
                     render_output(&entry, output, false, width, Some("ctrl+o"), usize::MAX);
                 let header = render_output_header(&entry, width, false);
@@ -2403,6 +2421,59 @@ mod tests {
     }
 
     #[test]
+    fn collapsed_tool_output_uses_wrapped_rows() {
+        let entry = TranscriptBlock::output("Read");
+        let output = "界".repeat(30);
+        for (width, expected) in [(22, 4), (18, 5), (16, 6)] {
+            let rendered = render_output(&entry, &output, false, width, None, usize::MAX);
+            if expected < OUTPUT_COLLAPSE_ROWS {
+                let expanded = render_output(&entry, &output, true, width, None, usize::MAX);
+                assert_eq!(rendered.lines, expanded.lines);
+                assert_eq!(rendered.lines.len(), 1 + expected);
+            } else {
+                let text = line_texts(&rendered.lines).join(" ");
+                assert!(text.contains(&format!("+{expected} lines")));
+                assert!(!text.contains('界'));
+            }
+        }
+    }
+
+    #[test]
+    fn collapsed_tail_output_keeps_last_five_wrapped_rows() {
+        let output = format!("{}{}", "界".repeat(30), "終".repeat(5));
+        let mut entry = TranscriptBlock::output("Command");
+        entry.output_preview = OutputPreview::Tail;
+        for (width, expected) in [(26, 4), (20, 5), (16, 7)] {
+            let expanded = render_output(&entry, &output, true, width, None, usize::MAX);
+            let collapsed = render_output(&entry, &output, false, width, None, usize::MAX);
+            let result_rows = &expanded.lines[1..];
+            assert_eq!(result_rows.len(), expected);
+            if expected <= 5 {
+                assert_eq!(collapsed.lines, expanded.lines);
+            } else {
+                assert_eq!(collapsed.omitted_rows, 0);
+                let (header, preview) = collapsed.lines.split_at(collapsed.lines.len() - 5);
+                let hidden = expected - 5;
+                assert!(
+                    line_texts(header)
+                        .join(" ")
+                        .contains(&format!("+{hidden} lines"))
+                );
+                assert_eq!(preview, &result_rows[expected - 5..]);
+            }
+        }
+    }
+
+    #[test]
+    fn collapsed_tool_input_shows_five_wrapped_rows() {
+        let mut entry = TranscriptBlock::output("Read");
+        entry.input = Some("one\ntwo\nthree\nfour\nfive\nsix".into());
+        let text = line_texts(&render_output_header(&entry, 40, false)).join("\n");
+        assert!(text.contains("five … 1 more lines"));
+        assert!(!text.contains("six"));
+    }
+
+    #[test]
     fn expanded_tool_output_keeps_wrapped_json_and_unicode_indented() {
         let entry = TranscriptBlock::output("Agent");
         let output = format!("{{\"taskId\":\"{}\"}}\n第二行", "x".repeat(100));
@@ -2453,14 +2524,17 @@ mod tests {
             title_suffix: None,
             input: None,
             body: BlockBody::Thinking("reasoning".into()),
+            output_notice: None,
             footer: None,
             expansion: BlockExpansion::Collapsed,
+            output_preview: OutputPreview::Summary,
             status: BlockStatus::Success,
             indent: 0,
         };
         let mut output = TranscriptBlock::output("Read");
         output.input = Some("{README.md}".into());
         output.body = BlockBody::Output("result".into());
+        output.footer = Some(StyledLine::new("   Took 1.2s", ThemeColor::Dim));
         let blocks = [user, thinking, output];
         let roles = [BlockRole::User, BlockRole::Event, BlockRole::Event];
         let lines = render_transcript(
@@ -2488,7 +2562,8 @@ mod tests {
                 "∴ Thinking (ctrl+o to expand)",
                 "",
                 "⏺  Read {README.md}",
-                "   └╴ +1 line (ctrl+o to expand)",
+                "   └╴ result",
+                "   Took 1.2s",
             ]
         );
     }
@@ -2499,8 +2574,10 @@ mod tests {
             title_suffix: None,
             input: None,
             body: BlockBody::Styled(vec![StyledLine::new(text, ThemeColor::Default)]),
+            output_notice: None,
             footer: None,
             expansion: BlockExpansion::Fixed,
+            output_preview: OutputPreview::Summary,
             status: BlockStatus::Idle,
             indent: 0,
         }

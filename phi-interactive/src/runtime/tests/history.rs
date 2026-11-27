@@ -104,7 +104,7 @@ async fn saved_bash_history_recovers_once_without_starting_work() {
             name: "phi_sdk.bash_execution".into(),
             data: serde_json::json!({ "id": "saved-execution", "turn_id": "old-turn", "tool_call_id": "old-call",
                 "command": "printf result", "mode": "background", "status": status,
-                "output_path": "/tmp/phi-recovery-output.log", "exit_code": null, "error": null }),
+                "exit_code": null, "error": null }),
         });
         crate::session::storage::save_session(&session).unwrap();
         let original = serde_json::to_value(&session.transcript.entries).unwrap();

@@ -75,6 +75,13 @@ impl TrackedBlock {
         self.invalidate_layout();
     }
 
+    pub fn set_output_notice(&mut self, notice: Option<String>) {
+        if self.block.output_notice != notice {
+            self.block.output_notice = notice;
+            self.invalidate_layout();
+        }
+    }
+
     pub fn set_footer(&mut self, footer: Option<StyledLine>) {
         self.block.footer = footer;
         self.invalidate_layout();

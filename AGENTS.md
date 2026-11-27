@@ -70,15 +70,15 @@ Before modifying a crate, read its local `AGENTS.md`:
 ALWAYS use `test.sh` for phi tests and set test's timeout to 600s.
 
 ```bash
-./test.sh full                       # parallel workspace tests and checks
+./test.sh full                       # Web checks, workspace tests, strict Rust check
 ./test.sh runtime                    # application runtime regressions
 ./test.sh sdk                        # SDK harness regressions
 ./test.sh repeat                     # repeat runtime/SDK suites, default 5 rounds
 ./test.sh focus phi-sdk TEST_FILTER  # focused test
-./test.sh check                      # check, fmt and whitespace
+./test.sh check                      # Rust and Web checks, fmt and whitespace
 ```
 
-Defaults: 4 build jobs, 8 test threads, no debug info and an 8G memory cap per job. Override with `CARGO_BUILD_JOBS`, `RUST_TEST_THREADS` and `TEST_MEMORY_MAX`; `TEST_REPEAT_ROUNDS` configures repeat count. The helper requires Bash, `setsid` and a user systemd manager; Cargo suites do not overlap. Each job isolates Session/config/temp data under `/tmp/` and deletes it on exit. Logs remain in the printed `/tmp/phi-validation-*` directory; existing Sessions are untouched.
+Defaults: 2 build jobs, 8 test threads, no debug info and an 8G memory cap per job. Override with `CARGO_BUILD_JOBS`, `RUST_TEST_THREADS` and `TEST_MEMORY_MAX`; `TEST_REPEAT_ROUNDS` configures repeat count. The helper requires Bash, `setsid` and a user systemd manager; Cargo suites do not overlap. Each job isolates Session/config/temp data under `/tmp/` and deletes it on exit. Logs remain in the printed `/tmp/phi-validation-*` directory; existing Sessions are untouched.
 
 ## Benchmarks
 

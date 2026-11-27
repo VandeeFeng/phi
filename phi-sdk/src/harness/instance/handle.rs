@@ -313,8 +313,22 @@ impl AgentInstance {
     }
 
     pub async fn read_bash_output(&self, execution_id: &str) -> Result<String, AgentInstanceError> {
-        use tokio::io::{AsyncReadExt, AsyncSeekExt};
-        const OUTPUT_PREVIEW_BYTES: u64 = 50 * 1024;
+        match self
+            .request(|reply| AgentInstanceCommand::ReadBashOutput {
+                execution_id: execution_id.into(),
+                reply,
+            })
+            .await
+        {
+            Ok(Some(output)) => return Ok(output),
+            Err(AgentInstanceError::Stopped | AgentInstanceError::Unavailable) => {}
+            Err(error) => return Err(error),
+            Ok(None) => {
+                return Err(AgentInstanceError::Operation {
+                    source: anyhow::anyhow!("Bash execution is unavailable"),
+                });
+            }
+        }
         let execution = self
             .snapshot()
             .bash_executions
@@ -323,28 +337,16 @@ impl AgentInstance {
             .ok_or_else(|| AgentInstanceError::Operation {
                 source: anyhow::anyhow!("Bash execution is unavailable"),
             })?;
-        let read = async {
-            let mut file = tokio::fs::File::open(execution.output_path).await?;
-            let length = file.metadata().await?.len();
-            let offset = length.saturating_sub(OUTPUT_PREVIEW_BYTES);
-            file.seek(std::io::SeekFrom::Start(offset)).await?;
-            let mut bytes = Vec::new();
-            file.take(OUTPUT_PREVIEW_BYTES)
-                .read_to_end(&mut bytes)
-                .await?;
-            let start = if offset == 0 {
-                0
-            } else {
-                bytes
-                    .iter()
-                    .position(|byte| byte & 0xc0 != 0x80)
-                    .unwrap_or(bytes.len())
-            };
-            Ok::<_, std::io::Error>(String::from_utf8_lossy(&bytes[start..]).into_owned())
-        };
-        read.await.map_err(|source| AgentInstanceError::Operation {
-            source: source.into(),
-        })
+        let path = execution
+            .output_path
+            .ok_or_else(|| AgentInstanceError::Operation {
+                source: anyhow::anyhow!("Bash output was not saved to disk"),
+            })?;
+        crate::agent::tools::read_bash_log_tail(&path)
+            .await
+            .map_err(|source| AgentInstanceError::Operation {
+                source: source.into(),
+            })
     }
 
     pub async fn background_bash(

@@ -1,6 +1,7 @@
 //! Bounded, cancellable process execution shared by hooks and extensions.
 
 use crate::sandbox::Sandbox;
+use std::ops::Range;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
@@ -191,6 +192,28 @@ impl Drop for ProcessGroup {
             }
         }
     }
+}
+
+pub(crate) const UTF8_CUT_OVERLAP: usize = 3;
+
+pub(crate) fn split_utf8_char(bytes: &[u8], cut: usize) -> Option<Range<usize>> {
+    let is_continuation = |byte: u8| byte & 0xc0 == 0x80;
+    if !is_continuation(*bytes.get(cut)?) {
+        return None;
+    }
+    let start = cut.saturating_sub(UTF8_CUT_OVERLAP);
+    let end = (cut + UTF8_CUT_OVERLAP).min(bytes.len());
+    let lead = (start..cut)
+        .rev()
+        .find(|&index| !is_continuation(bytes[index]))?;
+    let character = bytes[lead..end]
+        .utf8_chunks()
+        .next()?
+        .valid()
+        .chars()
+        .next()?;
+    let char_end = lead + character.len_utf8();
+    (char_end > cut).then_some(lead..char_end)
 }
 
 async fn read_limited(

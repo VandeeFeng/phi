@@ -16,7 +16,8 @@ pub use crate::core::event::ToolDiffChangeKind;
 pub use crate::core::event::ToolDiffDetails;
 pub use crate::core::event::ToolDiffHunk;
 pub use crate::core::event::{
-    NestedCallStatus, NestedCalls, NestedToolCall, ToolOutputDetails, ToolResultDetails,
+    NestedCallStatus, NestedCalls, NestedToolCall, ToolOutputDetails, ToolOutputTruncation,
+    ToolResultDetails,
 };
 pub use declaration::ToolDeclarationExecution;
 pub use declaration::ToolDeclarationMetadata;

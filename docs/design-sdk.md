@@ -191,6 +191,18 @@ Original and transformed Bash evidence are both evaluated using the stricter res
 
 See [permission runtime](../phi-sdk/src/permission/runtime.rs), [shell analysis](../phi-sdk/src/permission/shell.rs), [command requests](../phi-sdk/src/permission/command.rs), and [sandbox](../phi-sdk/src/sandbox.rs).
 
+### Bash output capture
+
+Bash captures stdout and stderr in memory. Capture spills to a temporary file when raw or decoded output exceeds 50 KiB or the line count exceeds 2,000. The file contains all captured bytes. Background handoff uses the same capture. Background startup and handoff receipts carry the execution ID and completion policy. `BashExecution::output_path` identifies the spill file when one exists. The SDK records the path for background-managed executions even if they are still running, so Session recovery can report it without inferring a terminal outcome.
+
+A truncated tool result contains the final complete lines or the UTF-8-safe suffix of an oversized final line. The Bash tool formats a notice with the line range or partial-line sizes and the full-output path. `ToolOutputDetails` carries the structured truncation data and path. A nonzero exit appends its status and marks the tool result as failed.
+
+When Bash stops, the execution layer keeps the reason separate from captured output so that execution records do not duplicate the preview. The foreground Bash tool combines the preview, any spill notice and the reason only when returning a failed tool result. Background feedback keeps the reason in `error` and the preview and any spill notice in `output`; the launch receipt stays unchanged. When an explicit stop takes effect, it records `UserCancelled` (`stop_reason: "user_cancelled"` in background feedback). A late stop request does not reclassify a completed or failed command. Interrupting a turn stops its foreground Bash as an invocation interruption, not an explicit command cancellation.
+
+Codemode receives structured Bash output and the exit code. `truncated` indicates incomplete script output. The result includes `full_output_path` when script output is incomplete and a spill path is known.
+
+`AgentInstance::read_bash_output` reads the bounded byte tail of a retained execution. A stopped actor requires a recorded spill file for this query.
+
 ### Bash execution timing
 
 Managed Bash emits `PhiEvent::ToolExecutionTiming` after successful process spawn, keyed by tool-call ID. `started_at` is a UTC timestamp for live observation and `duration_ms` is initially `None`. The final duration uses a monotonic clock from spawn to foreground execution completion (including cleanup on stop), or to a successful background handoff. Permission and pre-spawn setup are excluded; an unstarted call emits no timing. Background process completion does not revise the handoff duration.

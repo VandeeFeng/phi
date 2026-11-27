@@ -1,5 +1,5 @@
 use super::state::{MenuKind, PickerKind, PickerState, UiState};
-use phi_tui::{BlockRole, NotifyKind, SelectItem};
+use phi_tui::{BlockRole, BlockStatus, NotifyKind, SelectItem};
 
 use std::process::Stdio;
 
@@ -46,17 +46,13 @@ impl ShellCommands {
 
         state.conversation.push_text_block(BlockRole::User, display);
         let block = state.conversation.project_tool_block("shell", command);
-        match self.run(command).await {
-            Ok(output) => {
-                state
-                    .conversation
-                    .set_tool_output(block, blank_if_empty(output));
-            }
-            Err(error) => {
-                state.conversation.set_tool_output(block, error.to_string());
-                state.conversation.set_tool_failed(block);
-            }
-        }
+        let (output, status) = match self.run(command).await {
+            Ok(output) => (blank_if_empty(output), BlockStatus::Success),
+            Err(error) => (error.to_string(), BlockStatus::Error),
+        };
+        state
+            .conversation
+            .set_tool_output(block, &output, status, None);
         if state.features.extensions {
             let _ = attachment.extension_after_command(display, true).await;
         }

@@ -123,9 +123,28 @@ pub struct NestedToolCall {
 pub struct ToolOutputDetails {
     pub total_bytes: u64,
     pub total_lines: u64,
-    pub truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub truncation: Option<ToolOutputTruncation>,
     pub full_output_path: Option<std::path::PathBuf>,
     pub exit_code: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ToolOutputTruncation {
+    Lines {
+        limit: usize,
+        retained_lines: usize,
+    },
+    Bytes {
+        limit: usize,
+        retained_lines: usize,
+    },
+    PartialLine {
+        limit: usize,
+        retained_bytes: usize,
+        original_bytes: u64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

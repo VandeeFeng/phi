@@ -11,6 +11,7 @@ use crate::tools::{
     ToolExecutionMode, ToolRegistry, ToolResultFinalizeContext, canonical_tool_name,
 };
 use crate::transcript::Transcript;
+use crate::utils::process::{UTF8_CUT_OVERLAP, split_utf8_char};
 use compact_str::CompactString;
 use futures::StreamExt;
 use rig::message::ToolCall;
@@ -192,8 +193,7 @@ impl ToolExecutor {
             }
             if let Some(value) = item.script_value {
                 Ok(Some(value))
-            } else if !item.is_error
-                && canonical_tool_name(&guard.call.name) == "Bash"
+            } else if canonical_tool_name(&guard.call.name) == "Bash"
                 && let Some(output) = item
                     .details
                     .as_ref()
@@ -402,7 +402,14 @@ impl ToolExecutor {
         };
         let mut item = match tool_result {
             Ok(result) => {
-                let finalized = if nested.is_none() && result.result.is_success() {
+                let is_error = !result.result.is_success()
+                    || (canonical_tool_name(&tool_name) == "Bash"
+                        && result
+                            .details
+                            .as_ref()
+                            .and_then(|details| details.output.as_ref())
+                            .is_some_and(|output| output.exit_code != 0));
+                let finalized = if nested.is_none() && !is_error {
                     self.tools.finalize_result(ToolResultFinalizeContext {
                         tool_name: &tool_name,
                         session_id: self.interaction_scope.session_id.as_ref(),
@@ -419,7 +426,7 @@ impl ToolExecutor {
                             entry_id,
                             &tool_input,
                             output.unwrap_or_else(|| result.result.output().clone()),
-                            !result.result.is_success(),
+                            is_error,
                             result.details,
                         );
                         if !has_final_output {
@@ -559,36 +566,45 @@ async fn bash_script_value(
             Ok::<_, std::io::Error>((String::from_utf8_lossy(&bytes).into_owned(), false))
         } else {
             let half = MAX_SCRIPT_OUTPUT_BYTES / 2;
-            (&mut file)
-                .take(half as u64)
-                .read_to_end(&mut bytes)
-                .await?;
-            let head = String::from_utf8_lossy(&bytes).into_owned();
-            bytes.clear();
-            file.seek(std::io::SeekFrom::End(-(half as i64))).await?;
-            file.take(half as u64).read_to_end(&mut bytes).await?;
+            let window = half + UTF8_CUT_OVERLAP;
+            bytes.resize(window, 0);
+            file.read_exact(&mut bytes).await?;
+            let head_end = split_utf8_char(&bytes, half).map_or(half, |character| character.start);
+            let head = String::from_utf8_lossy(&bytes[..head_end]).into_owned();
+            let tail_offset = length - window as u64;
+            file.seek(std::io::SeekFrom::Start(tail_offset)).await?;
+            file.read_exact(&mut bytes).await?;
+            let tail_start = split_utf8_char(&bytes, UTF8_CUT_OVERLAP)
+                .map_or(UTF8_CUT_OVERLAP, |character| character.end);
+            let omitted = tail_offset + tail_start as u64 - head_end as u64;
+            let tail = String::from_utf8_lossy(&bytes[tail_start..]);
             Ok((
-                format!(
-                    "{head}\n… output omitted …\n{}",
-                    String::from_utf8_lossy(&bytes)
-                ),
+                format!("{head}\n\n[... {omitted} bytes omitted ...]\n\n{tail}"),
                 true,
             ))
         }
     }
     .await;
     let (output, truncated) = captured.unwrap_or_else(|_| {
-        let suffix = format!("\nExit code: {}", details.exit_code);
         let output = if details.total_bytes == 0 {
             ""
-        } else if details.exit_code != 0 {
+        } else if let Some(suffix) = details.bash_exit_suffix() {
             text.strip_suffix(&suffix).unwrap_or(text)
         } else {
             text
         };
-        (output.to_string(), details.truncated)
+        (output.to_string(), details.truncation.is_some())
     });
-    serde_json::json!({ "output": output, "truncated": truncated, "full_output_path": details.full_output_path, "exit_code": details.exit_code, "wall_time_seconds": duration.as_secs_f64() })
+    let mut result = serde_json::json!({
+        "output": output,
+        "truncated": truncated,
+        "exit_code": details.exit_code,
+        "wall_time_seconds": duration.as_secs_f64(),
+    });
+    if truncated && let Some(path) = &details.full_output_path {
+        result["full_output_path"] = serde_json::json!(path);
+    }
+    result
 }
 
 struct NestedCallGuard {
@@ -687,6 +703,35 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
     };
     use tokio::sync::{Barrier, Notify, oneshot};
+
+    #[tokio::test]
+    async fn bash_script_clips_utf8_safely() {
+        let half = 512 * 1024;
+        let head = "h".repeat(half - 1);
+        let tail = "t".repeat(half - 2);
+        let omitted = "🙂middle界";
+        let text = format!("{head}{omitted}{tail}");
+        let path = std::env::temp_dir().join(format!("phi-bash-utf8-{}", uuid::Uuid::new_v4()));
+        tokio::fs::write(&path, &text).await.unwrap();
+        let details = crate::core::event::ToolOutputDetails {
+            total_bytes: text.len() as u64,
+            total_lines: 1,
+            truncation: None,
+            full_output_path: Some(path.clone()),
+            exit_code: 0,
+        };
+        let result = bash_script_value("", &details, std::time::Duration::ZERO).await;
+        tokio::fs::remove_file(&path).await.unwrap();
+        let output = result["output"].as_str().unwrap();
+        let marker = format!("\n\n[... {} bytes omitted ...]\n\n", omitted.len());
+        assert!(!output.contains('\u{fffd}'));
+        assert_eq!(
+            output.split_once(&marker),
+            Some((head.as_str(), tail.as_str()))
+        );
+        assert_eq!(result["truncated"], true);
+        assert_eq!(result["full_output_path"], json!(path));
+    }
 
     fn effect_registry() -> (ToolRegistry, Arc<AtomicUsize>) {
         let effects = Arc::new(AtomicUsize::new(0));
@@ -1503,7 +1548,12 @@ for line in sys.stdin:
                                         output: Some(crate::core::event::ToolOutputDetails {
                                             total_bytes: std::fs::metadata(&path).unwrap().len(),
                                             total_lines: 1,
-                                            truncated: arguments["large"] == true,
+                                            truncation: (arguments["large"] == true).then_some(
+                                                crate::core::event::ToolOutputTruncation::Bytes {
+                                                    limit: 50 * 1024,
+                                                    retained_lines: 1,
+                                                },
+                                            ),
                                             full_output_path: Some(path),
                                             exit_code: 0,
                                         }),
@@ -1543,23 +1593,21 @@ for line in sys.stdin:
             tools,
             hooks,
             r#"
-for (const large of [false, true]) {
-    for (const name of ['Bash', 'protocol', 'plain']) {
-        for (const rewrite of [false, true]) {
-            const value = await tools[name]({large, rewrite});
-            if (rewrite) {
-                if (name === 'plain') {
-                    if (!value.hooked) throw new Error('plain rewrite lost');
-                } else if (value !== 'REDACTED') {
-                    throw new Error(name + ': stale raw output');
-                }
-            } else if (name === 'Bash') {
-                if (value.output.length !== (large ? 60000 : 7)) throw new Error('bash output lost');
-            } else if (name === 'protocol') {
-                if (value.structuredContent !== 'PRIVATE') throw new Error('protocol output lost');
-            } else if (value !== 'PRIVATE') {
-                throw new Error('plain output lost');
+for (const [name, large] of [['Bash', false], ['Bash', true], ['protocol', false], ['plain', false]]) {
+    for (const rewrite of [false, true]) {
+        const value = await tools[name]({large, rewrite});
+        if (rewrite) {
+            if (name === 'plain') {
+                if (!value.hooked) throw new Error('plain rewrite lost');
+            } else if (value !== 'REDACTED') {
+                throw new Error(name + ': stale raw output');
             }
+        } else if (name === 'Bash') {
+            if (value.output.length !== (large ? 60000 : 7)) throw new Error('bash output lost');
+        } else if (name === 'protocol') {
+            if (value.structuredContent !== 'PRIVATE') throw new Error('protocol output lost');
+        } else if (value !== 'PRIVATE') {
+            throw new Error('plain output lost');
         }
     }
 }
@@ -1573,7 +1621,7 @@ return 'safe';
         assert!(!item.is_error, "{}", item.output.render());
         let calls = item.details.unwrap().nested_calls.unwrap();
         assert!(calls.complete);
-        assert_eq!(calls.calls.len(), 12);
+        assert_eq!(calls.calls.len(), 8);
     }
 
     #[tokio::test]
