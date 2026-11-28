@@ -385,7 +385,7 @@ struct MessageError {
 | --- | --- |
 | `generation_id` | Present after admission, including failures before provider dispatch |
 | `kind` | Stable domain classification; consumers do not match diagnostic strings |
-| `message` | Bounded, redacted human diagnostic; never request headers, credentials or raw provider bodies |
+| `message` | Bounded human diagnostic; provider details and fallbacks follow the [shared SDK error contract](design-sdk.md#error-contracts) |
 | `provider_status` | Actual provider HTTP status if known; not synthesized from a local error |
 | `report` | Available attempt facts, whether Complete but rejected or Incomplete; None when no attempt evidence exists |
 | `source` | Private Rust source chain; never serialized |

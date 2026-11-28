@@ -1,5 +1,7 @@
 use http::StatusCode;
+use regex::Regex;
 use rig::error::{ErrorKind, ProviderError as CompletionError};
+use std::sync::LazyLock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ProviderErrorKind {
@@ -59,6 +61,125 @@ pub(crate) fn error_facts(error: &CompletionError) -> ProviderErrorFacts {
         context_overflow: is_context_overflow(error),
         retry_after: retry_after(error, detail),
     }
+}
+
+pub(crate) fn failure_message(
+    error: &CompletionError,
+    facts: ProviderErrorFacts,
+    provider_id: &str,
+) -> String {
+    let reason = failure_reason(error, facts);
+    let reason = reason.as_deref().unwrap_or("generation failed");
+    match provider_id {
+        "" => reason.into(),
+        "openai" => format!("OpenAI error: {reason}"),
+        "openai-codex" | "chatgpt" => format!("Codex error: {reason}"),
+        provider => format!("{provider} error: {reason}"),
+    }
+}
+
+fn failure_reason(error: &CompletionError, facts: ProviderErrorFacts) -> Option<String> {
+    const AUTHENTICATION_FAILED: &str = "authentication failed; check provider credentials";
+    let authentication = matches!(
+        facts.kind,
+        ProviderErrorKind::Authentication | ProviderErrorKind::AccessDenied
+    );
+    if let Some(response) = error.provider_response() {
+        let fallback = match facts.kind {
+            ProviderErrorKind::Authentication | ProviderErrorKind::AccessDenied => {
+                AUTHENTICATION_FAILED
+            }
+            ProviderErrorKind::RateLimited => "rate limit reached; try again later",
+            ProviderErrorKind::Unavailable => "provider temporarily unavailable; try again later",
+            _ => "provider rejected the request",
+        };
+        let message = response
+            .envelope_json()
+            .or_else(|| error.provider_response_json().ok().flatten())
+            .and_then(|payload| {
+                let detail = payload.get("error").unwrap_or(&payload);
+                detail
+                    .get("message")
+                    .unwrap_or(detail)
+                    .as_str()
+                    .and_then(response_message)
+            });
+        if message.is_some() {
+            return message;
+        }
+        let code = response.machine_code().filter(|code| {
+            !code.is_empty()
+                && code.len() <= 64
+                && code
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+                && !SENSITIVE_VALUE.is_match(code)
+        });
+        return Some(match (code, facts.status) {
+            (Some(code), _) => format!("{fallback} ({code})"),
+            (None, Some(status)) => format!("{fallback} (HTTP {status})"),
+            (None, None) => fallback.into(),
+        });
+    }
+    if authentication {
+        return Some(AUTHENTICATION_FAILED.into());
+    }
+    if let CompletionError::Http(transport) = error {
+        let source = std::error::Error::source(transport.as_ref())
+            .and_then(|source| source.downcast_ref::<reqwest::Error>());
+        let message = match source {
+            Some(source) if source.is_timeout() => "provider request timed out",
+            Some(source) if source.is_connect() => "could not connect to provider",
+            Some(source) if source.is_body() || source.is_decode() => {
+                "could not read provider response"
+            }
+            _ => "provider HTTP request failed",
+        };
+        return Some(message.into());
+    }
+    match error {
+        CompletionError::Response(message) | CompletionError::Provider(message) => {
+            response_message(message)
+        }
+        CompletionError::Truncated => Some("the reply ended before the provider ended it".into()),
+        CompletionError::Stalled(idle) => Some(format!(
+            "the streamed reply sent nothing for {}s",
+            idle.as_secs_f64()
+        )),
+        _ => None,
+    }
+}
+
+static SENSITIVE_VALUE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?xi)
+        (?P<label>\b(?:authorization|proxy-authorization|(?:x-)?api[\x20_-]?key|
+            (?:access|refresh|id|oauth|session)[\x20_-]token|client[\x20_-]secret|
+            authorization[\x20_-]code|code[\x20_-]verifier|
+            (?:chatgpt-)?(?:account|organization|org|user)[\x20_-]id)\b["']?\s*[:=]\s*)
+            (?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|
+                (?:(?:bearer|basic)\s+)?[a-z0-9_~+/%=-]+(?:\.[a-z0-9_~+/%=-]+)*)
+        | \bbearer\s+[a-z0-9._~+/%=-]{20,}
+        | \beyJ[a-z0-9_-]+\.[a-z0-9_-]+\.[a-z0-9_-]+
+        | \bsk-[a-z0-9_-]{8,}
+        | [a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}\b
+    "#,
+    )
+    .expect("valid sensitive value regex")
+});
+
+fn response_message(message: &str) -> Option<String> {
+    const MAX_MESSAGE_CHARS: usize = 512;
+    let text = message
+        .chars()
+        .filter(|character| !character.is_control() || matches!(character, '\n' | '\t'))
+        .collect::<String>();
+    if text.trim().is_empty() {
+        return None;
+    }
+    // Redact before truncation so a credential at the boundary is not exposed in part.
+    let redacted = SENSITIVE_VALUE.replace_all(&text, "${label}[redacted]");
+    Some(redacted.chars().take(MAX_MESSAGE_CHARS).collect())
 }
 
 fn stream_error_kind(
@@ -153,11 +274,66 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
+    #[test]
+    fn diagnostic_preserves_provider_text_except_sensitive_values() {
+        let raw = " \tError: Codex error: login expired\u{7}\n\u{1b} ";
+        assert_eq!(
+            response_message(raw).as_deref(),
+            Some(" \tError: Codex error: login expired\n ")
+        );
+        assert_eq!(
+            response_message("Sign in again: refresh_token=fixture-refresh; user@example.com; eyJfixture.encoded.signature").as_deref(),
+            Some("Sign in again: refresh_token=[redacted]; [redacted]; [redacted]")
+        );
+    }
+
+    #[test]
+    fn diagnostic_prefers_detail_then_code_then_status() {
+        for (error, expected) in [
+            (
+                CompletionError::from_provider_body(
+                    r#"{"type":"error","message":"The usage limit has been reached","code":"usage_limit_reached","detail":"not for display"}"#,
+                ),
+                "Codex error: The usage limit has been reached",
+            ),
+            (
+                CompletionError::from_http_response(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    r#"{"error":{"message":" ","code":"usage_limit_reached"}}"#,
+                ),
+                "Codex error: rate limit reached; try again later (usage_limit_reached)",
+            ),
+            (
+                CompletionError::from_http_response(
+                    StatusCode::BAD_GATEWAY,
+                    "<html>unexpected proxy response</html>",
+                ),
+                "Codex error: provider temporarily unavailable; try again later (HTTP 502)",
+            ),
+        ] {
+            assert_eq!(
+                failure_message(&error, error_facts(&error), "openai-codex"),
+                expected
+            );
+        }
+    }
+
     proptest! {
         #![proptest_config(proptest::test_runner::Config {
             failure_persistence: None,
             ..Default::default()
         })]
+        #[test]
+        fn diagnostic_bounds_text_after_redacting_credentials(
+            prefix in 480usize..540,
+            credential in "[a-z0-9]{8,40}",
+        ) {
+            let raw = format!("{} sk-fixture-{credential}.", "界".repeat(prefix));
+            let message = response_message(&raw).unwrap();
+            prop_assert!(message.chars().count() <= 512);
+            prop_assert!(!message.contains("sk-"));
+        }
+
         #[test]
         fn server_failures_never_trigger_context_compaction(
             status in 500u16..600,

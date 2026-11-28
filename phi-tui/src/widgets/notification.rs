@@ -13,6 +13,7 @@ pub enum NotifyKind {
 pub struct NotifyMessage {
     pub kind: NotifyKind,
     pub message: String,
+    show_label: bool,
 }
 
 impl NotifyMessage {
@@ -20,7 +21,23 @@ impl NotifyMessage {
         Self {
             kind,
             message: message.into(),
+            show_label: true,
         }
+    }
+
+    pub fn without_label(mut self) -> Self {
+        self.show_label = false;
+        self
+    }
+
+    pub(super) fn appearance(&self) -> (&'static str, ThemeColor) {
+        let (label, color) = match self.kind {
+            NotifyKind::Info => ("", ThemeColor::Dim),
+            NotifyKind::Success => ("", ThemeColor::Success),
+            NotifyKind::Warning => ("Warning:", ThemeColor::Warning),
+            NotifyKind::Error => ("Error:", ThemeColor::Error),
+        };
+        (if self.show_label { label } else { "" }, color)
     }
 }
 
@@ -43,20 +60,18 @@ impl Widget for Notification {
             return Vec::new();
         }
 
-        let (prefix, color) = match message.kind {
-            NotifyKind::Info => ("", ThemeColor::Dim),
-            NotifyKind::Success => ("", ThemeColor::Success),
-            NotifyKind::Warning => ("Warning: ", ThemeColor::Warning),
-            NotifyKind::Error => ("Error: ", ThemeColor::Error),
-        };
-        let body_width = (width as usize).saturating_sub(prefix.len()).max(8);
+        let (label, color) = message.appearance();
+        let label_width = if label.is_empty() { 0 } else { label.len() + 1 };
+        let body_width = (width as usize).saturating_sub(label_width).max(8);
         let mut lines = vec![StyledLine::new(String::new(), ThemeColor::Default).fit(width)];
 
         for (index, line) in wrap(text, body_width).into_iter().enumerate() {
-            let rendered = if index == 0 {
-                format!("{prefix}{line}")
+            let rendered = if label.is_empty() {
+                line
+            } else if index == 0 {
+                format!("{label} {line}")
             } else {
-                format!("{}{}", " ".repeat(prefix.len()), line)
+                format!("{}{line}", " ".repeat(label_width))
             };
             lines.push(StyledLine::new(rendered, color).fit(width));
         }

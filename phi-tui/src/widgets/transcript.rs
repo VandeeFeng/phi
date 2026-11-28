@@ -1,8 +1,6 @@
 use crate::text::{display_width, wrap, wrap_head, wrap_tail};
 use crate::widgets::diff::{DiffView, render_diff_tail};
-use crate::{
-    NotifyKind, NotifyMessage, RenderContext, StyledLine, TerminalImage, ThemeColor, Widget,
-};
+use crate::{NotifyMessage, RenderContext, StyledLine, TerminalImage, ThemeColor, Widget};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Deref;
 use std::sync::Arc;
@@ -1359,12 +1357,7 @@ fn render_notification(message: &NotifyMessage, width: u16, row_budget: usize) -
         return retain_block_tail(Vec::new(), row_budget);
     }
 
-    let (prefix, color) = match message.kind {
-        NotifyKind::Info => ("", ThemeColor::Dim),
-        NotifyKind::Success => ("", ThemeColor::Success),
-        NotifyKind::Warning => ("Warning: ", ThemeColor::Warning),
-        NotifyKind::Error => ("Error: ", ThemeColor::Error),
-    };
+    let (prefix, color) = message.appearance();
     render_text(prefix, text, width, color, row_budget)
 }
 
@@ -1691,6 +1684,7 @@ fn expansion_hint(expanded: bool, key_hint: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::NotifyKind;
 
     #[test]
     fn running_status_uses_running_color() {
@@ -1699,6 +1693,22 @@ mod tests {
                 theme.color(status_color(BlockStatus::Running)),
                 theme.color(ThemeColor::Warning)
             );
+        }
+    }
+
+    #[test]
+    fn error_notification_respects_label_visibility() {
+        let notice = NotifyMessage::new(NotifyKind::Error, " \nRequest   failed\n ");
+        for (notice, expected) in [
+            (notice.clone(), "Error: Request   failed"),
+            (notice.without_label(), "Request   failed"),
+        ] {
+            let rendered = render_notification(&notice, 80, usize::MAX);
+            let [line] = rendered.lines.as_slice() else {
+                panic!("expected one notification line");
+            };
+            assert_eq!(line.text.trim_end(), expected);
+            assert_eq!(line.fg, ThemeColor::Error);
         }
     }
 

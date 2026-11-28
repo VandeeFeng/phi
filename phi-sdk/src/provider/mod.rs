@@ -11,7 +11,7 @@ pub(crate) mod usage;
 pub(crate) use backend::{
     AnyClient, AnyRuntime, ProviderHistoryPolicy, build_runtime, create_client,
 };
-pub(crate) use error::{ProviderErrorKind, error_facts};
+pub(crate) use error::{ProviderErrorKind, error_facts, failure_message};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderAdapter {

@@ -11,6 +11,7 @@ use rig::streaming::{
     CompletionStream as StreamingCompletionResponse, Item, Part, PartKind, StreamEvent,
 };
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -416,7 +417,7 @@ impl Messages {
                 if !matches!(error.kind, MessageErrorKind::Cancelled) =>
             {
                 error.kind = MessageErrorKind::LimitExceeded;
-                error.message = "provider response exceeds its byte limit";
+                error.message = "provider response exceeds its byte limit".into();
                 error.provider_status = status;
                 Err(error)
             }
@@ -662,7 +663,7 @@ pub struct MessageError {
     provider_status: Option<u16>,
     report: Option<Box<GenerationReport>>,
     kind: MessageErrorKind,
-    message: &'static str,
+    message: Cow<'static, str>,
     #[source]
     source: Option<Box<dyn std::error::Error + Send + Sync>>,
 }
@@ -678,13 +679,13 @@ impl std::fmt::Debug for MessageError {
 }
 
 impl MessageError {
-    pub(crate) fn new(kind: MessageErrorKind, message: &'static str) -> Self {
+    pub(crate) fn new(kind: MessageErrorKind, message: impl Into<Cow<'static, str>>) -> Self {
         Self {
             generation_id: None,
             provider_status: None,
             report: None,
             kind,
-            message,
+            message: message.into(),
             source: None,
         }
     }
@@ -711,7 +712,7 @@ impl MessageError {
     }
 
     pub fn message(&self) -> &str {
-        self.message
+        self.message.as_ref()
     }
 }
 
@@ -786,7 +787,7 @@ async fn execute(
         stream = async {
             attempt_id = Some(GenerationAttemptId(uuid::Uuid::new_v4()));
             attempt.await
-        } => stream.map_err(provider_error),
+        } => stream.map_err(|error| provider_error(error, &descriptor.provider)),
     };
     let Some(attempt_id) = attempt_id else {
         return Err(opened.err().unwrap_or_else(|| {
@@ -839,19 +840,20 @@ async fn collect_generation(
     cancellation: &CancellationToken,
     deadline: Instant,
 ) -> Result<GenerationReport, MessageError> {
-    let collection = collect(&mut stream, &mut report, limits, cancellation, deadline).await;
+    let provider = &descriptor.provider;
+    let collection = collect(&mut stream, limits, cancellation, deadline, provider).await;
     let partial = stream.partial();
     let (response, mut failure) = match collection {
         Ok(()) => match stream.finish().await {
             Ok(response) => {
-                let failure = generation::response_failure(&response)
-                    .map(|error| provider_error(CompletionError::Response(error.into())));
+                let failure = generation::response_failure_detail(&response)
+                    .map(|error| provider_error(CompletionError::Response(error.into()), provider));
                 if failure.is_none() {
                     report.completion = GenerationCompletion::Complete;
                 }
                 (response, failure)
             }
-            Err(error) => (partial, Some(provider_error(error))),
+            Err(error) => (partial, Some(provider_error(error, provider))),
         },
         Err(error) => (partial, Some(error)),
     };
@@ -1159,10 +1161,10 @@ fn metadata_bytes(values: [Option<&str>; 5], limit: usize) -> Result<usize, Mess
 
 async fn collect(
     stream: &mut StreamingCompletionResponse,
-    report: &mut GenerationReport,
     limits: &MessageLimits,
     cancellation: &CancellationToken,
     deadline: Instant,
+    provider: &str,
 ) -> Result<(), MessageError> {
     let mut budget = OutputBudget::new(limits.max_output_bytes.get());
     loop {
@@ -1174,10 +1176,7 @@ async fn collect(
             item = stream.next() => item,
         };
         let Some(item) = item else { break };
-        let item = item.map_err(|error| {
-            report.completion = GenerationCompletion::Incomplete;
-            provider_error(error)
-        })?;
+        let item = item.map_err(|error| provider_error(error, provider))?;
         budget.observe(&item)?;
         tokio::task::consume_budget().await;
     }
@@ -1229,7 +1228,7 @@ fn timed_out() -> MessageError {
     )
 }
 
-fn provider_error(error: CompletionError) -> MessageError {
+fn provider_error(error: CompletionError, provider: &str) -> MessageError {
     let facts = crate::provider::error_facts(&error);
     let kind = if matches!(
         facts.kind,
@@ -1240,8 +1239,8 @@ fn provider_error(error: CompletionError) -> MessageError {
     } else {
         MessageErrorKind::Provider
     };
-    let mut failure =
-        MessageError::new(kind, "provider generation failed").with_source(error.into());
+    let message = crate::provider::failure_message(&error, facts, provider);
+    let mut failure = MessageError::new(kind, message).with_source(error.into());
     failure.provider_status = facts.status;
     failure
 }
@@ -1483,7 +1482,7 @@ mod tests {
             let original = CompletionError::from_http_response(status, "context_length_exceeded");
             let diagnostic = original.to_string();
             let source_diagnostic = original.source().map(ToString::to_string);
-            let failure = provider_error(original);
+            let failure = provider_error(original, "openai");
             assert_eq!(failure.kind(), expected);
             assert_eq!(failure.provider_status(), Some(status.as_u16()));
             let source = failure.source().unwrap();
@@ -1786,13 +1785,17 @@ mod tests {
             assert_eq!(report.finish_reason(), &expected);
             assert_eq!(validate_output(report, None).unwrap().text(), "firstsecond");
         }
-        for aborted in [false, true] {
+        for (detail, expected) in [
+            (
+                Some("Login expired: sk-fixture-example"),
+                "Login expired: [redacted]",
+            ),
+            (Some(" \t"), "provider response failed"),
+            (None, "provider response was aborted"),
+        ] {
             let mut failed = response(Some(FinishReason::Stop), "partial");
-            if aborted {
-                failed.aborted = Some("untrusted provider detail".into());
-            } else {
-                failed.error = Some("untrusted provider detail".into());
-            }
+            failed.error = detail.map(str::to_owned);
+            failed.aborted = detail.is_none().then(|| "untrusted provider detail".into());
             let error = collect_events(vec![Ok(Relayed::Done(Arc::new(failed)))], limits())
                 .await
                 .unwrap_err();
@@ -1802,7 +1805,7 @@ mod tests {
                 GenerationCompletion::Incomplete
             );
             assert_eq!(report_text(error.report().unwrap()), "partial");
-            assert!(!format!("{error:?}").contains("untrusted"));
+            assert_eq!(error.message(), format!("ollama error: {expected}"));
         }
         let error = collect_events(vec![Ok(text_start()), Ok(text_event("partial"))], limits())
             .await
@@ -2334,9 +2337,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn provider_fixtures_expose_only_the_error_detail() {
+        use http::StatusCode;
+
+        for (provider, api, status, body, expected) in [
+            (
+                "openai",
+                ProviderApi::OpenAiResponses,
+                StatusCode::OK,
+                concat!(
+                    "data: ",
+                    r#"{"type":"response.failed","sequence_number":1,"response":{"status":"failed","error":{"code":"usage_limit_reached","message":"The usage limit has been reached"},"input":"not for display"}}"#,
+                    "\n\n"
+                ),
+                "OpenAI error: The usage limit has been reached",
+            ),
+            (
+                "anthropic",
+                ProviderApi::AnthropicMessages,
+                StatusCode::TOO_MANY_REQUESTS,
+                r#"{"type":"error","error":{"type":"rate_limit_error","message":"Too many requests"},"request_id":"not for display"}"#,
+                "anthropic error: Too many requests",
+            ),
+            (
+                "ollama",
+                ProviderApi::OllamaChat,
+                StatusCode::NOT_FOUND,
+                r#"{"error":"model not found","extra":"not for display"}"#,
+                "ollama error: model not found",
+            ),
+        ] {
+            let mut server = TestProvider::new(body.into(), None, status).await;
+            let mut model = descriptor();
+            model.provider = provider.into();
+            model.api = api;
+            let error = server
+                .messages(model, limits())
+                .create(request())
+                .await
+                .unwrap_err();
+            server.next_request().await;
+            assert_eq!(error.kind(), MessageErrorKind::Provider, "{provider}");
+            assert_eq!(error.message(), expected, "{provider}");
+            assert_eq!(
+                error.provider_status(),
+                (!status.is_success()).then_some(status.as_u16())
+            );
+            assert_eq!(
+                error.report().unwrap().completion(),
+                GenerationCompletion::Incomplete
+            );
+            assert!(server.requests.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
     async fn failures_before_dispatch_have_no_attempt_and_provider_errors_are_not_retried() {
         let mut server = TestProvider::new(
-            "untrusted-provider-diagnostic".into(),
+            r#"{"error":{"message":"Incorrect API key provided: sk-fixture-example.","code":"invalid_api_key"}}"#.into(),
             None,
             http::StatusCode::UNAUTHORIZED,
         )
@@ -2377,9 +2435,34 @@ mod tests {
             error.provider_status(),
             Some(http::StatusCode::UNAUTHORIZED.as_u16())
         );
-        assert!(error.report().is_some());
-        assert!(!error.to_string().contains("untrusted-provider"));
+        assert_eq!(
+            error.report().unwrap().completion(),
+            GenerationCompletion::Incomplete
+        );
+        assert_eq!(
+            error.message(),
+            "ollama error: Incorrect API key provided: [redacted]."
+        );
         assert!(server.requests.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn oversized_error_body_is_not_retained_as_a_diagnostic() {
+        let body = serde_json::json!({"error":{"message":"not for display"}, "extra":"a".repeat(32 * 1024)}).to_string();
+        let mut server = TestProvider::new(body, None, http::StatusCode::BAD_REQUEST).await;
+        let error = server
+            .messages(descriptor(), limits())
+            .create(request())
+            .await
+            .unwrap_err();
+        server.next_request().await;
+        assert_eq!(error.kind(), MessageErrorKind::Provider);
+        assert_eq!(
+            error.message(),
+            "ollama error: provider rejected the request (HTTP 400)"
+        );
+        let source = std::error::Error::source(&error).unwrap();
+        assert!(!source.to_string().contains("not for display"));
     }
 
     #[tokio::test]

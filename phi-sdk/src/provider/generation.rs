@@ -106,6 +106,16 @@ pub(crate) fn response_failure(response: &CompletionResponse) -> Option<&'static
     }
 }
 
+pub(crate) fn response_failure_detail(response: &CompletionResponse) -> Option<&str> {
+    response_failure(response).map(|fallback| {
+        response
+            .error
+            .as_deref()
+            .filter(|message| !message.trim().is_empty())
+            .unwrap_or(fallback)
+    })
+}
+
 pub(crate) fn supports_output_schema(descriptor: &ModelDescriptor) -> bool {
     descriptor.provider == "openai"
         && matches!(

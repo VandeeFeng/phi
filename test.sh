@@ -11,9 +11,10 @@ usage() {
          '  sdk: SDK harness regressions (Manager and Instance)' \
          '  repeat: repeat runtime and SDK harness suites (TEST_REPEAT_ROUNDS=5)' \
          '  focus: run a named test filter in an existing workspace crate' \
-         'defaults: 2 build jobs, 8 test threads, no debug info, 8G memory cap' \
-         'override with CARGO_BUILD_JOBS, RUST_TEST_THREADS and TEST_MEMORY_MAX' \
-         'compile/test jobs require memory isolation; separate Cargo suites do not overlap' \
+         'defaults: Cargo/libtest concurrency, no debug info, no per-job memory cap' \
+         'override concurrency with CARGO_BUILD_JOBS and RUST_TEST_THREADS' \
+         'set TEST_MEMORY_MAX (e.g. 8G) to require a user systemd memory cap per job' \
+         'separate Cargo suites do not overlap' \
          'logs remain in /tmp; isolated test Session/config/temp directories are deleted'
 }
 
@@ -30,15 +31,18 @@ case "$mode" in
 esac
 rounds=${TEST_REPEAT_ROUNDS:-5}
 [[ "$rounds" =~ ^[1-9][0-9]*$ ]] || { printf 'invalid TEST_REPEAT_ROUNDS\n' >&2; exit 2; }
-export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2}
-export RUST_TEST_THREADS=${RUST_TEST_THREADS:-8}
 export CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-0}
 export CARGO_PROFILE_TEST_DEBUG=${CARGO_PROFILE_TEST_DEBUG:-0}
-memory_max=${TEST_MEMORY_MAX:-8G}
-command -v systemd-run >/dev/null && systemctl --user is-active --quiet default.target || {
-    printf 'a user systemd manager is required for memory-isolated validation\n' >&2
+memory_max=${TEST_MEMORY_MAX:-}
+job_launcher=(setsid --wait)
+if [[ -n "$memory_max" ]]; then
+  if ! command -v systemd-run >/dev/null || ! systemctl --user is-active --quiet default.target; then
+    printf 'TEST_MEMORY_MAX requires a user systemd manager\n' >&2
     exit 1
-  }
+  fi
+  job_launcher+=(systemd-run --user --scope --quiet --collect
+                 "--property=MemoryMax=$memory_max" --property=MemorySwapMax=0)
+fi
 logs=$(mktemp -d /tmp/phi-validation-XXXXXX)
 pids=()
 names=()
@@ -66,9 +70,7 @@ start_job() {
   directory=$(mktemp -d /tmp/pht-XXXXXX)
   session_directories+=("$directory")
   mkdir -p "$directory/sessions" "$directory/config" "$directory/tmp"
-  setsid --wait systemd-run --user --scope --quiet --collect \
-         --property="MemoryMax=$memory_max" --property=MemorySwapMax=0 \
-         env PHI_SESSION_DIR="$directory/sessions" \
+  "${job_launcher[@]}" env PHI_SESSION_DIR="$directory/sessions" \
          PHI_CONFIG_DIR="$directory/config" TMPDIR="$directory/tmp" \
          "$@" >"$logs/$name.log" 2>&1 &
   pids+=("$!")
@@ -120,7 +122,7 @@ start_checks() {
 }
 
 printf 'logs: %s\nbuild jobs: %s; test threads: %s; memory cap: %s\n' \
-       "$logs" "$CARGO_BUILD_JOBS" "$RUST_TEST_THREADS" "$memory_max"
+       "$logs" "${CARGO_BUILD_JOBS:-Cargo default}" "${RUST_TEST_THREADS:-libtest default}" "${memory_max:-none}"
 case "$mode" in
   full)
     start_web_checks

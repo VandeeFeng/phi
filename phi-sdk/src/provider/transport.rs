@@ -163,15 +163,25 @@ impl ProviderTransport {
         let mut stream: http_client::BoxedStream = Box::pin(stream);
         if !status.is_success() {
             let headers = builder.headers_ref().unwrap().clone();
-            // Never ask reqwest or Rig to buffer an unbounded diagnostic body.
+            const MAX_ERROR_BODY_BYTES: usize = 16 * 1024;
+            let mut body = Some(Vec::new());
+            // Count the entire response even after the diagnostic buffer is discarded.
             while let Some(chunk) = stream.next().await {
-                chunk?;
+                let chunk = chunk?;
+                if let Some(buffer) = &mut body {
+                    if chunk.len() <= MAX_ERROR_BODY_BYTES - buffer.len() {
+                        buffer.extend_from_slice(&chunk);
+                    } else {
+                        body = None;
+                    }
+                }
             }
-            return Err(http_client::Error::InvalidStatusCodeWithDetails {
-                status,
-                body: String::new(),
-                headers,
-            });
+            let body = body
+                .and_then(|body| String::from_utf8(body).ok())
+                .unwrap_or_default();
+            return Err(http_client::Error::non_success_with_details(
+                status, headers, body,
+            ));
         }
         builder.body(stream).map_err(http_client::Error::Protocol)
     }

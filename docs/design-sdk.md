@@ -86,9 +86,11 @@ Errors identify their owning operation and recovery context: factory, instance b
 
 Failure kinds are conservative and coarse, with available provider status preserved without exposing backend types. Provider integration classifies backend errors and context-overflow evidence without consuming the original error; Agent loop and Messages retain their own error mapping and recovery policies. Rust results retain source chains; events carry stable kind/status plus diagnostic text; applications decide presentation. SDK does not turn every internal failure into a notification or terminal write.
 
+Agent and Messages share provider diagnostics. For structured errors, prefer the provider message, then fall back to a diagnostic with the error code or HTTP status when available. For terminal responses carrying `error` or `aborted`, use nonblank `error` text or a fixed failure or abort message. Diagnostics omit raw response bodies and request headers, redact recognized sensitive values, and limit provider detail length.
+
 ### Durable execution failures
 
-`TranscriptEntryKind::Failure { turn_id, failure }` records execution failure independently of assistant content, preserving `PhiFailure` kind, message, provider status and cancellation reason. Turn identity is optional. Partial assistant output remains a separate message; failures without assistant output require no synthetic reply. Tool errors remain ToolResult content.
+`TranscriptEntryKind::Failure { turn_id, failure }` records execution failure independently of assistant content, preserving `PhiFailure` kind, message, provider status, optional `retry_attempts` and cancellation reason. `retry_attempts` counts provider retries in the failed Agent turn, excluding the initial request and context-overflow recovery. Turn identity is optional. Partial assistant output remains a separate message; failures without assistant output require no synthetic reply. Tool errors remain ToolResult content.
 
 AgentInstance records TurnFailed facts before event publication and queued dispatch, including failures drained during abort. Execution-pump failures record an Internal failure and publish HistoryChanged for checkpoint/recovery. Failure entries are retained in history, not converted into model messages.
 

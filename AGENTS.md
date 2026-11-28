@@ -78,7 +78,7 @@ ALWAYS use `test.sh` for phi tests and set test's timeout to 600s.
 ./test.sh check                      # Rust and Web checks, fmt and whitespace
 ```
 
-Defaults: 2 build jobs, 8 test threads, no debug info and an 8G memory cap per job. Override with `CARGO_BUILD_JOBS`, `RUST_TEST_THREADS` and `TEST_MEMORY_MAX`; `TEST_REPEAT_ROUNDS` configures repeat count. The helper requires Bash, `setsid` and a user systemd manager; Cargo suites do not overlap. Each job isolates Session/config/temp data under `/tmp/` and deletes it on exit. Logs remain in the printed `/tmp/phi-validation-*` directory; existing Sessions are untouched.
+Defaults: Cargo/libtest concurrency, no debug info, and no per-job memory cap. Override concurrency with `CARGO_BUILD_JOBS` and `RUST_TEST_THREADS`; `TEST_REPEAT_ROUNDS` configures repeat count. The helper requires Bash and `setsid`. Set `TEST_MEMORY_MAX` (e.g. `8G`) to cap memory per job; this requires a user systemd manager. Cargo suites do not overlap. Each job isolates Session/config/temp data under `/tmp/` and deletes it on exit. Logs remain in the printed `/tmp/phi-validation-*` directory; existing Sessions are untouched.
 
 ## Benchmarks
 

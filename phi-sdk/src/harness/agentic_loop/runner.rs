@@ -28,10 +28,19 @@ use tokio::sync::{mpsc, oneshot};
 
 #[derive(Debug, thiserror::Error)]
 enum LoopError {
-    #[error(transparent)]
-    Provider(#[from] ProviderError),
+    #[error("{source}")]
+    Provider {
+        source: ProviderError,
+        retries: usize,
+    },
     #[error("maximum turns exceeded ({0})")]
     MaxTurns(usize),
+}
+
+impl From<ProviderError> for LoopError {
+    fn from(source: ProviderError) -> Self {
+        Self::Provider { source, retries: 0 }
+    }
 }
 
 pub(crate) struct RequestContext {
@@ -354,6 +363,15 @@ struct ProviderRecoveryState {
     overflow_recovered: bool,
 }
 
+impl ProviderRecoveryState {
+    fn failure(&self, source: ProviderError) -> LoopError {
+        LoopError::Provider {
+            source,
+            retries: self.retries,
+        }
+    }
+}
+
 const DEFAULT_MAX_TURNS: usize = 100;
 const MAX_PROVIDER_RETRIES: usize = 3;
 const PROVIDER_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
@@ -527,9 +545,10 @@ where
                 }
                 let result = self
                     .run_events(event_tx.clone(), run_steering, control)
-                    .await;
-                if let Err(error) = &result {
-                    emit_stop_failure(&self.hooks, &error.to_string()).await;
+                    .await
+                    .map_err(|error| phi_failure(error, self.runtime.provider_id()));
+                if let Err(failure) = &result {
+                    emit_stop_failure(&self.hooks, &failure.message).await;
                 }
                 emit_agent_end(&self.hooks, self.lifecycle_run_event()).await;
                 let event = match result {
@@ -537,7 +556,7 @@ where
                         response: response.into(),
                         usage,
                     },
-                    Err(error) => AgentEvent::Error(phi_failure(error)),
+                    Err(failure) => AgentEvent::Error(failure),
                 };
                 let _ = event_tx.send(event).await;
             },
@@ -575,15 +594,10 @@ where
                 let mut stream = match request.start_attempt().await {
                     Ok(stream) => stream,
                     Err(error) => {
-                        if let Some(trigger) = self
-                            .recover_provider(&error, &mut recovery, &event_tx)
-                            .await
-                        {
-                            context_trigger = trigger;
-                            continue 'attempts;
-                        }
-                        control.end_turn(self.lifecycle_turn_event(&turn)).await?;
-                        return Err(error.into());
+                        context_trigger = self
+                            .recover_attempt(error, &mut recovery, &event_tx, &control, &turn)
+                            .await?;
+                        continue 'attempts;
                     }
                 };
                 let mut response_text = String::new();
@@ -716,15 +730,10 @@ where
                             "provider response interrupted before tool execution",
                         )
                         .await;
-                        if let Some(trigger) = self
-                            .recover_provider(&error, &mut recovery, &event_tx)
-                            .await
-                        {
-                            context_trigger = trigger;
-                            continue 'attempts;
-                        }
-                        control.end_turn(self.lifecycle_turn_event(&turn)).await?;
-                        return Err(error.into());
+                        context_trigger = self
+                            .recover_attempt(error, &mut recovery, &event_tx, &control, &turn)
+                            .await?;
+                        continue 'attempts;
                     }
                 };
                 if reasoning_active {
@@ -802,7 +811,8 @@ where
                 &text,
             );
             execution.estimated_output_tokens = usage.estimated_output_tokens();
-            let finish_reason = if generation::response_failure(&response).is_some() {
+            let response_failure = generation::response_failure(&response);
+            let finish_reason = if response_failure.is_some() {
                 GenerationFinish::Unknown
             } else {
                 GenerationFinish::from_reason(
@@ -833,12 +843,14 @@ where
                 finish_reason,
                 GenerationFinish::Stop | GenerationFinish::ToolCalls
             ) {
-                let error = match &finish_reason {
+                let fallback = match &finish_reason {
                     GenerationFinish::Length => "provider response was truncated",
                     GenerationFinish::ContentFilter => "provider response was filtered",
-                    _ => "provider response has an unknown finish reason",
+                    _ => {
+                        response_failure.unwrap_or("provider response has an unknown finish reason")
+                    }
                 };
-                fail_tool_calls(&tool_calls, &event_tx, error).await;
+                fail_tool_calls(&tool_calls, &event_tx, fallback).await;
                 control.end_turn(self.lifecycle_turn_event(&turn)).await?;
                 if can_continue
                     && matches!(finish_reason, GenerationFinish::Length)
@@ -849,7 +861,8 @@ where
                         .await?;
                     continue;
                 }
-                return Err(ProviderError::Response(error.into()).into());
+                let message = generation::response_failure_detail(&response).unwrap_or(fallback);
+                return Err(recovery.failure(ProviderError::Response(message.into())));
             }
 
             if tool_calls.is_empty() {
@@ -991,45 +1004,45 @@ where
         }
     }
 
-    async fn recover_provider(
+    async fn recover_attempt(
         &self,
-        error: &ProviderError,
+        error: ProviderError,
         recovery: &mut ProviderRecoveryState,
         events: &mpsc::Sender<AgentEvent>,
-    ) -> Option<CompactionTrigger> {
-        let facts = crate::provider::error_facts(error);
+        control: &RoundControl,
+        turn: &AgentTurn,
+    ) -> Result<CompactionTrigger, LoopError> {
+        let facts = crate::provider::error_facts(&error);
         if facts.context_overflow {
-            if recovery.overflow_recovered {
-                return None;
+            if !recovery.overflow_recovered {
+                recovery.overflow_recovered = true;
+                let _ = events
+                    .send(self.recovery_event(
+                        RecoveryReason::ContextOverflow,
+                        1,
+                        std::time::Duration::ZERO,
+                    ))
+                    .await;
+                return Ok(CompactionTrigger::Overflow);
             }
-            recovery.overflow_recovered = true;
-            let _ = events
-                .send(self.recovery_event(
-                    RecoveryReason::ContextOverflow,
-                    1,
-                    std::time::Duration::ZERO,
-                ))
-                .await;
-            return Some(CompactionTrigger::Overflow);
-        }
-        let kind = completion_failure_kind(facts.kind);
-        if recovery.retries == MAX_PROVIDER_RETRIES
-            || !matches!(
-                kind,
+        } else if recovery.retries < MAX_PROVIDER_RETRIES
+            && matches!(
+                completion_failure_kind(facts.kind),
                 PhiFailureKind::RateLimited | PhiFailureKind::ProviderUnavailable
             )
         {
-            return None;
+            let delay = facts
+                .retry_after
+                .unwrap_or_else(|| PROVIDER_RETRY_DELAY * 2_u32.pow(recovery.retries as u32));
+            recovery.retries += 1;
+            let _ = events
+                .send(self.recovery_event(RecoveryReason::ProviderRetry, recovery.retries, delay))
+                .await;
+            tokio::time::sleep(delay).await;
+            return Ok(CompactionTrigger::Threshold);
         }
-        let delay = facts
-            .retry_after
-            .unwrap_or_else(|| PROVIDER_RETRY_DELAY * 2_u32.pow(recovery.retries as u32));
-        recovery.retries += 1;
-        let _ = events
-            .send(self.recovery_event(RecoveryReason::ProviderRetry, recovery.retries, delay))
-            .await;
-        tokio::time::sleep(delay).await;
-        Some(CompactionTrigger::Threshold)
+        control.end_turn(self.lifecycle_turn_event(turn)).await?;
+        Err(recovery.failure(error))
     }
 }
 
@@ -1089,23 +1102,26 @@ fn prompt_error(error: anyhow::Error) -> LoopError {
     ProviderError::request(error).into()
 }
 
-fn phi_failure(error: LoopError) -> PhiFailure {
-    let provider_status = match &error {
-        LoopError::Provider(error) => error
-            .provider_response_status()
-            .map(|status| status.as_u16()),
-        LoopError::MaxTurns(_) => None,
-    };
-    let kind = match &error {
-        LoopError::Provider(error) => {
-            completion_failure_kind(crate::provider::error_facts(error).kind)
+fn phi_failure(error: LoopError, provider_id: &str) -> PhiFailure {
+    match &error {
+        LoopError::Provider {
+            source: error,
+            retries,
+        } => {
+            let facts = crate::provider::error_facts(error);
+            let kind = completion_failure_kind(facts.kind);
+            let message = if kind == PhiFailureKind::Internal {
+                error.to_string()
+            } else {
+                crate::provider::failure_message(error, facts, provider_id)
+            };
+            let mut failure = PhiFailure::new(kind, message, facts.status);
+            failure.retry_attempts = std::num::NonZeroUsize::new(*retries);
+            failure
         }
-        LoopError::MaxTurns(_) => PhiFailureKind::MaxTurns,
-    };
-    if kind == PhiFailureKind::Cancelled {
-        PhiFailure::cancelled(crate::CancellationReason::Interrupted, error.to_string())
-    } else {
-        PhiFailure::new(kind, error.to_string(), provider_status)
+        LoopError::MaxTurns(_) => {
+            PhiFailure::new(PhiFailureKind::MaxTurns, error.to_string(), None)
+        }
     }
 }
 
@@ -1143,6 +1159,7 @@ mod tests {
         Truncated,
         Pending,
         Failed,
+        Unauthorized,
         Aborted,
         Unknown,
     }
@@ -1172,6 +1189,12 @@ mod tests {
             use rig::streaming::{CompletionStream, Part, PartKind, Relayed};
 
             self.requests.lock().unwrap().push(request);
+            if matches!(self.end, ReplyEnd::Unauthorized) {
+                return Err(ProviderError::from_http_response(
+                    http::StatusCode::UNAUTHORIZED,
+                    r#"{"error":{"message":"Login expired. Authorization: Bearer fixture-access-token; chatgpt-account-id=fixture-account","code":"token_expired"}}"#,
+                ));
+            }
             let reasoning = AssistantContent::Reasoning(Reasoning::new("thinking"));
             let text = AssistantContent::text("answer");
             let mut origin = Origin::new("openai.chat", "test", "test");
@@ -1243,6 +1266,7 @@ mod tests {
         end: ReplyEnd,
         api: crate::provider::ProviderApi,
         output_tokens: Option<u64>,
+        hooks: &HookRegistry,
     ) -> (Vec<AgentEvent>, usize, usize) {
         use crate::provider::ProviderApi;
 
@@ -1283,7 +1307,7 @@ mod tests {
         )
         .usage_model("test", "test")
         .history_policy(api, crate::provider::ProviderHistoryPolicy::Native);
-        let mut runner = AgenticLoop::new(runtime, &HookRegistry::default()).spawn_events();
+        let mut runner = AgenticLoop::new(runtime, hooks).spawn_events();
         let mut rounds = runner.round_requests.take().unwrap();
         let completed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let completion_count = completed.clone();
@@ -1340,7 +1364,7 @@ mod tests {
         .flat_map(|api| [Some(0), Some(7), None].map(|output| (api, output)))
         {
             let (events, attempts, completed) =
-                relay_events(ReplyEnd::Stop, api, output_tokens).await;
+                relay_events(ReplyEnd::Stop, api, output_tokens, &HookRegistry::default()).await;
             assert_eq!((attempts, completed), (1, 1));
             assert_eq!(
                 events
@@ -1411,6 +1435,7 @@ mod tests {
             ReplyEnd::Pending,
             crate::provider::ProviderApi::OpenAiResponses,
             Some(0),
+            &HookRegistry::default(),
         )
         .await;
         assert_eq!((attempts, completed), (1, 0));
@@ -1434,16 +1459,33 @@ mod tests {
             (ReplyEnd::Unknown, 1),
             (ReplyEnd::Truncated, MAX_PROVIDER_RETRIES + 1),
         ] {
-            let (events, attempts, completed) =
-                relay_events(end, crate::provider::ProviderApi::OpenAiResponses, Some(0)).await;
+            let (events, attempts, completed) = relay_events(
+                end,
+                crate::provider::ProviderApi::OpenAiResponses,
+                Some(0),
+                &HookRegistry::default(),
+            )
+            .await;
             assert_eq!((attempts, completed), (expected_attempts, 0));
-            assert!(
-                !events
-                    .iter()
-                    .any(|event| matches!(event, AgentEvent::RunFinished { .. }))
-            );
-            assert!(matches!(events.last(), Some(AgentEvent::Error(_))));
+            let Some((AgentEvent::Error(failure), preceding)) = events.split_last() else {
+                panic!("expected a terminal failure");
+            };
+            assert!(!preceding.iter().any(|event| matches!(
+                event,
+                AgentEvent::RunFinished { .. } | AgentEvent::Error(_)
+            )));
+            if matches!(end, ReplyEnd::Failed) {
+                assert!(failure.message.contains("provider failure"));
+            }
             if matches!(end, ReplyEnd::Truncated) {
+                assert_eq!(
+                    failure.retry_attempts.map(std::num::NonZeroUsize::get),
+                    Some(expected_attempts - 1)
+                );
+                assert_eq!(
+                    failure.message,
+                    "test error: the reply ended before the provider ended it"
+                );
                 assert!(
                     !events
                         .iter()
@@ -1460,13 +1502,53 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn stop_failure_uses_the_terminal_diagnostic() {
+        use crate::core::lifecycle::{LifecycleEvent, LifecycleEventKind};
+        use crate::hooks::{HookHandler, HookHandlerFuture};
+
+        #[derive(Default)]
+        struct FailureHandler(Mutex<Vec<serde_json::Value>>);
+
+        impl HookHandler for FailureHandler {
+            fn handle<'a>(&'a self, event: &'a LifecycleEvent) -> HookHandlerFuture<'a> {
+                if event.kind == LifecycleEventKind::StopFailure {
+                    self.0.lock().unwrap().push(event.payload.clone());
+                }
+                Box::pin(async { Ok(None) })
+            }
+        }
+
+        let handler = Arc::new(FailureHandler::default());
+        let mut hooks = HookRegistry::default();
+        hooks.register_handler(handler.clone());
+        let (events, _, _) = relay_events(
+            ReplyEnd::Unauthorized,
+            crate::provider::ProviderApi::OpenAiResponses,
+            None,
+            &hooks,
+        )
+        .await;
+        let Some(AgentEvent::Error(failure)) = events.last() else {
+            panic!("expected a terminal failure");
+        };
+        assert_eq!(
+            failure.message,
+            "test error: Login expired. Authorization: [redacted]; chatgpt-account-id=[redacted]"
+        );
+        assert_eq!(
+            *handler.0.lock().unwrap(),
+            [serde_json::json!({"error": failure.message})]
+        );
+    }
+
     #[test]
     fn classifies_prompt_failures_and_retryability() {
+        let phi_failure = |error| super::phi_failure(error, "openai");
         let max_turns = phi_failure(LoopError::MaxTurns(1));
         let internal = phi_failure(prompt_error(anyhow::anyhow!("steering unavailable")));
-        let ambiguous_provider = phi_failure(LoopError::Provider(ProviderError::Provider(
-            "provider error".to_string(),
-        )));
+        let ambiguous_provider =
+            phi_failure(ProviderError::Provider("provider error".into()).into());
         let unavailable = PhiFailure::new(
             PhiFailureKind::ProviderUnavailable,
             "provider unavailable",
@@ -1502,10 +1584,9 @@ mod tests {
                 PhiFailureKind::ProviderRejected,
             ),
         ] {
-            let failure = phi_failure(LoopError::Provider(ProviderError::from_http_response(
-                status,
-                "context_length_exceeded",
-            )));
+            let failure = phi_failure(
+                ProviderError::from_http_response(status, "context_length_exceeded").into(),
+            );
             assert_eq!(failure.kind, expected);
             assert_eq!(failure.provider_status, Some(status.as_u16()));
         }
@@ -1513,7 +1594,7 @@ mod tests {
             ProviderError::Truncated,
             ProviderError::Stalled(std::time::Duration::from_secs(1)),
         ] {
-            let failure = phi_failure(LoopError::Provider(error));
+            let failure = phi_failure(error.into());
             assert_eq!(failure.kind, PhiFailureKind::ProviderUnavailable);
             assert!(failure.is_retryable());
         }

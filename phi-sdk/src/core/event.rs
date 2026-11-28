@@ -38,6 +38,8 @@ pub struct PhiFailure {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider_status: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_attempts: Option<std::num::NonZeroUsize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cancellation_reason: Option<CancellationReason>,
 }
 
@@ -51,6 +53,7 @@ impl PhiFailure {
             kind,
             message: message.into(),
             provider_status,
+            retry_attempts: None,
             cancellation_reason: None,
         }
     }

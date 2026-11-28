@@ -280,7 +280,7 @@ Adapter/application boundaries do not imply public Rust constructors or support 
 | BeforeProviderRequest / AfterProviderResponse | Observe a provider attempt, not rewrite provider payloads |
 | PermissionRequest / PermissionDenied | Observe authorization, not replace the permission runtime |
 | PostToolBatch | Observe a resolved batch; supported adapter output may add context or terminate the run |
-| StopFailure | Observe runner failure, not candidate completion |
+| StopFailure | Observe runner failure, not candidate completion; `error` is the same diagnostic as `TurnFailed.failure.message` |
 | PreCompact / PostCompact | Observe context compaction, not initialize a Session |
 | MessageDisplay | Transform display-only text, not canonical content |
 | resources_discover / session_tree | Application discovery/navigation, not Session boundaries |

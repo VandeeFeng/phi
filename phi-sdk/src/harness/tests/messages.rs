@@ -1026,7 +1026,7 @@ async fn message_follow_up_automatically_reports_to_creator() {
                         .to_string()
                         .contains("continue the existing work")
                 {
-                    json!({"error": {"message": expected}})
+                    json!({"error": {"code": expected}})
                 } else {
                     completion(request)
                 }

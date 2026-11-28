@@ -1054,8 +1054,8 @@ mod tests {
         let mut session =
             crate::session::new("local", "test", 1_000, &std::env::current_dir().unwrap());
         let failure = PhiFailure::new(
-            PhiFailureKind::ProviderRejected,
-            "provider failure details",
+            PhiFailureKind::RateLimited,
+            "Codex error: The usage limit has been reached",
             None,
         );
         session
@@ -1094,7 +1094,10 @@ mod tests {
                 panic!("expected failure notification");
             };
             assert_eq!(actual.kind, NotifyKind::Error);
-            assert_eq!(actual.message, "provider failure details");
+            assert_eq!(
+                actual.message,
+                "Codex error: The usage limit has been reached"
+            );
         }
         snapshot.status = AgentInstanceStatus::Running;
         snapshot.active_turn_id = Some("next-turn".into());
@@ -1109,7 +1112,8 @@ mod tests {
         assert!(!view.blocks[0].local_notification);
         assert!(matches!(
             &view.blocks[0].block.body,
-            BlockBody::Notify(actual) if actual.kind == NotifyKind::Error && actual.message == "provider failure details"
+            BlockBody::Notify(actual) if actual.kind == NotifyKind::Error
+                && actual.message == "Codex error: The usage limit has been reached"
         ));
     }
 
@@ -1783,42 +1787,111 @@ mod tests {
     }
 
     #[test]
-    fn failure_notice_maps_actionable_kinds_and_preserves_other_details() {
-        let rate_limited = failure_notice(&PhiFailure::new(
-            PhiFailureKind::RateLimited,
-            "provider returned HTTP 429",
-            Some(429),
-        ));
-        let rejected = failure_notice(&PhiFailure::new(
-            PhiFailureKind::ProviderRejected,
-            "context is too long",
-            None,
-        ));
-        assert_eq!(rate_limited.kind, NotifyKind::Warning);
-        assert_eq!(rate_limited.message, "rate limit reached; try again later");
-        assert_eq!(rejected.kind, NotifyKind::Error);
-        assert_eq!(rejected.message, "context is too long");
+    fn retry_failure_notice_places_error_after_attempt_count() {
+        for (count, expected) in [
+            (
+                1,
+                "Retry failed after 1 attempt: Error: service unavailable",
+            ),
+            (
+                3,
+                "Retry failed after 3 attempts: Error: service unavailable",
+            ),
+        ] {
+            let mut failure = PhiFailure::new(
+                PhiFailureKind::ProviderUnavailable,
+                "service unavailable",
+                None,
+            );
+            failure.retry_attempts = std::num::NonZeroUsize::new(count);
+            let notice = failure_notice(&failure);
+            assert_eq!(
+                notice,
+                NotifyMessage::new(NotifyKind::Error, expected).without_label()
+            );
+        }
+    }
+
+    #[test]
+    fn failure_notice_preserves_provider_details_and_severity() {
+        const LEGACY_BODY: &str = "ProviderResponseError: raw response body";
+        for (failure_kind, message, severity, expected) in [
+            (
+                PhiFailureKind::ProviderUnavailable,
+                "could not connect to provider",
+                NotifyKind::Warning,
+                "could not connect to provider",
+            ),
+            (
+                PhiFailureKind::RateLimited,
+                LEGACY_BODY,
+                NotifyKind::Error,
+                "rate limit reached; try again later",
+            ),
+            (
+                PhiFailureKind::ProviderRejected,
+                LEGACY_BODY,
+                NotifyKind::Error,
+                "provider rejected the request",
+            ),
+            (
+                PhiFailureKind::ProviderRejected,
+                "context is too long",
+                NotifyKind::Error,
+                "context is too long",
+            ),
+        ] {
+            let notice = failure_notice(&PhiFailure::new(failure_kind, message, None));
+            assert_eq!(notice.kind, severity);
+            assert_eq!(notice.message, expected);
+        }
     }
 }
 
 fn failure_notice(failure: &PhiFailure) -> NotifyMessage {
-    let (kind, message) = match failure.kind {
-        PhiFailureKind::Authentication => (
-            NotifyKind::Error,
-            "authentication failed; check provider credentials",
-        ),
-        PhiFailureKind::RateLimited => (NotifyKind::Warning, "rate limit reached; try again later"),
-        PhiFailureKind::ProviderUnavailable => (
-            NotifyKind::Warning,
-            "provider temporarily unavailable; try again later",
-        ),
-        PhiFailureKind::MaxTurns => (NotifyKind::Warning, "maximum turn limit reached"),
-        PhiFailureKind::Cancelled => (NotifyKind::Warning, "request canceled"),
-        PhiFailureKind::InvalidToolCall => {
-            (NotifyKind::Error, "model returned an invalid tool call")
-        }
-        _ => (NotifyKind::Error, failure.message.as_str()),
+    let kind = match failure.kind {
+        PhiFailureKind::ProviderUnavailable
+        | PhiFailureKind::MaxTurns
+        | PhiFailureKind::Cancelled => NotifyKind::Warning,
+        _ => NotifyKind::Error,
     };
+    let message = failure.message.as_str();
+    // Older transcripts can contain raw Rig responses or request URLs.
+    let needs_fallback = message.trim().is_empty()
+        || [
+            "ProviderResponseError:",
+            "invalid authentication:",
+            "HttpError:",
+            "RequestError:",
+        ]
+        .iter()
+        .any(|prefix| message.starts_with(prefix));
+    let message = match failure.kind {
+        PhiFailureKind::Authentication if needs_fallback => {
+            "authentication failed; check provider credentials"
+        }
+        PhiFailureKind::RateLimited if needs_fallback => "rate limit reached; try again later",
+        PhiFailureKind::ProviderUnavailable if needs_fallback => {
+            "provider temporarily unavailable; try again later"
+        }
+        PhiFailureKind::ProviderRejected if needs_fallback => "provider rejected the request",
+        PhiFailureKind::MaxTurns => "maximum turn limit reached",
+        PhiFailureKind::Cancelled => "request canceled",
+        PhiFailureKind::InvalidToolCall => "model returned an invalid tool call",
+        _ => message,
+    };
+    if let Some(attempts) = failure.retry_attempts {
+        let unit = if attempts.get() == 1 {
+            "attempt"
+        } else {
+            "attempts"
+        };
+        return NotifyMessage::new(
+            NotifyKind::Error,
+            format!("Retry failed after {attempts} {unit}: Error: {message}"),
+        )
+        .without_label();
+    }
     NotifyMessage::new(kind, message)
 }
 
