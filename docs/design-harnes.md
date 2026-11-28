@@ -237,5 +237,5 @@ Instance contracts and execution live together in `src/harness/instance/`; Manag
 | Retained teammate idle episode and worker invalidation | [actor.rs](../phi-sdk/src/harness/instance/actor.rs) |
 | Definition and model-tool adaptation | [agent/custom.rs](../phi-sdk/src/agent/custom.rs), [tools/agent.rs](../phi-sdk/src/agent/tools/agent.rs) |
 | Application Session activation, transitions and bindings | [Session lifecycle](../phi-interactive/src/runtime/session/lifecycle.rs), [AgentSession](../phi-interactive/src/runtime/session/binding.rs) |
-| Application runtime preparation and delegated association | [runtime/factory.rs](../phi-interactive/src/runtime/factory.rs), [subagents.rs](../phi-interactive/src/runtime/subagents.rs) |
+| Application runtime preparation and delegated association | [runtime/assembly.rs](../phi-interactive/src/runtime/assembly.rs), [subagents.rs](../phi-interactive/src/runtime/subagents.rs) |
 | Checkpoints and durable files | [SessionManager](../phi-interactive/src/runtime/session/manager.rs), [SessionBindings](../phi-interactive/src/runtime/session/lifecycle.rs), [session/](../phi-interactive/src/session/) |

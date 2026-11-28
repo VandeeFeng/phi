@@ -8,7 +8,10 @@ use crate::session::Session;
 use phi_sdk::agent_instance::AgentInstanceId;
 
 use super::session::AgentSession;
-use super::{AgentRuntime, PreparedAgentRuntime, session::lifecycle::SessionBindings};
+use super::{
+    AgentRuntimeAssembler, PreparedAgentRuntime, SessionRuntime,
+    session::lifecycle::SessionBindings,
+};
 
 #[derive(Debug, Clone)]
 pub(crate) struct SubagentView {
@@ -57,7 +60,7 @@ impl ChildRuntimePolicy {
         child.model = session.model;
         child.context_window = session.context_window;
         child.current_switch = session.current_switch;
-        runtime.prepare_child(child, self.clone(), task_list).await
+        AgentRuntimeAssembler::assemble_child_agent(&runtime, child, self.clone(), task_list).await
     }
 
     async fn prepare_child(
@@ -108,7 +111,7 @@ struct ChildAssociation {
     sessions: Arc<SessionBindings>,
     parent: Arc<AgentSession>,
     cancellation: tokio::sync::watch::Receiver<bool>,
-    prepared: std::sync::Mutex<Option<(Session, AgentRuntime)>>,
+    prepared: std::sync::Mutex<Option<(Session, SessionRuntime)>>,
     child: std::sync::Mutex<Option<Arc<AgentSession>>>,
 }
 
@@ -221,13 +224,13 @@ mod tests {
     use std::time::Duration;
 
     use super::super::{
-        AgentInstanceBuildOptions, AgentRuntimeFactory, PhiBuildOptions, RuntimeRebuildOptions,
+        AgentInstanceBuildOptions, AgentRuntimeAssembler, PhiBuildOptions, RuntimeBuildOptions,
         RuntimeResources, TestRuntime,
     };
 
     struct PromptPreparation {
         policy: ChildRuntimePolicy,
-        factory: Arc<AgentRuntimeFactory>,
+        factory: Arc<AgentRuntimeAssembler>,
         entered: tokio::sync::mpsc::UnboundedSender<phi_sdk::agents::AgentCreation>,
         ended: Arc<std::sync::atomic::AtomicUsize>,
     }
@@ -298,26 +301,29 @@ mod tests {
                     );
                     let runtime_config = parent.runtime().runtime_config();
                     let prepared = factory
-                        .prepare(RuntimeRebuildOptions {
-                            phi: PhiBuildOptions {
-                                cli: &cli,
-                                provider: "local",
-                                model: "test",
-                                runtime_cfg: runtime_config,
-                                context: phi_sdk::context::load_with_options_for(
-                                    false,
-                                    None,
-                                    vec![creation.working_dir().join(".phi/agents")],
-                                    creation.working_dir(),
-                                ),
-                                agent_options: crate::AgentBuildOptions {
-                                    no_tools: true,
-                                    ..Default::default()
+                        .assemble(
+                            RuntimeBuildOptions {
+                                phi: PhiBuildOptions {
+                                    cli: &cli,
+                                    provider: "local",
+                                    model: "test",
+                                    runtime_cfg: runtime_config,
+                                    context: phi_sdk::context::load_with_options_for(
+                                        false,
+                                        None,
+                                        vec![creation.working_dir().join(".phi/agents")],
+                                        creation.working_dir(),
+                                    ),
+                                    agent_options: crate::AgentBuildOptions {
+                                        no_tools: true,
+                                        ..Default::default()
+                                    },
+                                    hooks: vec![prompt_hook, end_hook],
                                 },
-                                hooks: vec![prompt_hook, end_hook],
+                                instance,
                             },
-                            instance,
-                        })
+                            crate::runtime::ExtensionLoadMode::Recapture,
+                        )
                         .await?;
                     let (candidate, runtime) = prepared.into_parts();
                     Ok(phi_sdk::agents::PreparedSubagent::new(
@@ -360,7 +366,7 @@ mod tests {
             .create(
                 &runtime.preparation,
                 session.clone(),
-                RuntimeRebuildOptions {
+                RuntimeBuildOptions {
                     phi: PhiBuildOptions {
                         cli: &cli,
                         provider: "local",
@@ -443,7 +449,7 @@ mod tests {
         .unwrap();
         let settings = settings_manager.settings();
         let cli = Arc::new(Cli::parse_from(["phi"]));
-        let resources = AgentRuntimeFactory::resources_for(
+        let resources = AgentRuntimeAssembler::resources_for(
             &cli,
             &settings,
             &settings_manager,
@@ -451,7 +457,7 @@ mod tests {
             &root,
         )
         .unwrap();
-        let test_runtime = Arc::new(TestRuntime::new(AgentRuntimeFactory::new(resources)));
+        let test_runtime = Arc::new(TestRuntime::new(AgentRuntimeAssembler::new(resources)));
         test_runtime.preparation.initialize(
             &root,
             Arc::new(Cli::parse_from(["phi"])),
@@ -999,14 +1005,14 @@ mod tests {
             &root,
         )
         .extension_paths(Vec::new());
-        let test_runtime = Arc::new(TestRuntime::new(AgentRuntimeFactory::new(resources)));
+        let test_runtime = Arc::new(TestRuntime::new(AgentRuntimeAssembler::new(resources)));
         let (entered, mut prompts) = tokio::sync::mpsc::unbounded_channel();
         let ended = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let preparation = Arc::new(PromptPreparation {
             policy: crate::runtime::subagents::ChildRuntimePolicy {
                 sessions: Arc::downgrade(&test_runtime.sessions),
             },
-            factory: test_runtime.preparation.runtime_factory().unwrap(),
+            factory: test_runtime.preparation.runtime_assembler().unwrap(),
             entered,
             ended: ended.clone(),
         });
@@ -1021,7 +1027,7 @@ mod tests {
             .create(
                 &test_runtime.preparation,
                 session.clone(),
-                RuntimeRebuildOptions {
+                RuntimeBuildOptions {
                     phi: PhiBuildOptions {
                         cli: &cli,
                         provider: "local",

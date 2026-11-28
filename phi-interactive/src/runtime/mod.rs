@@ -1,7 +1,7 @@
 //! Application runtime preparation, Session associations and canonical persistence.
 //! Execution and delegation remain SDK-owned; modes select concrete capabilities.
 
-mod factory;
+mod assembly;
 mod gateway;
 pub(crate) use gateway::gateway_host;
 mod mcp;
@@ -13,9 +13,10 @@ mod subagents;
 mod tests;
 mod workspace;
 
-pub(crate) use factory::{
-    AgentBuildOptions, AgentInstanceBuildOptions, AgentRuntime, AgentRuntimeFactory,
-    PhiBuildOptions, PreparedAgentRuntime, RuntimeRebuildOptions, RuntimeResources,
+use assembly::ExtensionLoadMode;
+pub(crate) use assembly::{
+    AgentBuildOptions, AgentInstanceBuildOptions, AgentRuntimeAssembler, PhiBuildOptions,
+    PreparedAgentRuntime, RuntimeBuildOptions, RuntimeResources, SessionRuntime,
 };
 pub(crate) use mcp::{McpReconnectResult, McpServerView};
 #[cfg(test)]
@@ -48,7 +49,7 @@ fn ensure_master_session(session: &Session) -> anyhow::Result<()> {
 
 pub(crate) struct RuntimePreparation {
     configuration: OnceLock<Arc<self::preparation::RuntimeConfiguration>>,
-    runtime_factory: RwLock<Arc<AgentRuntimeFactory>>,
+    runtime_assembler: RwLock<Arc<AgentRuntimeAssembler>>,
     child_policy: RwLock<Option<ChildRuntimePolicy>>,
 }
 
@@ -59,10 +60,10 @@ impl RuntimePreparation {
         });
     }
 
-    pub(crate) fn new(factory: AgentRuntimeFactory) -> Arc<Self> {
+    pub(crate) fn new(assembler: AgentRuntimeAssembler) -> Arc<Self> {
         Arc::new(Self {
             configuration: OnceLock::new(),
-            runtime_factory: RwLock::new(Arc::new(factory)),
+            runtime_assembler: RwLock::new(Arc::new(assembler)),
             child_policy: RwLock::new(None),
         })
     }
@@ -89,8 +90,8 @@ impl RuntimePreparation {
 
     fn with_child_preparation<'a>(
         &self,
-        mut options: RuntimeRebuildOptions<'a>,
-    ) -> RuntimeRebuildOptions<'a> {
+        mut options: RuntimeBuildOptions<'a>,
+    ) -> RuntimeBuildOptions<'a> {
         let policy = self
             .child_policy
             .read()
@@ -103,26 +104,26 @@ impl RuntimePreparation {
 
     async fn prepare_initial(
         &self,
-        options: RuntimeRebuildOptions<'_>,
+        options: RuntimeBuildOptions<'_>,
     ) -> anyhow::Result<PreparedAgentRuntime> {
-        let factory = self
-            .runtime_factory
-            .read()
-            .map_err(|_| anyhow::anyhow!("runtime factory is unavailable"))?
-            .clone();
-        Box::pin(factory.prepare_initial(self.with_child_preparation(options))).await
+        let assembler = self.runtime_assembler()?;
+        Box::pin(assembler.assemble(
+            self.with_child_preparation(options),
+            ExtensionLoadMode::PreferStartup,
+        ))
+        .await
     }
 
     async fn prepare(
         &self,
-        options: RuntimeRebuildOptions<'_>,
+        options: RuntimeBuildOptions<'_>,
     ) -> anyhow::Result<PreparedAgentRuntime> {
-        let factory = self
-            .runtime_factory
-            .read()
-            .map_err(|_| anyhow::anyhow!("runtime factory is unavailable"))?
-            .clone();
-        Box::pin(factory.prepare(self.with_child_preparation(options))).await
+        let assembler = self.runtime_assembler()?;
+        Box::pin(assembler.assemble(
+            self.with_child_preparation(options),
+            ExtensionLoadMode::Recapture,
+        ))
+        .await
     }
 
     async fn reload(
@@ -132,7 +133,8 @@ impl RuntimePreparation {
         prepared: PreparedAgentRuntime,
         expected_generation: Option<&str>,
     ) -> anyhow::Result<self::session::RuntimeView> {
-        let factory = AgentRuntimeFactory::new(prepared.runtime.resources.clone());
+        let assembler = AgentRuntimeAssembler::new(prepared.runtime.resources.clone());
+        let reload_resources = prepared.runtime.sdk_resources();
         let agent_session = access.binding()?;
         let previous_resources = agent_session.runtime().sdk_resources();
         let snapshot = agent_session
@@ -141,26 +143,22 @@ impl RuntimePreparation {
         previous_resources
             .session_ended(phi_sdk::lifecycle::SessionEndReason::Reload, None)
             .await;
-        let resources = agent_session.runtime().sdk_resources();
-        resources
+        reload_resources
             .session_started(phi_sdk::lifecycle::SessionStartReason::Reload, None)
             .await;
         *self
-            .runtime_factory
+            .runtime_assembler
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(factory);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(assembler);
         access.retain_notices(&previous_resources)?;
         Ok(snapshot)
     }
-}
 
-#[cfg(test)]
-impl RuntimePreparation {
-    fn runtime_factory(&self) -> anyhow::Result<Arc<AgentRuntimeFactory>> {
+    fn runtime_assembler(&self) -> anyhow::Result<Arc<AgentRuntimeAssembler>> {
         Ok(self
-            .runtime_factory
+            .runtime_assembler
             .read()
-            .map_err(|_| anyhow::anyhow!("runtime factory is unavailable"))?
+            .map_err(|_| anyhow::anyhow!("runtime assembler is unavailable"))?
             .clone())
     }
 }

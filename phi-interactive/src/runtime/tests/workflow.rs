@@ -106,7 +106,7 @@ async fn model_workflow_launch_uses_governance_and_session_capture() {
                 Arc::new(ExtensionRuntime::load_with_paths(Vec::new())), catalog.clone(),
                 Sandbox::new(false, root.clone()).unwrap(), &root,
             ).extension_paths(Vec::new());
-            let factory = AgentRuntimeFactory::new(resources);
+            let factory = AgentRuntimeAssembler::new(resources);
             let runtime = TestRuntime::new(factory.clone());
             let mut cli = if matches!(scenario, "default" | "disabled" | "configured" | "config_no_tools" | "slash") {
                 Cli::parse_from(["phi"])
@@ -132,7 +132,7 @@ async fn model_workflow_launch_uses_governance_and_session_capture() {
                 "mode": "allow", "tools": {"Workflow": if scenario == "denied" { "deny" } else { "allow" }}
             }));
             configuration.extensions = Some(vec!["!*.lua".into()]);
-            let build_options = |configuration: &Settings| RuntimeRebuildOptions {
+            let build_options = |configuration: &Settings| RuntimeBuildOptions {
                 phi: PhiBuildOptions {
                     cli: &cli, provider: "local", model: "test", runtime_cfg: configuration.runtime_config(&catalog),
                     context: phi_sdk::context::load_with_options_for(false, None, vec![root.join(".phi/agents")], &root),
@@ -149,7 +149,7 @@ async fn model_workflow_launch_uses_governance_and_session_capture() {
             let replacement_seed = binding.session().await;
             if scenario == "allowed" {
                 let previous_generation = binding.runtime().generation_id().to_string();
-                let prepared = factory.prepare(build_options(&configuration)).await.unwrap();
+                let prepared = factory.assemble(build_options(&configuration), crate::runtime::ExtensionLoadMode::Recapture).await.unwrap();
                 binding.replace_runtime(prepared, binding.session().await, None, false).await.unwrap();
                 assert_ne!(binding.runtime().generation_id(), previous_generation);
                 assert!(binding.launch_workflow(
@@ -261,7 +261,7 @@ async fn model_workflow_launch_uses_governance_and_session_capture() {
                 for configured in [Some(false), None, Some(true)] {
                     let mut changed = configuration.clone();
                     changed.agent.workflow = configured;
-                    let prepared = factory.prepare(build_options(&changed)).await.unwrap();
+                    let prepared = factory.assemble(build_options(&changed), crate::runtime::ExtensionLoadMode::Recapture).await.unwrap();
                     binding.replace_runtime(prepared, replacement_seed.clone(), None, false).await.unwrap();
                     assert_eq!(binding.session().await.workflow_run_ids, runs.iter().map(|run| run.id()).collect::<Vec<_>>());
                     binding.submit(phi_sdk::turn::TurnPrompt {
@@ -381,7 +381,7 @@ async fn model_workflow_launch_uses_governance_and_session_capture() {
                     let resumed = resumed_runtime.sessions.create(
                         &resumed_runtime.preparation,
                         restored.clone(),
-                        RuntimeRebuildOptions {
+                        RuntimeBuildOptions {
                             instance: AgentInstanceBuildOptions::from_session(&restored),
                             ..build_options(&configuration)
                         },
@@ -462,7 +462,7 @@ async fn workflow_settles_before_session_end_for_stop_and_shutdown() {
                 Sandbox::new(false, root.clone()).unwrap(),
                 &root,
             );
-            let runtime = TestRuntime::new(AgentRuntimeFactory::new(resources));
+            let runtime = TestRuntime::new(AgentRuntimeAssembler::new(resources));
             let expected_status = if matches!(scope, FinalizationScope::Completed) { WorkflowStatus::Completed } else { WorkflowStatus::Stopped };
             let observed_run = Arc::new(std::sync::Mutex::new(None::<WorkflowRun>));
             let end_statuses = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -503,7 +503,7 @@ async fn workflow_settles_before_session_end_for_stop_and_shutdown() {
                 .create(
                     &runtime.preparation,
                     session.clone(),
-                    RuntimeRebuildOptions {
+                    RuntimeBuildOptions {
                         phi: PhiBuildOptions {
                             cli: &cli,
                             provider: "local",
@@ -526,7 +526,7 @@ async fn workflow_settles_before_session_end_for_stop_and_shutdown() {
                 Some(runtime.sessions.create(
                     &runtime.preparation,
                     peer_session.clone(),
-                    RuntimeRebuildOptions {
+                    RuntimeBuildOptions {
                         phi: PhiBuildOptions {
                             cli: &cli,
                             provider: "local",

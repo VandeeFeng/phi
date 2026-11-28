@@ -17,7 +17,7 @@ Architecture: [application](../docs/design-interactive.md), [runtime boundaries]
 - `src/config/` — typed configuration, shared Switch policy, manager-owned settings storage/paths and safe picker seeds.
 - `src/security.rs` — startup-captured RPC write/transport policy and optional file trust.
 - `src/runtime/preparation.rs` — candidate/configuration preparation and catalog reads.
-- `src/runtime/factory.rs` — shared runtime resource defaults, startup extension discovery, MCP construction and isolated SDK/application candidates.
+- `src/runtime/assembly.rs` — shared runtime resource defaults, startup extension discovery, MCP construction and isolated SDK/application candidates.
 - `src/runtime/session/manager.rs` — Session initialization, saved lookup/open/delete, lock acquisition and checkpoint writes; no runtime orchestration.
 - `src/runtime/session/lifecycle.rs` — `SessionActivation` prepares startup and replacement targets; `SessionBindings` coordinates process-local bindings, transitions, checkpoint retries and locks through finalization.
 - `src/runtime/session/binding.rs` — AgentSession metadata/resources, gates, Memory accounting, replacement and canonical checkpoint representations.
@@ -44,7 +44,7 @@ Architecture: [application](../docs/design-interactive.md), [runtime boundaries]
 - Keep main as the imperative shell. Modes call concrete owning capabilities; never recreate a universal application facade, including in tests.
 - AgentInstance alone owns mutable execution and canonical live Transcript, including branches and leaf. SDK AgentManager owns membership/delegation. SessionManager owns Session data operations. SessionActivation resolves startup and replacement intent. SessionBindings owns binding transitions and retains process-local bindings and locks through finalization retries.
 - AgentAttachment and SessionAccess are scoped internal access; dropping them never implicitly stops an Agent. Runtime collaborators never appear in external wire payloads.
-- Use AgentRuntimeFactory for complete isolated candidates. Retain SDK resources from the candidate for live grants, extensions and Session boundaries; factory services contain policy/initial seeds, not live permission state. Validate before active/persisted mutation. SDK acceptance precedes non-fallible matching resource/metadata swap; post-commit save failure is a warning, not rollback.
+- Use `AgentRuntimeAssembler` for complete isolated candidates. `SessionRuntime` retains matching SDK resources for live grants, extensions and Session boundaries; assembly defaults contain policy and initial seeds, not live permission state. Validate before active/persisted mutation. SDK acceptance precedes non-fallible matching resource/metadata swap; post-commit save failure is a warning, not rollback.
 - Capture coherent Session/snapshot/declarations under the transition guard and install together. RuntimeView is observation, not acceptance authority. No follow-up declaration rereads to complete acceptance.
 - Register the master through ordinary SDK registration, without privileged Agent authority. Master names the primary conversation Agent, not a permission role. Preserve specialization/directory/grants/origin during rebuild. Reject stopped delegated execution until validated reconstruction exists; passive history is data only.
 - Preserve accepted transactions, submission/Memory accounting and confirmed permission answers despite waiter loss. Preparation before admission remains cancellable.

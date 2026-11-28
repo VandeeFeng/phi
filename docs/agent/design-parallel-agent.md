@@ -233,7 +233,7 @@ Child delegation with Session persistence:
 
 | Stage | Business contract | Implementation |
 | --- | --- | --- |
-| Application creation | Application runtime stages metadata/resources; registration establishes live identity; association precedes ready access | [Session associations](../../phi-interactive/src/runtime/session/lifecycle.rs), [factory](../../phi-interactive/src/runtime/factory.rs) |
+| Application creation | Application runtime stages metadata/resources; registration establishes live identity; association precedes ready access | [Session associations](../../phi-interactive/src/runtime/session/lifecycle.rs), [assembly](../../phi-interactive/src/runtime/assembly.rs) |
 | New-child delegation | Resolve directory, reserve IDs/capacity, prepare candidate, register, associate, start, then accept | [Coordinator](../../phi-sdk/src/harness/manager/coordinator.rs), [application child integration](../../phi-interactive/src/runtime/subagents.rs) |
 | Execution and interaction | Each actor owns its loop/history; authorized attachments answer existing interactions; initial prompt is submitted once | [Actor](../../phi-sdk/src/harness/instance/actor.rs), [delegated execution](../../phi-sdk/src/harness/instance/execution/delegation.rs) |
 | Follow-up message | Capture an authorized recipient and submit work through its ordered mailbox | [Manager API](../../phi-sdk/src/harness/manager/api.rs), [message routing](../../phi-sdk/src/harness/manager/message.rs) |

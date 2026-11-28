@@ -20,8 +20,8 @@ use crate::config::Settings;
 use crate::runtime::SessionManager;
 use crate::runtime::session::{AgentSession, RuntimeView};
 use crate::runtime::{
-    AgentInstanceBuildOptions, AgentRuntimeFactory, PhiBuildOptions, PreparedAgentRuntime,
-    RuntimePreparation, RuntimeRebuildOptions, RuntimeResources, SessionAccess,
+    AgentInstanceBuildOptions, AgentRuntimeAssembler, PhiBuildOptions, PreparedAgentRuntime,
+    RuntimeBuildOptions, RuntimePreparation, RuntimeResources, SessionAccess,
 };
 use crate::session::Session;
 
@@ -386,7 +386,7 @@ impl RuntimeConfiguration {
         let catalog = Arc::new(ModelCatalog::load(
             crate::config::settings::model_catalog_options(offline),
         )?);
-        let resources = AgentRuntimeFactory::resource_defaults_with_policy(
+        let resources = AgentRuntimeAssembler::resource_defaults_with_policy(
             &current.cli,
             &settings,
             catalog.clone(),
@@ -445,7 +445,7 @@ impl ConfigurationGeneration {
         runtime: &EffectiveSwitch,
         working_dir: &std::path::Path,
     ) -> anyhow::Result<PreparedAgentRuntime> {
-        let resources = AgentRuntimeFactory::resource_defaults_with_policy(
+        let resources = AgentRuntimeAssembler::resource_defaults_with_policy(
             &self.cli,
             &self.settings,
             self.model_catalog.clone(),
@@ -453,23 +453,20 @@ impl ConfigurationGeneration {
             self.settings_manager.resource_policy_for(working_dir)?,
         )?;
         let resources = resources.with_started_mcp(&self.cli, &self.settings).await;
-        let options = self.build_options_for(session, runtime);
-        AgentRuntimeFactory::prepare_with_resources(
-            preparation.with_child_preparation(options),
-            resources,
-        )
-        .await
+        preparation
+            .prepare_scoped_candidate(self, session, runtime, resources)
+            .await
     }
 
     #[cfg(test)]
-    fn runtime_build_options<'a>(&'a self, session: &'a Session) -> RuntimeRebuildOptions<'a> {
+    fn runtime_build_options<'a>(&'a self, session: &'a Session) -> RuntimeBuildOptions<'a> {
         self.initial_build_options(session).unwrap()
     }
 
     fn initial_build_options<'a>(
         &'a self,
         session: &'a Session,
-    ) -> anyhow::Result<RuntimeRebuildOptions<'a>> {
+    ) -> anyhow::Result<RuntimeBuildOptions<'a>> {
         let (runtime, _) = EffectiveSwitch::for_session_switch(session, &self.settings)
             .with_cli_model(&self.cli, &self.settings, &self.model_catalog, None)?;
         Ok(self.build_options_for(session, &runtime))
@@ -479,7 +476,7 @@ impl ConfigurationGeneration {
         &'a self,
         session: &'a Session,
         runtime: &EffectiveSwitch,
-    ) -> RuntimeRebuildOptions<'a> {
+    ) -> RuntimeBuildOptions<'a> {
         let mut instance = AgentInstanceBuildOptions::from_session(session);
         instance.settings_manager = Some(self.settings_manager.clone());
         instance.resource_settings = Some(Arc::new(self.settings.clone()));
@@ -487,7 +484,7 @@ impl ConfigurationGeneration {
         instance.model_descriptor = runtime
             .descriptor_for(&session.provider, &session.model)
             .cloned();
-        RuntimeRebuildOptions {
+        RuntimeBuildOptions {
             phi: PhiBuildOptions {
                 cli: &self.cli,
                 provider: &session.provider,
@@ -1017,14 +1014,14 @@ impl RuntimePreparation {
         ModelChoices::new(&snapshot.settings, configuration)
     }
 
-    async fn prepare_reload(
+    async fn prepare_scoped_candidate(
         &self,
         policy: &ConfigurationGeneration,
         session: &Session,
         runtime: &EffectiveSwitch,
         resources: RuntimeResources,
     ) -> anyhow::Result<PreparedAgentRuntime> {
-        AgentRuntimeFactory::prepare_with_resources(
+        AgentRuntimeAssembler::assemble_from_resources(
             self.with_child_preparation(policy.build_options_for(session, runtime)),
             resources,
         )
@@ -1106,18 +1103,22 @@ impl RuntimePreparation {
         }
         runtime.apply_validated(&mut session, &seed.source_settings, &catalog)?;
         runtime.apply_to_runtime(&mut runtime_config);
-        let prepared = seed
-            .runtime
-            .prepare_selection(
-                &session,
-                runtime_config,
-                catalog,
-                seed.source_settings,
-                runtime.descriptor,
-            )
-            .await?;
-        tokio::spawn(async move { agent.replace_runtime(prepared, session, None, true).await })
-            .await?
+        let prepared = AgentRuntimeAssembler::reassemble_for_selection(
+            &seed.runtime,
+            &session,
+            runtime_config,
+            catalog,
+            seed.source_settings,
+            runtime.descriptor,
+        )
+        .await?;
+        let generation = seed.runtime.generation_id().to_string();
+        tokio::spawn(async move {
+            agent
+                .replace_runtime_if_generation(prepared, session, None, true, Some(&generation))
+                .await
+        })
+        .await?
     }
 
     /// Select an in-memory branch while retaining the accepted runtime environment.
@@ -1133,14 +1134,21 @@ impl RuntimePreparation {
         let (entry_id, reason) = navigation.target();
         let editor_text = navigation.select(&mut session)?;
         let leaf = session.leaf_id.clone();
-        let prepared = seed.runtime.prepare_replacement(&session).await?;
+        let prepared = AgentRuntimeAssembler::reassemble(&seed.runtime, &session).await?;
+        let generation = seed.runtime.generation_id().to_string();
         let entry_id = entry_id.to_string();
         tokio::spawn(async move {
             let branch = phi_sdk::agent_instance::BranchSelection {
                 leaf_id: leaf.as_ref().map(ToString::to_string),
             };
             let accepted = agent
-                .replace_runtime(prepared, session, Some(branch), false)
+                .replace_runtime_if_generation(
+                    prepared,
+                    session,
+                    Some(branch),
+                    false,
+                    Some(&generation),
+                )
                 .await?;
             agent
                 .extension_session_tree_changed(
@@ -1163,8 +1171,8 @@ impl RuntimePreparation {
         let configuration = self.configuration()?;
         let reload = configuration.reload_lock.clone().lock_owned().await;
         let agent = access.binding()?;
-        let expected_generation = agent.runtime().generation_id().to_string();
         let seed = agent.configuration_seed().await?;
+        let expected_generation = seed.runtime.generation_id().to_string();
         let mut session = seed.session;
         let loaded = configuration
             .snapshot()
@@ -1183,7 +1191,7 @@ impl RuntimePreparation {
             .await?;
         runtime.apply_validated(&mut session, &policy.settings, &policy.model_catalog)?;
         let prepared = self
-            .prepare_reload(&policy, &session, &runtime, resources)
+            .prepare_scoped_candidate(&policy, &session, &runtime, resources)
             .await?;
         let preparation = self.clone();
         let configuration = configuration.clone();
@@ -1416,8 +1424,11 @@ impl RuntimeConfiguration {
         runtime.apply_to_session(&mut target);
         let mut options = policy.build_options_for(&target, &runtime);
         options.phi.runtime_cfg.custom_providers = accepted_config.custom_providers;
-        let prepared = AgentRuntimeFactory::new(seed.runtime.resources.clone())
-            .prepare(preparation.with_child_preparation(options))
+        let prepared = AgentRuntimeAssembler::new(seed.runtime.resources.clone())
+            .assemble(
+                preparation.with_child_preparation(options),
+                super::ExtensionLoadMode::Recapture,
+            )
             .await?;
         Ok((target, prepared))
     }
@@ -1890,7 +1901,7 @@ pub(crate) mod tests {
             catalog,
             sandbox,
         );
-        let test_runtime = Arc::new(TestRuntime::new(AgentRuntimeFactory::new(resources)));
+        let test_runtime = Arc::new(TestRuntime::new(AgentRuntimeAssembler::new(resources)));
         (root, policy, test_runtime)
     }
 

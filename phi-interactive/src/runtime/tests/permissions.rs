@@ -94,7 +94,7 @@ async fn child_permissions_survive_view_changes_and_clear_on_stop() {
         &root,
     )
     .extension_paths(Vec::new());
-    let test_runtime = Arc::new(TestRuntime::new(AgentRuntimeFactory::new(resources)));
+    let test_runtime = Arc::new(TestRuntime::new(AgentRuntimeAssembler::new(resources)));
     test_runtime
         .preparation
         .enable_subagents(&test_runtime.sessions);
@@ -107,7 +107,7 @@ async fn child_permissions_survive_view_changes_and_clear_on_stop() {
         .create(
             &test_runtime.preparation,
             session.clone(),
-            RuntimeRebuildOptions {
+            RuntimeBuildOptions {
                 phi: PhiBuildOptions {
                     cli: &cli,
                     provider: "local",

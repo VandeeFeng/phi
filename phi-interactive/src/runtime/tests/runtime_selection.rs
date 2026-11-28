@@ -22,7 +22,7 @@ async fn edited_switch_definitions_apply_without_reload_and_reject_invalid_model
         catalog,
         phi_sdk::sandbox::Sandbox::new(false, root.clone()).unwrap(),
     );
-    let test_runtime = Arc::new(TestRuntime::new(AgentRuntimeFactory::new(resources)));
+    let test_runtime = Arc::new(TestRuntime::new(AgentRuntimeAssembler::new(resources)));
     policy.configuration.publish_configuration(configuration);
     policy.install(&test_runtime.preparation);
     let mut session = crate::session::new("local", "test", 128_000, &root);
@@ -171,7 +171,7 @@ async fn temporary_thinking_and_model_selection_record_actual_switch_snapshots()
         catalog,
         phi_sdk::sandbox::Sandbox::new(false, root.clone()).unwrap(),
     );
-    let test_runtime = Arc::new(TestRuntime::new(AgentRuntimeFactory::new(resources)));
+    let test_runtime = Arc::new(TestRuntime::new(AgentRuntimeAssembler::new(resources)));
     policy.configuration.publish_configuration(configuration);
     policy.install(&test_runtime.preparation);
     let mut session =
@@ -453,7 +453,7 @@ async fn semantic_runtime_selection_preserves_identity_grants_and_branch_setting
     let id = agent.instance().id().clone();
     let registration = agent.instance().registration_id();
     let initial = agent.recovery().await.unwrap();
-    let default_factory = test_runtime.preparation.runtime_factory().unwrap();
+    let default_factory = test_runtime.preparation.runtime_assembler().unwrap();
     for selection in [
         RuntimeSelection::Switch {
             name: "missing".into(),
@@ -598,7 +598,7 @@ async fn semantic_runtime_selection_preserves_identity_grants_and_branch_setting
     assert_eq!(saved.leaf_id, accepted.leaf_id);
     assert!(Arc::ptr_eq(
         &default_factory,
-        &test_runtime.preparation.runtime_factory().unwrap()
+        &test_runtime.preparation.runtime_assembler().unwrap()
     ));
     test_runtime
         .sessions
@@ -611,6 +611,16 @@ async fn semantic_runtime_selection_preserves_identity_grants_and_branch_setting
 #[tokio::test]
 async fn accepted_reload_result_survives_a_newer_generation_before_response() {
     use std::time::Duration;
+    let (starts, mut started) = tokio::sync::mpsc::unbounded_channel();
+    let record_start = |generation| {
+        let starts = starts.clone();
+        Hook::session_start(move |event| {
+            if matches!(event.reason, phi_sdk::lifecycle::SessionStartReason::Reload) {
+                starts.send(generation).unwrap();
+            }
+            async { Ok(Vec::new()) }
+        })
+    };
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     let hook = Hook::session_end({
@@ -653,6 +663,7 @@ async fn accepted_reload_result_survives_a_newer_generation_before_response() {
     let current = agent.session().await;
     let mut options = configuration.runtime_build_options(&current);
     options.phi.runtime_cfg.default_thinking_level = Some("high".into());
+    options.phi.hooks.push(record_start("reload"));
     let prepared = test_runtime.preparation.prepare(options).await.unwrap();
     let waiter = tokio::spawn({
         let test_runtime = test_runtime.clone();
@@ -678,6 +689,7 @@ async fn accepted_reload_result_survives_a_newer_generation_before_response() {
     newer_session.current_switch = "newer".into();
     let mut options = configuration.runtime_build_options(&newer_session);
     options.phi.runtime_cfg.default_thinking_level = Some("low".into());
+    options.phi.hooks.push(record_start("newer"));
     let prepared = test_runtime.preparation.prepare(options).await.unwrap();
     let newer = agent
         .replace_runtime(prepared, newer_session, None, false)
@@ -689,6 +701,8 @@ async fn accepted_reload_result_survives_a_newer_generation_before_response() {
         .await
         .unwrap()
         .unwrap();
+    assert_eq!(started.try_recv().unwrap(), "reload");
+    assert!(started.try_recv().is_err());
     let notices = test_runtime.sessions.take_notices().unwrap();
     assert!(matches!(notices.as_slice(), [notice]
         if notice.agent_id == id

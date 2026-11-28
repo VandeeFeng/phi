@@ -492,7 +492,7 @@ mod tests {
 
     #[tokio::test]
     async fn foreground_override_warns_only_after_accepted_submission() {
-        use crate::runtime::{AgentInstanceBuildOptions, PhiBuildOptions, RuntimeRebuildOptions};
+        use crate::runtime::{AgentInstanceBuildOptions, PhiBuildOptions, RuntimeBuildOptions};
         use clap::Parser;
         use phi_sdk::agent_manager::DelegationMode::{Background, Foreground};
 
@@ -522,7 +522,7 @@ mod tests {
                 .create(
                     &runtime.preparation,
                     session.clone(),
-                    RuntimeRebuildOptions {
+                    RuntimeBuildOptions {
                         phi: PhiBuildOptions {
                             cli: &cli,
                             provider: "local",

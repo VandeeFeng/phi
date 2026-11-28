@@ -180,7 +180,7 @@ async fn anchor_jump_handles_current_live_and_rejected_saved_targets() {
     .unwrap();
     let target_id = live.instance().id().clone();
     let registration = live.instance().registration_id();
-    let factory = test_runtime.preparation.runtime_factory().unwrap();
+    let factory = test_runtime.preparation.runtime_assembler().unwrap();
     for target_name in ["", target.id.as_str()] {
         let crate::runtime::session::AcceptedTransition {
             attachment,
@@ -257,7 +257,7 @@ async fn anchor_jump_handles_current_live_and_rejected_saved_targets() {
     assert!(test_runtime.sessions.get(&id).is_ok());
     assert!(Arc::ptr_eq(
         &factory,
-        &test_runtime.preparation.runtime_factory().unwrap()
+        &test_runtime.preparation.runtime_assembler().unwrap()
     ));
     std::fs::remove_file(settings).unwrap();
     let crate::runtime::session::AcceptedTransition {
@@ -288,7 +288,7 @@ async fn anchor_jump_handles_current_live_and_rejected_saved_targets() {
     assert!(test_runtime.sessions.get(&id).is_err());
     assert!(Arc::ptr_eq(
         &factory,
-        &test_runtime.preparation.runtime_factory().unwrap()
+        &test_runtime.preparation.runtime_assembler().unwrap()
     ));
     test_runtime
         .sessions
@@ -388,7 +388,7 @@ async fn branch_navigation_stays_transient_through_checkpoint_and_stop() {
     let initial = agent.recovery().await.unwrap();
     let path = crate::session::storage::session_path(&initial.session);
     let saved = std::fs::read(&path).unwrap();
-    let factory = test_runtime.preparation.runtime_factory().unwrap();
+    let factory = test_runtime.preparation.runtime_assembler().unwrap();
     assert!(
         Box::pin(async {
             test_runtime
@@ -550,7 +550,7 @@ async fn branch_navigation_stays_transient_through_checkpoint_and_stop() {
     assert_eq!(durable.leaf_id, initial.session.leaf_id);
     assert!(Arc::ptr_eq(
         &factory,
-        &test_runtime.preparation.runtime_factory().unwrap()
+        &test_runtime.preparation.runtime_assembler().unwrap()
     ));
     test_runtime
         .sessions

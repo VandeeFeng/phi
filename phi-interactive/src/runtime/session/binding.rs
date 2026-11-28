@@ -16,7 +16,7 @@ use tokio::sync::{Mutex, Notify};
 
 use super::manager::{SaveCompletion, SaveObservation, SaveOperation, SavedBoundary};
 use crate::runtime::SessionManager;
-use crate::runtime::{AgentRuntime, PreparedAgentRuntime};
+use crate::runtime::{PreparedAgentRuntime, SessionRuntime};
 use crate::session::{ChildSessionLink, PermissionAllowEntry, Session, SubagentChildLink};
 
 use crate::session::SubagentOutcome;
@@ -125,7 +125,7 @@ pub(crate) struct AgentCapabilities {
 pub(in crate::runtime) struct RuntimeConfigurationSeed {
     pub(in crate::runtime) session: Session,
     pub(in crate::runtime) source_settings: Arc<crate::config::Settings>,
-    pub(in crate::runtime) runtime: AgentRuntime,
+    pub(in crate::runtime) runtime: SessionRuntime,
 }
 
 pub(crate) struct AgentSession {
@@ -133,7 +133,7 @@ pub(crate) struct AgentSession {
     creator_id: Option<phi_sdk::agent_instance::AgentInstanceId>,
     session: Arc<Mutex<SessionState>>,
     historical_children: HashSet<String>,
-    runtime: RwLock<AgentRuntime>,
+    runtime: RwLock<SessionRuntime>,
     transition: Arc<Mutex<()>>,
     workflow_admission: Arc<Mutex<WorkflowAdmission>>,
     workflow_deliveries: std::sync::Mutex<Vec<WorkflowDelivery>>,
@@ -164,7 +164,7 @@ impl AgentSession {
     pub(crate) fn new(
         instance: AgentInstance,
         session: Session,
-        runtime: AgentRuntime,
+        runtime: SessionRuntime,
         persist: bool,
     ) -> Arc<Self> {
         let historical_children = session
@@ -201,7 +201,7 @@ impl AgentSession {
         binding
     }
 
-    fn bind_extension_session(self: &Arc<Self>, runtime: &AgentRuntime) {
+    fn bind_extension_session(self: &Arc<Self>, runtime: &SessionRuntime) {
         let binding = Arc::downgrade(self);
         let history_binding = binding.clone();
         let generation = runtime.generation_id().to_string();
@@ -580,7 +580,7 @@ impl AgentSession {
         }
     }
 
-    pub(in crate::runtime) async fn runtime_seed(&self) -> (Session, AgentRuntime) {
+    pub(in crate::runtime) async fn runtime_seed(&self) -> (Session, SessionRuntime) {
         let _transition = self.transition.lock().await;
         (self.session().await, self.runtime().clone())
     }
@@ -630,6 +630,7 @@ impl AgentSession {
         }
     }
 
+    #[cfg(test)]
     pub(crate) async fn replace_runtime(
         self: &Arc<Self>,
         prepared: PreparedAgentRuntime,
@@ -659,7 +660,7 @@ impl AgentSession {
         if let Some(expected) = expected_generation {
             anyhow::ensure!(
                 self.runtime().generation_id() == expected,
-                "MCP runtime generation has been replaced"
+                "runtime generation has been replaced"
             );
         }
         let _permissions = self.permission_gate.lock().await;
@@ -993,7 +994,7 @@ impl AgentSession {
         SessionManager::save_if_persistent(&session.session, self.persist.into()).map(|_| ())
     }
 
-    pub(in crate::runtime) fn runtime(&self) -> std::sync::RwLockReadGuard<'_, AgentRuntime> {
+    pub(in crate::runtime) fn runtime(&self) -> std::sync::RwLockReadGuard<'_, SessionRuntime> {
         self.runtime
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1314,7 +1315,7 @@ pub(in crate::runtime) mod tests {
         crate::runtime::TestConfiguration,
     ) {
         use crate::runtime::{
-            AgentInstanceBuildOptions, AgentRuntimeFactory, PhiBuildOptions, RuntimeRebuildOptions,
+            AgentInstanceBuildOptions, AgentRuntimeAssembler, PhiBuildOptions, RuntimeBuildOptions,
             RuntimeResources,
         };
         use clap::Parser;
@@ -1344,9 +1345,9 @@ pub(in crate::runtime) mod tests {
             Sandbox::new(false, working_dir.clone()).unwrap(),
             &working_dir,
         );
-        let test_runtime = Arc::new(crate::runtime::TestRuntime::new(AgentRuntimeFactory::new(
-            resources,
-        )));
+        let test_runtime = Arc::new(crate::runtime::TestRuntime::new(
+            AgentRuntimeAssembler::new(resources),
+        ));
         let cli = Arc::new(crate::cli::Cli::parse_from(["phi"]));
         let mut settings = crate::config::Settings::default();
         settings.memory = Some(phi_sdk::extension::memory::MemoryConfig {
@@ -1364,7 +1365,7 @@ pub(in crate::runtime) mod tests {
         let agent = Box::pin(test_runtime.sessions.create(
             &test_runtime.preparation,
             session.clone(),
-            RuntimeRebuildOptions {
+            RuntimeBuildOptions {
                 phi: PhiBuildOptions {
                     cli: &cli,
                     provider: "local",

@@ -2275,7 +2275,7 @@ mod tests {
                 Arc::new(phi_sdk::extension::ExtensionRuntime::load_with_paths(Vec::new())), catalog.clone(),
                 phi_sdk::sandbox::Sandbox::new(false, root.clone()).unwrap(), &root,
             );
-            let runtime = crate::runtime::TestRuntime::new(crate::runtime::AgentRuntimeFactory::new(resources));
+            let runtime = crate::runtime::TestRuntime::new(crate::runtime::AgentRuntimeAssembler::new(resources));
             let cli = Arc::new(crate::cli::Cli::parse_from(["phi"]));
             let mut configuration = crate::config::Settings::default();
             configuration.default_provider = Some("local".into());

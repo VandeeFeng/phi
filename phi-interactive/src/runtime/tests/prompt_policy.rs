@@ -49,17 +49,16 @@ async fn permission_candidates_restore_own_grants_without_parent_inheritance() {
             tool: "bash".into(),
             pattern: "printf child-grant".into(),
         });
-    let child_runtime = prepared
-        .runtime
-        .prepare_child(
-            &child,
-            crate::runtime::subagents::ChildRuntimePolicy {
-                sessions: Arc::downgrade(&test_runtime.sessions),
-            },
-            None,
-        )
-        .await
-        .unwrap();
+    let child_runtime = AgentRuntimeAssembler::assemble_child_agent(
+        &prepared.runtime,
+        &child,
+        crate::runtime::subagents::ChildRuntimePolicy {
+            sessions: Arc::downgrade(&test_runtime.sessions),
+        },
+        None,
+    )
+    .await
+    .unwrap();
     assert!(
         child_runtime
             .runtime
@@ -723,7 +722,7 @@ async fn rewind_branches_keep_history_and_current_switch_independent() {
             .unwrap(),
     )
     .unwrap();
-    let resources = AgentRuntimeFactory::resources_for(
+    let resources = AgentRuntimeAssembler::resources_for(
         &configuration.cli,
         &configuration.settings,
         &configuration.settings_manager,
@@ -731,7 +730,7 @@ async fn rewind_branches_keep_history_and_current_switch_independent() {
         &root,
     )
     .unwrap();
-    let test_runtime = Arc::new(TestRuntime::new(AgentRuntimeFactory::new(resources)));
+    let test_runtime = Arc::new(TestRuntime::new(AgentRuntimeAssembler::new(resources)));
     policy.configuration.publish_configuration(configuration);
     policy.install(&test_runtime.preparation);
     let workflows = SessionActivation::new(
@@ -1120,7 +1119,7 @@ async fn session_grants_survive_replacement_branch_reload_and_saved_resume() {
         first_leaf
     );
     let current = agent.session().await;
-    let resources = AgentRuntimeFactory::resources_for(
+    let resources = AgentRuntimeAssembler::resources_for(
         &configuration.cli,
         &configuration.settings,
         &configuration.settings_manager,
@@ -1128,8 +1127,7 @@ async fn session_grants_survive_replacement_branch_reload_and_saved_resume() {
         &root,
     )
     .unwrap();
-    let prepared = Box::pin(crate::runtime::RuntimePreparation::prepare_reload(
-        &test_runtime.preparation.clone(),
+    let prepared = Box::pin(test_runtime.preparation.prepare_scoped_candidate(
         &configuration,
         &current,
         &EffectiveSwitch::for_session_switch(&current, &configuration.settings),

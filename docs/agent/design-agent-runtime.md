@@ -29,8 +29,8 @@ SDK ownership is defined in [harness responsibility boundaries](../design-harnes
 
 | Owner | Responsibility | Excludes |
 | --- | --- | --- |
-| AgentRuntimeFactory | Complete isolated candidates and matching resources | Active Session, scheduling or commit |
-| RuntimePreparation | Candidate preparation, accepted resource/default generations and child preparation policy | Universal operation forwarding or execution |
+| `AgentRuntimeAssembler` | Assemble isolated SDK candidates and matching `SessionRuntime` values | Configuration selection, scheduling or commit |
+| `RuntimePreparation` | Resolve configuration, select assembly paths and publish defaults after accepted reload | Universal operation forwarding or execution |
 | SessionManager | Session data initialization, saved lookup/open/delete, lock acquisition and checkpoint writes | Live lookup, lifecycle hooks or Agent startup/switch/stop |
 | SessionActivation | Resolve new/saved intent, prepare targets and request startup or replacement | SDK scheduling or persistence implementation |
 | SessionBindings | Process-local bindings, transitions, lock lifetime, checkpoint triggers/retries and finalization | A second SDK membership authority |
@@ -42,7 +42,7 @@ Application code can use SDK handles internally. External RPC callers receive on
 
 ## Concepts and terminology
 
-A definition specializes an Agent; an instance is a live execution identity. Session is the durable application envelope, not an execution owner. Session, instance and Transcript IDs stay aligned. A runtime generation is replaceable without changing identity, history or queues. A RuntimeView observes a matching Session, snapshot and declarations; it is not replacement authority.
+A definition specializes an Agent; an instance is a live execution identity. Session is the durable application envelope, not an execution owner. Session, instance and Transcript IDs stay aligned. `AgentInstance` owns the SDK `AgentRuntime`: the model, tools and resources it executes with. `AgentSession` holds the matching `SessionRuntime` for commands, Prompt expansion and extension interactions. The runtime can be replaced without changing instance identity, history or queues. A RuntimeView observes a matching Session, snapshot and declarations; it is not replacement authority.
 
 Immediate and Follow-up submissions can start turns; Steer can join active work. Submission receipt, turn outcome, message delivery and Session persistence are distinct facts. User intent may span multiple submissions and turns. See [domain terminology](../design.md#intent-submission-prompt-and-turn).
 
@@ -66,13 +66,13 @@ See [Harness orchestration boundary](../design-harnes.md#sdk-agentmanager-and-pa
 
 ## Application runtime construction
 
-### AgentRuntimeFactory and resource isolation
+### Candidate assembly and resource isolation
 
-Factory resolves configuration, target history and initial grants into a complete candidate. SDK construction creates fresh permission state, fixed interaction routing and an independent extension VM. Application runtime retains the candidate's `AgentRuntimeResources` for live grants, extension operations and Session boundaries, rather than using factory services as live state. Sandbox policy matches the target instance/generation. Immutable catalogs and sources may be shared; MCP connections/metadata may be pooled, but grants, elicitation and replies remain scoped. See [construction resources](../design-sdk.md#construction-and-prepared-resources).
+`AgentRuntimeAssembler` takes resolved configuration, target history and initial grants. It prepares or reuses resources, then assembles a `PreparedAgentRuntime` containing an SDK `AgentInstanceCandidate` and its matching `SessionRuntime`. Assembly does not register an Agent or accept a replacement. SDK construction creates fresh permission state, fixed interaction routing and an independent extension VM. `SessionRuntime` retains the candidate's `AgentRuntimeResources` for live grants, extension operations and Session boundaries; assembly defaults are not live state. Sandbox policy matches the target instance/generation. Immutable catalogs and sources may be shared; MCP connections/metadata may be pooled, but grants, elicitation and replies remain scoped. See [construction resources](../design-sdk.md#construction-and-prepared-resources).
 
-Candidates resolve instructions, Skills, extensions, permission roots and sandbox from the target Session working directory. Reload binds that directory before startup, captures extension sources and retains child preparation. SDK creates the candidate VM from that snapshot without rereading files; application operations use the exact prepared VM. No failed preparation mutates active resources. Startup may report an extension-load warning and use an empty runtime; explicit reload/replacement is strict.
+Candidates resolve instructions, Skills, extensions, permission roots and sandbox from the target Session working directory. Creation in an explicitly selected directory and reload resolve configuration independently, then share candidate assembly from scoped resources. Both capture extension sources and attach child preparation policy. The SDK builds the candidate VM from captured sources without rereading files; application operations use that same VM. Failed preparation leaves active resources unchanged. Default startup may report an extension-load warning and use an empty runtime; scoped creation and explicit reload/replacement are strict.
 
-See [factory](../../phi-interactive/src/runtime/factory.rs) and [preparation](../../phi-interactive/src/runtime/preparation.rs).
+See [assembly](../../phi-interactive/src/runtime/assembly.rs) and [preparation](../../phi-interactive/src/runtime/preparation.rs).
 
 ### Prompt resources
 
@@ -123,11 +123,11 @@ Separate raw settings, startup intent and accepted runtime configuration. The sh
 - Model selection queries the latest catalog. Each prepared generation retains an independent catalog snapshot, including catalog model descriptors and custom provider definitions, and the accepted model descriptor as a separate execution fact. Same-model rebuilds, inherited child preparation, navigation and `/new` use the accepted descriptor without looking up its ID again. Catalog updates cannot invalidate these retained-environment operations.
 - Picker seeds/drafts support presentation and settings edits, never runtime acceptance. Local Switch edits pass only candidate Switch definitions to application preparation; it retains unrelated accepted settings/resources, validates a complete candidate and replaces definitions and execution atomically. Changes to the current definition reapply that Switch; other edits retain the actual model/thinking selection. Settings persistence follows acceptance, and write failure warns without rolling it back. Ordinary Switch selection resolves accepted definitions without settings reads or draft submission; leaving a picker does not resubmit edits. This local edit capability is not exposed through transport runtime-selection controls.
 
-Selection alone does not publish a new default factory. Reload emits Reload boundaries and publishes resources for future creation; other instances retain their generations.
+Selection alone does not publish new assembly defaults. Reload takes the Session metadata, accepted runtime and expected generation ID from one snapshot under the transition lock. If the generation changes before acceptance, reload rejects the candidate without publishing new defaults. On acceptance, reload emits Reload boundaries and publishes resources for future creation; other instances retain their generations.
 
 ### Navigation and recovery
 
-Ordinary tree/rewind navigation resolves canonical entries and validates the target before SDK acceptance. Rewinding a User entry selects its parent and returns the draft to the editor; explicit Entry intent selects that entry. Same-Session navigation retains identity, live model/Switch/thinking/mode and accepted settings/resources. It changes the in-memory cursor only: no entry, configuration snapshot, history deletion, settings refresh or save.
+Ordinary tree/rewind navigation resolves canonical entries and validates the target before SDK acceptance. Rewinding a User entry selects its parent and returns the draft to the editor; explicit Entry intent selects that entry. Same-Session navigation retains identity, live model/Switch/thinking/mode and accepted settings/resources. It changes the in-memory cursor only: no entry, configuration snapshot, history deletion, settings refresh or save. Navigation reuses the accepted MCP declarations for both execution and Prompt validation. If that generation changes before acceptance, the candidate is rejected.
 
 Failure entries are valid Entry targets; selection moves the cursor without retrying execution or restoring runtime error state.
 
@@ -230,7 +230,7 @@ Process-local Memory administration freezes its startup configuration and the ca
 
 ### Memory preparation
 
-The application factory installs `MemoryHooks` on the prepared SDK generation; AgentSession retains matching `AgentRuntimeResources`, not a startup task, precompute cache or injection guard. The Hook subsystem owns readiness, notices and per-handler `once` state. Memory callbacks own Git synchronization and content generation; Instance owns preparation, queueing and Tape authorization, not automatic-insertion accounting. Startup synchronization remains at SessionStart; optional submission actions run at UserPromptSubmit. See [Memory defaults](../design-sdk.md#memory-and-tape) and [Hook integration](../design-hook.md#prompt-preparation-and-memory).
+The assembler installs `MemoryHooks` on the SDK candidate; `SessionRuntime` retains matching `AgentRuntimeResources`, not a startup task, precompute cache or injection guard. The Hook subsystem owns readiness, notices and per-handler `once` state. Memory callbacks own Git synchronization and content generation; Instance owns preparation, queueing and Tape authorization, not automatic-insertion accounting. Startup synchronization remains at SessionStart; optional submission actions run at UserPromptSubmit. See [Memory defaults](../design-sdk.md#memory-and-tape) and [Hook integration](../design-hook.md#prompt-preparation-and-memory).
 
 AgentSession awaits readiness before submitting original input and maps typed hook notices for adapters. Retained submission work holds the transition guard through the SDK receipt despite waiter loss. Preparation waits remain cancellable; SDK abort/stop cancels pending preparation without admitting stale input. Automatic injection consumes Once when its handler starts, not on Started/Queued admission; rejection or discarded output does not restore it. Reset, compaction and navigation do not rearm it; replacement preserves continuing registrations. Tape keyword admission accounting remains separate.
 
@@ -269,7 +269,7 @@ UI consumes owned snapshots, coherent recovery and bounded events. It never owns
 | SDK execution and orchestration | [instance/](../../phi-sdk/src/harness/instance/), [manager/](../../phi-sdk/src/harness/manager/) |
 | Process composition/finalization | [main.rs](../../phi-interactive/src/main.rs) |
 | Runtime configuration and candidate preparation | [preparation.rs](../../phi-interactive/src/runtime/preparation.rs) |
-| Candidate construction | [factory.rs](../../phi-interactive/src/runtime/factory.rs) |
+| Candidate construction | [assembly.rs](../../phi-interactive/src/runtime/assembly.rs) |
 | Startup and replacement intent, bindings and finalization | [lifecycle.rs](../../phi-interactive/src/runtime/session/lifecycle.rs) |
 | Session resources and checkpoints | [binding.rs](../../phi-interactive/src/runtime/session/binding.rs), [manager.rs](../../phi-interactive/src/runtime/session/manager.rs) |
 | Scoped access | [attachment.rs](../../phi-interactive/src/runtime/attachment.rs) |

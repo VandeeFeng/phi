@@ -1165,7 +1165,7 @@ async fn new_session_keeps_accepted_switch_and_process_policy() {
         catalog,
         phi_sdk::sandbox::Sandbox::new(false, root.clone()).unwrap(),
     );
-    let test_runtime = Arc::new(TestRuntime::new(AgentRuntimeFactory::new(resources)));
+    let test_runtime = Arc::new(TestRuntime::new(AgentRuntimeAssembler::new(resources)));
     policy.configuration.publish_configuration(configuration);
     policy.install(&test_runtime.preparation);
     let workflows = SessionActivation::new(
@@ -1204,7 +1204,9 @@ async fn new_session_keeps_accepted_switch_and_process_policy() {
     );
     let current = agent.session().await;
     let runtime = agent.runtime().clone();
-    let prepared = runtime.prepare_replacement(&current).await.unwrap();
+    let prepared = AgentRuntimeAssembler::reassemble(&runtime, &current)
+        .await
+        .unwrap();
     assert_eq!(
         prepared
             .runtime

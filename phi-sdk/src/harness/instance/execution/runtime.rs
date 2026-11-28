@@ -215,7 +215,7 @@ impl AgentInstanceState {
 
     pub(crate) fn replace_runtime(
         &mut self,
-        generation: RuntimeGeneration,
+        generation: AgentRuntime,
     ) -> Result<(), AgentInstanceError> {
         if self.has_workflows() {
             return Err(AgentInstanceError::Busy);
@@ -402,7 +402,7 @@ impl<'a> AgentInstanceBuilder<'a> {
                 preparing_submission: false,
                 directed_delegation: None,
                 delegated_agent: None,
-                generation: RuntimeGeneration {
+                generation: AgentRuntime {
                     team_capability: self.team_capability,
                     client,
                     runtime,

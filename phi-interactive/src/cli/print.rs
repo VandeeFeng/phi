@@ -110,7 +110,7 @@ fn report_notices(sessions: &crate::runtime::SessionBindings) -> anyhow::Result<
 mod tests {
     use super::*;
     use crate::cli::Cli;
-    use crate::runtime::{AgentRuntimeFactory, RuntimeResources};
+    use crate::runtime::{AgentRuntimeAssembler, RuntimeResources};
     use clap::Parser;
     use phi_sdk::agent_instance::AgentInstanceEvent;
     use phi_sdk::extension::ExtensionRuntime;
@@ -250,7 +250,7 @@ mod tests {
             Arc::new(phi_sdk::workflow::WorkflowRuntime::default()),
         );
         let preparation =
-            crate::runtime::RuntimePreparation::new(AgentRuntimeFactory::new(resources));
+            crate::runtime::RuntimePreparation::new(AgentRuntimeAssembler::new(resources));
         preparation.enable_subagents(&sessions);
         let mut session = session::new("local", "test", 128_000, &std::env::current_dir().unwrap());
         session.working_dir = root.to_string_lossy().into();

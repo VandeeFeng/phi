@@ -1607,7 +1607,7 @@ mod tests {
         use crate::config::Settings;
         use crate::runtime::preparation::tests::TestConfiguration;
         use crate::runtime::session::SessionActivation;
-        use crate::runtime::{AgentRuntimeFactory, RuntimeResources, TestRuntime};
+        use crate::runtime::{AgentRuntimeAssembler, RuntimeResources, TestRuntime};
         use clap::Parser;
         use phi_sdk::agent_manager::DelegationMode;
         use serde_json::{Value, json};
@@ -1728,7 +1728,7 @@ mod tests {
             phi_sdk::sandbox::Sandbox::new(false, root.clone()).unwrap(),
             &root,
         );
-        let runtime = Arc::new(TestRuntime::new(AgentRuntimeFactory::new(resources)));
+        let runtime = Arc::new(TestRuntime::new(AgentRuntimeAssembler::new(resources)));
         runtime.preparation.enable_subagents(&runtime.sessions);
         TestConfiguration::new(cli, config, Default::default(), Vec::new(), catalog)
             .install(&runtime.preparation);

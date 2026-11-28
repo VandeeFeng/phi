@@ -125,7 +125,7 @@ pub(crate) struct AgentInstanceState {
     pub(super) preparing_submission: bool,
     directed_delegation: Option<ActiveDirectedDelegation>,
     delegated_agent: Option<DelegatedAgent>,
-    pub(crate) generation: RuntimeGeneration,
+    pub(crate) generation: AgentRuntime,
     main_run: Option<EventPipeline>,
     bash_executions: crate::harness::instance::bash::BashExecutions,
     bash_owner_mode: DelegationMode,
@@ -175,7 +175,7 @@ enum ChildWorkerMessage {
 #[cfg(test)]
 mod tests;
 
-pub(crate) struct RuntimeGeneration {
+pub(crate) struct AgentRuntime {
     team_capability: crate::agent_manager::TeamCapability,
     client: AnyClient,
     runtime: AnyRuntime,

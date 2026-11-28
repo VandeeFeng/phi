@@ -18,7 +18,7 @@ use super::binding::AgentSessionSnapshot;
 use super::binding::{AgentSession, RuntimeView, SessionNotices};
 use super::manager::{SaveOperation, SavedSessionLocator, SessionManager};
 #[cfg(test)]
-use crate::runtime::RuntimeRebuildOptions;
+use crate::runtime::RuntimeBuildOptions;
 use crate::runtime::{PreparedAgentRuntime, RuntimePreparation, ensure_master_session};
 use crate::session::SavedBoundary;
 
@@ -429,7 +429,7 @@ impl SessionBindings {
         self: &Arc<Self>,
         preparation: &RuntimePreparation,
         session: Session,
-        options: RuntimeRebuildOptions<'_>,
+        options: RuntimeBuildOptions<'_>,
         reason: phi_sdk::lifecycle::SessionStartReason,
         persist: bool,
     ) -> anyhow::Result<Arc<AgentSession>> {
@@ -709,7 +709,7 @@ impl SessionBindings {
         &self,
         creator_id: &AgentInstanceId,
         mut session: Session,
-        runtime: crate::runtime::AgentRuntime,
+        runtime: crate::runtime::SessionRuntime,
         instance: phi_sdk::agent_instance::AgentInstance,
         cancellation: &mut tokio::sync::watch::Receiver<bool>,
     ) -> anyhow::Result<Arc<AgentSession>> {
@@ -1598,7 +1598,7 @@ mod association_tests {
                     .create(
                         &runtime.preparation,
                         session.clone(),
-                        crate::runtime::RuntimeRebuildOptions {
+                        crate::runtime::RuntimeBuildOptions {
                             phi: crate::runtime::PhiBuildOptions {
                                 cli: &cli,
                                 provider: "local",
@@ -1717,8 +1717,8 @@ mod association_tests {
 
     #[tokio::test]
     async fn noninteractive_sessions_disable_configured_teams_across_rebuilds() {
-        use crate::runtime::factory::{
-            AgentInstanceBuildOptions, PhiBuildOptions, RuntimeRebuildOptions,
+        use crate::runtime::assembly::{
+            AgentInstanceBuildOptions, PhiBuildOptions, RuntimeBuildOptions,
         };
         use clap::Parser;
         use phi_sdk::agent_manager::{TeamCapability, team_namespace};
@@ -1754,7 +1754,7 @@ mod association_tests {
                 .create(
                     &test_runtime.preparation,
                     session.clone(),
-                    RuntimeRebuildOptions {
+                    RuntimeBuildOptions {
                         instance,
                         phi: PhiBuildOptions {
                             cli: &cli,
@@ -1785,11 +1785,12 @@ mod association_tests {
                 agent.instance().task_list().unwrap().list_id(),
                 session.id.as_str()
             );
-            let replacement = agent
-                .runtime()
-                .prepare_replacement(&agent.session().await)
-                .await
-                .unwrap();
+            let replacement = crate::runtime::AgentRuntimeAssembler::reassemble(
+                &agent.runtime(),
+                &agent.session().await,
+            )
+            .await
+            .unwrap();
             assert_eq!(
                 replacement.runtime.team_capability,
                 TeamCapability::Disabled
@@ -1807,8 +1808,8 @@ mod association_tests {
 
     #[tokio::test]
     async fn sequential_teams_reject_prefix_collision() {
-        use crate::runtime::factory::{
-            AgentInstanceBuildOptions, PhiBuildOptions, RuntimeRebuildOptions,
+        use crate::runtime::assembly::{
+            AgentInstanceBuildOptions, PhiBuildOptions, RuntimeBuildOptions,
         };
         use clap::Parser;
 
@@ -1845,7 +1846,7 @@ mod association_tests {
                 .create(
                     &runtime.preparation,
                     session,
-                    RuntimeRebuildOptions {
+                    RuntimeBuildOptions {
                         instance,
                         phi: PhiBuildOptions {
                             cli: &cli,
@@ -1917,8 +1918,8 @@ mod association_tests {
 
     #[tokio::test]
     async fn team_startup_precedes_ready_access_and_preserves_existing_records() {
-        use crate::runtime::factory::{
-            AgentInstanceBuildOptions, PhiBuildOptions, RuntimeRebuildOptions,
+        use crate::runtime::assembly::{
+            AgentInstanceBuildOptions, PhiBuildOptions, RuntimeBuildOptions,
         };
         use clap::Parser;
         use phi_sdk::agent_manager::{TeamCapability, team_namespace};
@@ -1963,7 +1964,7 @@ mod association_tests {
                 instance.resource_settings = Some(Arc::new(settings.clone()));
                 let hook_namespace = namespace.clone();
                 let observed = started.clone();
-                let options = RuntimeRebuildOptions {
+                let options = RuntimeBuildOptions {
                     instance,
                     phi: PhiBuildOptions {
                         cli: &cli,
@@ -2026,11 +2027,12 @@ mod association_tests {
                 );
                 assert_eq!(test_runtime.manager.list().unwrap().len(), 1);
                 assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 1);
-                let replacement = agent
-                    .runtime()
-                    .prepare_replacement(&agent.session().await)
-                    .await
-                    .unwrap();
+                let replacement = crate::runtime::AgentRuntimeAssembler::reassemble(
+                    &agent.runtime(),
+                    &agent.session().await,
+                )
+                .await
+                .unwrap();
                 assert_eq!(replacement.runtime.team_capability, capability);
                 assert_eq!(
                     replacement.instance.task_list(),

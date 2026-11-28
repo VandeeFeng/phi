@@ -195,7 +195,7 @@ async fn directory_delegation_persists_child_and_parent_failure() {
         Sandbox::new(false, root.clone()).unwrap(),
         &root,
     );
-    let test_runtime = Arc::new(TestRuntime::new(AgentRuntimeFactory::new(resources)));
+    let test_runtime = Arc::new(TestRuntime::new(AgentRuntimeAssembler::new(resources)));
     test_runtime
         .preparation
         .enable_subagents(&test_runtime.sessions);
@@ -211,7 +211,7 @@ async fn directory_delegation_persists_child_and_parent_failure() {
         .create(
             &test_runtime.preparation,
             session.clone(),
-            RuntimeRebuildOptions {
+            RuntimeBuildOptions {
                 phi: PhiBuildOptions {
                     cli: &cli,
                     provider: "local",
@@ -1097,7 +1097,7 @@ async fn directory_delegation_persists_child_and_parent_failure() {
         let volatile_runtime = Arc::new(TestRuntime::new(
             test_runtime
                 .preparation
-                .runtime_factory()
+                .runtime_assembler()
                 .unwrap()
                 .as_ref()
                 .clone(),
@@ -1114,7 +1114,7 @@ async fn directory_delegation_persists_child_and_parent_failure() {
             .create(
                 &volatile_runtime.preparation,
                 volatile_session.clone(),
-                RuntimeRebuildOptions {
+                RuntimeBuildOptions {
                     phi: PhiBuildOptions {
                         cli: &cli,
                         provider: "local",

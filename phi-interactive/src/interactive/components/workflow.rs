@@ -278,7 +278,7 @@ mod tests {
             .create(
                 &runtime.preparation,
                 session.clone(),
-                crate::runtime::RuntimeRebuildOptions {
+                crate::runtime::RuntimeBuildOptions {
                     phi: crate::runtime::PhiBuildOptions {
                         cli: &cli,
                         provider: "local",

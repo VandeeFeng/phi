@@ -62,7 +62,7 @@ async fn codemode_reload_accepts_valid_config_and_preserves_generation_on_error(
             .codemode
             .is_none()
     );
-    let factory = test_runtime.preparation.runtime_factory().unwrap();
+    let factory = test_runtime.preparation.runtime_assembler().unwrap();
     let transcript = agent.instance().transcript().await.unwrap();
     for invalid in [
         r#"{"codemode":{"mode":"on"}}"#,
@@ -83,7 +83,7 @@ async fn codemode_reload_accepts_valid_config_and_preserves_generation_on_error(
         assert_eq!(agent.snapshot().await.runtime_generation_id, enabled);
         assert!(Arc::ptr_eq(
             &factory,
-            &test_runtime.preparation.runtime_factory().unwrap()
+            &test_runtime.preparation.runtime_assembler().unwrap()
         ));
         assert!(
             policy

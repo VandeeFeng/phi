@@ -124,7 +124,7 @@ async fn unloaded_builtin_mcp_does_not_inherit_a_shared_pool() {
         &Default::default(),
         Default::default(),
     );
-    let resources = AgentRuntimeFactory::resources_for(
+    let resources = AgentRuntimeAssembler::resources_for(
         &current.cli,
         &current.settings,
         &current.settings_manager,
@@ -138,7 +138,7 @@ async fn unloaded_builtin_mcp_does_not_inherit_a_shared_pool() {
             .is_none()
     );
     let resources = resources.mcp_manager(Some(manager));
-    let test_runtime = Arc::new(TestRuntime::new(AgentRuntimeFactory::new(resources)));
+    let test_runtime = Arc::new(TestRuntime::new(AgentRuntimeAssembler::new(resources)));
     policy.install(&test_runtime.preparation);
     let mut session =
         crate::session::new("local", "test", 128_000, &std::env::current_dir().unwrap());
@@ -152,7 +152,7 @@ async fn unloaded_builtin_mcp_does_not_inherit_a_shared_pool() {
     .await
     .unwrap();
     assert!(agent.runtime().mcp_manager().is_none());
-    assert!(agent.runtime().mcp_contracts.is_none());
+    assert!(agent.runtime().mcp_contracts().is_none());
     let commands = agent.runtime().commands();
     assert!(
         !commands
@@ -180,7 +180,7 @@ async fn protected_url_mcp_is_blocked_before_connection() {
         })).unwrap());
     }
     let current = policy.configuration.snapshot();
-    let resources = AgentRuntimeFactory::resources_for(
+    let resources = AgentRuntimeAssembler::resources_for(
         &current.cli,
         &current.settings,
         &current.settings_manager,
@@ -192,7 +192,7 @@ async fn protected_url_mcp_is_blocked_before_connection() {
     if let Some(manager) = &manager {
         manager.start().await;
     }
-    let test_runtime = Arc::new(TestRuntime::new(AgentRuntimeFactory::new(
+    let test_runtime = Arc::new(TestRuntime::new(AgentRuntimeAssembler::new(
         resources.mcp_manager(manager),
     )));
     policy.install(&test_runtime.preparation);
@@ -253,7 +253,7 @@ async fn mcp_save_enforces_process_write_policy() {
     *policy.configuration.generation.write().unwrap() = configuration;
     policy.install(&test_runtime.preparation);
     let id = AgentInstanceId::new("missing-agent");
-    let factory = test_runtime.preparation.runtime_factory().unwrap();
+    let factory = test_runtime.preparation.runtime_assembler().unwrap();
     let error = test_runtime
         .preparation
         .clone()
@@ -293,7 +293,7 @@ async fn mcp_save_enforces_process_write_policy() {
     assert!(!error.to_string().contains("read-only"), "{error}");
     assert!(Arc::ptr_eq(
         &factory,
-        &test_runtime.preparation.runtime_factory().unwrap()
+        &test_runtime.preparation.runtime_assembler().unwrap()
     ));
     test_runtime
         .sessions
@@ -329,7 +329,7 @@ async fn reload_rejects_invalid_target_config_without_changing_generations() {
         .unwrap();
     let before = agent.session().await;
     let generation = agent.snapshot().await.runtime_generation_id;
-    let factory = test_runtime.preparation.runtime_factory().unwrap();
+    let factory = test_runtime.preparation.runtime_assembler().unwrap();
     let configuration = policy.configuration.snapshot().model_catalog;
     std::fs::create_dir_all(root.join(".phi")).unwrap();
     std::fs::write(
@@ -349,7 +349,7 @@ async fn reload_rejects_invalid_target_config_without_changing_generations() {
     assert_eq!(agent.snapshot().await.runtime_generation_id, generation);
     assert!(Arc::ptr_eq(
         &factory,
-        &test_runtime.preparation.runtime_factory().unwrap()
+        &test_runtime.preparation.runtime_assembler().unwrap()
     ));
     assert!(Arc::ptr_eq(
         &configuration,
@@ -539,9 +539,7 @@ async fn candidate_skills_freeze_metadata_but_read_live_bodies() {
         "---\nname: review\ndescription: unaccepted-skill-description\n---\nupdated review",
     )
     .unwrap();
-    let rebuilt = prepared
-        .runtime
-        .prepare_replacement(&session)
+    let rebuilt = AgentRuntimeAssembler::reassemble(&prepared.runtime, &session)
         .await
         .unwrap();
     prepared.runtime.sdk_resources().ready().await;
@@ -615,7 +613,7 @@ async fn runtime_changes_respect_refresh_boundaries() {
     let prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
     let captured = prompts.clone();
     let mut configuration = policy.configuration.snapshot();
-    let resources = AgentRuntimeFactory::resources_for(
+    let resources = AgentRuntimeAssembler::resources_for(
         &configuration.cli,
         &configuration.settings,
         &configuration.settings_manager,
@@ -623,7 +621,7 @@ async fn runtime_changes_respect_refresh_boundaries() {
         &root,
     )
     .unwrap();
-    let test_runtime = Arc::new(TestRuntime::new(AgentRuntimeFactory::new(resources)));
+    let test_runtime = Arc::new(TestRuntime::new(AgentRuntimeAssembler::new(resources)));
     configuration.model_catalog = catalog;
     configuration.settings.temperature = Some(0.2);
     configuration.settings.switches = Some(vec![crate::config::SwitchConfig {
@@ -947,7 +945,7 @@ async fn new_session_keeps_target_scope_resources() {
     );
     let mut replacement = policy.configuration.snapshot();
     replacement.model_catalog = Arc::new(ModelCatalog::empty());
-    let resources = AgentRuntimeFactory::resources_for(
+    let resources = AgentRuntimeAssembler::resources_for(
         &replacement.cli,
         &replacement.settings,
         &replacement.settings_manager,
@@ -955,8 +953,8 @@ async fn new_session_keeps_target_scope_resources() {
         &root,
     )
     .unwrap();
-    *test_runtime.preparation.runtime_factory.write().unwrap() =
-        Arc::new(AgentRuntimeFactory::new(resources));
+    *test_runtime.preparation.runtime_assembler.write().unwrap() =
+        Arc::new(AgentRuntimeAssembler::new(resources));
     policy.configuration.publish_configuration(replacement);
     let accepted = workflows
         .replace_with_new(next.instance().id())
@@ -1040,7 +1038,7 @@ async fn reload_candidate_retains_prepared_resource_policy() {
     std::fs::write(&prompt, "prepared prompt").unwrap();
     let configuration = policy.configuration.snapshot();
     let settings_manager = &configuration.settings_manager;
-    let resources = AgentRuntimeFactory::resource_defaults_for(
+    let resources = AgentRuntimeAssembler::resource_defaults_for(
         &configuration.cli,
         &configuration.settings,
         &configuration.settings_manager,
@@ -1056,7 +1054,7 @@ async fn reload_candidate_retains_prepared_resource_policy() {
     let runtime = EffectiveSwitch::for_session_switch(&session, &configuration.settings);
     let prepared = test_runtime
         .preparation
-        .prepare_reload(&configuration, &session, &runtime, resources)
+        .prepare_scoped_candidate(&configuration, &session, &runtime, resources)
         .await
         .unwrap();
     assert!(
@@ -1152,9 +1150,7 @@ async fn candidate_config_retains_effective_cli_extension_selection() {
             .prepare(configuration.runtime_build_options(&session))
             .await
             .unwrap();
-        let rebuilt = prepared
-            .runtime
-            .prepare_replacement(&session)
+        let rebuilt = AgentRuntimeAssembler::reassemble(&prepared.runtime, &session)
             .await
             .unwrap();
         for runtime in [&prepared.runtime, &rebuilt.runtime] {
@@ -1251,9 +1247,7 @@ register_command("available", {handler = function() end})
             continue;
         }
         let prepared = result.unwrap();
-        let rebuilt = prepared
-            .runtime
-            .prepare_replacement(&session)
+        let rebuilt = AgentRuntimeAssembler::reassemble(&prepared.runtime, &session)
             .await
             .unwrap();
         let enabled = hooks_enabled != Some(false) && rule != Some('-');
@@ -1369,13 +1363,19 @@ async fn session_candidates_resolve_directory_bound_resources() {
         )
         .extension_load_failed(true);
         let default_extensions = resources.extensions.clone();
-        let factory = AgentRuntimeFactory::new(resources);
+        let factory = AgentRuntimeAssembler::new(resources);
         let initial = factory
-            .prepare_initial(configuration.runtime_build_options(&session))
+            .assemble(
+                configuration.runtime_build_options(&session),
+                crate::runtime::ExtensionLoadMode::PreferStartup,
+            )
             .await
             .unwrap();
         let second = factory
-            .prepare_initial(configuration.runtime_build_options(&session))
+            .assemble(
+                configuration.runtime_build_options(&session),
+                crate::runtime::ExtensionLoadMode::PreferStartup,
+            )
             .await
             .unwrap();
         assert!(!initial.runtime.extensions().has_command("target-only"));
@@ -1390,7 +1390,10 @@ async fn session_candidates_resolve_directory_bound_resources() {
         ));
         assert!(
             factory
-                .prepare(configuration.runtime_build_options(&session))
+                .assemble(
+                    configuration.runtime_build_options(&session),
+                    crate::runtime::ExtensionLoadMode::Recapture
+                )
                 .await
                 .is_err()
         );

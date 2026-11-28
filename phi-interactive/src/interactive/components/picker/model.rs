@@ -585,7 +585,7 @@ mod tests {
             phi_sdk::sandbox::Sandbox::new(false, root.clone()).unwrap(),
         );
         let preparation = crate::runtime::RuntimePreparation::new(
-            crate::runtime::AgentRuntimeFactory::new(resources),
+            crate::runtime::AgentRuntimeAssembler::new(resources),
         );
         let settings_manager = crate::config::SettingsManager::from_settings(
             &root,

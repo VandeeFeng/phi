@@ -1403,7 +1403,7 @@ mod tests {
     use crate::cli::Cli;
     use crate::runtime::attachment::AgentEvent;
     use crate::runtime::{
-        AgentInstanceBuildOptions, AgentRuntimeFactory, PhiBuildOptions, RuntimeRebuildOptions,
+        AgentInstanceBuildOptions, AgentRuntimeAssembler, PhiBuildOptions, RuntimeBuildOptions,
         RuntimeResources,
     };
 
@@ -2283,7 +2283,7 @@ mod tests {
             Arc::new(phi_sdk::workflow::WorkflowRuntime::default()),
         );
         let preparation =
-            crate::runtime::RuntimePreparation::new(AgentRuntimeFactory::new(resources));
+            crate::runtime::RuntimePreparation::new(AgentRuntimeAssembler::new(resources));
         let cli = Cli::parse_from(["phi"]);
         let mut config = Settings::default();
         config.memory = Some(phi_sdk::extension::memory::MemoryConfig {
@@ -2313,7 +2313,7 @@ mod tests {
             .create(
                 &preparation,
                 session.clone(),
-                RuntimeRebuildOptions {
+                RuntimeBuildOptions {
                     phi: PhiBuildOptions {
                         cli: &cli,
                         provider: "local",

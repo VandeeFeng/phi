@@ -339,16 +339,16 @@ async fn prompt_preparation_preserves_generation_and_raw_tape_evidence() {
     child.working_dir = session.working_dir.clone();
     child.bind_test_parent(&session);
     let parent_runtime = agent.runtime().clone();
-    let _prepared_child = parent_runtime
-        .prepare_child(
-            &child,
-            crate::runtime::subagents::ChildRuntimePolicy {
-                sessions: Arc::downgrade(&runtime.sessions),
-            },
-            None,
-        )
-        .await
-        .unwrap();
+    let _prepared_child = AgentRuntimeAssembler::assemble_child_agent(
+        &parent_runtime,
+        &child,
+        crate::runtime::subagents::ChildRuntimePolicy {
+            sessions: Arc::downgrade(&runtime.sessions),
+        },
+        None,
+    )
+    .await
+    .unwrap();
     assert!(
         !system_prompts
             .lock()
@@ -403,7 +403,7 @@ fn scoped_resources_reject_missing_child_and_bind_its_sandbox() {
     let settings_manager = crate::config::SettingsManager::load_for(&child).unwrap();
     let settings = settings_manager.settings();
     let catalog = Arc::new(phi_sdk::models::ModelCatalog::empty());
-    let resources = AgentRuntimeFactory::resources_for(
+    let resources = AgentRuntimeAssembler::resources_for(
         &cli,
         &settings,
         &settings_manager,
@@ -419,7 +419,7 @@ fn scoped_resources_reject_missing_child_and_bind_its_sandbox() {
         .collect::<Vec<_>>();
     assert!(args.iter().any(|arg| arg == child.to_str().unwrap()));
     assert!(
-        AgentRuntimeFactory::resources_for(
+        AgentRuntimeAssembler::resources_for(
             &cli,
             &settings,
             &settings_manager,
@@ -442,7 +442,7 @@ async fn saved_session_operations_share_process_policy_without_starting_agents()
         catalog.clone(),
         Sandbox::new(false, root.clone()).unwrap(),
     );
-    let test_runtime = Arc::new(TestRuntime::new(AgentRuntimeFactory::new(resources)));
+    let test_runtime = Arc::new(TestRuntime::new(AgentRuntimeAssembler::new(resources)));
     let mut session =
         crate::session::new("unused", "unused", 1_000, &std::env::current_dir().unwrap());
     session.transcript.append_user_message("saved history");
@@ -569,7 +569,7 @@ register_command("check-expired", {
         Sandbox::new(false, root.clone()).unwrap(),
     )
     .extension_paths(vec![extension]);
-    let test_runtime = Arc::new(TestRuntime::new(AgentRuntimeFactory::new(resources)));
+    let test_runtime = Arc::new(TestRuntime::new(AgentRuntimeAssembler::new(resources)));
     let cli = Cli::parse_from(["phi"]);
     let mut settings = Settings::default();
     settings.memory = Some(phi_sdk::extension::memory::MemoryConfig {
@@ -603,7 +603,7 @@ register_command("check-expired", {
         .create(
             &test_runtime.preparation,
             session.clone(),
-            RuntimeRebuildOptions {
+            RuntimeBuildOptions {
                 phi: PhiBuildOptions {
                     cli: &cli,
                     provider: "local",
@@ -803,7 +803,7 @@ async fn prompt_resources_follow_their_committed_generation() {
         Sandbox::new(false, root.clone()).unwrap(),
         &root,
     );
-    let test_runtime = Arc::new(TestRuntime::new(AgentRuntimeFactory::new(resources)));
+    let test_runtime = Arc::new(TestRuntime::new(AgentRuntimeAssembler::new(resources)));
     let cli = Arc::new(Cli::parse_from(["phi"]));
     let settings = Settings::default();
     let policy = TestConfiguration::new(

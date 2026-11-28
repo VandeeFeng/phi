@@ -21,10 +21,10 @@ async fn associated_child_reload_preserves_scope_and_rejects_unconfigured_recove
         Sandbox::new(false, root.clone()).unwrap(),
         &root,
     );
-    let test_runtime = Arc::new(TestRuntime::new(AgentRuntimeFactory::new(resources)));
+    let test_runtime = Arc::new(TestRuntime::new(AgentRuntimeAssembler::new(resources)));
     let cli = Cli::parse_from(["phi"]);
     let settings = Settings::default();
-    let options = |session: &crate::session::Session| RuntimeRebuildOptions {
+    let options = |session: &crate::session::Session| RuntimeBuildOptions {
         phi: PhiBuildOptions {
             cli: &cli,
             provider: "local",
@@ -394,7 +394,7 @@ async fn parent_checkpoints_child_link_and_canonical_history() {
         catalog.clone(),
         sandbox,
     );
-    let test_runtime = Arc::new(TestRuntime::new(AgentRuntimeFactory::new(resources)));
+    let test_runtime = Arc::new(TestRuntime::new(AgentRuntimeAssembler::new(resources)));
     let cli = Cli::parse_from(["phi"]);
     let settings = Settings::default();
     let mut session =
@@ -405,7 +405,7 @@ async fn parent_checkpoints_child_link_and_canonical_history() {
         .create(
             &test_runtime.preparation,
             session.clone(),
-            RuntimeRebuildOptions {
+            RuntimeBuildOptions {
                 phi: PhiBuildOptions {
                     cli: &cli,
                     provider: "local",
@@ -547,7 +547,7 @@ async fn parent_checkpoints_child_link_and_canonical_history() {
     });
     let prepared = test_runtime
         .preparation
-        .prepare(RuntimeRebuildOptions {
+        .prepare(RuntimeBuildOptions {
             phi: PhiBuildOptions {
                 cli: &cli,
                 provider: "local",
@@ -717,7 +717,7 @@ async fn parent_checkpoints_child_link_and_canonical_history() {
     let test_runtime = Arc::new(TestRuntime::new(
         test_runtime
             .preparation
-            .runtime_factory()
+            .runtime_assembler()
             .unwrap()
             .as_ref()
             .clone(),
@@ -728,7 +728,7 @@ async fn parent_checkpoints_child_link_and_canonical_history() {
         .create(
             &test_runtime.preparation,
             saved_master.clone(),
-            RuntimeRebuildOptions {
+            RuntimeBuildOptions {
                 phi: PhiBuildOptions {
                     cli: &cli,
                     provider: "local",
@@ -800,7 +800,7 @@ async fn parent_checkpoints_child_link_and_canonical_history() {
         let test_runtime = Arc::new(TestRuntime::new(
             test_runtime
                 .preparation
-                .runtime_factory()
+                .runtime_assembler()
                 .unwrap()
                 .as_ref()
                 .clone(),
@@ -829,7 +829,7 @@ async fn parent_checkpoints_child_link_and_canonical_history() {
                 .create(
                     &starting_runtime.preparation,
                     pending_session.clone(),
-                    RuntimeRebuildOptions {
+                    RuntimeBuildOptions {
                         phi: PhiBuildOptions {
                             cli: &cli,
                             provider: "local",

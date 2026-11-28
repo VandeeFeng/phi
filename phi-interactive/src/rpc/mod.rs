@@ -1038,7 +1038,7 @@ mod tests {
                 .create(
                     &runtime.preparation,
                     session.clone(),
-                    crate::runtime::RuntimeRebuildOptions {
+                    crate::runtime::RuntimeBuildOptions {
                         phi: crate::runtime::PhiBuildOptions {
                             cli: &cli,
                             provider: "local",
@@ -1240,7 +1240,7 @@ mod tests {
                     Arc::new(phi_sdk::extension::ExtensionRuntime::load_with_paths(Vec::new())), catalog.clone(),
                     phi_sdk::sandbox::Sandbox::new(false, directory.clone()).unwrap(), &directory,
                 );
-                let runtime = crate::runtime::TestRuntime::new(crate::runtime::AgentRuntimeFactory::new(resources));
+                let runtime = crate::runtime::TestRuntime::new(crate::runtime::AgentRuntimeAssembler::new(resources));
                 let cli = crate::cli::Cli::parse_from(["phi", "--rpc"]);
                 runtime.preparation.enable_subagents(&runtime.sessions);
                 let settings_manager = crate::config::SettingsManager::load_for(&directory).unwrap();

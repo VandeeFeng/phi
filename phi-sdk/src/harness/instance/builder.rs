@@ -1,6 +1,6 @@
 use crate::extension::delegated_tool_denials;
 use crate::factory::Phi;
-use crate::harness::instance::execution::{AgentInstanceState, RuntimeGeneration};
+use crate::harness::instance::execution::{AgentInstanceState, AgentRuntime};
 use crate::tools::ToolPolicy;
 use crate::transcript::Transcript;
 use std::sync::Arc;
@@ -198,7 +198,7 @@ pub struct RuntimeCandidate {
     pub(crate) instance_id: String,
     pub(crate) delegated_child: bool,
     pub(crate) task_list: Option<crate::tasks::TaskListBinding>,
-    pub(crate) generation: RuntimeGeneration,
+    pub(crate) generation: AgentRuntime,
     pub(crate) branch: Option<BranchSelection>,
 }
 

@@ -7,6 +7,7 @@ use std::time::Duration;
 use phi_sdk::agent_instance::AgentInstanceStatus;
 use phi_sdk::extension::mcp::McpRuntimeEvent;
 
+use super::AgentRuntimeAssembler;
 use super::session::AgentSession;
 
 const CONTRACT_RETRY_DELAY: Duration = Duration::from_secs(1);
@@ -122,21 +123,30 @@ async fn observe_generations(
     }
 }
 
-async fn reconcile(weak: &Weak<AgentSession>, runtime: &super::AgentRuntime) -> anyhow::Result<()> {
+async fn reconcile(
+    weak: &Weak<AgentSession>,
+    runtime: &super::SessionRuntime,
+) -> anyhow::Result<()> {
     let Some(agent) = weak.upgrade() else {
         return Ok(());
     };
-    let Some(installed) = &runtime.mcp_contracts else {
+    let Some(installed) = runtime.mcp_contracts() else {
         return Ok(());
     };
     let Some(manager) = runtime.mcp_manager() else {
         return Ok(());
     };
-    if installed == &manager.tool_contracts().await {
+    let (tool_snapshot, contracts) = manager.snapshot_tool_contracts().await;
+    if installed == &contracts {
         return Ok(());
     }
     let session = agent.recovery().await?.session;
-    let prepared = runtime.prepare_replacement(&session).await?;
+    let prepared = AgentRuntimeAssembler::reassemble_with_mcp(
+        runtime,
+        &session,
+        Some((tool_snapshot, contracts)),
+    )
+    .await?;
     agent
         .replace_runtime_if_generation(prepared, session, None, true, Some(runtime.generation_id()))
         .await?;
@@ -153,7 +163,7 @@ mod tests {
     use phi_sdk::extension::mcp::McpClientManager;
 
     use super::super::preparation::tests::session_test_runtime;
-    use super::super::{AgentRuntimeFactory, RuntimeResources, TestConfiguration, TestRuntime};
+    use super::super::{AgentRuntimeAssembler, RuntimeResources, TestConfiguration, TestRuntime};
     use super::AgentSession;
     use phi_sdk::tools::ToolExposure;
 
@@ -251,7 +261,7 @@ for line in sys.stdin:
                 &root,
             )
             .mcp_manager(Some(manager.clone()));
-            let test_runtime = Arc::new(TestRuntime::new(AgentRuntimeFactory::new(resources)));
+            let test_runtime = Arc::new(TestRuntime::new(AgentRuntimeAssembler::new(resources)));
             policy.install(&test_runtime.preparation);
             Self {
                 root,
@@ -681,7 +691,11 @@ for line in sys.stdin:
         let settings = std::fs::read(&settings_path).unwrap();
         std::fs::write(&settings_path, r#"{"permission":{"bash":"invalid"}}"#).unwrap();
         let generation = agent.snapshot().await.runtime_generation_id;
-        let factory = fixture.test_runtime.preparation.runtime_factory().unwrap();
+        let factory = fixture
+            .test_runtime
+            .preparation
+            .runtime_assembler()
+            .unwrap();
         attachment
             .save_mcp_tools(vec![selection.clone()])
             .await
@@ -693,7 +707,11 @@ for line in sys.stdin:
         assert_eq!(agent.snapshot().await.runtime_generation_id, generation);
         assert!(Arc::ptr_eq(
             &factory,
-            &fixture.test_runtime.preparation.runtime_factory().unwrap()
+            &fixture
+                .test_runtime
+                .preparation
+                .runtime_assembler()
+                .unwrap()
         ));
         std::fs::write(&settings_path, settings).unwrap();
         attachment.save_mcp_tools(vec![selection]).await.unwrap();
@@ -863,7 +881,11 @@ for line in sys.stdin:
             .unwrap();
         let before = agent.session().await;
         let generation = agent.runtime().generation_id().to_string();
-        let factory = fixture.test_runtime.preparation.runtime_factory().unwrap();
+        let factory = fixture
+            .test_runtime
+            .preparation
+            .runtime_assembler()
+            .unwrap();
         let selection = super::super::preparation::McpServerToolSelection {
             name: "fixture".into(),
             tools: vec![super::super::preparation::McpToolSelection {
@@ -895,7 +917,11 @@ for line in sys.stdin:
         assert_eq!(agent.runtime().generation_id(), generation);
         assert!(Arc::ptr_eq(
             &factory,
-            &fixture.test_runtime.preparation.runtime_factory().unwrap(),
+            &fixture
+                .test_runtime
+                .preparation
+                .runtime_assembler()
+                .unwrap(),
         ));
         assert_eq!(
             agent.mcp_servers().await[0].tools[0].exposure,
@@ -1211,7 +1237,11 @@ for line in sys.stdin:
         let agent = fixture.start(true).await;
         let initial = agent.snapshot().await.runtime_generation_id;
         changed_generation(&agent, &initial).await;
-        let factory = fixture.test_runtime.preparation.runtime_factory().unwrap();
+        let factory = fixture
+            .test_runtime
+            .preparation
+            .runtime_assembler()
+            .unwrap();
         let attachment = crate::runtime::attachment::AgentAttachment::new(
             &agent,
             fixture
@@ -1230,13 +1260,21 @@ for line in sys.stdin:
         }
         assert!(Arc::ptr_eq(
             &factory,
-            &fixture.test_runtime.preparation.runtime_factory().unwrap()
+            &fixture
+                .test_runtime
+                .preparation
+                .runtime_assembler()
+                .unwrap()
         ));
         release.notify_one();
         tokio::time::timeout(Duration::from_secs(10), async {
             while Arc::ptr_eq(
                 &factory,
-                &fixture.test_runtime.preparation.runtime_factory().unwrap(),
+                &fixture
+                    .test_runtime
+                    .preparation
+                    .runtime_assembler()
+                    .unwrap(),
             ) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -1259,6 +1297,76 @@ for line in sys.stdin:
         })
         .await
         .expect("MCP contract replacement did not complete")
+    }
+
+    #[tokio::test]
+    async fn navigation_candidate_preserves_accepted_mcp_contracts() {
+        if run_isolated(
+            "runtime::mcp::tests::navigation_candidate_preserves_accepted_mcp_contracts",
+        ) {
+            return;
+        }
+        let fixture = Fixture::new();
+        let prompts = fixture.root.join(".phi/prompts");
+        std::fs::create_dir_all(&prompts).unwrap();
+        std::fs::write(
+            prompts.join("inspect.md"),
+            "---\nallowed-tools: [fixture_probe]\n---\nInspect the fixture",
+        )
+        .unwrap();
+        std::fs::write(
+            fixture.root.join("schema.json"),
+            r#"{"type":"object","_tool_name":"other"}"#,
+        )
+        .unwrap();
+        fixture.manager.refresh_metadata("fixture").await.unwrap();
+        let agent = fixture.start_with_persistence(false, true).await;
+        let accepted = agent.runtime().clone();
+        let mut session = agent.recovery().await.unwrap().session;
+        session.select_branch(None).unwrap();
+        assert!(
+            accepted
+                .expand_prompt("/inspect")
+                .unwrap()
+                .expanded_prompt
+                .is_some()
+        );
+        fixture.change_schema().await;
+        let latest = fixture.manager.tool_contracts().await;
+        assert_ne!(accepted.mcp_contracts(), Some(&latest));
+
+        let prepared = AgentRuntimeAssembler::reassemble(&accepted, &session)
+            .await
+            .unwrap();
+        assert_eq!(prepared.runtime.mcp_contracts(), accepted.mcp_contracts());
+        assert!(
+            prepared
+                .runtime
+                .expand_prompt("/inspect")
+                .unwrap()
+                .expanded_prompt
+                .is_some()
+        );
+
+        let generation = changed_generation(&agent, accepted.generation_id()).await;
+        let leaf = agent.session().await.leaf_id.clone();
+        assert!(leaf.is_some());
+        let branch = phi_sdk::agent_instance::BranchSelection { leaf_id: None };
+        let error = agent
+            .replace_runtime_if_generation(
+                prepared,
+                session,
+                Some(branch),
+                false,
+                Some(accepted.generation_id()),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "runtime generation has been replaced");
+        assert_eq!(agent.snapshot().await.runtime_generation_id, generation);
+        assert_eq!(agent.session().await.leaf_id, leaf);
+        assert_eq!(agent.runtime().mcp_contracts(), Some(&latest));
+        fixture.finish().await;
     }
 
     #[tokio::test]
@@ -1351,8 +1459,7 @@ for line in sys.stdin:
             let initial = agent.snapshot().await.runtime_generation_id;
             assert!(
                 runtime
-                    .mcp_contracts
-                    .as_ref()
+                    .mcp_contracts()
                     .unwrap()
                     .validate_tool_rule(&"fixture_probe".parse().unwrap())
                     .is_err()
@@ -1488,37 +1595,6 @@ for line in sys.stdin:
             phi_sdk::turn::SubmissionDisposition::Handled { .. }
         ));
         changed_generation(&agent, &accepted).await;
-        fixture.finish().await;
-    }
-
-    #[tokio::test]
-    async fn obsolete_catalog_candidate_cannot_replace_a_newer_runtime() {
-        let fixture = Fixture::new();
-        let agent = fixture.start(true).await;
-        let initial = agent.snapshot().await.runtime_generation_id;
-        changed_generation(&agent, &initial).await;
-        let runtime = agent.runtime().clone();
-        let session = agent.recovery().await.unwrap().session;
-        let obsolete = runtime.prepare_replacement(&session).await.unwrap();
-        let current = runtime.prepare_replacement(&session).await.unwrap();
-        agent
-            .replace_runtime(current, session.clone(), None, false)
-            .await
-            .unwrap();
-        let accepted = agent.snapshot().await.runtime_generation_id;
-        assert!(
-            agent
-                .replace_runtime_if_generation(
-                    obsolete,
-                    session,
-                    None,
-                    false,
-                    Some(runtime.generation_id())
-                )
-                .await
-                .is_err()
-        );
-        assert_eq!(agent.snapshot().await.runtime_generation_id, accepted);
         fixture.finish().await;
     }
 

@@ -53,7 +53,7 @@ async fn directed_memory_keeps_scope_without_retrying_automatic_injection() {
         Sandbox::new(false, working_dir.clone()).unwrap(),
         &working_dir,
     );
-    let test_runtime = Arc::new(TestRuntime::new(AgentRuntimeFactory::new(resources)));
+    let test_runtime = Arc::new(TestRuntime::new(AgentRuntimeAssembler::new(resources)));
     let cli = Cli::parse_from(["phi"]);
     let mut settings = Settings::default();
     settings.memory = Some(MemoryConfig {
@@ -65,7 +65,7 @@ async fn directed_memory_keeps_scope_without_retrying_automatic_injection() {
         }),
         ..Default::default()
     });
-    let options = |session: &crate::session::Session| RuntimeRebuildOptions {
+    let options = |session: &crate::session::Session| RuntimeBuildOptions {
         phi: PhiBuildOptions {
             cli: &cli,
             provider: "local",

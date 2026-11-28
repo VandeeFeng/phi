@@ -23,7 +23,7 @@ pub(crate) struct TestRuntime {
 }
 
 impl TestRuntime {
-    pub(crate) fn new(factory: AgentRuntimeFactory) -> Self {
+    pub(crate) fn new(factory: AgentRuntimeAssembler) -> Self {
         let manager = AgentManager::new();
         let workflows = Arc::new(phi_sdk::workflow::WorkflowRuntime::default());
         Self {

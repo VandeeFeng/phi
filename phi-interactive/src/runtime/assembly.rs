@@ -1,4 +1,4 @@
-//! Complete runtime candidate construction and isolated resource generations.
+//! Assemble complete Agent runtime candidates without accepting them.
 
 use std::sync::Arc;
 
@@ -138,15 +138,16 @@ pub(crate) struct PhiBuildOptions<'a> {
     pub(crate) hooks: Vec<phi_sdk::hooks::Hook>,
 }
 
-pub(crate) struct RuntimeRebuildOptions<'a> {
+pub(crate) struct RuntimeBuildOptions<'a> {
     pub(crate) phi: PhiBuildOptions<'a>,
     pub(crate) instance: AgentInstanceBuildOptions,
 }
 
 #[derive(Clone, Copy)]
 pub(super) enum ExtensionLoadMode {
-    Initial,
-    Strict,
+    // Reuse the startup snapshot only when extension paths still match.
+    PreferStartup,
+    Recapture,
 }
 
 #[derive(Clone)]
@@ -162,13 +163,23 @@ pub(crate) struct RuntimeResources {
     mcp_manager: Option<phi_sdk::extension::mcp::McpClientManager>,
 }
 
+pub(super) type McpContractSnapshot = (
+    phi_sdk::extension::mcp::McpClientManager,
+    phi_sdk::extension::mcp::McpToolContracts,
+);
+
+enum McpContractSource {
+    Capture,
+    Snapshot(Option<McpContractSnapshot>),
+}
+
 pub(crate) struct PreparedAgentRuntime {
     pub(super) instance: AgentInstanceCandidate,
-    pub(super) runtime: AgentRuntime,
+    pub(super) runtime: SessionRuntime,
 }
 
 #[derive(Clone)]
-pub(crate) struct AgentRuntime {
+pub(crate) struct SessionRuntime {
     generation_id: String,
     pub(super) workflow_tool: super::session::WorkflowTool,
     workflow_requested: bool,
@@ -183,15 +194,15 @@ pub(crate) struct AgentRuntime {
     pub(super) team_capability: phi_sdk::agent_manager::TeamCapability,
     phi: Phi,
     sdk_resources: phi_sdk::agent_instance::AgentRuntimeResources,
-    mcp_intent: Arc<McpRebuildIntent>,
+    build_inputs: Arc<RuntimeBuildInputs>,
     source_settings: Option<Arc<Settings>>,
     settings_manager: Option<crate::config::SettingsManager>,
-    pub(super) mcp_contracts: Option<phi_sdk::extension::mcp::McpToolContracts>,
+    mcp_snapshot: Option<McpContractSnapshot>,
     pub(super) resources: RuntimeResources,
 }
 
 #[derive(Clone)]
-struct McpRebuildIntent {
+struct RuntimeBuildInputs {
     cli: Arc<Cli>,
     runtime_cfg: RuntimeConfig,
     context: ContextFiles,
@@ -201,12 +212,12 @@ struct McpRebuildIntent {
 }
 
 impl PreparedAgentRuntime {
-    pub(crate) fn into_parts(self) -> (AgentInstanceCandidate, AgentRuntime) {
+    pub(crate) fn into_parts(self) -> (AgentInstanceCandidate, SessionRuntime) {
         (self.instance, self.runtime)
     }
 }
 
-impl AgentRuntime {
+impl SessionRuntime {
     pub(super) fn settings_manager(&self) -> anyhow::Result<&crate::config::SettingsManager> {
         self.settings_manager
             .as_ref()
@@ -236,7 +247,7 @@ impl AgentRuntime {
     }
 
     pub(super) fn runtime_config(&self) -> RuntimeConfig {
-        self.mcp_intent.runtime_cfg.clone()
+        self.build_inputs.runtime_cfg.clone()
     }
 
     pub(crate) fn expand_prompt(
@@ -249,7 +260,7 @@ impl AgentRuntime {
     pub(crate) fn commands(&self) -> Vec<crate::commands::SlashCommand> {
         let settings = Settings {
             extensions: Some(
-                self.mcp_intent
+                self.build_inputs
                     .runtime_cfg
                     .extensions
                     .disabled
@@ -315,7 +326,7 @@ impl AgentRuntime {
         reason: phi_sdk::lifecycle::SessionEndReason,
         related_session: Option<&str>,
     ) {
-        if self.mcp_intent.cli.print {
+        if self.build_inputs.cli.print {
             self.sdk_resources.cancel_background_hooks().await;
         }
         self.sdk_resources
@@ -347,107 +358,8 @@ impl AgentRuntime {
         self.resources.mcp_manager.clone()
     }
 
-    pub(super) async fn prepare_replacement(
-        &self,
-        session: &Session,
-    ) -> anyhow::Result<PreparedAgentRuntime> {
-        self.prepare_replacement_with(session, self.retained_model(session))
-            .await
-    }
-
-    async fn prepare_replacement_with(
-        &self,
-        session: &Session,
-        descriptor: Option<phi_sdk::models::ModelDescriptor>,
-    ) -> anyhow::Result<PreparedAgentRuntime> {
-        let mut instance = AgentInstanceBuildOptions::from_session(session);
-        instance.model_descriptor = descriptor;
-        instance.team_capability = self.team_capability;
-        instance.resource_settings = self.source_settings.clone();
-        let resources = self
-            .resources
-            .isolated_session(&instance.permission_allowlist);
-        self.prepare_retained(session, instance, resources).await
-    }
-
-    pub(super) async fn prepare_selection(
-        &self,
-        session: &Session,
-        runtime_config: RuntimeConfig,
-        catalog: Arc<phi_sdk::models::ModelCatalog>,
-        source_settings: Arc<Settings>,
-        descriptor: Option<phi_sdk::models::ModelDescriptor>,
-    ) -> anyhow::Result<PreparedAgentRuntime> {
-        let mut runtime = self.clone();
-        runtime.source_settings = Some(source_settings);
-        Arc::make_mut(&mut runtime.mcp_intent).runtime_cfg = runtime_config;
-        runtime.resources.model_catalog = catalog;
-        runtime.prepare_replacement_with(session, descriptor).await
-    }
-
-    pub(super) async fn prepare_child(
-        &self,
-        session: &Session,
-        policy: ChildRuntimePolicy,
-        task_list: Option<phi_sdk::tasks::TaskListBinding>,
-    ) -> anyhow::Result<PreparedAgentRuntime> {
-        let settings = self
-            .source_settings
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("Agent runtime has no source configuration"))?;
-        let working_dir = std::path::Path::new(session.working_dir.as_str());
-        let sandbox =
-            crate::security::execution_sandbox(&self.mcp_intent.cli, settings, working_dir)?;
-        let services =
-            AgentRuntimeFactory::permission_services(&self.mcp_intent.cli, settings, working_dir)?
-                .interactive(!self.mcp_intent.cli.print)
-                .model_catalog(self.resources.model_catalog.clone());
-        let resources = RuntimeResources {
-            sdk: services.sandbox(sandbox.clone()),
-            sandbox,
-            ..self.resources.clone()
-        }
-        .mcp_manager(self.resources.mcp_manager.clone());
-        let mut instance = AgentInstanceBuildOptions::for_child(session, task_list);
-        instance.model_descriptor = self.retained_model(session);
-        instance.resource_settings = self.source_settings.clone();
-        instance.subagent_preparation = Some(Arc::new(policy));
-        let resources = resources.isolated_session(&instance.permission_allowlist);
-        self.prepare_retained(session, instance, resources).await
-    }
-
-    async fn prepare_retained(
-        &self,
-        session: &Session,
-        mut instance: AgentInstanceBuildOptions,
-        resources: RuntimeResources,
-    ) -> anyhow::Result<PreparedAgentRuntime> {
-        instance.settings_manager = self.settings_manager.clone();
-        instance.resource_policy = Some(resources.resource_policy.clone());
-        let intent = self.mcp_intent.as_ref().clone();
-        if instance.subagent_preparation.is_none() {
-            instance.subagent_preparation = intent.subagent_preparation;
-        }
-        Box::pin(AgentRuntimeFactory::prepare_with_prompts(
-            RuntimeRebuildOptions {
-                phi: PhiBuildOptions {
-                    cli: &intent.cli,
-                    provider: &session.provider,
-                    model: &session.model,
-                    runtime_cfg: intent.runtime_cfg,
-                    context: intent.context,
-                    agent_options: AgentBuildOptions {
-                        workflow: intent.workflow,
-                        ..Default::default()
-                    },
-                    hooks: intent.hooks,
-                },
-                instance,
-            },
-            resources,
-            Some(self.prompts.clone()),
-        ))
-        .await
+    pub(super) fn mcp_contracts(&self) -> Option<&phi_sdk::extension::mcp::McpToolContracts> {
+        self.mcp_snapshot.as_ref().map(|(_, contracts)| contracts)
     }
 
     #[cfg(test)]
@@ -579,7 +491,7 @@ impl RuntimeResources {
         self
     }
 
-    pub(super) fn isolated_session(&self, allowlist: &[(String, String)]) -> Self {
+    fn isolated_session(&self, allowlist: &[(String, String)]) -> Self {
         let sdk = self.sdk.isolated_session();
         sdk.sync_session_permissions(allowlist);
         Self {
@@ -590,11 +502,11 @@ impl RuntimeResources {
 }
 
 #[derive(Clone)]
-pub(crate) struct AgentRuntimeFactory {
+pub(crate) struct AgentRuntimeAssembler {
     defaults: RuntimeResources,
 }
 
-impl AgentRuntimeFactory {
+impl AgentRuntimeAssembler {
     pub(crate) async fn startup_resources(
         cli: &Cli,
         settings: &Settings,
@@ -761,44 +673,38 @@ impl AgentRuntimeFactory {
             .interactive(!cli.print))
     }
 
-    pub(crate) async fn prepare(
-        &self,
-        options: RuntimeRebuildOptions<'_>,
-    ) -> anyhow::Result<PreparedAgentRuntime> {
-        self.prepare_with_mode(options, ExtensionLoadMode::Strict)
-            .await
-    }
-
-    pub(super) async fn prepare_with_resources(
-        options: RuntimeRebuildOptions<'_>,
+    pub(super) async fn assemble_from_resources(
+        options: RuntimeBuildOptions<'_>,
         resources: RuntimeResources,
     ) -> anyhow::Result<PreparedAgentRuntime> {
-        let resources = resources
-            .capture_extensions()?
-            .isolated_session(&options.instance.permission_allowlist);
-        Box::pin(Self::prepare_with_prompts(options, resources, None)).await
+        let resources = resources.capture_extensions()?;
+        Box::pin(Self::assemble_candidate(
+            options,
+            resources,
+            None,
+            McpContractSource::Capture,
+        ))
+        .await
     }
 
-    pub(super) async fn prepare_initial(
+    pub(super) async fn assemble(
         &self,
-        options: RuntimeRebuildOptions<'_>,
-    ) -> anyhow::Result<PreparedAgentRuntime> {
-        self.prepare_with_mode(options, ExtensionLoadMode::Initial)
-            .await
-    }
-
-    async fn prepare_with_mode(
-        &self,
-        options: RuntimeRebuildOptions<'_>,
+        options: RuntimeBuildOptions<'_>,
         mode: ExtensionLoadMode,
     ) -> anyhow::Result<PreparedAgentRuntime> {
-        let resources = self.session_resources(&options, mode)?;
-        Box::pin(Self::prepare_with_prompts(options, resources, None)).await
+        let resources = self.prepare_resources(&options, mode)?;
+        Box::pin(Self::assemble_candidate(
+            options,
+            resources,
+            None,
+            McpContractSource::Capture,
+        ))
+        .await
     }
 
-    fn session_resources(
+    fn prepare_resources(
         &self,
-        options: &RuntimeRebuildOptions<'_>,
+        options: &RuntimeBuildOptions<'_>,
         mode: ExtensionLoadMode,
     ) -> anyhow::Result<RuntimeResources> {
         let defaults = match &options.instance.resource_settings {
@@ -824,7 +730,7 @@ impl AgentRuntimeFactory {
             }
             None => self.defaults.clone(),
         };
-        let defaults = if matches!(mode, ExtensionLoadMode::Initial)
+        let defaults = if matches!(mode, ExtensionLoadMode::PreferStartup)
             && defaults.extension_paths == self.defaults.extension_paths
         {
             RuntimeResources {
@@ -835,25 +741,157 @@ impl AgentRuntimeFactory {
         } else {
             defaults.capture_extensions()?
         };
-        let resources = defaults.isolated_session(&options.instance.permission_allowlist);
-        let resources = {
-            let manager = self.defaults.mcp_manager.clone().map(|manager| {
-                manager.with_execution_environment(
-                    resources.sandbox.clone(),
-                    crate::security::mcp_transport_policy(options.phi.cli),
-                )
-            });
-            resources.mcp_manager(manager)
-        };
-        Ok(resources)
+        let manager = self.defaults.mcp_manager.clone().map(|manager| {
+            manager.with_execution_environment(
+                defaults.sandbox.clone(),
+                crate::security::mcp_transport_policy(options.phi.cli),
+            )
+        });
+        Ok(defaults.mcp_manager(manager))
     }
 
-    async fn prepare_with_prompts(
-        mut options: RuntimeRebuildOptions<'_>,
-        resources: RuntimeResources,
-        frozen_prompts: Option<Arc<crate::resources::prompts::PromptResources>>,
+    pub(super) async fn reassemble(
+        runtime: &SessionRuntime,
+        session: &Session,
     ) -> anyhow::Result<PreparedAgentRuntime> {
-        let mut resources = resources;
+        Self::reassemble_with_mcp(runtime, session, runtime.mcp_snapshot.clone()).await
+    }
+
+    pub(super) async fn reassemble_with_mcp(
+        runtime: &SessionRuntime,
+        session: &Session,
+        mcp_snapshot: Option<McpContractSnapshot>,
+    ) -> anyhow::Result<PreparedAgentRuntime> {
+        let instance = Self::replacement_options(runtime, session, runtime.retained_model(session));
+        Self::assemble_from_snapshot(
+            runtime,
+            session,
+            instance,
+            runtime.resources.clone(),
+            runtime.runtime_config(),
+            McpContractSource::Snapshot(mcp_snapshot),
+        )
+        .await
+    }
+
+    pub(super) async fn reassemble_for_selection(
+        runtime: &SessionRuntime,
+        session: &Session,
+        runtime_config: RuntimeConfig,
+        catalog: Arc<phi_sdk::models::ModelCatalog>,
+        source_settings: Arc<Settings>,
+        descriptor: Option<phi_sdk::models::ModelDescriptor>,
+    ) -> anyhow::Result<PreparedAgentRuntime> {
+        let mut instance = Self::replacement_options(runtime, session, descriptor);
+        instance.resource_settings = Some(source_settings);
+        let resources = RuntimeResources {
+            model_catalog: catalog,
+            ..runtime.resources.clone()
+        };
+        Self::assemble_from_snapshot(
+            runtime,
+            session,
+            instance,
+            resources,
+            runtime_config,
+            McpContractSource::Snapshot(runtime.mcp_snapshot.clone()),
+        )
+        .await
+    }
+
+    fn replacement_options(
+        runtime: &SessionRuntime,
+        session: &Session,
+        descriptor: Option<phi_sdk::models::ModelDescriptor>,
+    ) -> AgentInstanceBuildOptions {
+        let mut instance = AgentInstanceBuildOptions::from_session(session);
+        instance.model_descriptor = descriptor;
+        instance.team_capability = runtime.team_capability;
+        instance.resource_settings = runtime.source_settings.clone();
+        instance
+    }
+
+    pub(super) async fn assemble_child_agent(
+        runtime: &SessionRuntime,
+        session: &Session,
+        policy: ChildRuntimePolicy,
+        task_list: Option<phi_sdk::tasks::TaskListBinding>,
+    ) -> anyhow::Result<PreparedAgentRuntime> {
+        let settings = runtime
+            .source_settings
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Agent runtime has no source configuration"))?;
+        let working_dir = std::path::Path::new(session.working_dir.as_str());
+        let sandbox =
+            crate::security::execution_sandbox(&runtime.build_inputs.cli, settings, working_dir)?;
+        let services = Self::permission_services(&runtime.build_inputs.cli, settings, working_dir)?
+            .interactive(!runtime.build_inputs.cli.print)
+            .model_catalog(runtime.resources.model_catalog.clone());
+        let resources = RuntimeResources {
+            sdk: services.sandbox(sandbox.clone()),
+            sandbox,
+            ..runtime.resources.clone()
+        }
+        .mcp_manager(runtime.resources.mcp_manager.clone());
+        let mut instance = AgentInstanceBuildOptions::for_child(session, task_list);
+        instance.model_descriptor = runtime.retained_model(session);
+        instance.resource_settings = runtime.source_settings.clone();
+        instance.subagent_preparation = Some(Arc::new(policy));
+        Self::assemble_from_snapshot(
+            runtime,
+            session,
+            instance,
+            resources,
+            runtime.runtime_config(),
+            McpContractSource::Capture,
+        )
+        .await
+    }
+
+    async fn assemble_from_snapshot(
+        runtime: &SessionRuntime,
+        session: &Session,
+        mut instance: AgentInstanceBuildOptions,
+        resources: RuntimeResources,
+        runtime_config: RuntimeConfig,
+        mcp_source: McpContractSource,
+    ) -> anyhow::Result<PreparedAgentRuntime> {
+        instance.settings_manager = runtime.settings_manager.clone();
+        instance.resource_policy = Some(resources.resource_policy.clone());
+        let intent = &runtime.build_inputs;
+        if instance.subagent_preparation.is_none() {
+            instance.subagent_preparation = intent.subagent_preparation.clone();
+        }
+        Box::pin(Self::assemble_candidate(
+            RuntimeBuildOptions {
+                phi: PhiBuildOptions {
+                    cli: &intent.cli,
+                    provider: &session.provider,
+                    model: &session.model,
+                    runtime_cfg: runtime_config,
+                    context: intent.context.clone(),
+                    agent_options: AgentBuildOptions {
+                        workflow: intent.workflow,
+                        ..Default::default()
+                    },
+                    hooks: intent.hooks.clone(),
+                },
+                instance,
+            },
+            resources,
+            Some(runtime.prompts.clone()),
+            mcp_source,
+        ))
+        .await
+    }
+
+    async fn assemble_candidate(
+        mut options: RuntimeBuildOptions<'_>,
+        resources: RuntimeResources,
+        prompt_snapshot: Option<Arc<crate::resources::prompts::PromptResources>>,
+        mcp_source: McpContractSource,
+    ) -> anyhow::Result<PreparedAgentRuntime> {
+        let mut resources = resources.isolated_session(&options.instance.permission_allowlist);
         resources.model_catalog = Arc::new(resources.model_catalog.fork());
         resources.sdk = resources.sdk.model_catalog(resources.model_catalog.clone());
         let mut runtime_config = options.phi.runtime_cfg;
@@ -890,7 +928,7 @@ impl AgentRuntimeFactory {
         {
             resources.mcp_manager = None;
         }
-        let mcp_intent = Arc::new(McpRebuildIntent {
+        let build_inputs = Arc::new(RuntimeBuildInputs {
             cli: Arc::new(options.phi.cli.clone()),
             runtime_cfg: options.phi.runtime_cfg.clone(),
             context: options.phi.context.clone(),
@@ -898,16 +936,16 @@ impl AgentRuntimeFactory {
             hooks: options.phi.hooks.clone(),
             subagent_preparation: options.instance.subagent_preparation.clone(),
         });
-        let mcp_contracts = if no_tools {
-            None
-        } else if let Some(manager) = resources.mcp_manager.clone() {
-            let (snapshot, contracts) = manager.snapshot_tool_contracts().await;
-            resources.mcp_manager = Some(manager);
-            resources.sdk = resources.sdk.mcp_manager(snapshot);
-            Some(contracts)
-        } else {
-            None
+        let mcp_snapshot = match (&resources.mcp_manager, mcp_source) {
+            (Some(manager), McpContractSource::Capture) if !no_tools => {
+                Some(manager.snapshot_tool_contracts().await)
+            }
+            (Some(_), McpContractSource::Snapshot(snapshot)) if !no_tools => snapshot,
+            _ => None,
         };
+        if let Some((manager, _)) = &mcp_snapshot {
+            resources.sdk = resources.sdk.mcp_manager(manager.clone());
+        }
         let memory = options
             .phi
             .runtime_cfg
@@ -915,9 +953,9 @@ impl AgentRuntimeFactory {
             .memory
             .clone()
             .unwrap_or_default();
-        let validate_tool_rule = |_rule: &phi_sdk::tools::ToolRule| {
-            if let Some(contracts) = &mcp_contracts {
-                return contracts.validate_tool_rule(_rule);
+        let validate_tool_rule = |rule: &phi_sdk::tools::ToolRule| {
+            if let Some((_, contracts)) = &mcp_snapshot {
+                return contracts.validate_tool_rule(rule);
             }
             Ok(())
         };
@@ -925,7 +963,7 @@ impl AgentRuntimeFactory {
             .phi
             .context
             .validate_agent_tool_declarations(&validate_tool_rule)?;
-        let prompts = Arc::new(match frozen_prompts {
+        let prompts = Arc::new(match prompt_snapshot {
             Some(prompts) => prompts.revalidated(&validate_tool_rule),
             None => crate::resources::prompts::PromptResources::load_with_validation(
                 &resources.resource_policy,
@@ -1064,7 +1102,7 @@ impl AgentRuntimeFactory {
             source_settings.as_deref(),
             &resources.extensions,
         )?;
-        let runtime = AgentRuntime {
+        let runtime = SessionRuntime {
             generation_id,
             workflow_tool,
             workflow_requested,
@@ -1080,10 +1118,10 @@ impl AgentRuntimeFactory {
             compact_enabled,
             background_required,
             team_capability,
-            mcp_intent,
+            build_inputs,
             source_settings,
             settings_manager,
-            mcp_contracts,
+            mcp_snapshot,
         };
         Ok(PreparedAgentRuntime { instance, runtime })
     }

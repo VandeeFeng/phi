@@ -212,7 +212,7 @@ async fn run_local(cli: cli::Cli, startup_dir: PathBuf, mode: LocalMode) -> anyh
             diagnostic.message
         )
     }));
-    let (resources, resource_warnings) = runtime::AgentRuntimeFactory::startup_resources(
+    let (resources, resource_warnings) = runtime::AgentRuntimeAssembler::startup_resources(
         &cli,
         &settings,
         &settings_manager,
@@ -274,7 +274,7 @@ async fn run_local(cli: cli::Cli, startup_dir: PathBuf, mode: LocalMode) -> anyh
     let agent_manager = phi_sdk::agent_manager::AgentManager::new();
     let sessions = runtime::SessionBindings::new(agent_manager.clone(), workflows);
     let preparation =
-        runtime::RuntimePreparation::new(runtime::AgentRuntimeFactory::new(resources));
+        runtime::RuntimePreparation::new(runtime::AgentRuntimeAssembler::new(resources));
     let cli = Arc::new(cli);
     preparation.enable_subagents(&sessions);
     let models = preparation.initialize(
