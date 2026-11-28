@@ -335,6 +335,17 @@ impl<'a> AgentInstanceBuilder<'a> {
         let phi = Box::new(self.phi.clone());
         let phi = {
             let mut phi = phi;
+            if let Some(model) = &self.options.model {
+                if crate::models::canonical_provider(&model.provider)
+                    != crate::models::canonical_provider(&phi.model.provider)
+                {
+                    return Err(AgentInstanceBuildError::InvalidOption {
+                        field: "model",
+                        reason: "provider must match the factory model",
+                    });
+                }
+                phi.model = Arc::new(model.clone());
+            }
             if !phi.options.no_tools
                 && let Some(manager) = phi.runtime_services.mcp_manager_ref()
             {
@@ -349,7 +360,7 @@ impl<'a> AgentInstanceBuilder<'a> {
             phi
         };
         let client = create_client(&phi).map_err(|source| AgentInstanceBuildError::Provider {
-            provider: phi.provider.clone(),
+            provider: phi.model.provider.clone(),
             source,
         })?;
         let mut runtime_cfg = resolve_runtime_config(&phi, &self.options);
@@ -453,7 +464,7 @@ fn resolve_runtime_config(
 
 fn create_client(phi: &Phi) -> anyhow::Result<AnyClient> {
     provider::create_client(
-        &phi.provider,
+        &phi.model.provider,
         phi.api_key.as_deref(),
         &phi.cfg.custom_providers,
     )
@@ -503,28 +514,18 @@ async fn build_runtime(
     ),
     AgentInstanceBuildError,
 > {
-    let model = query_options.model.as_deref().unwrap_or(&phi.model);
+    let descriptor = phi.model.as_ref();
     let catalog = phi
         .runtime_services
-        .resolve_model_catalog(&phi.provider)
-        .map_err(|source| AgentInstanceBuildError::ModelCatalog {
-            provider: phi.provider.clone(),
+        .resolve_model_catalog(&descriptor.provider)
+        .unwrap_or_else(|_| Arc::new(crate::models::ModelCatalog::empty()));
+    let resolved_model = crate::models::validate_descriptor(descriptor)
+        .and_then(|()| client.resolve_model(descriptor))
+        .map_err(|source| AgentInstanceBuildError::ModelConfiguration {
+            provider: descriptor.provider.clone(),
+            model: descriptor.id.clone(),
             source,
         })?;
-    let descriptor =
-        catalog
-            .get(&phi.provider, model)
-            .ok_or_else(|| AgentInstanceBuildError::UnknownModel {
-                provider: phi.provider.clone(),
-                model: model.to_string(),
-            })?;
-    let resolved_model = client.resolve_model(&descriptor).map_err(|source| {
-        AgentInstanceBuildError::ModelConfiguration {
-            provider: phi.provider.clone(),
-            model: model.to_string(),
-            source,
-        }
-    })?;
     let runtime_descriptor = descriptor.clone();
     let sandbox = phi
         .runtime_services

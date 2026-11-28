@@ -670,9 +670,6 @@ pub fn validate_provider(provider: &str, models: &ProviderModels) -> anyhow::Res
     }
     let mut previous_id: Option<&str> = None;
     for (id, model) in models {
-        if id.trim().is_empty() || model.id.trim().is_empty() || model.name.trim().is_empty() {
-            anyhow::bail!("model provider, id, and name must be non-empty");
-        }
         if id != &model.id {
             anyhow::bail!(
                 "model map key {id} does not match descriptor id {}",
@@ -686,16 +683,29 @@ pub fn validate_provider(provider: &str, models: &ProviderModels) -> anyhow::Res
             anyhow::bail!("models for {provider} are not strictly sorted");
         }
         previous_id = Some(id);
-        validate_api(provider, model.api)?;
-        if !model.input.contains(&ModelInput::Text) {
-            anyhow::bail!("model {provider}/{id} does not accept text input");
-        }
-        if model.context_window == 0 || model.max_output_tokens == 0 {
-            anyhow::bail!("model {provider}/{id} has invalid token limits");
-        }
-        validate_cost(provider, id, &model.cost)?;
+        validate_descriptor(model)?;
     }
     Ok(())
+}
+
+pub(crate) fn validate_descriptor(model: &ModelDescriptor) -> anyhow::Result<()> {
+    let ModelDescriptor {
+        provider, id, name, ..
+    } = model;
+    if [provider, id, name]
+        .iter()
+        .any(|value| value.trim().is_empty())
+    {
+        anyhow::bail!("model provider, id, and name must be non-empty");
+    }
+    validate_api(provider, model.api)?;
+    if !model.input.contains(&ModelInput::Text) {
+        anyhow::bail!("model {provider}/{id} does not accept text input");
+    }
+    if model.context_window == 0 || model.max_output_tokens == 0 {
+        anyhow::bail!("model {provider}/{id} has invalid token limits");
+    }
+    validate_cost(provider, id, &model.cost)
 }
 
 fn validate_api(provider: &str, api: ProviderApi) -> anyhow::Result<()> {

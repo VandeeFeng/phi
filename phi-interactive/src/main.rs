@@ -113,7 +113,7 @@ impl<'a> From<&'a cli::Cli> for Request<'a> {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
     let startup_dir = std::env::current_dir()?;
-    let cli = cli::parse();
+    let cli = cli::parse()?;
     if let Some(warning) = cli.thinking_warning() {
         eprintln!("{warning}");
     }
@@ -235,16 +235,23 @@ async fn run_local(cli: cli::Cli, startup_dir: PathBuf, mode: LocalMode) -> anyh
         session.name = name.into();
     }
 
-    let startup_error = if matches!(mode, LocalMode::Gateway { .. }) {
-        None
-    } else {
-        runtime::preparation::resolve_startup(&cli, &settings, &mut session, &model_catalog)?;
+    let (startup, startup_error) = if matches!(mode, LocalMode::Interactive | LocalMode::Print) {
+        let (startup, model_warning) =
+            runtime::preparation::resolve_startup(&cli, &settings, &mut session, &model_catalog)?;
+        if let Some(warning) = model_warning {
+            eprintln!("{warning}");
+        }
         if let Some(warning) =
             cli.startup_warning(&model_catalog, &session.provider, &session.model)
         {
             startup_warnings.push(warning);
         }
-        missing_auth_message(session.provider.as_str())
+        (
+            Some(startup),
+            missing_auth_message(session.provider.as_str()),
+        )
+    } else {
+        (None, None)
     };
     for warning in
         runtime::preparation::model_scope_warnings(&cli, &model_catalog, &session.provider)
@@ -303,6 +310,7 @@ async fn run_local(cli: cli::Cli, startup_dir: PathBuf, mode: LocalMode) -> anyh
                     startup_turn,
                     !cli.no_session,
                     session_lock,
+                    startup,
                 )
                 .await
             }
@@ -327,7 +335,7 @@ async fn run_local(cli: cli::Cli, startup_dir: PathBuf, mode: LocalMode) -> anyh
                         !cli.no_session,
                     )
                 };
-                cli::web::prepare(agent_manager, host, port).await
+                cli::web::start_service(agent_manager, host, port).await
             }
             .await;
             match gateway {
@@ -360,7 +368,7 @@ async fn run_local(cli: cli::Cli, startup_dir: PathBuf, mode: LocalMode) -> anyh
                     preparation.clone(),
                 )?;
                 let binding = activation
-                    .start_from_session(session.clone(), true, session_lock)
+                    .start_from_session(session.clone(), true, session_lock, startup)
                     .await?;
                 let attachment = runtime::attachment::AgentAttachment::new(
                     &binding,

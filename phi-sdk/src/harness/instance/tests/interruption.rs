@@ -126,8 +126,7 @@ async fn prompt_preparation_keeps_controls_and_execution_responsive() {
             }
         });
         let phi = Phi::builder()
-            .provider("openai-codex")
-            .model("gpt-5.6-sol")
+            .model(crate::models::test_model("openai-codex", "gpt-5.6-sol"))
             .no_tools(true)
             .hook(hook)
             .build()
@@ -220,8 +219,7 @@ async fn preparation_preserves_input_order_and_stop_cancels_waits() {
     let (entered, mut preparing) = mpsc::unbounded_channel();
     let release = Arc::new(tokio::sync::Notify::new());
     let phi = Phi::builder()
-        .provider("openai-codex")
-        .model("gpt-5.6-sol")
+        .model(crate::models::test_model("openai-codex", "gpt-5.6-sol"))
         .no_tools(true)
         .hook(Hook::user_prompt_submit({
             let release = release.clone();

@@ -9,6 +9,8 @@ pub const MODEL_CATALOG_SCHEMA_VERSION: u32 = 2;
 pub const DEFAULT_CUSTOM_MODEL_CONTEXT_WINDOW: u64 = 128_000;
 pub const DEFAULT_CUSTOM_MODEL_MAX_TOKENS: u64 = 16_384;
 
+/// Defines the model an Agent executes with: provider identity, API, capabilities, limits, and cost.
+/// The SDK can use this descriptor without a catalog entry.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelDescriptor {

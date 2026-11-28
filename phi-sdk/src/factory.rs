@@ -25,8 +25,7 @@ struct ExtensionPreparation {
 }
 
 pub struct PhiBuilder {
-    provider: Option<String>,
-    model: Option<String>,
+    model: Option<crate::models::ModelDescriptor>,
     api_key: Option<String>,
     no_tools: bool,
     codemode: Option<crate::config::CodemodeConfig>,
@@ -56,8 +55,7 @@ pub struct PhiBuilder {
 
 #[derive(Clone)]
 pub struct Phi {
-    pub(crate) provider: String,
-    pub(crate) model: String,
+    pub(crate) model: Arc<crate::models::ModelDescriptor>,
     pub(crate) api_key: Option<String>,
     pub(crate) cfg: crate::config::RuntimeConfig,
     pub(crate) context: crate::context::ContextFiles,
@@ -78,6 +76,10 @@ impl Phi {
         PhiBuilder::default()
     }
 
+    pub fn model(&self) -> &crate::models::ModelDescriptor {
+        &self.model
+    }
+
     pub fn messages(
         &self,
         options: crate::messages::MessagesOptions,
@@ -94,12 +96,12 @@ impl Phi {
     pub async fn discover_models(&self) -> anyhow::Result<crate::models::ModelDiscoveryResult> {
         let catalog = self
             .runtime_services
-            .resolve_model_catalog(&self.provider)?;
+            .resolve_model_catalog(&self.model.provider)?;
         if catalog.offline() {
             anyhow::bail!("model discovery disabled by PHI_OFFLINE");
         }
         let client = crate::provider::create_client(
-            &self.provider,
+            &self.model.provider,
             self.api_key.as_deref(),
             &self.cfg.custom_providers,
         )?;
@@ -167,7 +169,6 @@ impl Phi {
 impl Default for PhiBuilder {
     fn default() -> Self {
         Self {
-            provider: None,
             model: None,
             api_key: None,
             no_tools: false,
@@ -199,13 +200,9 @@ impl Default for PhiBuilder {
 }
 
 impl PhiBuilder {
-    pub fn provider(mut self, provider: impl Into<String>) -> Self {
-        self.provider = Some(provider.into());
-        self
-    }
-
-    pub fn model(mut self, model: impl Into<String>) -> Self {
-        self.model = Some(model.into());
+    /// Selects a model without requiring its ID to be registered in the catalog.
+    pub fn model(mut self, model: crate::models::ModelDescriptor) -> Self {
+        self.model = Some(model);
         self
     }
 
@@ -420,14 +417,7 @@ impl PhiBuilder {
         let builtins = self.builtins.with_disabled(&cfg.extensions.disabled);
         let mut runtime_services = self.runtime_services;
         runtime_services.enforce_extensions(&cfg);
-        let provider = self
-            .provider
-            .filter(|value| !value.trim().is_empty())
-            .ok_or(PhiBuildError::MissingProvider)?;
-        let model = self
-            .model
-            .filter(|value| !value.trim().is_empty())
-            .ok_or(PhiBuildError::MissingModel)?;
+        let model = self.model.ok_or(PhiBuildError::MissingModel)?;
         let no_context_files = self
             .no_context_files
             .unwrap_or_else(|| cfg.no_context_files.unwrap_or(false));
@@ -470,8 +460,7 @@ impl PhiBuilder {
             tool_display.push(Arc::new(builtins.clone()));
         }
         Ok(Phi {
-            provider,
-            model,
+            model: Arc::new(model),
             api_key: self.api_key,
             context,
             hooks,
@@ -496,8 +485,7 @@ mod tests {
 
     fn build_with_agent(definition: AgentDefinition) -> Result<Phi, PhiBuildError> {
         Phi::builder()
-            .provider("openai")
-            .model("test-model")
+            .model(crate::models::test_model("openai", "test-model"))
             .agent(definition)
             .build()
     }
@@ -505,11 +493,7 @@ mod tests {
     #[test]
     fn builder_returns_typed_required_field_errors() {
         assert!(matches!(
-            Phi::builder().model("test-model").build(),
-            Err(PhiBuildError::MissingProvider)
-        ));
-        assert!(matches!(
-            Phi::builder().provider("openai").build(),
+            Phi::builder().build(),
             Err(PhiBuildError::MissingModel)
         ));
     }
@@ -564,8 +548,7 @@ mod tests {
     fn builder_rejects_duplicate_agent_definitions_with_origins() {
         let definition = || AgentDefinition::new("reviewer", "Review code", "Review code.");
         let result = Phi::builder()
-            .provider("openai")
-            .model("test-model")
+            .model(crate::models::test_model("openai", "test-model"))
             .agents([definition(), definition()])
             .build();
 
@@ -592,8 +575,7 @@ mod tests {
         .unwrap();
 
         let result = Phi::builder()
-            .provider("openai")
-            .model("test-model")
+            .model(crate::models::test_model("openai", "test-model"))
             .custom_agent_root(&root)
             .agent(AgentDefinition::new(
                 "reviewer",
@@ -635,8 +617,7 @@ mod tests {
         let start_count = starts.clone();
         let end_count = ends.clone();
         let phi = Phi::builder()
-            .provider("openai")
-            .model("test-model")
+            .model(crate::models::test_model("openai", "test-model"))
             .hook(Hook::session_start(move |event| {
                 let starts = start_count.clone();
                 async move {
@@ -670,8 +651,7 @@ mod tests {
             session_end_timeout: std::time::Duration::from_secs(4),
         };
         let phi = Phi::builder()
-            .provider("openai")
-            .model("test")
+            .model(crate::models::test_model("openai", "test"))
             .context(crate::context::load(true))
             .hook_timeouts(timeouts)
             .hook(Hook::session_start(|_| std::future::pending()))
@@ -713,8 +693,7 @@ mod tests {
         let manager = McpClientManager::load_with_settings(&Default::default(), Default::default());
         let services = PhiRuntimeServices::new().mcp_manager(manager);
         let phi = Phi::builder()
-            .provider("openai")
-            .model("test")
+            .model(crate::models::test_model("openai", "test"))
             .context(crate::context::load(true))
             .runtime_config(crate::config::RuntimeConfig {
                 extensions: crate::extension::ExtensionConfig {
@@ -767,8 +746,7 @@ mod tests {
         let extensions =
             Arc::new(crate::extension::ExtensionRuntime::try_load_with_paths(Vec::new()).unwrap());
         let phi = Phi::builder()
-            .provider("openai")
-            .model("test")
+            .model(crate::models::test_model("openai", "test"))
             .context(crate::context::load(true))
             .extension_runtime(extensions)
             .tool_display_formatter(|_: &str, _: &str| {
@@ -821,8 +799,7 @@ mod tests {
             )),
         ] {
             let mut builder = Phi::builder()
-                .provider("openai")
-                .model("test")
+                .model(crate::models::test_model("openai", "test"))
                 .context(crate::context::load(true))
                 .memory_extension(hooks.clone())
                 .memory_extension(hooks.clone());
@@ -863,8 +840,7 @@ mod tests {
         std::fs::write(&path, "invalid lua source").unwrap();
         let invalid = ExtensionSources::capture(vec![path.clone()]).unwrap();
         let phi = Phi::builder()
-            .provider("openai")
-            .model("test")
+            .model(crate::models::test_model("openai", "test"))
             .context(crate::context::load(true))
             .extension_sources(invalid, ExtensionRuntimeServices::new())
             .build()
@@ -890,8 +866,7 @@ register_tool("counter", {
         let sources = ExtensionSources::capture(vec![path.clone()]).unwrap();
         std::fs::remove_file(path).unwrap();
         let phi = Phi::builder()
-            .provider("openai")
-            .model("test")
+            .model(crate::models::test_model("openai", "test"))
             .context(crate::context::load(true))
             .extension_sources(sources, ExtensionRuntimeServices::new())
             .tool_display_formatter(|_: &str, _: &str| Ok(Some(ToolDisplay::title("fallback"))))
@@ -955,8 +930,7 @@ register_tool("counter", {
             crate::extension::ExtensionRuntime::try_load_with_paths(vec![path.clone()]).unwrap(),
         );
         let phi = Phi::builder()
-            .provider("openai")
-            .model("test")
+            .model(crate::models::test_model("openai", "test"))
             .context(crate::context::load(true))
             .extension_runtime(extensions.clone())
             .build()
@@ -1332,8 +1306,6 @@ mod service_tests {
 pub enum PhiBuildError {
     #[error("invalid hook registration: {0}")]
     InvalidHook(#[from] HookError),
-    #[error("provider is required")]
-    MissingProvider,
     #[error("model is required")]
     MissingModel,
     #[error("invalid agent `{name}`: {reason}")]

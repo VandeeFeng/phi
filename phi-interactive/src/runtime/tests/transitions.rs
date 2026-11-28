@@ -1049,6 +1049,7 @@ async fn fresh_intent_validates_selection_before_registration() {
                     let recorded = EffectiveSwitch::from_runtime(
                         &seed.session,
                         &seed.runtime.runtime_config(),
+                        seed.runtime.model_descriptor(),
                     );
                     assert_eq!(recorded.provider, "local");
                     assert_eq!(recorded.model, "test");

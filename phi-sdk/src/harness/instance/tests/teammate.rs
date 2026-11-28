@@ -123,8 +123,7 @@ impl TeamFixture {
         })
         .unwrap();
         let phi = Phi::builder()
-            .provider("local")
-            .model("test")
+            .model(crate::models::test_model("local", "test"))
             .no_tools(matches!(policy, TaskPolicy::Unavailable))
             .runtime_config(crate::config::RuntimeConfig {
                 custom_providers: std::collections::HashMap::from([(

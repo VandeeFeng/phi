@@ -520,7 +520,7 @@ mod tests {
         let manager = AgentManager::new();
 
         let invalid = AgentInstanceOptions {
-            model: Some(" ".into()),
+            model: Some(crate::models::test_model("openai-codex", " ")),
             ..Default::default()
         };
         assert!(matches!(

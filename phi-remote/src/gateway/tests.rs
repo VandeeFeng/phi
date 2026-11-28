@@ -33,8 +33,7 @@ pub(super) async fn sdk_office(
         .unwrap(),
     );
     let phi = phi_sdk::Phi::builder()
-        .provider("local")
-        .model("test")
+        .model(catalog.get("local", "test").unwrap())
         .context(phi_sdk::context::load(true))
         .runtime_config(phi_sdk::config::RuntimeConfig {
             custom_providers: catalog.custom_providers().into_iter().collect(),

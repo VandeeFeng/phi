@@ -254,8 +254,7 @@ async fn context_reset_rejects_running_and_queued_input_without_mutation() {
 #[tokio::test]
 async fn replacement_inherits_confirmed_grants_only_at_acceptance() {
     let phi = Phi::builder()
-        .provider("openai-codex")
-        .model("gpt-5.6-sol")
+        .model(crate::models::test_model("openai-codex", "gpt-5.6-sol"))
         .context(crate::context::load(true))
         .no_tools(true)
         .runtime_services(
@@ -332,8 +331,7 @@ async fn replaces_an_idle_runtime_without_replacing_the_transcript() {
     replacement_transcript.append_user_message("replacement");
     let working_dir = std::env::temp_dir().canonicalize().unwrap();
     let phi = Phi::builder()
-        .provider("openai-codex")
-        .model("gpt-5.6-sol")
+        .model(crate::models::test_model("openai-codex", "gpt-5.6-sol"))
         .no_tools(true)
         .build()
         .unwrap()

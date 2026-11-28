@@ -628,8 +628,7 @@ mod tests {
         })
         .unwrap();
         let phi = Phi::builder()
-            .provider("openai-codex")
-            .model("gpt-5.6-sol")
+            .model(crate::models::test_model("openai-codex", "gpt-5.6-sol"))
             .no_tools(true)
             .hooks(vec![crate::hooks::Hook::user_prompt_submit(|_| async {
                 Ok(crate::core::lifecycle::UserPromptSubmitOutcome::Handled { reason: None })

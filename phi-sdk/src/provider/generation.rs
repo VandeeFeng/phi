@@ -176,7 +176,7 @@ impl GenerationCore {
     ) -> Result<Self, MessageError> {
         let catalog = phi
             .runtime_services
-            .resolve_model_catalog(&phi.provider)
+            .resolve_model_catalog(&phi.model.provider)
             .map_err(|error| {
                 MessageError::new(
                     MessageErrorKind::InvalidRequest,
@@ -219,7 +219,7 @@ impl GenerationCore {
         for selection in selections {
             if !clients.contains_key(selection.provider()) {
                 // A primary-provider override must never leak to another provider.
-                let api_key = (selection.provider() == phi.provider)
+                let api_key = (selection.provider() == phi.model.provider)
                     .then_some(phi.api_key.as_deref())
                     .flatten();
                 let client =

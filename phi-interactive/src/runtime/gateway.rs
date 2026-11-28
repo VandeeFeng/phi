@@ -946,7 +946,7 @@ mod tests {
             .then_some(EMPTY_SESSION_TIMEOUT);
         let creation = host
             .workflows
-            .prepare_from_session(session, host.persist, None)
+            .prepare_from_session(session, host.persist, None, None)
             .await
             .unwrap();
         let lifecycle = host.lifecycle.clone().lock_owned().await;

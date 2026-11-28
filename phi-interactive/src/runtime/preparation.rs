@@ -12,7 +12,7 @@ use super::ensure_master_session;
 use super::session::NewSessionOptions;
 #[cfg(test)]
 use super::session::SessionActivation;
-use phi_sdk::models::ModelCatalog;
+use phi_sdk::models::{ModelCatalog, ModelDescriptor, ThinkingLevel};
 use serde::{Deserialize, Serialize};
 
 use crate::cli::Cli;
@@ -67,7 +67,7 @@ pub(crate) struct McpToolSelection {
     pub was_exposure: phi_sdk::tools::ToolExposure,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq)]
 struct EffectiveSwitch {
     switch: String,
     provider: String,
@@ -75,6 +75,7 @@ struct EffectiveSwitch {
     thinking_level: Option<String>,
     mode: Option<String>,
     prompt: Option<String>,
+    descriptor: Option<ModelDescriptor>,
 }
 
 pub(super) struct RuntimeConfiguration {
@@ -112,22 +113,29 @@ pub(crate) struct ModelChoices {
     configuration: Arc<RuntimeConfiguration>,
 }
 
+pub(crate) struct StartupSelection(EffectiveSwitch);
+
 pub(crate) fn resolve_startup(
     cli: &Cli,
     settings: &Settings,
     session: &mut Session,
     catalog: &ModelCatalog,
-) -> anyhow::Result<phi_sdk::config::RuntimeConfig> {
-    let mut runtime = EffectiveSwitch::startup(settings, cli).with_cli_model(cli, catalog, None)?;
+) -> anyhow::Result<(StartupSelection, Option<String>)> {
+    let (mut runtime, warning) =
+        EffectiveSwitch::startup(settings, cli).with_cli_model(cli, settings, catalog, None)?;
     if session.entries.is_empty() {
         runtime = runtime.with_model_scope(cli, catalog);
     }
     runtime.apply_validated(session, settings, catalog)?;
-    Ok(runtime.runtime_config(settings, catalog))
+    Ok((StartupSelection(runtime), warning))
 }
 
 impl EffectiveSwitch {
-    fn from_runtime(session: &Session, runtime: &phi_sdk::config::RuntimeConfig) -> Self {
+    fn from_runtime(
+        session: &Session,
+        runtime: &phi_sdk::config::RuntimeConfig,
+        descriptor: &ModelDescriptor,
+    ) -> Self {
         Self {
             switch: session.current_switch.to_string(),
             provider: session.provider.to_string(),
@@ -135,6 +143,7 @@ impl EffectiveSwitch {
             thinking_level: runtime.default_thinking_level.clone(),
             mode: Some(runtime.agent_mode.as_str().into()),
             prompt: runtime.mode_prompt_override.clone(),
+            descriptor: Some(descriptor.clone()),
         }
     }
 
@@ -148,25 +157,41 @@ impl EffectiveSwitch {
             &cli.resolve_model(settings),
             settings,
         )
-        .with_cli_thinking(cli)
     }
 
     fn with_cli_model(
         mut self,
         cli: &Cli,
+        settings: &Settings,
         catalog: &ModelCatalog,
         provider: Option<&str>,
-    ) -> anyhow::Result<Self> {
+    ) -> anyhow::Result<(Self, Option<String>)> {
+        let mut warning = None;
         if let Some(pattern) = &cli.model {
-            let (provider, model, thinking) =
-                resolve_cli_model(pattern, provider.or(cli.provider.as_deref()), catalog)?;
-            self.provider = provider;
-            self.model = model;
-            if let Some(thinking) = thinking {
+            let resolved = resolve_cli_model(pattern, provider, cli, catalog)?;
+            self.provider.clone_from(&resolved.descriptor.provider);
+            self.model.clone_from(&resolved.descriptor.id);
+            let has_openai_effort = matches!(
+                resolved.descriptor.api,
+                phi_sdk::providers::ProviderApi::OpenAiResponses
+                    | phi_sdk::providers::ProviderApi::OpenAiCodexResponses
+            ) && settings
+                .openai_reasoning
+                .as_ref()
+                .is_some_and(|config| config.effort.is_some());
+            if let Some(thinking) = resolved.thinking {
                 self.thinking_level = Some(thinking.as_str().into());
+            } else if resolved.warning.is_some()
+                && resolved.descriptor.reasoning
+                && self.thinking_level.is_none()
+                && !has_openai_effort
+            {
+                self.thinking_level = Some(ThinkingLevel::Medium.as_str().into());
             }
+            self.descriptor = Some(resolved.descriptor);
+            warning = resolved.warning;
         }
-        Ok(self.with_cli_thinking(cli))
+        Ok((self.with_cli_thinking(cli), warning))
     }
 
     fn with_model_scope(mut self, cli: &Cli, catalog: &ModelCatalog) -> Self {
@@ -221,6 +246,7 @@ impl EffectiveSwitch {
                 .or_else(|| settings.default_thinking_level.clone()),
             mode: selected.mode,
             prompt: selected.prompt,
+            descriptor: None,
         }
     }
 
@@ -243,6 +269,7 @@ impl EffectiveSwitch {
                 ))
             }
             RuntimeSelection::Model { selection } => {
+                self.descriptor = None;
                 if let Some((provider, model)) = selection
                     .strip_prefix("model:")
                     .and_then(|value| value.split_once(':'))
@@ -285,16 +312,28 @@ impl EffectiveSwitch {
     }
 
     fn apply_validated(
-        &self,
+        &mut self,
         session: &mut Session,
         settings: &Settings,
         catalog: &ModelCatalog,
     ) -> anyhow::Result<()> {
-        let context_window =
-            settings.resolve_model_context_window(catalog, &self.provider, &self.model)?;
+        if self.descriptor_for(&self.provider, &self.model).is_none() {
+            self.descriptor = catalog.get(&self.provider, &self.model);
+        }
+        let descriptor = self
+            .descriptor
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("unknown model {}/{}", self.provider, self.model))?;
+        let context_window = settings.resolve_model_context_window(descriptor);
         self.apply_to_session(session);
         session.context_window = context_window;
         Ok(())
+    }
+
+    fn descriptor_for(&self, provider: &str, model: &str) -> Option<&ModelDescriptor> {
+        self.descriptor
+            .as_ref()
+            .filter(|descriptor| descriptor.provider == provider && descriptor.id == model)
     }
 }
 
@@ -399,10 +438,13 @@ impl ConfigurationGeneration {
         Ok(self)
     }
 
-    async fn prepare_resources_for(
+    async fn prepare_scoped_runtime(
         &self,
+        preparation: &RuntimePreparation,
+        session: &Session,
+        runtime: &EffectiveSwitch,
         working_dir: &std::path::Path,
-    ) -> anyhow::Result<RuntimeResources> {
+    ) -> anyhow::Result<PreparedAgentRuntime> {
         let resources = AgentRuntimeFactory::resource_defaults_with_policy(
             &self.cli,
             &self.settings,
@@ -410,18 +452,13 @@ impl ConfigurationGeneration {
             working_dir,
             self.settings_manager.resource_policy_for(working_dir)?,
         )?;
-        Ok(resources.with_started_mcp(&self.cli, &self.settings).await)
-    }
-
-    fn new_session(&self, current: &Session, runtime: &EffectiveSwitch) -> anyhow::Result<Session> {
-        let mut session = SessionManager::create(
-            &runtime.provider,
-            &runtime.model,
-            current.context_window,
-            std::path::Path::new(current.working_dir.as_str()),
-        );
-        runtime.apply_to_session(&mut session);
-        Ok(session)
+        let resources = resources.with_started_mcp(&self.cli, &self.settings).await;
+        let options = self.build_options_for(session, runtime);
+        AgentRuntimeFactory::prepare_with_resources(
+            preparation.with_child_preparation(options),
+            resources,
+        )
+        .await
     }
 
     #[cfg(test)]
@@ -433,11 +470,8 @@ impl ConfigurationGeneration {
         &'a self,
         session: &'a Session,
     ) -> anyhow::Result<RuntimeRebuildOptions<'a>> {
-        let runtime = EffectiveSwitch::for_session_switch(session, &self.settings).with_cli_model(
-            &self.cli,
-            &self.model_catalog,
-            None,
-        )?;
+        let (runtime, _) = EffectiveSwitch::for_session_switch(session, &self.settings)
+            .with_cli_model(&self.cli, &self.settings, &self.model_catalog, None)?;
         Ok(self.build_options_for(session, &runtime))
     }
 
@@ -450,6 +484,9 @@ impl ConfigurationGeneration {
         instance.settings_manager = Some(self.settings_manager.clone());
         instance.resource_settings = Some(Arc::new(self.settings.clone()));
         instance.resource_policy = self.resource_policy.clone();
+        instance.model_descriptor = runtime
+            .descriptor_for(&session.provider, &session.model)
+            .cloned();
         RuntimeRebuildOptions {
             phi: PhiBuildOptions {
                 cli: &self.cli,
@@ -590,60 +627,227 @@ pub(crate) fn model_scope_warnings(
     resolve_model_scope(&cli.models, &scope_candidates(catalog, provider)).1
 }
 
+struct CliModel {
+    descriptor: ModelDescriptor,
+    thinking: Option<ThinkingLevel>,
+    warning: Option<String>,
+}
+
 fn resolve_cli_model(
     pattern: &str,
-    provider: Option<&str>,
+    provider_override: Option<&str>,
+    cli: &Cli,
     catalog: &ModelCatalog,
-) -> anyhow::Result<(String, String, Option<phi_sdk::models::ThinkingLevel>)> {
+) -> anyhow::Result<CliModel> {
     let snapshot = catalog.snapshot();
-    let candidates: Vec<_> = snapshot
-        .providers()
-        .iter()
-        .filter(|(id, _)| {
-            provider.is_none_or(|provider| {
-                id.eq_ignore_ascii_case(provider)
-                    || (provider.eq_ignore_ascii_case("chatgpt") && id.as_str() == "openai-codex")
-            })
-        })
-        .flat_map(|(provider, models)| {
-            models
-                .keys()
-                .map(move |model| (provider.clone(), model.clone()))
-        })
-        .collect();
-    let match_reference = |pattern: &str| {
-        let mut matches = match_model_pattern(pattern, &candidates);
-        let pattern = pattern.to_ascii_lowercase();
-        let qualified = matches
-            .iter()
-            .copied()
-            .map(|(provider, _)| provider)
-            .filter(|provider| pattern.starts_with(&format!("{}/", provider.to_ascii_lowercase())))
-            .max_by_key(|provider| provider.len());
-        if let Some(qualified) = qualified {
-            matches.retain(|(provider, _)| provider == qualified);
-        }
-        matches
-    };
+    let providers = snapshot.providers();
     let pattern = pattern.trim();
-    let mut matches = match_reference(pattern);
-    let mut thinking = None;
-    if matches.is_empty()
-        && let Some((base, suffix)) = pattern.rsplit_once(':')
-        && let Some(level) = phi_sdk::models::ThinkingLevel::parse(suffix)
-    {
-        matches = match_reference(base);
-        thinking = Some(level);
-    }
-    let Some((provider, model)) = matches.first() else {
-        anyhow::bail!("unknown model {pattern:?}");
+    let constrained = if let Some(requested) = provider_override.or(cli.provider.as_deref()) {
+        let id = providers
+            .keys()
+            .find(|id| {
+                id.eq_ignore_ascii_case(requested)
+                    || (requested.eq_ignore_ascii_case("chatgpt") && id.as_str() == "openai-codex")
+            })
+            .ok_or_else(|| {
+                anyhow::anyhow!("Unknown provider {requested:?}. Check the model catalog.")
+            })?;
+        Some(id)
+    } else {
+        None
     };
-    if matches.iter().any(|(other, _)| other != provider) {
-        anyhow::bail!(
-            "model {pattern:?} matches multiple providers; use --provider or provider/model"
-        );
+    let scoped_providers = providers
+        .iter()
+        .filter(|(id, _)| constrained.is_none_or(|provider| provider == *id));
+    let candidates: Vec<_> = scoped_providers
+        .clone()
+        .flat_map(|(_, models)| models.values())
+        .collect();
+    let split_provider = |text: &str| {
+        scoped_providers
+            .clone()
+            .map(|(id, _)| id)
+            .filter(|id| {
+                text.get(..id.len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(id))
+                    && text[id.len()..].starts_with('/')
+            })
+            .max_by_key(|id| id.len())
+    };
+    let config = phi_sdk::config::RuntimeConfig {
+        custom_providers: catalog.custom_providers().into_iter().collect(),
+        ..Default::default()
+    };
+    let usable = |model: &ModelDescriptor| {
+        let id = &model.provider;
+        cli.api_key.is_none()
+            && if model.api == phi_sdk::providers::ProviderApi::OpenAiCodexResponses {
+                !id.contains(['/', '\\'])
+                    && crate::config::settings::provider_auth_file(id).is_file()
+            } else {
+                phi_sdk::providers::api_key_available(id, &config)
+            }
+    };
+    let mut reference = pattern;
+    let mut thinking = None;
+    loop {
+        let qualified =
+            split_provider(reference).map(|id| (id.as_str(), reference[id.len() + 1..].trim()));
+        match match_cli_models(reference, qualified, &candidates, &usable).as_slice() {
+            [] => {}
+            [model] => {
+                return Ok(CliModel {
+                    descriptor: (*model).clone(),
+                    thinking,
+                    warning: None,
+                });
+            }
+            matches => {
+                let mut names: Vec<_> = matches
+                    .iter()
+                    .map(|model| format!("{}/{}", model.provider, model.id))
+                    .collect();
+                names.sort_unstable();
+                let hint = if cli.api_key.is_some() {
+                    "--api-key does not choose a provider."
+                } else if matches.iter().any(|model| usable(model)) {
+                    "More than one matching provider has configured credentials."
+                } else {
+                    "No matching provider has configured credentials."
+                };
+                anyhow::bail!(
+                    "Model {pattern:?} is ambiguous across providers: {}. {hint} Use --provider or provider/model.",
+                    names.join(", ")
+                );
+            }
+        }
+        let Some((base, level)) = split_thinking(reference) else {
+            break;
+        };
+        reference = base;
+        thinking = thinking.or(Some(level));
     }
-    Ok((provider.clone(), model.clone(), thinking))
+
+    let qualified = split_provider(pattern);
+    let model = qualified.map_or(pattern, |id| pattern[id.len() + 1..].trim());
+    let cli_thinking = cli.thinking_level();
+    let (model, thinking) = if cli_thinking.is_none() {
+        split_thinking(model).map_or((model, None), |(model, level)| (model, Some(level)))
+    } else {
+        (model, None)
+    };
+    let Some(template) = constrained
+        .or(qualified)
+        .filter(|_| provider_override.is_none() && !model.trim().is_empty())
+        .and_then(|id| providers[id].values().next())
+    else {
+        anyhow::bail!(
+            "Model {pattern:?} not found. Check the model catalog or specify a provider for a custom model ID."
+        );
+    };
+    let mut descriptor = template.clone();
+    descriptor.id = model.into();
+    descriptor.name = model.into();
+    if cli_thinking
+        .or(thinking)
+        .is_some_and(|level| level != ThinkingLevel::Off)
+    {
+        descriptor.reasoning = true;
+    }
+    Ok(CliModel {
+        descriptor,
+        thinking,
+        warning: Some(format!(
+            "Model {model:?} not found for provider {:?}. Using custom model id.",
+            template.provider
+        )),
+    })
+}
+
+fn match_cli_models<'a>(
+    pattern: &str,
+    qualified: Option<(&str, &str)>,
+    models: &[&'a ModelDescriptor],
+    usable: impl Fn(&ModelDescriptor) -> bool,
+) -> Vec<&'a ModelDescriptor> {
+    let fuzzy = |pattern: &str, model: &ModelDescriptor| {
+        !pattern.is_empty()
+            && (model.id.to_lowercase().contains(pattern)
+                || model.name.to_lowercase().contains(pattern))
+    };
+    let mut exact: Vec<_> = models
+        .iter()
+        .copied()
+        .filter(|model| model.id.eq_ignore_ascii_case(pattern))
+        .collect();
+    let named = qualified
+        .filter(|(_, rest)| !rest.is_empty())
+        .and_then(|(provider, rest)| {
+            let mut scoped = models
+                .iter()
+                .copied()
+                .filter(|model| model.provider == provider);
+            scoped
+                .clone()
+                .find(|model| model.id.eq_ignore_ascii_case(rest))
+                .or_else(|| {
+                    exact
+                        .iter()
+                        .copied()
+                        .find(|model| model.provider == provider)
+                })
+                .or_else(|| {
+                    let rest = rest.to_lowercase();
+                    scoped
+                        .by_ref()
+                        .filter(|model| fuzzy(&rest, model))
+                        .max_by_key(|model| model_rank(model))
+                })
+        });
+    if let Some(named) = named {
+        return vec![named];
+    }
+    if !exact.is_empty() {
+        prefer_usable(&mut exact, &usable);
+        exact.dedup_by(|left, right| left.provider == right.provider);
+        return exact;
+    }
+    let pattern = pattern.to_lowercase();
+    let mut matches: Vec<_> = models
+        .iter()
+        .copied()
+        .filter(|model| fuzzy(&pattern, model))
+        .collect();
+    prefer_usable(&mut matches, &usable);
+    if let Some(best) = matches
+        .iter()
+        .copied()
+        .max_by_key(|model| model_rank(model))
+    {
+        matches.retain(|model| model.id == best.id);
+    }
+    matches
+}
+
+fn prefer_usable(models: &mut Vec<&ModelDescriptor>, usable: impl Fn(&ModelDescriptor) -> bool) {
+    if let Some(first) = models.first()
+        && models.iter().any(|model| model.provider != first.provider)
+        && models.iter().any(|model| usable(model))
+    {
+        models.retain(|model| usable(model));
+    }
+}
+
+fn model_rank(model: &ModelDescriptor) -> (bool, String, &str) {
+    let dated = model.id.rsplit_once('-').is_some_and(|(_, suffix)| {
+        suffix.len() == 8 && suffix.bytes().all(|byte| byte.is_ascii_digit())
+    });
+    (!dated, model.id.to_lowercase(), &model.id)
+}
+
+fn split_thinking(pattern: &str) -> Option<(&str, ThinkingLevel)> {
+    let (base, suffix) = pattern.rsplit_once(':')?;
+    Some((base, ThinkingLevel::parse(suffix)?))
 }
 
 fn resolve_model_scope(
@@ -892,7 +1096,11 @@ impl RuntimePreparation {
         }
         let mut session = seed.session;
         let mut runtime_config = seed.runtime.runtime_config();
-        let mut runtime = EffectiveSwitch::from_runtime(&session, &runtime_config);
+        let mut runtime = EffectiveSwitch::from_runtime(
+            &session,
+            &runtime_config,
+            seed.runtime.model_descriptor(),
+        );
         if let Some(selection) = selection {
             runtime = runtime.select(selection, &session, &seed.source_settings)?;
         }
@@ -900,7 +1108,13 @@ impl RuntimePreparation {
         runtime.apply_to_runtime(&mut runtime_config);
         let prepared = seed
             .runtime
-            .prepare_selection(&session, runtime_config, catalog, seed.source_settings)
+            .prepare_selection(
+                &session,
+                runtime_config,
+                catalog,
+                seed.source_settings,
+                runtime.descriptor,
+            )
             .await?;
         tokio::spawn(async move { agent.replace_runtime(prepared, session, None, true).await })
             .await?
@@ -958,7 +1172,7 @@ impl RuntimePreparation {
         let resource_policy = loaded.resource_policy.clone().unwrap();
         let settings_manager = loaded.settings_manager;
         let settings = loaded.settings;
-        let runtime = EffectiveSwitch::for_session_switch(&session, &settings);
+        let mut runtime = EffectiveSwitch::for_session_switch(&session, &settings);
         let (policy, resources) = configuration
             .prepare_resources_from(
                 settings,
@@ -1061,18 +1275,20 @@ impl RuntimeConfiguration {
         let policy = self.snapshot();
         let source = policy.settings_manager.clone();
         let policy = policy.load_for_session(session, &source)?;
-        let runtime = EffectiveSwitch::for_session_switch(session, &policy.settings)
-            .with_cli_model(&policy.cli, &policy.model_catalog, None)?;
+        let (mut runtime, warning) = EffectiveSwitch::for_session_switch(session, &policy.settings)
+            .with_cli_model(&policy.cli, &policy.settings, &policy.model_catalog, None)?;
         runtime.apply_validated(session, &policy.settings, &policy.model_catalog)?;
-        let resources = policy
-            .prepare_resources_for(std::path::Path::new(&session.working_dir))
-            .await?;
-        let options = policy.build_options_for(session, &runtime);
-        AgentRuntimeFactory::prepare_with_resources(
-            preparation.with_child_preparation(options),
-            resources,
-        )
-        .await
+        if let Some(warning) = warning {
+            tracing::warn!("{warning}");
+        }
+        policy
+            .prepare_scoped_runtime(
+                preparation,
+                session,
+                &runtime,
+                std::path::Path::new(&session.working_dir),
+            )
+            .await
     }
 
     pub(super) async fn prepare_fresh_runtime(
@@ -1117,13 +1333,17 @@ impl RuntimeConfiguration {
                     if let Some(provider) = &policy.cli.provider {
                         runtime.provider.clone_from(provider);
                     }
-                    runtime
+                    runtime.with_cli_thinking(&policy.cli)
                 } else {
-                    let runtime = runtime.with_cli_model(
+                    let (runtime, warning) = runtime.with_cli_model(
                         &policy.cli,
+                        &policy.settings,
                         &policy.model_catalog,
                         params.provider.as_deref(),
                     )?;
+                    if let Some(warning) = warning {
+                        tracing::warn!("{warning}");
+                    }
                     if params.provider.is_none() {
                         runtime.with_model_scope(&policy.cli, &policy.model_catalog)
                     } else {
@@ -1140,16 +1360,13 @@ impl RuntimeConfiguration {
         }
         runtime.apply_validated(&mut session, &policy.settings, &policy.model_catalog)?;
         let policy = policy.bind_settings(std::path::Path::new(&session.working_dir))?;
-        let options = policy.build_options_for(&session, &runtime);
         ensure_master_session(&session)?;
         let prepared = if let Some(directory) = &target_dir {
-            let resources = policy.prepare_resources_for(directory).await?;
-            AgentRuntimeFactory::prepare_with_resources(
-                preparation.with_child_preparation(options),
-                resources,
-            )
-            .await?
+            policy
+                .prepare_scoped_runtime(preparation, &session, &runtime, directory)
+                .await?
         } else {
+            let options = policy.build_options_for(&session, &runtime);
             preparation.prepare_initial(options).await?
         };
         Ok((session, prepared))
@@ -1159,11 +1376,15 @@ impl RuntimeConfiguration {
         &self,
         preparation: &RuntimePreparation,
         session: &Session,
+        startup: Option<StartupSelection>,
     ) -> anyhow::Result<PreparedAgentRuntime> {
         let policy = self
             .snapshot()
             .bind_settings(std::path::Path::new(&session.working_dir))?;
-        let options = policy.initial_build_options(session)?;
+        let options = match &startup {
+            Some(StartupSelection(runtime)) => policy.build_options_for(session, runtime),
+            None => policy.initial_build_options(session)?,
+        };
         ensure_master_session(session)?;
         preparation.prepare_initial(options).await
     }
@@ -1181,8 +1402,18 @@ impl RuntimeConfiguration {
         policy.resource_policy = Some(seed.runtime.resource_policy());
         policy.model_catalog = seed.runtime.model_catalog();
         let accepted_config = seed.runtime.runtime_config();
-        let runtime = EffectiveSwitch::from_runtime(&current, &accepted_config);
-        let target = policy.new_session(&current, &runtime)?;
+        let runtime = EffectiveSwitch::from_runtime(
+            &current,
+            &accepted_config,
+            seed.runtime.model_descriptor(),
+        );
+        let mut target = SessionManager::create(
+            &runtime.provider,
+            &runtime.model,
+            current.context_window,
+            std::path::Path::new(current.working_dir.as_str()),
+        );
+        runtime.apply_to_session(&mut target);
         let mut options = policy.build_options_for(&target, &runtime);
         options.phi.runtime_cfg.custom_providers = accepted_config.custom_providers;
         let prepared = AgentRuntimeFactory::new(seed.runtime.resources.clone())
@@ -1210,7 +1441,11 @@ impl ResumeRuntime {
         seed: super::session::RuntimeConfigurationSeed,
     ) -> anyhow::Result<PreparedAgentRuntime> {
         let accepted_config = seed.runtime.runtime_config();
-        let runtime = EffectiveSwitch::from_runtime(&seed.session, &accepted_config);
+        let mut runtime = EffectiveSwitch::from_runtime(
+            &seed.session,
+            &accepted_config,
+            seed.runtime.model_descriptor(),
+        );
         let mut policy = self
             .0
             .load_for_session(target, seed.runtime.settings_manager()?)?;
@@ -1228,6 +1463,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::runtime::AgentBuildOptions;
     use crate::runtime::TestRuntime;
+    use phi_sdk::models::ModelInput;
 
     #[test]
     fn model_scope_preserves_pattern_order_and_warns_on_misses() {
@@ -1248,6 +1484,190 @@ pub(crate) mod tests {
             ]
         );
         assert_eq!(warnings, ["No models match pattern \"missing*\""]);
+    }
+
+    #[test]
+    fn cli_model_ranks_exact_and_fuzzy_matches() {
+        let models = [
+            ("local", "nova-1", "Nova Chat Shared"),
+            ("local", "nova-2", "Nova Chat"),
+            ("local", "nova-2-20260101", "Nova Chat"),
+            ("mirror", "nova-1", "Nova Chat Shared"),
+            ("mirror", "local/nova-2", "Gateway"),
+        ]
+        .map(|(provider, id, name)| ModelDescriptor {
+            provider: provider.into(),
+            id: id.into(),
+            name: name.into(),
+            api: phi_sdk::providers::ProviderApi::OpenAiCompletions,
+            reasoning: false,
+            input: vec![ModelInput::Text],
+            input_limits: None,
+            context_window: phi_sdk::models::DEFAULT_CUSTOM_MODEL_CONTEXT_WINDOW,
+            max_output_tokens: phi_sdk::models::DEFAULT_CUSTOM_MODEL_MAX_TOKENS,
+            cost: Default::default(),
+        });
+        let pool = models.each_ref();
+        for (pattern, qualified, expected) in [
+            ("NoVa ChAt", None, &models[1]),
+            ("LOCAL/Nova Chat", Some(("local", "Nova Chat")), &models[1]),
+            ("nova-2-20260101", None, &models[2]),
+            ("local/nova-2", Some(("local", "nova-2")), &models[1]),
+        ] {
+            assert_eq!(
+                match_cli_models(pattern, qualified, &pool, |_| false),
+                [expected]
+            );
+        }
+        assert_eq!(
+            match_cli_models(
+                "local/nova-2",
+                Some(("local", "nova-2")),
+                &pool,
+                |model| model.provider == "mirror"
+            ),
+            [&models[1]]
+        );
+        assert_eq!(
+            match_cli_models("shared", None, &pool, |_| false),
+            [&models[0], &models[3]]
+        );
+        assert_eq!(
+            match_cli_models("nova chat", None, &pool, |model| model.provider == "mirror"),
+            [&models[3]]
+        );
+        assert!(match_cli_models("nova-*", None, &pool, |_| false).is_empty());
+    }
+
+    #[test]
+    fn cli_custom_id_inherits_first_model() {
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let path = root.path().join("models.json");
+        std::fs::write(
+            &path,
+            br#"{"providers":{"local":{"api":"openai-completions","baseUrl":"http://localhost/v1","models":{
+                "zeta":{},
+                "alpha":{"contextWindow":32768,"maxTokens":4096,"reasoning":true,
+                    "input":["text","image"],"cost":{"input":2.0,"output":8.0}}
+            }},"responses":{"api":"openai-responses","baseUrl":"http://localhost/v1","models":{"known":{"reasoning":true}}},
+            "plain":{"api":"openai-completions","baseUrl":"http://localhost/v1","models":{"known":{}}}}}"#,
+        )
+        .unwrap();
+        let catalog = ModelCatalog::load(phi_sdk::models::ModelCatalogOptions {
+            store_path: root.path().join("store.json"),
+            user_paths: vec![path],
+            offline: true,
+        })
+        .unwrap();
+        let template = catalog.get("local", "alpha").unwrap();
+        for (args, expected_id, expected_thinking) in [
+            (&["phi"][..], "new-model", Some(ThinkingLevel::High)),
+            (&["phi", "--thinking", "off"][..], "new-model:high", None),
+        ] {
+            let cli = Cli::parse_from(args);
+            let model = resolve_cli_model("local/new-model:high", None, &cli, &catalog).unwrap();
+            let mut expected = template.clone();
+            expected.id = expected_id.into();
+            expected.name = expected_id.into();
+            assert_eq!(model.descriptor, expected);
+            assert_eq!(model.thinking, expected_thinking);
+            assert!(model.warning.is_some());
+            assert!(catalog.get("local", expected_id).is_none());
+        }
+
+        let settings_with_effort = Settings {
+            openai_reasoning: Some(phi_sdk::config::OpenAiReasoningConfig {
+                effort: Some(phi_sdk::config::OpenAiReasoningEffort::High),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let settings_with_off = Settings {
+            default_thinking_level: Some("off".into()),
+            ..Default::default()
+        };
+        let settings_with_switch = Settings {
+            default_thinking_level: Some("high".into()),
+            switches: Some(vec![crate::config::SwitchConfig {
+                name: crate::session::default_switch().to_string(),
+                thinking_level: Some("low".into()),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        let defaults = Settings::default();
+        for (model, flags, settings, reasoning, thinking) in [
+            ("local/new-model", &[][..], &defaults, true, Some("medium")),
+            (
+                "local/new-model",
+                &[][..],
+                &settings_with_off,
+                true,
+                Some("off"),
+            ),
+            (
+                "local/new-model",
+                &[][..],
+                &settings_with_switch,
+                true,
+                Some("low"),
+            ),
+            (
+                "local/new-model",
+                &["--thinking", "off"][..],
+                &defaults,
+                true,
+                Some("off"),
+            ),
+            ("local/alpha", &[][..], &defaults, true, None),
+            ("plain/new-model", &[][..], &defaults, false, None),
+            (
+                "plain/new-model:high",
+                &[][..],
+                &defaults,
+                true,
+                Some("high"),
+            ),
+            (
+                "plain/new-model",
+                &["--thinking", "high"][..],
+                &defaults,
+                true,
+                Some("high"),
+            ),
+            (
+                "plain/new-model",
+                &["--thinking", "off"][..],
+                &defaults,
+                false,
+                Some("off"),
+            ),
+            (
+                "responses/new-model",
+                &[][..],
+                &settings_with_effort,
+                true,
+                None,
+            ),
+            (
+                "local/new-model",
+                &[][..],
+                &settings_with_effort,
+                true,
+                Some("medium"),
+            ),
+        ] {
+            let cli = Cli::parse_from(
+                ["phi", "--model", model]
+                    .into_iter()
+                    .chain(flags.iter().copied()),
+            );
+            let (runtime, _) = EffectiveSwitch::startup(settings, &cli)
+                .with_cli_model(&cli, settings, &catalog, None)
+                .unwrap();
+            assert_eq!(runtime.descriptor.unwrap().reasoning, reasoning, "{model}");
+            assert_eq!(runtime.thinking_level.as_deref(), thinking, "{model}");
+        }
     }
 
     #[derive(Clone)]
@@ -1704,7 +2124,7 @@ pub(crate) mod tests {
             Cli::parse_from(["phi"]),
             Cli::parse_from(["phi", "--provider", "local", "--model", "test"]),
         ] {
-            let runtime = resolve_startup(
+            let (runtime, _) = resolve_startup(
                 &cli,
                 &configuration.settings,
                 &mut session,
@@ -1714,11 +2134,8 @@ pub(crate) mod tests {
             assert_eq!(session.current_switch, "default");
             assert_eq!(session.provider, "local");
             assert_eq!(session.model, "test");
-            assert_eq!(runtime.default_thinking_level.as_deref(), Some("low"));
-            assert_eq!(
-                runtime.mode_prompt_override.as_deref(),
-                Some("current instructions")
-            );
+            assert_eq!(runtime.0.thinking_level.as_deref(), Some("low"));
+            assert_eq!(runtime.0.prompt.as_deref(), Some("current instructions"));
             assert_eq!(serde_json::to_value(&session.transcript).unwrap(), history);
         }
         std::fs::remove_dir_all(root).unwrap();
@@ -1804,15 +2221,12 @@ pub(crate) mod tests {
                 (["--models", "local/t*", "--thinking", "high"], "high"),
                 (["--models", "local/t*", "--thinking", "invalid"], "low"),
                 (["--models", "missing*", "--model", "test"], "low"),
-                (
-                    ["--models", "missing*", "--model", "LOCAL/te*:high"],
-                    "high",
-                ),
+                (["--models", "missing*", "--model", "LOCAL/te:high"], "high"),
                 (["--model", "local/test:high", "--thinking", "off"], "off"),
             ] {
                 let cli = Cli::parse_from(["phi"].into_iter().chain(args));
                 let mut session = crate::session::new("local", "not-selected", 128_000, &root);
-                let resolved = resolve_startup(
+                let (resolved, _) = resolve_startup(
                     &cli,
                     &configuration.settings,
                     &mut session,
@@ -1820,21 +2234,13 @@ pub(crate) mod tests {
                 )
                 .unwrap();
                 assert_eq!(session.model, "test", "{args:?}");
+                assert!(session.entries.is_empty(), "{args:?}");
+                let options = configuration.build_options_for(&session, &resolved.0);
                 assert_eq!(
-                    resolved.default_thinking_level.as_deref(),
+                    options.phi.runtime_cfg.default_thinking_level.as_deref(),
                     Some(expected_thinking),
                     "{args:?}"
                 );
-                let mut build_configuration = configuration.clone();
-                build_configuration.cli = Arc::new(cli);
-                let options = build_configuration.initial_build_options(&session).unwrap();
-                assert_eq!(
-                    options.phi.runtime_cfg.default_thinking_level.as_deref(),
-                    Some(expected_thinking)
-                );
-                let runtime = EffectiveSwitch::from_runtime(&session, &resolved);
-                let next = configuration.new_session(&session, &runtime).unwrap();
-                assert_eq!(next.model, "test");
             }
             assert_eq!(
                 configuration.settings.default_model.as_deref(),
@@ -1844,36 +2250,6 @@ pub(crate) mod tests {
                 configuration.settings.default_thinking_level.as_deref(),
                 Some("medium")
             );
-            std::fs::remove_dir_all(root).unwrap();
-        }
-
-        #[test]
-        fn startup_selection_does_not_append_history() {
-            let (root, policy, _) = session_test_runtime();
-            let mut configuration = policy.configuration.snapshot();
-            configuration.settings.default_thinking_level = Some("low".into());
-            let mut session =
-                crate::session::new("local", "test", 128_000, &std::env::current_dir().unwrap());
-            resolve_startup(
-                &configuration.cli,
-                &configuration.settings,
-                &mut session,
-                &configuration.model_catalog,
-            )
-            .unwrap();
-            assert!(session.entries.is_empty());
-            configuration.settings.default_model = Some("test".into());
-            configuration.settings.default_thinking_level = Some("high".into());
-            let resumed = resolve_startup(
-                &configuration.cli,
-                &configuration.settings,
-                &mut session,
-                &configuration.model_catalog,
-            )
-            .unwrap();
-            assert_eq!(session.model, "test");
-            assert_eq!(resumed.default_thinking_level.as_deref(), Some("high"));
-            assert!(session.entries.is_empty());
             std::fs::remove_dir_all(root).unwrap();
         }
 
@@ -1931,14 +2307,14 @@ pub(crate) mod tests {
                     128_000,
                     &std::env::current_dir().unwrap(),
                 );
-                let startup = resolve_startup(
+                let (startup, _) = resolve_startup(
                     &configuration.cli,
                     &configuration.settings,
                     &mut session,
                     &configuration.model_catalog,
                 )
                 .unwrap();
-                assert_eq!(startup.default_thinking_level.as_deref(), Some("low"));
+                assert_eq!(startup.0.thinking_level.as_deref(), Some("low"));
                 let selected =
                     EffectiveSwitch::for_session_switch(&session, &configuration.settings)
                         .select(

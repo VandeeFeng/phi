@@ -1382,8 +1382,7 @@ mod tests {
             Termination::UserCancelThenInterrupt,
         ] {
             let phi = Phi::builder()
-                .provider("openai-codex")
-                .model("gpt-5.6-sol")
+                .model(crate::models::test_model("openai-codex", "gpt-5.6-sol"))
                 .no_tools(true)
                 .agent(crate::agents::AgentDefinition::new(
                     "probe", "inspect", "Inspect.",

@@ -1706,16 +1706,13 @@ async fn read_image_from_submitted_path() {
         offline: true,
     })
     .unwrap();
-    let phi = base.phi.clone().with_runtime_services(
-        base.phi
-            .runtime_services
-            .clone()
-            .model_catalog(Arc::new(catalog)),
-    );
+    let model = catalog.get("local", "test").unwrap();
     let instance = base
         .manager
         .register_agent(
-            phi.agent_instance_builder()
+            base.phi
+                .agent_instance_builder()
+                .model(model)
                 .working_dir(root.clone())
                 .build()
                 .await
@@ -1822,12 +1819,8 @@ async fn codemode_read_images_allow_continuation_and_replay() {
             offline: true,
         })
         .unwrap();
-        let mut phi = base.phi.clone().with_runtime_services(
-            base.phi
-                .runtime_services
-                .clone()
-                .model_catalog(Arc::new(catalog)),
-        );
+        let model = catalog.get("local", "test").unwrap();
+        let mut phi = base.phi.clone();
         phi.cfg.extensions.codemode.enabled = true;
         let (sender, mut requests) = tokio::sync::mpsc::unbounded_channel();
         let server = tokio::spawn(mock_provider(listener, sender, |request| {
@@ -1858,6 +1851,7 @@ async fn codemode_read_images_allow_continuation_and_replay() {
             .manager
             .register_agent(
                 phi.agent_instance_builder()
+                    .model(model)
                     .working_dir(root.clone())
                     .build()
                     .await

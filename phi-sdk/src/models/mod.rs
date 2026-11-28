@@ -3,14 +3,47 @@ mod schema;
 mod sources;
 mod update;
 
-pub(crate) use catalog::canonical_provider;
 pub use catalog::{
     CatalogDiagnostic, CatalogSnapshot, ModelCatalog, ModelCatalogOptions, ModelDiscoveryResult,
 };
+pub(crate) use catalog::{canonical_provider, validate_descriptor};
+pub use schema::{DEFAULT_CUSTOM_MODEL_CONTEXT_WINDOW, DEFAULT_CUSTOM_MODEL_MAX_TOKENS};
 pub use schema::{ModelCost, ModelCostTier, ModelDescriptor, ModelInput, ThinkingLevel};
 pub use update::{CatalogUpdateError, CatalogUpdateResult};
 
 use crate::config::RuntimeConfig;
+
+#[cfg(test)]
+pub(crate) fn test_model(provider: &str, id: &str) -> ModelDescriptor {
+    use crate::provider::ProviderApi;
+
+    let api = match provider {
+        "openai" => ProviderApi::OpenAiResponses,
+        "openai-codex" => ProviderApi::OpenAiCodexResponses,
+        _ => ProviderApi::OpenAiCompletions,
+    };
+    let reasoning = api == ProviderApi::OpenAiCodexResponses;
+    ModelDescriptor {
+        provider: provider.into(),
+        id: id.into(),
+        name: id.into(),
+        api,
+        reasoning,
+        input: vec![ModelInput::Text],
+        input_limits: None,
+        context_window: if reasoning {
+            272_000
+        } else {
+            DEFAULT_CUSTOM_MODEL_CONTEXT_WINDOW
+        },
+        max_output_tokens: if reasoning {
+            128_000
+        } else {
+            DEFAULT_CUSTOM_MODEL_MAX_TOKENS
+        },
+        cost: ModelCost::default(),
+    }
+}
 
 pub fn provider_model_ids(catalog: &ModelCatalog, provider: &str) -> Vec<String> {
     catalog.model_ids(provider)

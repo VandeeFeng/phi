@@ -52,53 +52,53 @@ async fn existing_in(directory: &Path) -> anyhow::Result<Option<GatewayEntry>> {
     }))
 }
 
-impl GatewayEntry {
-    async fn start<Host: phi_remote::RemoteHost>(
-        manager: &AgentManager,
-        host: impl Fn() -> Host,
-        port: Option<u16>,
-    ) -> anyhow::Result<Self> {
-        let directory = gateway_directory();
-        if let Some(view) = existing_in(&directory).await? {
-            return Ok(view);
-        }
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        let (service, registration, endpoint) = loop {
-            match gateway::start(
-                &directory,
-                manager.clone(),
-                host(),
-                web_directory().join("dist/public"),
-                port,
-            )
-            .await
-            {
-                Ok(started) => break started,
-                Err(error)
-                    if error
-                        .downcast_ref::<std::io::Error>()
-                        .is_some_and(|error| error.kind() == std::io::ErrorKind::WouldBlock) =>
-                {
-                    if let Some(service) = existing_in(&directory).await? {
-                        return Ok(service);
-                    }
-                    ensure!(
-                        tokio::time::Instant::now() < deadline,
-                        "another Phi process owns an unresponsive gateway"
-                    );
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-                Err(error) => return Err(error),
-            }
-        };
-        Ok(Self {
-            directory,
-            endpoint,
-            service: Some(service),
-            _registration: Some(registration),
-        })
+pub(crate) async fn start_service<Host: phi_remote::RemoteHost>(
+    manager: AgentManager,
+    host: impl Fn() -> Host,
+    port: Option<u16>,
+) -> anyhow::Result<GatewayEntry> {
+    let directory = gateway_directory();
+    if let Some(view) = existing_in(&directory).await? {
+        return Ok(view);
     }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let (service, registration, endpoint) = loop {
+        match gateway::start(
+            &directory,
+            manager.clone(),
+            host(),
+            web_directory().join("dist/public"),
+            port,
+        )
+        .await
+        {
+            Ok(started) => break started,
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|error| error.kind() == std::io::ErrorKind::WouldBlock) =>
+            {
+                if let Some(service) = existing_in(&directory).await? {
+                    return Ok(service);
+                }
+                ensure!(
+                    tokio::time::Instant::now() < deadline,
+                    "another Phi process owns an unresponsive gateway"
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    Ok(GatewayEntry {
+        directory,
+        endpoint,
+        service: Some(service),
+        _registration: Some(registration),
+    })
+}
 
+impl GatewayEntry {
     pub(crate) fn url(&self) -> &str {
         self.endpoint.browser_url()
     }
@@ -257,14 +257,6 @@ pub(crate) async fn manage(action: &super::GatewayCommand) -> anyhow::Result<()>
         }
     }
     Ok(())
-}
-
-pub(crate) async fn prepare<Host: phi_remote::RemoteHost>(
-    manager: AgentManager,
-    host: impl Fn() -> Host,
-    port: Option<u16>,
-) -> anyhow::Result<GatewayEntry> {
-    GatewayEntry::start(&manager, host, port).await
 }
 
 pub(crate) async fn run(service: &mut GatewayEntry) -> anyhow::Result<()> {

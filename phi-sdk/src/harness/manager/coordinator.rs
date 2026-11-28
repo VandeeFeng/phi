@@ -1249,8 +1249,7 @@ mod tests {
         })
         .unwrap();
         let phi = Phi::builder()
-            .provider("local")
-            .model("test")
+            .model(crate::models::test_model("local", "test"))
             .no_tools(true)
             .runtime_config(crate::config::RuntimeConfig {
                 custom_providers: std::collections::HashMap::from([(
@@ -2566,8 +2565,7 @@ mod tests {
         let catalog =
             std::sync::Arc::new(crate::models::ModelCatalog::for_test_model(descriptor).unwrap());
         Phi::builder()
-            .provider("openai-codex")
-            .model("gpt-5.6-sol")
+            .model(crate::models::test_model("openai-codex", "gpt-5.6-sol"))
             .no_tools(true)
             .agent(AgentDefinition::new(
                 "reviewer",
@@ -2735,7 +2733,8 @@ mod tests {
                 .is_err()
         );
         assert_eq!(manager.list().unwrap().len(), 1);
-        let unavailable = phi.clone().with_runtime_services(PhiRuntimeServices::new());
+        let mut unavailable = phi.clone();
+        std::sync::Arc::make_mut(&mut unavailable.model).context_window = 0;
         for _ in 0..=super::super::policy::MAX_CHILD_WORKERS_PER_PARENT {
             assert!(matches!(
                 manager

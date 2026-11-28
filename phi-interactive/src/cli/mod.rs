@@ -60,7 +60,6 @@ pub struct Cli {
     #[arg(
         long = "provider",
         value_name = "name",
-        requires = "model",
         help = "API provider (requires --model)"
     )]
     pub provider: Option<String>,
@@ -68,7 +67,7 @@ pub struct Cli {
     #[arg(
         long = "model",
         value_name = "pattern",
-        help = "Model ID or pattern, optionally provider/model and :thinking"
+        help = "Model ID or name substring, optionally provider/model and :thinking"
     )]
     pub model: Option<String>,
 
@@ -211,11 +210,20 @@ pub struct Cli {
     pub message: Vec<String>,
 }
 
-pub(crate) fn parse() -> Cli {
+pub(crate) fn parse() -> anyhow::Result<Cli> {
     let mut command = command_with_help();
     let mut matches = command.get_matches_mut();
-    Cli::from_arg_matches_mut(&mut matches)
-        .unwrap_or_else(|error| error.format(&mut command).exit())
+    let cli = Cli::from_arg_matches_mut(&mut matches)
+        .unwrap_or_else(|error| error.format(&mut command).exit());
+    if let Some(provider) = &cli.provider
+        && cli.model.is_none()
+    {
+        anyhow::bail!(
+            "--provider requires --model (for example: --provider {} --model <pattern>)",
+            provider.escape_debug()
+        );
+    }
+    Ok(cli)
 }
 
 fn command_with_help() -> clap::Command {

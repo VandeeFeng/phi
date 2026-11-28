@@ -64,12 +64,16 @@ impl TestDirectory {
     }
 
     fn command(&self) -> tokio::process::Command {
+        self.command_for("local/te:off")
+    }
+
+    fn command_for(&self, model: &str) -> tokio::process::Command {
         let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_phi"));
         command
             .args([
                 "--print",
                 "--model",
-                "local/te*:off",
+                model,
                 "--permission-mode",
                 "allow",
                 "--no-context-files",
@@ -197,7 +201,7 @@ end)"#,
 }
 
 #[tokio::test]
-async fn print_sends_cli_attachments_in_the_first_request() {
+async fn print_custom_model_inherits_attachment_support() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let directory = TestDirectory::new(
         listener.local_addr().unwrap(),
@@ -205,7 +209,7 @@ async fn print_sends_cli_attachments_in_the_first_request() {
     );
     let models_path = directory.0.join("config/models.json");
     let mut models: Value = serde_json::from_slice(&std::fs::read(&models_path).unwrap()).unwrap();
-    models["providers"]["local"]["models"]["test"]["input"] = json!(["text", "image"]);
+    models["providers"]["local"]["models"]["child"]["input"] = json!(["text", "image"]);
     std::fs::write(models_path, models.to_string()).unwrap();
     std::fs::write(
         directory.0.join("notes with spaces.md"),
@@ -216,8 +220,9 @@ async fn print_sends_cli_attachments_in_the_first_request() {
     image::RgbImage::new(2, 1)
         .save_with_format(&image, image::ImageFormat::Bmp)
         .unwrap();
+    let model = "vendor/new-model:invalid";
     let child = directory
-        .command()
+        .command_for(&format!("LOCAL/{model}"))
         .args([
             "@~/notes with spaces.md",
             &format!("@{}", image.display()),
@@ -228,7 +233,7 @@ async fn print_sends_cli_attachments_in_the_first_request() {
     let served = tokio::spawn(async move {
         let (mut connection, _) = listener.accept().await.unwrap();
         let request = read_request(&mut connection).await;
-        let chunk = json!({"id":"completion","model":"test","choices":[{"delta":{"content":"attachments received"},"finish_reason":"stop"}]});
+        let chunk = json!({"id":"completion","model":model,"choices":[{"delta":{"content":"attachments received"},"finish_reason":"stop"}]});
         let body = format!("data: {chunk}\n\ndata: [DONE]\n\n");
         connection.write_all(format!("HTTP/1.1 {HTTP_STATUS_OK}\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
         request
@@ -237,13 +242,12 @@ async fn print_sends_cli_attachments_in_the_first_request() {
         .await
         .unwrap()
         .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("Using custom model id."), "{stderr}");
     assert!(String::from_utf8_lossy(&output.stdout).contains("attachments received"));
     let request = served.await.unwrap();
+    assert_eq!(request["model"], model);
     let user = request["messages"]
         .as_array()
         .unwrap()
@@ -318,6 +322,63 @@ async fn print_applies_cli_tool_selection_and_exclusion() {
 }
 
 #[tokio::test]
+async fn print_model_ambiguity_uses_configured_credentials() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let directory = TestDirectory::new(
+        listener.local_addr().unwrap(),
+        json!({"memory":{"enabled":false}}),
+    );
+    let path = directory.0.join("config/models.json");
+    let mut catalog: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let credential = uuid::Uuid::new_v4().to_string();
+    catalog["providers"]["local"]["apiKey"] = json!(credential);
+    std::fs::write(path, catalog.to_string()).unwrap();
+
+    let ambiguous = directory
+        .command_for("test")
+        .args(["--api-key", &credential])
+        .output()
+        .await
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&ambiguous.stderr);
+    assert!(!ambiguous.status.success());
+    assert!(
+        stderr.contains("ambiguous across providers")
+            && stderr.contains("--api-key does not choose a provider"),
+        "{stderr}"
+    );
+    assert!(ambiguous.stdout.is_empty());
+
+    let child = directory
+        .command_for("test")
+        .args(["--no-tools", "--no-session"])
+        .spawn()
+        .unwrap();
+    let request = tokio::time::timeout(PROCESS_TIMEOUT, async {
+        let (mut connection, _) = listener.accept().await.unwrap();
+        let request = read_request(&mut connection).await;
+        connection
+            .write_all(
+                b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        request
+    })
+    .await
+    .unwrap();
+    assert_eq!(request["model"], "test");
+    assert!(
+        !tokio::time::timeout(PROCESS_TIMEOUT, child.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap()
+            .status
+            .success()
+    );
+}
+
+#[tokio::test]
 async fn print_requires_model_with_explicit_provider() {
     let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_phi"))
         .args([
@@ -330,11 +391,13 @@ async fn print_requires_model_with_explicit_provider() {
         .output()
         .await
         .unwrap();
-    assert_eq!(output.status.code(), Some(2));
     assert!(output.stdout.is_empty());
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("required arguments were not provided"));
-    assert!(stderr.contains("--model <pattern>"));
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert_eq!(
+        stderr.trim_end(),
+        "Error: --provider requires --model (for example: --provider chatgpt --model <pattern>)"
+    );
 }
 
 #[tokio::test]

@@ -1521,8 +1521,10 @@ mod tests {
             cost: ModelCost::default(),
         };
         crate::Phi::builder()
-            .provider("unused-agent-provider")
-            .model("unused-agent-model")
+            .model(crate::models::test_model(
+                "unused-agent-provider",
+                "unused-agent-model",
+            ))
             .max_tokens(0)
             .temperature(f64::NAN)
             .no_context_files(true)

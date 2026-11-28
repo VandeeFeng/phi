@@ -842,8 +842,7 @@ async fn test_client_with_agent_options(no_tools: bool) -> AgentInstanceState {
     let mut context = crate::context::load(true);
     context.agent_catalog = AgentCatalog::new(vec![agent]);
     Phi::builder()
-        .provider("openai-codex")
-        .model("gpt-5.6-sol")
+        .model(crate::models::test_model("openai-codex", "gpt-5.6-sol"))
         .context(context)
         .no_tools(no_tools)
         .build()
@@ -856,29 +855,26 @@ async fn test_client_with_agent_options(no_tools: bool) -> AgentInstanceState {
 }
 
 #[tokio::test]
-async fn instance_build_reports_unknown_model_structurally() {
-    let phi = Phi::builder()
-        .provider("openai-codex")
-        .model("gpt-5.6-sol")
+async fn instance_accepts_unregistered_model_descriptor() {
+    let model = crate::models::test_model("openai-codex", "custom-model");
+    let state = Phi::builder()
+        .model(model.clone())
         .no_tools(true)
         .build()
-        .unwrap();
+        .unwrap()
+        .prepare_agent_instance()
+        .await
+        .unwrap()
+        .into_state();
 
-    let result = phi
-        .with_runtime_services(test_services())
-        .agent_instance_builder()
-        .model("missing-model")
-        .build()
-        .await;
-    let Err(error) = result else {
-        panic!("unknown model unexpectedly prepared an Agent Instance");
-    };
-
-    assert!(matches!(
-        error,
-        AgentInstanceBuildError::UnknownModel { provider, model }
-            if provider == "openai-codex" && model == "missing-model"
-    ));
+    assert_eq!(state.generation.descriptor, model);
+    assert!(
+        state
+            .generation
+            .catalog
+            .get(&model.provider, &model.id)
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -893,8 +889,7 @@ async fn reused_factory_preserves_independent_permission_routing() {
         )
         .interactive(true);
     let phi = Phi::builder()
-        .provider("openai-codex")
-        .model("gpt-5.6-sol")
+        .model(crate::models::test_model("openai-codex", "gpt-5.6-sol"))
         .context(crate::context::load(true))
         .no_tools(true)
         .runtime_services(services.clone())
@@ -906,13 +901,13 @@ async fn reused_factory_preserves_independent_permission_routing() {
     let other_permission = second.generation.resources.permission().clone();
     let discarded = phi.prepare_agent_instance().await.unwrap();
     drop(discarded);
-    assert!(
+    assert!(matches!(
         phi.agent_instance_builder()
-            .model("missing-model")
+            .model(crate::models::test_model("openai", "unrelated"))
             .build()
-            .await
-            .is_err()
-    );
+            .await,
+        Err(AgentInstanceBuildError::InvalidOption { field: "model", .. })
+    ));
 
     let other_task = tokio::spawn(async move {
         other_permission
@@ -1005,8 +1000,7 @@ async fn reused_factory_isolates_live_grants_from_other_candidates_and_seeds() {
             .interactive(interactive);
         services.allow_session_tool("read", "seed.txt");
         let phi = Phi::builder()
-            .provider("openai-codex")
-            .model("gpt-5.6-sol")
+            .model(crate::models::test_model("openai-codex", "gpt-5.6-sol"))
             .context(crate::context::load(true))
             .no_tools(true)
             .runtime_services(services.clone())
@@ -1127,8 +1121,7 @@ register_tool("starts", { description = "starts", handler = function() return st
         .unwrap(),
     );
     let phi = Phi::builder()
-        .provider("openai-codex")
-        .model("gpt-5.6-sol")
+        .model(crate::models::test_model("openai-codex", "gpt-5.6-sol"))
         .context(crate::context::load(true))
         .no_tools(true)
         .runtime_services(services.sandbox(sandbox))
@@ -1233,8 +1226,7 @@ async fn parent_abort_preserves_child_scoped_permission_interaction() {
         .model_catalog(test_model_catalog())
         .interactive(true);
     let mut client = Phi::builder()
-        .provider("openai-codex")
-        .model("gpt-5.6-sol")
+        .model(crate::models::test_model("openai-codex", "gpt-5.6-sol"))
         .no_tools(true)
         .build()
         .unwrap()

@@ -311,8 +311,7 @@ mod control_policy_tests {
             vec![noop().with_id("duplicate"), noop().with_id("duplicate")],
         ] {
             let result = crate::Phi::builder()
-                .provider("openai")
-                .model("test")
+                .model(crate::models::test_model("openai", "test"))
                 .context(crate::context::load(true))
                 .hooks(hooks)
                 .build();

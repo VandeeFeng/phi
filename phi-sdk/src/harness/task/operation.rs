@@ -491,8 +491,7 @@ mod tests {
             })
             .unwrap();
             let phi = Phi::builder()
-                .provider("openai-codex")
-                .model("test")
+                .model(crate::models::test_model("openai-codex", "test"))
                 .no_tools(true)
                 .agent(crate::agent::custom::AgentDefinition::new(
                     "reviewer",

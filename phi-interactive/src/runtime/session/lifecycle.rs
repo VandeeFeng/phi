@@ -10,7 +10,7 @@ use phi_sdk::agent_manager::{AgentFinalizationStatus, AgentManager};
 use phi_sdk::lifecycle::{SessionEndEvent, SessionEndReason, SessionStartReason};
 use tokio::sync::{Notify, broadcast, watch};
 
-use crate::runtime::preparation::{BranchNavigation, RuntimeConfiguration};
+use crate::runtime::preparation::{BranchNavigation, RuntimeConfiguration, StartupSelection};
 use crate::session::{Session, storage};
 
 #[cfg(test)]
@@ -1192,7 +1192,7 @@ impl SessionActivation {
         session: Session,
         persist: bool,
     ) -> anyhow::Result<Arc<AgentSession>> {
-        self.start_from_session(session, persist, None).await
+        self.start_from_session(session, persist, None, None).await
     }
 
     pub(crate) async fn start_from_session(
@@ -1200,8 +1200,9 @@ impl SessionActivation {
         session: Session,
         persist: bool,
         lock: Option<crate::session::storage::SessionLock>,
+        startup: Option<StartupSelection>,
     ) -> anyhow::Result<Arc<AgentSession>> {
-        self.prepare_from_session(session, persist, lock)
+        self.prepare_from_session(session, persist, lock, startup)
             .await?
             .start()
             .await
@@ -1212,10 +1213,11 @@ impl SessionActivation {
         session: Session,
         persist: bool,
         lock: Option<crate::session::storage::SessionLock>,
+        startup: Option<StartupSelection>,
     ) -> anyhow::Result<PreparedSession> {
         let prepared = self
             .configuration
-            .prepare_initial_runtime(&self.preparation, &session)
+            .prepare_initial_runtime(&self.preparation, &session, startup)
             .await?;
         Ok(PreparedSession::new(
             self.sessions.clone(),

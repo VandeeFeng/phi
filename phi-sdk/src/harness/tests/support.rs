@@ -141,8 +141,7 @@ pub(in crate::harness) async fn instance_for_provider(
         .unwrap(),
     );
     let phi = Phi::builder()
-        .provider("local")
-        .model("test")
+        .model(crate::models::test_model("local", "test"))
         .context(crate::context::load(true))
         .runtime_config(RuntimeConfig {
             custom_providers: catalog.custom_providers().into_iter().collect(),

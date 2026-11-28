@@ -45,8 +45,7 @@ async fn test_prepare_agent_instance_with_transcript(
     delegated_child: bool,
 ) -> AgentInstanceCandidate {
     let phi = Phi::builder()
-        .provider("openai-codex")
-        .model("gpt-5.6-sol")
+        .model(crate::models::test_model("openai-codex", "gpt-5.6-sol"))
         .no_tools(true)
         .build()
         .unwrap()

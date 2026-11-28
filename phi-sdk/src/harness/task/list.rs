@@ -782,8 +782,7 @@ mod tests {
             cost: ModelCost::default(),
         };
         Phi::builder()
-            .provider("openai-codex")
-            .model("gpt-5.6-sol")
+            .model(crate::models::test_model("openai-codex", "gpt-5.6-sol"))
             .no_tools(true)
             .agent(crate::agent::custom::AgentDefinition::new(
                 "reviewer",

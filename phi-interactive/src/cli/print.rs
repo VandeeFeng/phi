@@ -19,9 +19,10 @@ pub(crate) async fn run_print(
     prompt: TurnPrompt,
     persist: bool,
     lock: Option<session::storage::SessionLock>,
+    startup: Option<crate::runtime::preparation::StartupSelection>,
 ) -> anyhow::Result<String> {
     let agent = workflows
-        .start_from_session(session.clone(), persist, lock)
+        .start_from_session(session.clone(), persist, lock, startup)
         .await?;
     query_text(&agent, &sessions, prompt).await
 }

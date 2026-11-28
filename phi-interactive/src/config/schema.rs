@@ -526,19 +526,8 @@ impl Settings {
             .with_path_rules(whitelist, blacklist)
     }
 
-    pub fn resolve_model_context_window(
-        &self,
-        catalog: &phi_sdk::models::ModelCatalog,
-        provider: &str,
-        model: &str,
-    ) -> anyhow::Result<u64> {
-        if provider.is_empty() || model.is_empty() {
-            return Ok(self.context_window.unwrap_or(128_000));
-        }
-        let descriptor = catalog
-            .get(provider, model)
-            .ok_or_else(|| anyhow::anyhow!("unknown model {provider}/{model}"))?;
-        Ok(self.context_window.unwrap_or(descriptor.context_window))
+    pub fn resolve_model_context_window(&self, model: &phi_sdk::models::ModelDescriptor) -> u64 {
+        self.context_window.unwrap_or(model.context_window)
     }
 
     pub fn resolve_reserve_tokens(&self) -> u64 {
@@ -756,10 +745,9 @@ mod tests {
         })
         .unwrap();
 
+        let model = catalog.get("local", "test").unwrap();
         assert_eq!(
-            Settings::default()
-                .resolve_model_context_window(&catalog, "local", "test")
-                .unwrap(),
+            Settings::default().resolve_model_context_window(&model),
             128_000
         );
         assert_eq!(
@@ -767,8 +755,7 @@ mod tests {
                 context_window: Some(42_000),
                 ..Settings::default()
             }
-            .resolve_model_context_window(&catalog, "local", "test")
-            .unwrap(),
+            .resolve_model_context_window(&model),
             42_000
         );
         std::fs::remove_dir_all(root).unwrap();

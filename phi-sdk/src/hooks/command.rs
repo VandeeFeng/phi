@@ -384,8 +384,7 @@ mod tests {
 
     fn factory(hooks: serde_json::Value, permission: PermissionConfig) -> Phi {
         Phi::builder()
-            .provider("openai")
-            .model("test")
+            .model(crate::models::test_model("openai", "test"))
             .context(crate::context::load(true))
             .command_hooks(serde_json::from_value(hooks).unwrap())
             .build()

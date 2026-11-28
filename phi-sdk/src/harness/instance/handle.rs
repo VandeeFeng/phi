@@ -1209,8 +1209,8 @@ impl<'a> Query<'a> {
         }
     }
 
-    pub fn model(mut self, model: impl Into<String>) -> Self {
-        self.options.model = Some(model.into());
+    pub fn model(mut self, model: crate::models::ModelDescriptor) -> Self {
+        self.options.model = Some(model);
         self
     }
 

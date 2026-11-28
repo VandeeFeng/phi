@@ -74,8 +74,8 @@ impl<'a> AgentInstanceBuilder<'a> {
         self
     }
 
-    pub fn model(mut self, model: impl Into<String>) -> Self {
-        self.options.model = Some(model.into());
+    pub fn model(mut self, model: crate::models::ModelDescriptor) -> Self {
+        self.options.model = Some(model);
         self
     }
 
@@ -129,7 +129,7 @@ mod delegated_child_tests {
     #[test]
     fn rejects_empty_instance_model_with_typed_error() {
         let options = AgentInstanceOptions {
-            model: Some("  ".to_string()),
+            model: Some(crate::models::test_model("openai-codex", "  ")),
             ..AgentInstanceOptions::default()
         };
 
@@ -142,8 +142,7 @@ mod delegated_child_tests {
     #[test]
     fn delegated_child_denies_tape_mutation_idempotently() {
         let phi = Phi::builder()
-            .provider("openai-codex")
-            .model("gpt-5.6-sol")
+            .model(crate::models::test_model("openai-codex", "gpt-5.6-sol"))
             .no_tools(true)
             .build()
             .unwrap();
@@ -225,7 +224,7 @@ pub struct DirectedDelegation {
 
 #[derive(Debug, Clone, Default)]
 pub struct AgentInstanceOptions {
-    pub model: Option<String>,
+    pub model: Option<crate::models::ModelDescriptor>,
     pub agent_mode: Option<crate::config::AgentMode>,
     pub mode_prompt_override: Option<String>,
     pub tool_policy: ToolPolicy,
@@ -237,7 +236,7 @@ impl AgentInstanceOptions {
         if self
             .model
             .as_ref()
-            .is_some_and(|model| model.trim().is_empty())
+            .is_some_and(|model| model.id.trim().is_empty())
         {
             return Err(AgentInstanceBuildError::InvalidOption {
                 field: "model",
@@ -262,14 +261,6 @@ pub enum AgentInstanceBuildError {
         #[source]
         source: anyhow::Error,
     },
-    #[error("failed to resolve model catalog for provider `{provider}`: {source}")]
-    ModelCatalog {
-        provider: String,
-        #[source]
-        source: anyhow::Error,
-    },
-    #[error("unknown model `{provider}/{model}`")]
-    UnknownModel { provider: String, model: String },
     #[error("model `{provider}/{model}` is incompatible with the provider runtime: {source}")]
     ModelConfiguration {
         provider: String,

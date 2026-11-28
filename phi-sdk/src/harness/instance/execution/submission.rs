@@ -1037,8 +1037,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("phi-child-memory-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
         let phi = Phi::builder()
-            .provider("openai-codex")
-            .model("gpt-5.6-sol")
+            .model(crate::models::test_model("openai-codex", "gpt-5.6-sol"))
             .runtime_config(RuntimeConfig {
                 extensions: crate::extension::ExtensionConfig {
                     memory: Some(crate::extension::memory::MemoryConfig {

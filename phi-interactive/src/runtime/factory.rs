@@ -26,6 +26,7 @@ pub(crate) struct AgentInstanceBuildOptions {
     task_list_id: Option<String>,
     task_list: Option<Option<phi_sdk::tasks::TaskListBinding>>,
     permission_allowlist: Vec<(String, String)>,
+    pub(super) model_descriptor: Option<phi_sdk::models::ModelDescriptor>,
     pub(super) resource_settings: Option<Arc<Settings>>,
     pub(super) settings_manager: Option<crate::config::SettingsManager>,
     pub(super) resource_policy: Option<Arc<crate::resources::ResourcePolicy>>,
@@ -46,6 +47,7 @@ impl AgentInstanceBuildOptions {
             task_list_id: session.task_list_id.as_ref().map(ToString::to_string),
             task_list: None,
             permission_allowlist: Self::permission_allowlist(session),
+            model_descriptor: None,
             resource_settings: None,
             settings_manager: None,
             resource_policy: None,
@@ -223,6 +225,16 @@ impl AgentRuntime {
         self.resources.model_catalog.clone()
     }
 
+    pub(super) fn model_descriptor(&self) -> &phi_sdk::models::ModelDescriptor {
+        self.phi.model()
+    }
+
+    fn retained_model(&self, session: &Session) -> Option<phi_sdk::models::ModelDescriptor> {
+        let model = self.model_descriptor();
+        (model.provider == session.provider.as_str() && model.id == session.model.as_str())
+            .then(|| model.clone())
+    }
+
     pub(super) fn runtime_config(&self) -> RuntimeConfig {
         self.mcp_intent.runtime_cfg.clone()
     }
@@ -339,7 +351,17 @@ impl AgentRuntime {
         &self,
         session: &Session,
     ) -> anyhow::Result<PreparedAgentRuntime> {
+        self.prepare_replacement_with(session, self.retained_model(session))
+            .await
+    }
+
+    async fn prepare_replacement_with(
+        &self,
+        session: &Session,
+        descriptor: Option<phi_sdk::models::ModelDescriptor>,
+    ) -> anyhow::Result<PreparedAgentRuntime> {
         let mut instance = AgentInstanceBuildOptions::from_session(session);
+        instance.model_descriptor = descriptor;
         instance.team_capability = self.team_capability;
         instance.resource_settings = self.source_settings.clone();
         let resources = self
@@ -354,12 +376,13 @@ impl AgentRuntime {
         runtime_config: RuntimeConfig,
         catalog: Arc<phi_sdk::models::ModelCatalog>,
         source_settings: Arc<Settings>,
+        descriptor: Option<phi_sdk::models::ModelDescriptor>,
     ) -> anyhow::Result<PreparedAgentRuntime> {
         let mut runtime = self.clone();
         runtime.source_settings = Some(source_settings);
         Arc::make_mut(&mut runtime.mcp_intent).runtime_cfg = runtime_config;
         runtime.resources.model_catalog = catalog;
-        runtime.prepare_replacement(session).await
+        runtime.prepare_replacement_with(session, descriptor).await
     }
 
     pub(super) async fn prepare_child(
@@ -386,6 +409,7 @@ impl AgentRuntime {
         }
         .mcp_manager(self.resources.mcp_manager.clone());
         let mut instance = AgentInstanceBuildOptions::for_child(session, task_list);
+        instance.model_descriptor = self.retained_model(session);
         instance.resource_settings = self.source_settings.clone();
         instance.subagent_preparation = Some(Arc::new(policy));
         let resources = resources.isolated_session(&instance.permission_allowlist);
@@ -944,11 +968,23 @@ impl AgentRuntimeFactory {
         let compact_enabled = options.phi.runtime_cfg.resolve_compact_enabled();
         let background_required = options.phi.runtime_cfg.agent_background;
         let thinking_level = options.phi.runtime_cfg.default_thinking_level.clone();
-        let supported_thinking_levels = resources
-            .model_catalog
-            .get(&options.phi.provider, &options.phi.model)
-            .map(|descriptor| descriptor.supported_thinking_levels())
-            .unwrap_or_default();
+        let model = options
+            .instance
+            .model_descriptor
+            .take()
+            .or_else(|| {
+                resources
+                    .model_catalog
+                    .get(options.phi.provider, options.phi.model)
+            })
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "unknown model {}/{}",
+                    options.phi.provider,
+                    options.phi.model
+                )
+            })?;
+        let supported_thinking_levels = model.supported_thinking_levels();
         let source_settings = options.instance.resource_settings.clone();
         let settings_manager = options.instance.settings_manager.clone();
         let hook_trust = settings_manager
@@ -989,8 +1025,7 @@ impl AgentRuntimeFactory {
         let workflow_requested = workflow_enabled && options.phi.cli.workflow;
         let tools = workflow_enabled.then(|| workflow_tool.declaration(generation_id.clone()));
         let mut builder = Phi::builder()
-            .provider(options.phi.provider.to_string())
-            .model(options.phi.model.to_string())
+            .model(model)
             .runtime_config(options.phi.runtime_cfg)
             .context(options.phi.context)
             .hooks(prompt_hooks)

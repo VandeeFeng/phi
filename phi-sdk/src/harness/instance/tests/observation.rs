@@ -104,8 +104,7 @@ async fn quiescence_waits_for_preparing_descendants() {
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     let phi = Phi::builder()
-        .provider("openai-codex")
-        .model("gpt-5.6-sol")
+        .model(crate::models::test_model("openai-codex", "gpt-5.6-sol"))
         .no_tools(true)
         .hooks(vec![Hook::user_prompt_submit({
             let entered = entered.clone();
@@ -513,8 +512,7 @@ async fn retains_interaction_until_a_handle_responds() {
         .model_catalog(test_catalog())
         .interactive(true);
     let state = Phi::builder()
-        .provider("openai-codex")
-        .model("gpt-5.6-sol")
+        .model(crate::models::test_model("openai-codex", "gpt-5.6-sol"))
         .no_tools(true)
         .build()
         .unwrap()
