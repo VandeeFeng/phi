@@ -4,14 +4,16 @@ use std::sync::Arc;
 
 use phi_sdk::config::RuntimeConfig;
 use phi_sdk::context::ContextFiles;
-use phi_sdk::extension::{ExtensionRuntime, ExtensionSources};
+use phi_sdk::extension::{ExtensionHookPolicy, ExtensionRuntime, ExtensionSources};
+use phi_sdk::lifecycle::ResourcesDiscoverReason;
+use phi_sdk::models::ModelCatalog;
 use phi_sdk::permission::PermissionConfig;
 use phi_sdk::sandbox::Sandbox;
 use phi_sdk::transcript::Transcript;
 use phi_sdk::{AgentInstanceCandidate, Phi, PhiRuntimeServices};
 
 use crate::cli::Cli;
-use crate::config::Settings;
+use crate::config::{HookTrust, Settings, SettingsManager};
 use crate::session::Session;
 
 use super::subagents::ChildRuntimePolicy;
@@ -100,13 +102,37 @@ impl AgentInstanceBuildOptions {
     }
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct AgentBuildOptions {
+    pub(crate) no_tools: bool,
+    pub(crate) workflow: bool,
+    pub(crate) codemode: Option<phi_sdk::config::CodemodeConfig>,
+    pub(crate) max_tokens: Option<u64>,
+    pub(crate) temperature: Option<f64>,
+}
+
+impl AgentBuildOptions {
+    pub(crate) fn from_cli(cli: &Cli, settings: &Settings) -> Self {
+        Self {
+            no_tools: cli.resolve_no_tools(settings),
+            workflow: cli.workflow || settings.agent.workflow.unwrap_or(false),
+            codemode: cli.codemode.then(|| phi_sdk::config::CodemodeConfig {
+                enabled: true,
+                ..settings.codemode.clone().unwrap_or_default()
+            }),
+            max_tokens: cli.resolve_max_tokens(settings),
+            temperature: cli.temperature.map(|temp| temp.clamp(0.0, 2.0)),
+        }
+    }
+}
+
 pub(crate) struct PhiBuildOptions<'a> {
     pub(crate) cli: &'a Cli,
     pub(crate) provider: &'a str,
     pub(crate) model: &'a str,
     pub(crate) runtime_cfg: RuntimeConfig,
     pub(crate) context: ContextFiles,
-    pub(crate) agent_options: crate::AgentBuildOptions,
+    pub(crate) agent_options: AgentBuildOptions,
     pub(crate) hooks: Vec<phi_sdk::hooks::Hook>,
 }
 
@@ -386,7 +412,7 @@ impl AgentRuntime {
                     model: &session.model,
                     runtime_cfg: intent.runtime_cfg,
                     context: intent.context,
-                    agent_options: crate::AgentBuildOptions {
+                    agent_options: AgentBuildOptions {
                         workflow: intent.workflow,
                         ..Default::default()
                     },
@@ -447,7 +473,7 @@ impl RuntimeResources {
         )
     }
 
-    pub(crate) fn with_policy(
+    fn with_policy(
         sdk: PhiRuntimeServices,
         extensions: Arc<ExtensionRuntime>,
         model_catalog: Arc<phi_sdk::models::ModelCatalog>,
@@ -475,6 +501,7 @@ impl RuntimeResources {
         Ok(self)
     }
 
+    #[cfg(test)]
     pub(crate) fn extension_load_failed(mut self, failed: bool) -> Self {
         self.extension_load_failed = failed;
         self
@@ -485,6 +512,35 @@ impl RuntimeResources {
         self.extension_sources = ExtensionSources::capture(paths.clone()).unwrap();
         self.extension_paths = paths;
         self
+    }
+
+    pub(crate) fn create_mcp_manager(
+        &self,
+        cli: &Cli,
+        settings: &Settings,
+    ) -> Option<phi_sdk::extension::mcp::McpClientManager> {
+        if !settings.mcp_enabled() {
+            return None;
+        }
+        let servers = settings.mcp_servers.as_ref()?;
+        Some(
+            phi_sdk::extension::mcp::McpClientManager::load_with_settings(
+                servers,
+                settings.mcp_settings.clone().unwrap_or_default(),
+            )
+            .with_execution_environment(
+                self.sandbox.clone(),
+                crate::security::mcp_transport_policy(cli),
+            ),
+        )
+    }
+
+    pub(super) async fn with_started_mcp(self, cli: &Cli, settings: &Settings) -> Self {
+        let manager = self.create_mcp_manager(cli, settings);
+        if let Some(manager) = &manager {
+            manager.start().await;
+        }
+        self.mcp_manager(manager)
     }
 
     pub(crate) fn mcp_manager(
@@ -515,9 +571,70 @@ pub(crate) struct AgentRuntimeFactory {
 }
 
 impl AgentRuntimeFactory {
-    pub(crate) fn validate_hook_trust(
+    pub(crate) async fn startup_resources(
+        cli: &Cli,
+        settings: &Settings,
+        settings_manager: &SettingsManager,
+        catalog: Arc<ModelCatalog>,
         working_dir: &std::path::Path,
-        trust: Option<crate::config::HookTrust>,
+        hook_trust: Option<HookTrust>,
+    ) -> anyhow::Result<(RuntimeResources, Vec<String>)> {
+        let mut resources = Self::resource_defaults_with_policy(
+            cli,
+            settings,
+            catalog,
+            working_dir,
+            settings_manager.resource_policy_for(working_dir)?,
+        )?;
+        let hook_policy = match hook_trust {
+            Some(HookTrust::Disabled) => ExtensionHookPolicy::Disabled,
+            _ => ExtensionHookPolicy::Enabled,
+        };
+        let mut warnings = Vec::new();
+        match ExtensionRuntime::try_load_with_paths_and_services(
+            resources.extension_paths.clone(),
+            Self::extension_runtime_services(&resources.sdk, resources.sandbox.clone())
+                .hook_policy(hook_policy),
+        ) {
+            Ok(extensions) => {
+                resources.extension_sources = extensions.sources();
+                resources.extensions = Arc::new(extensions);
+            }
+            Err(error) => {
+                resources.extension_load_failed = true;
+                warnings.push(format!("phi extension load failed: {error}"));
+            }
+        }
+        Self::validate_hook_trust(
+            working_dir,
+            hook_trust,
+            cli,
+            Some(settings),
+            &resources.extensions,
+        )?;
+        resources
+            .extensions
+            .discover_resources_for(ResourcesDiscoverReason::Startup, working_dir)
+            .await;
+        warnings.extend(
+            crate::resources::prompts::skills::initialize_builtin_links(
+                &phi_sdk::extension::builtin_skills(&RuntimeConfig::from(settings)),
+            )
+            .into_iter()
+            .map(|diagnostic| {
+                crate::resources::format_diagnostic(
+                    "Skill conflicts",
+                    &diagnostic.path,
+                    &diagnostic.message,
+                )
+            }),
+        );
+        Ok((resources, warnings))
+    }
+
+    fn validate_hook_trust(
+        working_dir: &std::path::Path,
+        trust: Option<HookTrust>,
         cli: &Cli,
         settings: Option<&Settings>,
         extensions: &ExtensionRuntime,
@@ -541,7 +658,7 @@ impl AgentRuntimeFactory {
         Self { defaults }
     }
 
-    pub(crate) fn extension_runtime_services(
+    fn extension_runtime_services(
         runtime_services: &PhiRuntimeServices,
         sandbox: Sandbox,
     ) -> phi_sdk::extension::ExtensionRuntimeServices {
@@ -590,9 +707,8 @@ impl AgentRuntimeFactory {
         policy: Arc<crate::resources::ResourcePolicy>,
     ) -> anyhow::Result<RuntimeResources> {
         let sandbox = crate::security::execution_sandbox(cli, settings, working_dir)?;
-        let services = Self::permission_services(cli, settings, working_dir)?
-            .interactive(!cli.print)
-            .model_catalog(catalog.clone());
+        let services =
+            Self::permission_services(cli, settings, working_dir)?.model_catalog(catalog.clone());
         let extension_paths = policy.extension_paths();
         Ok(RuntimeResources::with_policy(
             services,
@@ -604,25 +720,7 @@ impl AgentRuntimeFactory {
         ))
     }
 
-    pub(crate) fn mcp_manager(
-        cli: &Cli,
-        settings: &Settings,
-        sandbox: Sandbox,
-    ) -> Option<phi_sdk::extension::mcp::McpClientManager> {
-        if !settings.mcp_enabled() {
-            return None;
-        }
-        let servers = settings.mcp_servers.as_ref()?;
-        Some(
-            phi_sdk::extension::mcp::McpClientManager::load_with_settings(
-                servers,
-                settings.mcp_settings.clone().unwrap_or_default(),
-            )
-            .with_execution_environment(sandbox, crate::security::mcp_transport_policy(cli)),
-        )
-    }
-
-    pub(crate) fn permission_services(
+    fn permission_services(
         cli: &Cli,
         settings: &Settings,
         working_dir: &std::path::Path,
@@ -633,10 +731,10 @@ impl AgentRuntimeFactory {
             .map(PermissionConfig::try_from_value)
             .transpose()?
             .unwrap_or_default();
-        permission_config.mode = crate::resolve_mode(cli, &permission_config);
+        permission_config.mode = cli.resolve_permission_mode(permission_config.mode);
         Ok(PhiRuntimeServices::new()
             .permission_policy(permission_config, Some(working_dir.to_path_buf()))
-            .interactive(true))
+            .interactive(!cli.print))
     }
 
     pub(crate) async fn prepare(

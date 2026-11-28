@@ -23,6 +23,20 @@ pub(crate) async fn existing() -> anyhow::Result<Option<GatewayEntry>> {
     existing_in(&gateway_directory()).await
 }
 
+pub(crate) async fn open_client(startup_dir: &Path) -> anyhow::Result<()> {
+    let view = existing()
+        .await?
+        .context("Gateway is not running; start phi gateway first")?;
+    println!("Phi web: {}", view.url());
+    select_session(&view.client()?, None, startup_dir).await?;
+    if needs_setup() {
+        setup_web()?;
+    } else {
+        open_browser(view.url().to_owned()).await;
+    }
+    Ok(())
+}
+
 async fn existing_in(directory: &Path) -> anyhow::Result<Option<GatewayEntry>> {
     let Some(endpoint) = gateway::discover(directory)? else {
         return Ok(None);
@@ -248,12 +262,8 @@ pub(crate) async fn manage(action: &super::GatewayCommand) -> anyhow::Result<()>
 pub(crate) async fn prepare<Host: phi_remote::RemoteHost>(
     manager: AgentManager,
     host: impl Fn() -> Host,
-    cli: &super::Cli,
+    port: Option<u16>,
 ) -> anyhow::Result<GatewayEntry> {
-    let port = match cli.command {
-        Some(super::Command::Gateway { port, .. }) => port,
-        _ => None,
-    };
     GatewayEntry::start(&manager, host, port).await
 }
 

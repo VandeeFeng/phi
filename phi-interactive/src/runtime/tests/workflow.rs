@@ -136,7 +136,7 @@ async fn model_workflow_launch_uses_governance_and_session_capture() {
                 phi: PhiBuildOptions {
                     cli: &cli, provider: "local", model: "test", runtime_cfg: configuration.runtime_config(&catalog),
                     context: phi_sdk::context::load_with_options_for(false, None, vec![root.join(".phi/agents")], &root),
-                    agent_options: crate::agent_options_from_cli(&cli, configuration), hooks: Vec::new(),
+                    agent_options: crate::runtime::AgentBuildOptions::from_cli(&cli, configuration), hooks: Vec::new(),
                 },
                 instance: {
                     let mut instance = AgentInstanceBuildOptions::from_session(&session);

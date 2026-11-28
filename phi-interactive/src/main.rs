@@ -10,44 +10,14 @@ mod runtime;
 mod security;
 mod session;
 
-use clap::Parser;
+use std::path::PathBuf;
+use std::sync::Arc;
+
 use config::settings;
-use phi_sdk::extension;
-use phi_sdk::lifecycle::{ResourcesDiscoverReason, SessionEndReason};
-use phi_sdk::permission::{PermissionConfig, PermissionMode};
-
-#[derive(Clone, Default)]
-pub(crate) struct AgentBuildOptions {
-    pub(crate) no_tools: bool,
-    pub(crate) workflow: bool,
-    pub(crate) codemode: Option<phi_sdk::config::CodemodeConfig>,
-    pub(crate) max_tokens: Option<u64>,
-    pub(crate) temperature: Option<f64>,
-}
-
-pub(crate) fn agent_options_from_cli(
-    cli: &cli::Cli,
-    settings: &config::Settings,
-) -> AgentBuildOptions {
-    AgentBuildOptions {
-        no_tools: cli.resolve_no_tools(settings),
-        workflow: cli.workflow || settings.agent.workflow.unwrap_or(false),
-        codemode: cli.codemode.then(|| phi_sdk::config::CodemodeConfig {
-            enabled: true,
-            ..settings.codemode.clone().unwrap_or_default()
-        }),
-        max_tokens: cli.resolve_max_tokens(settings),
-        temperature: cli.temperature.map(|temp| temp.clamp(0.0, 2.0)),
-    }
-}
-
-pub(crate) fn resolve_mode(cli: &cli::Cli, permission: &PermissionConfig) -> PermissionMode {
-    if cli.yolo {
-        PermissionMode::Yolo
-    } else {
-        cli.permission_mode.unwrap_or(permission.mode)
-    }
-}
+use phi_sdk::extension::mcp::McpClientManager;
+use phi_sdk::lifecycle::SessionEndReason;
+#[cfg(test)]
+use runtime::AgentBuildOptions;
 
 fn missing_auth_message(provider: &str) -> Option<String> {
     if !matches!(provider, "chatgpt" | "openai-codex") {
@@ -95,15 +65,57 @@ async fn ensure_model_catalog(
     Ok(())
 }
 
+enum Request<'a> {
+    Config {
+        local: bool,
+    },
+    List,
+    ManageGateway {
+        action: &'a cli::GatewayCommand,
+        port: Option<u16>,
+    },
+    GatewayTui,
+    WebClient,
+    Local(LocalMode),
+}
+
+enum LocalMode {
+    Interactive,
+    Print,
+    Rpc,
+    Gateway { port: Option<u16> },
+}
+
+impl<'a> From<&'a cli::Cli> for Request<'a> {
+    fn from(cli: &'a cli::Cli) -> Self {
+        match &cli.command {
+            Some(cli::Command::Config { local }) => Self::Config { local: *local },
+            Some(cli::Command::List) => Self::List,
+            Some(cli::Command::Gateway {
+                action: Some(action),
+                port,
+            }) => Self::ManageGateway {
+                action,
+                port: *port,
+            },
+            Some(cli::Command::Gateway { action: None, port }) => {
+                Self::Local(LocalMode::Gateway { port: *port })
+            }
+            None if cli.gateway => Self::GatewayTui,
+            None if cli.web => Self::WebClient,
+            None if cli.rpc => Self::Local(LocalMode::Rpc),
+            None if cli.print => Self::Local(LocalMode::Print),
+            None => Self::Local(LocalMode::Interactive),
+        }
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
     let startup_dir = std::env::current_dir()?;
-    let mut cli = cli::Cli::parse();
+    let cli = cli::parse();
     if let Some(warning) = cli.thinking_warning() {
         eprintln!("{warning}");
-    }
-    if matches!(cli.command, Some(cli::Command::Gateway { .. })) {
-        cli.web = true;
     }
     let log_filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn,rig=off,rmcp=off"));
@@ -112,45 +124,31 @@ async fn main() -> anyhow::Result<()> {
         log_filter,
     )?)?;
     security::initialize(&cli)?;
-    if let Some(cli::Command::Gateway {
-        action: Some(action),
-        port,
-    }) = &cli.command
-    {
-        anyhow::ensure!(
-            port.is_none(),
-            "--port applies only when starting the gateway"
-        );
-        return cli::web::manage(action).await;
-    }
-    if cli.gateway {
-        return interactive::run_gateway(&cli).await;
-    }
-    if let Some(cli::Command::Config { local }) = &cli.command {
-        return cli::config::run(*local);
-    }
-    if matches!(cli.command, Some(cli::Command::List)) {
-        return cli::list::run(&startup_dir);
-    }
-    if cli.web {
-        if let Some(view) = cli::web::existing().await? {
-            println!("Phi web: {}", view.url());
-            if !matches!(cli.command, Some(cli::Command::Gateway { .. })) {
-                let client = view.client()?;
-                cli::web::select_session(&client, None, &startup_dir).await?;
-                if cli::web::needs_setup() {
-                    cli::web::setup_web()?;
-                } else {
-                    cli::web::open_browser(view.url().to_owned()).await;
-                }
-            }
-            return Ok(());
+    match Request::from(&cli) {
+        Request::Config { local } => cli::config::run(local),
+        Request::List => cli::list::run(&startup_dir),
+        Request::ManageGateway { action, port } => {
+            anyhow::ensure!(
+                port.is_none(),
+                "--port applies only when starting the gateway"
+            );
+            cli::web::manage(action).await
         }
-        anyhow::ensure!(
-            matches!(cli.command, Some(cli::Command::Gateway { .. })),
-            "Gateway is not running; start phi gateway first"
-        );
+        Request::GatewayTui => interactive::run_gateway(&cli).await,
+        Request::WebClient => cli::web::open_client(&startup_dir).await,
+        Request::Local(mode) => {
+            if matches!(mode, LocalMode::Gateway { .. })
+                && let Some(view) = cli::web::existing().await?
+            {
+                println!("Phi web: {}", view.url());
+                return Ok(());
+            }
+            run_local(cli, startup_dir, mode).await
+        }
     }
+}
+
+async fn run_local(cli: cli::Cli, startup_dir: PathBuf, mode: LocalMode) -> anyhow::Result<()> {
     let selected_id = if cli.session.is_some() {
         None
     } else if cli.continue_session {
@@ -177,15 +175,14 @@ async fn main() -> anyhow::Result<()> {
         .transpose()?
         .unzip();
     let working_directory = match &saved_session {
-        Some(session) => std::path::PathBuf::from(session.working_dir.as_str()),
-        None if matches!(cli.command, Some(cli::Command::Gateway { .. })) => {
+        Some(session) => PathBuf::from(session.working_dir.as_str()),
+        None if matches!(mode, LocalMode::Gateway { .. }) => {
             phi_sdk::workspace::expand_home_path("~")
         }
         None => startup_dir.clone(),
     };
     let settings_manager = config::SettingsManager::load_for(&working_directory)?;
-    let interactive = !cli.rpc && !cli.print && !cli.web;
-    if interactive
+    if matches!(mode, LocalMode::Interactive)
         && settings_manager
             .hook_workspace_trust(&working_directory)?
             .is_none()
@@ -205,7 +202,7 @@ async fn main() -> anyhow::Result<()> {
     let catalog_options = settings::model_catalog_options(offline);
     let store_path = catalog_options.store_path.clone();
     let store_existed = store_path.exists();
-    let model_catalog = std::sync::Arc::new(phi_sdk::models::ModelCatalog::load(catalog_options)?);
+    let model_catalog = Arc::new(phi_sdk::models::ModelCatalog::load(catalog_options)?);
     ensure_model_catalog(&model_catalog, &store_path, store_existed).await?;
     let mut startup_warnings = settings.validation_warnings();
     startup_warnings.extend(model_catalog.diagnostics().iter().map(|diagnostic| {
@@ -215,49 +212,16 @@ async fn main() -> anyhow::Result<()> {
             diagnostic.message
         )
     }));
-    let sandbox = security::execution_sandbox(&cli, &settings, &working_directory)?;
-    let permission_services =
-        runtime::AgentRuntimeFactory::permission_services(&cli, &settings, &working_directory)?
-            .model_catalog(model_catalog.clone());
-    let resource_policy = settings_manager.resource_policy_for(&working_directory)?;
-    let extension_paths = resource_policy.extension_paths();
-    let mut extension_load_failed = false;
-    let extensions = extension::ExtensionRuntime::try_load_with_paths_and_services(
-        extension_paths.clone(),
-        runtime::AgentRuntimeFactory::extension_runtime_services(
-            &permission_services,
-            sandbox.clone(),
-        )
-        .hook_policy(match hook_trust {
-            Some(config::HookTrust::Disabled) => extension::ExtensionHookPolicy::Disabled,
-            _ => extension::ExtensionHookPolicy::Enabled,
-        }),
-    )
-    .unwrap_or_else(|error| {
-        startup_warnings.push(format!("phi extension load failed: {error}"));
-        extension_load_failed = true;
-        extension::ExtensionRuntime::load()
-    });
-    let extensions = std::sync::Arc::new(extensions);
-    runtime::AgentRuntimeFactory::validate_hook_trust(
+    let (resources, resource_warnings) = runtime::AgentRuntimeFactory::startup_resources(
+        &cli,
+        &settings,
+        &settings_manager,
+        model_catalog.clone(),
         &working_directory,
         hook_trust,
-        &cli,
-        Some(&settings),
-        &extensions,
-    )?;
-    extensions
-        .discover_resources_for(ResourcesDiscoverReason::Startup, &working_directory)
-        .await;
-    startup_warnings.extend(
-        resources::prompts::skills::initialize_builtin_links(&extension::builtin_skills(
-            &phi_sdk::config::RuntimeConfig::from(&settings),
-        ))
-        .into_iter()
-        .map(|diagnostic| {
-            resources::format_diagnostic("Skill conflicts", &diagnostic.path, &diagnostic.message)
-        }),
-    );
+    )
+    .await?;
+    startup_warnings.extend(resource_warnings);
 
     let mut session = saved_session.unwrap_or_else(|| {
         runtime::SessionManager::create(
@@ -271,7 +235,7 @@ async fn main() -> anyhow::Result<()> {
         session.name = name.into();
     }
 
-    let startup_error = if matches!(cli.command, Some(cli::Command::Gateway { .. })) {
+    let startup_error = if matches!(mode, LocalMode::Gateway { .. }) {
         None
     } else {
         runtime::preparation::resolve_startup(&cli, &settings, &mut session, &model_catalog)?;
@@ -287,36 +251,24 @@ async fn main() -> anyhow::Result<()> {
     {
         eprintln!("{warning}");
     }
-    if cli.rpc {
+    if matches!(mode, LocalMode::Rpc) {
         let session_directory = phi_sdk::workspace::session_scope_dir(session.working_dir.as_str());
         session::storage::cleanup_stale_session_locks(&session_directory)?;
     }
-    let mcp_manager = runtime::AgentRuntimeFactory::mcp_manager(&cli, &settings, sandbox.clone());
-    if !interactive && let Some(manager) = &mcp_manager {
+    let mcp_manager = resources.create_mcp_manager(&cli, &settings);
+    if !matches!(mode, LocalMode::Interactive)
+        && let Some(manager) = &mcp_manager
+    {
         manager.start().await;
     }
 
-    let permission_services = if cli.print {
-        permission_services.interactive(false)
-    } else {
-        permission_services
-    };
-    let resources = runtime::RuntimeResources::with_policy(
-        permission_services,
-        extensions,
-        model_catalog.clone(),
-        sandbox,
-        resource_policy,
-        extension_paths,
-    )
-    .extension_load_failed(extension_load_failed)
-    .mcp_manager(mcp_manager.clone());
-    let workflows = std::sync::Arc::new(phi_sdk::workflow::WorkflowRuntime::default());
+    let resources = resources.mcp_manager(mcp_manager.clone());
+    let workflows = Arc::new(phi_sdk::workflow::WorkflowRuntime::default());
     let agent_manager = phi_sdk::agent_manager::AgentManager::new();
     let sessions = runtime::SessionBindings::new(agent_manager.clone(), workflows);
     let preparation =
         runtime::RuntimePreparation::new(runtime::AgentRuntimeFactory::new(resources));
-    let cli = std::sync::Arc::new(cli);
+    let cli = Arc::new(cli);
     preparation.enable_subagents(&sessions);
     let models = preparation.initialize(
         &startup_dir,
@@ -326,158 +278,153 @@ async fn main() -> anyhow::Result<()> {
         Vec::new(),
         model_catalog,
     );
-    if cli.rpc {
-        let rpc = rpc::RpcSession::open(sessions.clone(), preparation, models);
-        return match rpc {
+    match mode {
+        LocalMode::Rpc => match rpc::RpcSession::open(sessions.clone(), preparation, models) {
             Ok(mut rpc) => {
                 rpc.run().await;
-                rpc.finish(with_mcp_shutdown(mcp_manager, async {
-                    finalize_sessions(&sessions, Ok(None)).await.map(|_| ())
-                }))
+                rpc.finish(finalize_local(&sessions, mcp_manager, Ok(())))
+                    .await
+            }
+            Err(error) => finalize_local(&sessions, mcp_manager, Err(error)).await,
+        },
+        LocalMode::Print => {
+            let result = async {
+                let startup_turn = cli::prepare_cli_turn(
+                    &cli.message,
+                    &startup_dir,
+                    phi_sdk::lifecycle::UserPromptSubmitSource::Print,
+                )?;
+                let activation =
+                    runtime::session::SessionActivation::new(sessions.clone(), preparation)?;
+                cli::print::run_print(
+                    activation,
+                    sessions.clone(),
+                    &session,
+                    startup_turn,
+                    !cli.no_session,
+                    session_lock,
+                )
                 .await
             }
-            Err(error) => {
-                with_mcp_shutdown(mcp_manager, async {
-                    finalize_sessions(&sessions, Err(error)).await.map(|_| ())
-                })
-                .await
-            }
-        };
-    }
-    let mut gateway_entry = None;
-    let result = async {
-        if cli.print {
-            let startup_turn = cli::prepare_cli_turn(
-                &cli.message,
-                &startup_dir,
-                phi_sdk::lifecycle::UserPromptSubmitSource::Print,
-            )?;
-            let workflows =
-                runtime::session::SessionActivation::new(sessions.clone(), preparation)?;
-            cli::print::run_print(
-                workflows,
-                sessions.clone(),
-                &session,
-                startup_turn,
-                !cli.no_session,
-                session_lock,
-            )
-            .await
-            .map(Some)
-        } else if cli.web {
+            .await;
+            let result = finalize_local(&sessions, mcp_manager, result).await;
+            cli::print::finish_print(&sessions, result)
+        }
+        LocalMode::Gateway { port } => {
             for warning in &startup_warnings {
                 eprintln!("{warning}");
             }
-            if let Some(error) = &startup_error {
-                eprintln!("{error}");
-            }
-            let workflows =
-                runtime::session::SessionActivation::new(sessions.clone(), preparation.clone())?;
-            let host = || {
-                runtime::gateway_host(
+            let gateway = async {
+                let activation = runtime::session::SessionActivation::new(
                     sessions.clone(),
-                    workflows.clone(),
                     preparation.clone(),
-                    !cli.no_session,
-                )
-            };
-            let service =
-                gateway_entry.insert(cli::web::prepare(agent_manager.clone(), host, &cli).await?);
-            cli::web::run(service).await?;
-            Ok(None)
-        } else {
-            let startup_turn = cli::prepare_cli_turn(
-                &cli.message,
-                &startup_dir,
-                phi_sdk::lifecycle::UserPromptSubmitSource::Interactive,
-            )?;
-            let startup_turn = (!startup_turn.prompt.trim().is_empty()
-                || !startup_turn.images.is_empty()
-                || !startup_turn.injected_context.is_empty())
-            .then_some(startup_turn);
-            let memory = interactive::MemoryAdministration::new(
-                settings.effective_memory().as_ref(),
-                &startup_dir,
-            );
-            let mcp_auth = config::McpAuthDiagnostics::new(&settings);
-            let workflows =
-                runtime::session::SessionActivation::new(sessions.clone(), preparation.clone())?;
-            let binding = workflows
-                .start_from_session(session.clone(), true, session_lock)
-                .await?;
-            let attachment = runtime::attachment::AgentAttachment::new(
-                &binding,
-                sessions.session_access(binding.instance().id()),
-                preparation,
-            );
-            interactive::run_interactive(
-                sessions.clone(),
-                memory,
-                mcp_auth,
-                workflows,
-                models,
-                attachment,
-                &cli,
-                &mut settings,
-                &mut session,
-                startup_turn,
-                (!startup_warnings.is_empty()).then(|| startup_warnings.join("\n")),
-                startup_error,
-            )
-            .await?;
-            Ok(None)
+                )?;
+                let host = || {
+                    runtime::gateway_host(
+                        sessions.clone(),
+                        activation.clone(),
+                        preparation.clone(),
+                        !cli.no_session,
+                    )
+                };
+                cli::web::prepare(agent_manager, host, port).await
+            }
+            .await;
+            match gateway {
+                Ok(mut gateway) => {
+                    let result = cli::web::run(&mut gateway).await;
+                    let result = finalize_local(&sessions, mcp_manager, result).await;
+                    merge_cleanup(result, gateway.close().await, "gateway shutdown failed")
+                }
+                Err(error) => finalize_local(&sessions, mcp_manager, Err(error)).await,
+            }
         }
-    }
-    .await;
-    let mut result = with_mcp_shutdown(mcp_manager, finalize_sessions(&sessions, result)).await;
-    if let Some(gateway) = gateway_entry
-        && let Err(error) = gateway.close().await
-    {
-        result = Err(match result {
-            Ok(_) => error,
-            Err(previous) => previous.context(format!("gateway shutdown failed: {error:#}")),
-        });
-    }
-    if cli.print {
-        cli::print::finish_print(&sessions, result)
-    } else {
-        result?;
-        Ok(())
+        LocalMode::Interactive => {
+            let result = async {
+                let startup_turn = cli::prepare_cli_turn(
+                    &cli.message,
+                    &startup_dir,
+                    phi_sdk::lifecycle::UserPromptSubmitSource::Interactive,
+                )?;
+                let startup_turn = (!startup_turn.prompt.trim().is_empty()
+                    || !startup_turn.images.is_empty()
+                    || !startup_turn.injected_context.is_empty())
+                .then_some(startup_turn);
+                let memory = interactive::MemoryAdministration::new(
+                    settings.effective_memory().as_ref(),
+                    &startup_dir,
+                );
+                let mcp_auth = config::McpAuthDiagnostics::new(&settings);
+                let activation = runtime::session::SessionActivation::new(
+                    sessions.clone(),
+                    preparation.clone(),
+                )?;
+                let binding = activation
+                    .start_from_session(session.clone(), true, session_lock)
+                    .await?;
+                let attachment = runtime::attachment::AgentAttachment::new(
+                    &binding,
+                    sessions.session_access(binding.instance().id()),
+                    preparation,
+                );
+                interactive::run_interactive(
+                    sessions.clone(),
+                    memory,
+                    mcp_auth,
+                    activation,
+                    models,
+                    attachment,
+                    &cli,
+                    &mut settings,
+                    &mut session,
+                    startup_turn,
+                    (!startup_warnings.is_empty()).then(|| startup_warnings.join("\n")),
+                    startup_error,
+                )
+                .await
+            }
+            .await;
+            finalize_local(&sessions, mcp_manager, result).await
+        }
     }
 }
 
-async fn with_mcp_shutdown<T>(
-    manager: Option<phi_sdk::extension::mcp::McpClientManager>,
-    operation: impl std::future::Future<Output = anyhow::Result<T>>,
+async fn finalize_local<T>(
+    sessions: &Arc<runtime::SessionBindings>,
+    mcp_manager: Option<McpClientManager>,
+    result: anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    let result = operation.await;
-    if let Some(manager) = manager {
+    let shutdown = sessions.shutdown(SessionEndReason::Quit).await;
+    if let Some(manager) = mcp_manager {
         manager.shutdown().await;
     }
-    result
+    merge_cleanup(
+        result,
+        shutdown.map(|_| ()),
+        "Session finalization also failed",
+    )
 }
 
-async fn finalize_sessions(
-    sessions: &std::sync::Arc<runtime::SessionBindings>,
-    result: anyhow::Result<Option<String>>,
-) -> anyhow::Result<Option<String>> {
-    match (result, sessions.shutdown(SessionEndReason::Quit).await) {
-        (Ok(output), Ok(_)) => Ok(output),
-        (Err(error), Ok(_)) => Err(error),
+fn merge_cleanup<T>(
+    result: anyhow::Result<T>,
+    cleanup: anyhow::Result<()>,
+    message: &str,
+) -> anyhow::Result<T> {
+    match (result, cleanup) {
+        (result, Ok(_)) => result,
         (Ok(_), Err(error)) => Err(error),
-        (Err(error), Err(shutdown)) => {
-            Err(error.context(format!("Session finalization also failed: {shutdown:#}")))
-        }
+        (Err(error), Err(cleanup)) => Err(error.context(format!("{message}: {cleanup:#}"))),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use clap::Parser;
+
     use super::*;
 
     #[test]
     fn workflow_cli_enables_without_mutating_settings() {
-        use clap::Parser;
         for configured in [None, Some(false), Some(true)] {
             for enabled in [false, true] {
                 for no_tools in [false, true] {
@@ -491,7 +438,7 @@ mod tests {
                     let cli = cli::Cli::parse_from(arguments);
                     let mut settings = config::Settings::default();
                     settings.agent.workflow = configured;
-                    let options = agent_options_from_cli(&cli, &settings);
+                    let options = AgentBuildOptions::from_cli(&cli, &settings);
                     assert_eq!(options.workflow, enabled || configured.unwrap_or(false));
                     assert_eq!(options.no_tools, no_tools);
                     assert_eq!(settings.agent.workflow, configured);
@@ -535,7 +482,7 @@ mod tests {
                         codemode: configured.clone(),
                         ..Default::default()
                     };
-                    let options = agent_options_from_cli(&cli, &settings);
+                    let options = AgentBuildOptions::from_cli(&cli, &settings);
                     assert_eq!(options.no_tools, no_tools);
                     assert_eq!(options.codemode.is_some(), enabled);
                     let effective = options.codemode.unwrap_or_else(|| {
@@ -554,12 +501,7 @@ mod tests {
 
     #[tokio::test]
     async fn mcp_cleanup_preserves_results() {
-        use phi_sdk::extension::mcp::McpClientManager;
-
-        for result in [
-            Ok(Some("completed")),
-            Err(anyhow::anyhow!("execution failed")),
-        ] {
+        for result in [Ok("completed"), Err(anyhow::anyhow!("execution failed"))] {
             let servers = serde_json::from_value(serde_json::json!({
                 "probe": {"command": "/usr/bin/false", "args": []}
             }))
@@ -567,12 +509,15 @@ mod tests {
             let manager = McpClientManager::load_with_settings(&servers, Default::default());
             let observer = manager.clone();
             let expected = result.as_ref().cloned().map_err(ToString::to_string);
-            let actual = with_mcp_shutdown(Some(manager), async { result }).await;
+            let sessions = runtime::SessionBindings::new(
+                phi_sdk::agent_manager::AgentManager::new(),
+                Arc::default(),
+            );
+            let actual = finalize_local(&sessions, Some(manager), result).await;
             assert_eq!(actual.map_err(|error| error.to_string()), expected);
             let error = observer.connect("probe").await.unwrap_err();
             assert!(error.to_string().contains("shut down"), "{error:#}");
         }
-        assert_eq!(with_mcp_shutdown(None, async { Ok(17) }).await.unwrap(), 17);
     }
 
     #[tokio::test]
@@ -614,7 +559,7 @@ mod tests {
         drop(policy);
         drop(test_runtime);
 
-        let error = finalize_sessions(&sessions, Err(anyhow::anyhow!("execution failed")))
+        let error = finalize_local::<()>(&sessions, None, Err(anyhow::anyhow!("execution failed")))
             .await
             .unwrap_err();
         assert!(
@@ -632,7 +577,7 @@ mod tests {
             [phi_sdk::hooks::HookNotice::Info { message }] if message == "finalization observed"));
 
         std::fs::remove_dir(&path).unwrap();
-        finalize_sessions(&sessions, Ok(None)).await.unwrap();
+        finalize_local(&sessions, None, Ok(())).await.unwrap();
         assert!(sessions.get(binding.instance().id()).is_err());
         assert!(sessions.take_notices().unwrap().is_empty());
         let saved =
@@ -648,7 +593,7 @@ mod tests {
     #[tokio::test]
     async fn process_finalizes_sessions_after_success_or_failure() {
         for result in [
-            Ok(Some("completed".to_string())),
+            Ok("completed".to_string()),
             Err(anyhow::anyhow!("execution failed")),
         ] {
             let (root, policy, test_runtime) = runtime::preparation::tests::session_test_runtime();
@@ -677,7 +622,7 @@ mod tests {
             drop(test_runtime);
 
             let expected = result.as_ref().cloned().map_err(ToString::to_string);
-            let actual = finalize_sessions(&sessions, result).await;
+            let actual = finalize_local(&sessions, None, result).await;
             assert_eq!(actual.map_err(|error| error.to_string()), expected);
             assert!(sessions.get(binding.instance().id()).is_err());
             assert_eq!(

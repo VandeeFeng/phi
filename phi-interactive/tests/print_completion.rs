@@ -68,10 +68,8 @@ impl TestDirectory {
         command
             .args([
                 "--print",
-                "--provider",
-                "local",
                 "--model",
-                "test",
+                "local/te*:off",
                 "--permission-mode",
                 "allow",
                 "--no-context-files",
@@ -336,7 +334,7 @@ async fn print_requires_model_with_explicit_provider() {
     assert!(output.stdout.is_empty());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("required arguments were not provided"));
-    assert!(stderr.contains("--model <MODEL>"));
+    assert!(stderr.contains("--model <pattern>"));
 }
 
 #[tokio::test]

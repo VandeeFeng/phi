@@ -11,7 +11,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, ensure};
-use clap::{Parser, Subcommand, builder::TypedValueParser};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, builder::TypedValueParser};
 use compact_str::CompactString;
 use phi_sdk::lifecycle::UserPromptSubmitSource;
 use phi_sdk::transcript::ContextSource;
@@ -39,11 +39,45 @@ use crate::interactive::{
     styles = clap::builder::Styles::styled()
         .header(clap::builder::styling::Style::new().bold())
         .usage(clap::builder::styling::Style::new().bold()),
-    after_help = "\x1b[1mExamples:\x1b[0m\n  # Interactive mode\n  phi\n\n  # Start with a prompt\n  phi \"Explain this repository\"\n\n  # Attach a text file and an image\n  phi @prompt.md @image.png \"Does the screenshot match the notes?\"\n\n  # Print a response and exit\n  phi -p \"Summarize this repository\"\n\n  # Allow only specific tools\n  phi --tools read,grep,glob -p \"Review the code in src/\"\n\n  # Exclude specific tools\n  phi --exclude-tools bash,edit \"Review this design\"\n\n  # Set the startup thinking level\n  phi --thinking high \"Analyze the trade-offs of this design\"\n\n  # Prompt beginning with a dash\n  phi -p -- \"- Summarize these points\"\n\n  # Continue the most recent session\n  phi --continue\n\n  # Start a named session\n  phi --name \"Review phi staged files\"\n\n  # Machine control over stdin/stdout\n  phi --rpc\n\n\x1b[1mEnvironment Variables:\x1b[0m\n  PHI_AUTH_DIR         Override the provider authentication directory\n  PHI_CLEAR_ON_SHRINK  Clear and redraw the TUI when rendered content shrinks\n  PHI_CONFIG_DIR       Override the global configuration directory\n  PHI_GATEWAY_DIR      Override the gateway directory\n  PHI_GLOB_HIDDEN      Control whether Glob includes hidden files\n  PHI_GLOB_NO_IGNORE   Make Glob disregard ignore rules\n  PHI_HYPERLINKS       Override terminal hyperlink detection\n  PHI_OFFLINE          Disable online model discovery and updates\n  PHI_SESSION_DIR      Override the saved session directory"
+    after_help = concat!(
+        "\x1b[1mExamples:\x1b[0m\n  # Interactive mode\n  phi\n\n  # Start with a prompt\n  phi \"Explain this repository\"\n\n  # Attach a text file and an image\n  phi @prompt.md @image.png \"Does the screenshot match the notes?\"\n\n  # Print a response and exit\n  phi -p \"Summarize this repository\"\n\n  # Allow only specific tools\n  phi --tools read,grep,glob -p \"Review the code in src/\"\n\n  # Exclude specific tools\n  phi --exclude-tools bash,edit \"Review this design\"\n\n  # Set the startup thinking level\n  phi --thinking high \"Analyze the trade-offs of this design\"\n\n  # Prompt beginning with a dash\n  phi -p -- \"- Summarize these points\"\n\n  # Continue the most recent session\n  phi --continue\n\n  # Start a named session\n  phi --name \"Review phi staged files\"\n\n  # Machine control over stdin/stdout\n  phi --rpc\n\n",
+        "\x1b[1mEnvironment Variables:\x1b[0m\n",
+        "  PHI_AUTH_DIR         Provider auth directory (default: <config dir>/auth)\n",
+        "  PHI_CLEAR_ON_SHRINK  Set to 1 to redraw the TUI on shrink (default: off)\n",
+        "  PHI_CONFIG_DIR       Global config directory (default: ~/.phi)\n",
+        "  PHI_GATEWAY_DIR      Gateway directory (default: <config dir>/gateway)\n",
+        "  PHI_GLOB_HIDDEN      Set to 0 to exclude hidden files (default: included)\n",
+        "  PHI_GLOB_NO_IGNORE   Set to 1 to bypass ignore rules (default: respected)\n",
+        "  PHI_HYPERLINKS       OSC 8 links: 1 to enable, 0 to disable (default: auto)\n",
+        "  PHI_OFFLINE          Disable online model discovery and updates: 1/true/yes/on\n",
+        "  PHI_SESSION_DIR      Session storage root (default: <config dir>/projects)",
+    )
 )]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Option<Command>,
+
+    #[arg(
+        long = "provider",
+        value_name = "name",
+        requires = "model",
+        help = "API provider (requires --model)"
+    )]
+    pub provider: Option<String>,
+
+    #[arg(
+        long = "model",
+        value_name = "pattern",
+        help = "Model ID or pattern, optionally provider/model and :thinking"
+    )]
+    pub model: Option<String>,
+
+    #[arg(
+        long = "api-key",
+        value_name = "key",
+        help = "API key for the provider (WARNING: visible to other users via ps/htop; prefer env vars)"
+    )]
+    pub api_key: Option<String>,
 
     #[arg(
         long,
@@ -55,7 +89,7 @@ pub struct Cli {
     #[arg(
         long,
         conflicts_with_all = ["rpc", "print", "resume", "continue_session", "session", "message"],
-        help = "Start or reuse the local gateway and open its web page"
+        help = "Open the running local gateway's web page (start with 'phi gateway')"
     )]
     pub web: bool,
 
@@ -68,12 +102,6 @@ pub struct Cli {
     #[arg(short = 'p', long = "print", help = "Print response and exit")]
     pub print: bool,
 
-    #[arg(
-        long,
-        help = "Append diagnostic logs to a file (level: RUST_LOG; never shown in conversation)"
-    )]
-    pub log_file: Option<std::path::PathBuf>,
-
     #[arg(short = 'c', long = "continue", help = "Continue most recent session")]
     pub continue_session: bool,
 
@@ -82,57 +110,56 @@ pub struct Cli {
 
     #[arg(
         long = "session",
+        value_name = "path|id",
         help = "Use specific session file or ID in standalone mode"
     )]
     pub session: Option<String>,
-
-    #[arg(
-        long = "name",
-        conflicts_with_all = ["continue_session", "resume", "session"],
-        help = "Name the new session"
-    )]
-    pub name: Option<String>,
 
     #[arg(long = "no-session", help = "Ephemeral mode, do not save")]
     pub no_session: bool,
 
     #[arg(
-        long = "provider",
-        requires = "model",
-        help = "API provider (requires --model)"
+        long = "name",
+        value_name = "name",
+        conflicts_with_all = ["continue_session", "resume", "session"],
+        help = "Name the new session"
     )]
-    pub provider: Option<String>,
-
-    #[arg(long = "model", help = "Model name")]
-    pub model: Option<String>,
+    pub name: Option<String>,
 
     #[arg(
         long,
         value_delimiter = ',',
+        value_name = "patterns",
         help = "Scope model choices to comma-separated patterns"
     )]
     pub models: Vec<String>,
 
     #[arg(
-        long = "api-key",
-        help = "API key for the provider (WARNING: visible to other users via ps/htop; prefer env vars)"
+        long = "max-tokens",
+        value_name = "count",
+        help = "Maximum tokens in response"
     )]
-    pub api_key: Option<String>,
-
-    #[arg(long = "max-tokens", help = "Maximum tokens in response")]
     pub max_tokens: Option<u64>,
 
-    #[arg(long = "temperature", help = "Model temperature (0.0 to 2.0)")]
+    #[arg(
+        long = "temperature",
+        value_name = "number",
+        help = "Model temperature (0.0 to 2.0)"
+    )]
     pub temperature: Option<f64>,
 
-    #[arg(short = 't', long, value_delimiter = ',', value_parser = tool_filter_parser(), help = "Allow only these comma-separated tool names or '*' patterns")]
+    #[arg(long = "no-tools", help = "Disable all tools")]
+    pub no_tools: bool,
+
+    #[arg(short = 't', long, value_name = "patterns", value_delimiter = ',', value_parser = tool_filter_parser(), help = "Allow only these comma-separated tool names or '*' patterns")]
     pub tools: Vec<String>,
 
-    #[arg(long, value_delimiter = ',', value_parser = tool_filter_parser(), help = "Exclude these comma-separated tool names or '*' patterns")]
+    #[arg(long, value_name = "patterns", value_delimiter = ',', value_parser = tool_filter_parser(), help = "Exclude these comma-separated tool names or '*' patterns")]
     pub exclude_tools: Vec<String>,
 
     #[arg(
         long,
+        value_name = "level",
         help = "Set startup thinking: off, minimal, low, medium, high, xhigh, max"
     )]
     thinking: Option<String>,
@@ -149,11 +176,16 @@ pub struct Cli {
     )]
     pub workflow: bool,
 
-    #[arg(long = "no-tools", help = "Disable all tools")]
-    pub no_tools: bool,
+    #[arg(
+        long = "no-context-files",
+        short = 'n',
+        help = "Disable global and project AGENTS.md/CLAUDE.md loading"
+    )]
+    pub no_context_files: bool,
 
     #[arg(
         long = "permission-mode",
+        value_name = "mode",
         help = "User authorization: ask, allow, deny or yolo"
     )]
     pub permission_mode: Option<phi_sdk::permission::PermissionMode>,
@@ -169,14 +201,60 @@ pub struct Cli {
     pub sandbox: bool,
 
     #[arg(
-        long = "no-context-files",
-        short = 'n',
-        help = "Disable global and project AGENTS.md/CLAUDE.md loading"
+        long,
+        value_name = "path",
+        help = "Append diagnostic logs to a file (level: RUST_LOG; never shown in conversation)"
     )]
-    pub no_context_files: bool,
+    pub log_file: Option<std::path::PathBuf>,
 
     #[arg(hide = true)]
     pub message: Vec<String>,
+}
+
+pub(crate) fn parse() -> Cli {
+    let mut command = command_with_help();
+    let mut matches = command.get_matches_mut();
+    Cli::from_arg_matches_mut(&mut matches)
+        .unwrap_or_else(|error| error.format(&mut command).exit())
+}
+
+fn command_with_help() -> clap::Command {
+    let mut command = Cli::command();
+    command.build();
+    let options: Vec<_> = command
+        .get_arguments()
+        .filter(|arg| !arg.is_hide_set())
+        .filter_map(|arg| {
+            let mut label = format!("--{}", arg.get_long()?);
+            if let Some(short) = arg.get_short() {
+                label.push_str(&format!(", -{short}"));
+            }
+            if arg.get_action().takes_values()
+                && let Some(values) = arg.get_value_names()
+            {
+                for value in values {
+                    label.push_str(&format!(" <{value}>"));
+                }
+            }
+            Some((label, arg.get_help()))
+        })
+        .collect();
+    let width = options
+        .iter()
+        .map(|(label, _)| label.len())
+        .max()
+        .unwrap_or(0);
+    let rows: String = options
+        .into_iter()
+        .map(|(label, help)| {
+            let help = help.map(ToString::to_string).unwrap_or_default();
+            format!("  {label:width$}  {help}\n")
+        })
+        .collect();
+    command.help_template(format!(
+        "{{about-with-newline}}\n{{usage-heading}} {{usage}}\n\n\x1b[1mCommands:\x1b[0m\n{{subcommands}}\n\n\x1b[1mOptions:\x1b[0m\n{}{{after-help}}",
+        rows.trim_end(),
+    ))
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -400,6 +478,17 @@ impl Cli {
         self.no_context_files || settings.no_context_files.unwrap_or(false)
     }
 
+    pub(crate) fn resolve_permission_mode(
+        &self,
+        configured: phi_sdk::permission::PermissionMode,
+    ) -> phi_sdk::permission::PermissionMode {
+        if self.yolo {
+            phi_sdk::permission::PermissionMode::Yolo
+        } else {
+            self.permission_mode.unwrap_or(configured)
+        }
+    }
+
     pub fn resolve_no_tools(&self, settings: &Settings) -> bool {
         self.no_tools || settings.no_tools.unwrap_or(false)
     }
@@ -516,11 +605,11 @@ impl Widget for ResumeScreen {
 
 #[cfg(test)]
 mod tests {
-    use clap::{CommandFactory, Parser};
+    use clap::Parser;
 
     use super::{
         Cli, Command, DeviceCommand, GatewayCommand, Settings, UserPromptSubmitSource,
-        prepare_cli_turn,
+        command_with_help, prepare_cli_turn,
     };
     use crate::config::SandboxConfig;
 
@@ -568,24 +657,18 @@ mod tests {
 
     #[test]
     fn permission_mode_resolves_cli_before_settings() {
-        use phi_sdk::permission::{PermissionConfig, PermissionMode};
-        let settings = PermissionConfig {
-            mode: PermissionMode::Yolo,
-            ..Default::default()
-        };
+        use phi_sdk::permission::PermissionMode;
+        let configured = PermissionMode::Yolo;
         assert_eq!(
-            crate::resolve_mode(&Cli::parse_from(["phi"]), &settings),
-            PermissionMode::Yolo
+            Cli::parse_from(["phi"]).resolve_permission_mode(configured),
+            configured
         );
         for mode in ["ask", "allow", "deny", "yolo"] {
             let cli = Cli::parse_from(["phi", "--permission-mode", mode]);
-            assert_eq!(crate::resolve_mode(&cli, &settings).to_string(), mode);
+            assert_eq!(cli.resolve_permission_mode(configured).to_string(), mode);
         }
         assert_eq!(
-            crate::resolve_mode(
-                &Cli::parse_from(["phi", "--yolo"]),
-                &PermissionConfig::default()
-            ),
+            Cli::parse_from(["phi", "--yolo"]).resolve_permission_mode(PermissionMode::Ask),
             PermissionMode::Yolo
         );
         assert!(Cli::try_parse_from(["phi", "--permission-mode", "invalid"]).is_err());
@@ -776,12 +859,13 @@ mod tests {
 
     #[test]
     fn help_shows_prompt_and_command_usage_without_arguments_section() {
-        let rendered = Cli::command().render_help();
+        let rendered = command_with_help().render_long_help();
         let help = rendered.to_string();
         assert!(help.contains("phi [OPTIONS] [--] [MESSAGE]..."));
         assert!(help.contains("phi <COMMAND> [OPTIONS]"));
         assert!(help.contains("Commands:\n"));
         assert!(help.contains("Options:\n"));
+        assert!(help.contains("Open the running local gateway's web page"));
         assert!(!help.contains("Arguments:"));
         assert!(help.contains("phi @prompt.md @image.png"));
         assert!(help.contains("phi --rpc\n\nEnvironment Variables:\n"));
@@ -791,10 +875,36 @@ mod tests {
                 .to_string()
                 .contains("\x1b[1mEnvironment Variables:\x1b[0m")
         );
-        assert!(
-            help.trim_end()
-                .ends_with("PHI_SESSION_DIR      Override the saved session directory")
-        );
+        assert!(help.trim_end().ends_with(
+            "PHI_SESSION_DIR      Session storage root (default: <config dir>/projects)"
+        ));
+    }
+
+    #[test]
+    fn top_level_help_aligns_option_descriptions() {
+        for flag in ["-h", "--help"] {
+            let error = command_with_help()
+                .try_get_matches_from(["phi", flag])
+                .unwrap_err();
+            assert_eq!(error.kind(), clap::error::ErrorKind::DisplayHelp);
+            let help = error.to_string();
+            let mut columns = [
+                ("  --rpc", "Run machine-control"),
+                ("  --print, -p", "Print response"),
+                ("  --session <path|id>", "Use specific session"),
+                ("  --tools, -t <patterns>", "Allow only"),
+                ("  --help, -h", "Print help"),
+            ]
+            .into_iter()
+            .map(|(label, description)| {
+                let row = help.lines().find(|line| line.starts_with(label)).unwrap();
+                let column = row.find(description).unwrap();
+                assert_eq!(row[..column].trim_end(), label);
+                column
+            });
+            let first = columns.next().unwrap();
+            assert!(columns.all(|column| column == first));
+        }
     }
 
     #[test]

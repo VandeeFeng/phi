@@ -79,7 +79,7 @@ async fn query_text(
 
 pub(crate) fn finish_print(
     sessions: &crate::runtime::SessionBindings,
-    mut result: anyhow::Result<Option<String>>,
+    mut result: anyhow::Result<String>,
 ) -> anyhow::Result<()> {
     if let Err(notice_error) = report_notices(sessions) {
         result = Err(match result {
@@ -87,9 +87,7 @@ pub(crate) fn finish_print(
             Err(error) => error.context(format!("Notice delivery also failed: {notice_error:#}")),
         });
     }
-    if let Some(output) = result? {
-        println!("{output}");
-    }
+    println!("{}", result?);
     Ok(())
 }
 

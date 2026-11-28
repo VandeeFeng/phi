@@ -8,16 +8,16 @@ Architecture: [application](../docs/design-interactive.md), [runtime boundaries]
 
 ## Code map
 
-- `src/main.rs` — configuration, concrete capability composition, mode dispatch and process finalization.
-- `src/cli/` — flags/precedence, first-turn attachment preparation, pre-Agent Resume, config/list commands, print adapter and gateway composition.
-- `src/cli/web.rs` — gateway discovery/process lifecycle, browser opening and frontend setup.
+- `src/main.rs` — mode dispatch, startup composition and process finalization.
+- `src/cli/` — flags/precedence, first-turn attachment preparation, pre-Agent Resume, config/list commands and print adapter.
+- `src/cli/web.rs` — Gateway discovery, service lifecycle and Web client startup against a running Gateway.
 - `src/runtime/gateway.rs` — gateway host Session bindings and polling-based TUI access, submissions and permission persistence.
 - `src/rpc/` — strict tagged JSONL messages, bounded I/O, controls, observations and RPC lifecycle; sibling of `interactive/`, not beneath CLI parsing.
 - `src/config/manager.rs` — shared mutable SettingsManager; sole owner of settings loading/refresh and the global/project/merged in-memory source.
 - `src/config/` — typed configuration, shared Switch policy, manager-owned settings storage/paths and safe picker seeds.
 - `src/security.rs` — startup-captured RPC write/transport policy and optional file trust.
 - `src/runtime/preparation.rs` — candidate/configuration preparation and catalog reads.
-- `src/runtime/factory.rs` — isolated SDK/application candidates.
+- `src/runtime/factory.rs` — shared runtime resource defaults, startup extension discovery, MCP construction and isolated SDK/application candidates.
 - `src/runtime/session/manager.rs` — Session initialization, saved lookup/open/delete, lock acquisition and checkpoint writes; no runtime orchestration.
 - `src/runtime/session/lifecycle.rs` — `SessionActivation` prepares startup and replacement targets; `SessionBindings` coordinates process-local bindings, transitions, checkpoint retries and locks through finalization.
 - `src/runtime/session/binding.rs` — AgentSession metadata/resources, gates, Memory accounting, replacement and canonical checkpoint representations.

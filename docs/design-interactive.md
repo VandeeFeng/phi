@@ -75,17 +75,18 @@ Implementation: [manager](../phi-interactive/src/config/manager.rs), [storage](.
 | --- | --- | --- |
 | Interactive `phi` | Foreground application process | Explicit shutdown request before process exit |
 | Print `phi -p` | Foreground application process | Stop/checkpoint after one prompt |
-| `phi --rpc` | Foreground subprocess | EOF drain or explicit drain/cancel, followed by main-owned finalization |
+| RPC `phi --rpc` | Foreground subprocess | EOF drain or explicit drain/cancel, followed by main-owned finalization |
+| Gateway service `phi gateway` | Foreground service process | Service shutdown finalizes hosted Sessions |
+| Gateway TUI `phi --gateway` | Running Gateway service | Disconnect without stopping hosted Sessions |
+| Web `phi --web` | Running Gateway service | Open the browser or offer frontend setup; hosted Sessions stay active |
 
-Embedded-local modes own execution in the foreground process. Gateway mode hosts execution in the service process; local TUI and Web clients access its Sessions. See [Remote and Gateway design](design-remote.md).
-
-Modes call [concrete owning capabilities](agent/design-agent-runtime.md#client-contract-and-deployment-modes), not a universal client/service facade. Attachments are internal scoped access only. SDK owns execution/membership/delegation; runtime modules own preparation, Session association and storage policy. Main owns process finalization, including mode errors and startup MCP shutdown.
+Main selects the mode before composing the runtime. Gateway clients connect without preparing an embedded runtime. Modes call [concrete owning capabilities](agent/design-agent-runtime.md#client-contract-and-deployment-modes), not a universal client/service facade. Attachments are internal scoped access only. SDK owns execution/membership/delegation; runtime modules own preparation, Session association and storage policy. Main owns process finalization, including mode errors and startup MCP shutdown.
 
 Human submissions, observations, scoped interactions and explicit controls preserve direction/intervention during autonomy without introducing an application planner or universal approval workflow. See [human agency](agent/design-parallel-agent.md#human-agency-and-delegated-autonomy).
 
 ## Session data and runtime orchestration
 
-Factory prepares complete isolated candidates and retains their SDK generation resources for application effects and lifecycle. Factory services supply policy and initial grants, never live permission state. SessionBindings binds accepted SDK instances with Session metadata and matching application resources; private bindings are not another layer of execution ownership.
+Factory supplies shared runtime defaults for startup and candidate preparation: sandbox, permissions, model catalog and extension paths. Startup runs extension resource discovery. Factory prepares complete isolated candidates and retains their SDK generation resources for application effects and lifecycle. Factory services supply policy and initial grants, never live permission state. SessionBindings binds accepted SDK instances with Session metadata and matching application resources; private bindings are not another layer of execution ownership.
 
 SessionManager initializes Session data, locates and opens saved Sessions, and writes checkpoints from supplied data. SessionActivation resolves startup and replacement intent and prepares the target. Independent saved startup opens the journal; local replacement can recover an attachable binding. SessionBindings coordinates startup and replacement and retains each binding and Session lock through successful finalization.
 

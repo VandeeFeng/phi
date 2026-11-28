@@ -14,8 +14,8 @@ mod tests;
 mod workspace;
 
 pub(crate) use factory::{
-    AgentInstanceBuildOptions, AgentRuntime, AgentRuntimeFactory, PhiBuildOptions,
-    PreparedAgentRuntime, RuntimeRebuildOptions, RuntimeResources,
+    AgentBuildOptions, AgentInstanceBuildOptions, AgentRuntime, AgentRuntimeFactory,
+    PhiBuildOptions, PreparedAgentRuntime, RuntimeRebuildOptions, RuntimeResources,
 };
 pub(crate) use mcp::{McpReconnectResult, McpServerView};
 #[cfg(test)]

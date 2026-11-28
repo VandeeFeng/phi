@@ -240,7 +240,7 @@ for line in sys.stdin:
             settings.default_provider = Some("local".into());
             settings.default_model = Some("test".into());
             settings.permission = Some(serde_json::json!({"bash": "ask"}));
-            let agent_options = crate::agent_options_from_cli(&cli, &settings);
+            let agent_options = crate::runtime::AgentBuildOptions::from_cli(&cli, &settings);
             let policy =
                 TestConfiguration::new(cli, settings, agent_options, hooks, catalog.clone());
             let resources = RuntimeResources::new_for(

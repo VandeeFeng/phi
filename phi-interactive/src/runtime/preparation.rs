@@ -118,7 +118,7 @@ pub(crate) fn resolve_startup(
     session: &mut Session,
     catalog: &ModelCatalog,
 ) -> anyhow::Result<phi_sdk::config::RuntimeConfig> {
-    let mut runtime = EffectiveSwitch::startup(settings, cli);
+    let mut runtime = EffectiveSwitch::startup(settings, cli).with_cli_model(cli, catalog, None)?;
     if session.entries.is_empty() {
         runtime = runtime.with_model_scope(cli, catalog);
     }
@@ -148,17 +148,25 @@ impl EffectiveSwitch {
             &cli.resolve_model(settings),
             settings,
         )
-        .with_cli_selection(cli)
+        .with_cli_thinking(cli)
     }
 
-    fn with_cli_selection(mut self, cli: &Cli) -> Self {
-        if let Some(provider) = &cli.provider {
-            self.provider.clone_from(provider);
+    fn with_cli_model(
+        mut self,
+        cli: &Cli,
+        catalog: &ModelCatalog,
+        provider: Option<&str>,
+    ) -> anyhow::Result<Self> {
+        if let Some(pattern) = &cli.model {
+            let (provider, model, thinking) =
+                resolve_cli_model(pattern, provider.or(cli.provider.as_deref()), catalog)?;
+            self.provider = provider;
+            self.model = model;
+            if let Some(thinking) = thinking {
+                self.thinking_level = Some(thinking.as_str().into());
+            }
         }
-        if let Some(model) = &cli.model {
-            self.model.clone_from(model);
-        }
-        self.with_cli_thinking(cli)
+        Ok(self.with_cli_thinking(cli))
     }
 
     fn with_model_scope(mut self, cli: &Cli, catalog: &ModelCatalog) -> Self {
@@ -349,12 +357,7 @@ impl RuntimeConfiguration {
         if catalog.requires_bootstrap() {
             catalog.bootstrap_default().await?;
         }
-        let manager =
-            AgentRuntimeFactory::mcp_manager(&current.cli, &settings, resources.sandbox.clone());
-        if let Some(manager) = &manager {
-            manager.start().await;
-        }
-        let resources = resources.mcp_manager(manager);
+        let resources = resources.with_started_mcp(&current.cli, &settings).await;
         let hooks = Vec::new();
         let policy = ConfigurationGeneration {
             cli: current.cli,
@@ -407,12 +410,7 @@ impl ConfigurationGeneration {
             working_dir,
             self.settings_manager.resource_policy_for(working_dir)?,
         )?;
-        let manager =
-            AgentRuntimeFactory::mcp_manager(&self.cli, &self.settings, resources.sandbox.clone());
-        if let Some(manager) = &manager {
-            manager.start().await;
-        }
-        Ok(resources.mcp_manager(manager))
+        Ok(resources.with_started_mcp(&self.cli, &self.settings).await)
     }
 
     fn new_session(&self, current: &Session, runtime: &EffectiveSwitch) -> anyhow::Result<Session> {
@@ -426,12 +424,21 @@ impl ConfigurationGeneration {
         Ok(session)
     }
 
+    #[cfg(test)]
     fn runtime_build_options<'a>(&'a self, session: &'a Session) -> RuntimeRebuildOptions<'a> {
-        self.build_options_for(
-            session,
-            &EffectiveSwitch::for_session_switch(session, &self.settings)
-                .with_cli_thinking(&self.cli),
-        )
+        self.initial_build_options(session).unwrap()
+    }
+
+    fn initial_build_options<'a>(
+        &'a self,
+        session: &'a Session,
+    ) -> anyhow::Result<RuntimeRebuildOptions<'a>> {
+        let runtime = EffectiveSwitch::for_session_switch(session, &self.settings).with_cli_model(
+            &self.cli,
+            &self.model_catalog,
+            None,
+        )?;
+        Ok(self.build_options_for(session, &runtime))
     }
 
     fn build_options_for<'a>(
@@ -450,7 +457,7 @@ impl ConfigurationGeneration {
                 model: &session.model,
                 runtime_cfg: runtime.runtime_config(&self.settings, &self.model_catalog),
                 context: self.context_for(std::path::Path::new(session.working_dir.as_str())),
-                agent_options: crate::agent_options_from_cli(&self.cli, &self.settings),
+                agent_options: super::AgentBuildOptions::from_cli(&self.cli, &self.settings),
                 hooks: self.hooks.clone(),
             },
             instance,
@@ -583,6 +590,62 @@ pub(crate) fn model_scope_warnings(
     resolve_model_scope(&cli.models, &scope_candidates(catalog, provider)).1
 }
 
+fn resolve_cli_model(
+    pattern: &str,
+    provider: Option<&str>,
+    catalog: &ModelCatalog,
+) -> anyhow::Result<(String, String, Option<phi_sdk::models::ThinkingLevel>)> {
+    let snapshot = catalog.snapshot();
+    let candidates: Vec<_> = snapshot
+        .providers()
+        .iter()
+        .filter(|(id, _)| {
+            provider.is_none_or(|provider| {
+                id.eq_ignore_ascii_case(provider)
+                    || (provider.eq_ignore_ascii_case("chatgpt") && id.as_str() == "openai-codex")
+            })
+        })
+        .flat_map(|(provider, models)| {
+            models
+                .keys()
+                .map(move |model| (provider.clone(), model.clone()))
+        })
+        .collect();
+    let match_reference = |pattern: &str| {
+        let mut matches = match_model_pattern(pattern, &candidates);
+        let pattern = pattern.to_ascii_lowercase();
+        let qualified = matches
+            .iter()
+            .copied()
+            .map(|(provider, _)| provider)
+            .filter(|provider| pattern.starts_with(&format!("{}/", provider.to_ascii_lowercase())))
+            .max_by_key(|provider| provider.len());
+        if let Some(qualified) = qualified {
+            matches.retain(|(provider, _)| provider == qualified);
+        }
+        matches
+    };
+    let pattern = pattern.trim();
+    let mut matches = match_reference(pattern);
+    let mut thinking = None;
+    if matches.is_empty()
+        && let Some((base, suffix)) = pattern.rsplit_once(':')
+        && let Some(level) = phi_sdk::models::ThinkingLevel::parse(suffix)
+    {
+        matches = match_reference(base);
+        thinking = Some(level);
+    }
+    let Some((provider, model)) = matches.first() else {
+        anyhow::bail!("unknown model {pattern:?}");
+    };
+    if matches.iter().any(|(other, _)| other != provider) {
+        anyhow::bail!(
+            "model {pattern:?} matches multiple providers; use --provider or provider/model"
+        );
+    }
+    Ok((provider.clone(), model.clone(), thinking))
+}
+
 fn resolve_model_scope(
     patterns: &[String],
     candidates: &[(String, String)],
@@ -594,35 +657,7 @@ fn resolve_model_scope(
         .map(|pattern| pattern.trim())
         .filter(|pattern| !pattern.is_empty())
     {
-        let mut matches = candidates
-            .iter()
-            .filter(|(provider, model)| {
-                model.eq_ignore_ascii_case(pattern)
-                    || format!("{provider}/{model}").eq_ignore_ascii_case(pattern)
-            })
-            .collect::<Vec<_>>();
-        if matches.is_empty() {
-            if pattern.contains(['*', '?', '[']) {
-                if let Ok(glob) = glob::Pattern::new(pattern) {
-                    let options = glob::MatchOptions {
-                        case_sensitive: false,
-                        require_literal_separator: true,
-                        ..Default::default()
-                    };
-                    matches.extend(candidates.iter().filter(|(provider, model)| {
-                        glob.matches_with(model, options)
-                            || glob.matches_with(&format!("{provider}/{model}"), options)
-                    }));
-                }
-            } else {
-                let pattern = pattern.to_ascii_lowercase();
-                matches.extend(candidates.iter().filter(|(provider, model)| {
-                    format!("{provider}/{model}")
-                        .to_ascii_lowercase()
-                        .contains(&pattern)
-                }));
-            }
-        }
+        let matches = match_model_pattern(pattern, candidates);
         if matches.is_empty() {
             warnings.push(format!("No models match pattern {pattern:?}"));
         }
@@ -633,6 +668,51 @@ fn resolve_model_scope(
         }
     }
     (scope, warnings)
+}
+
+fn match_model_pattern<'a>(
+    pattern: &str,
+    candidates: &'a [(String, String)],
+) -> Vec<&'a (String, String)> {
+    if pattern.is_empty() {
+        return Vec::new();
+    }
+    let exact: Vec<_> = candidates
+        .iter()
+        .filter(|(provider, model)| {
+            model.eq_ignore_ascii_case(pattern)
+                || format!("{provider}/{model}").eq_ignore_ascii_case(pattern)
+        })
+        .collect();
+    if !exact.is_empty() {
+        return exact;
+    }
+    if pattern.contains(['*', '?', '[']) {
+        let Ok(glob) = glob::Pattern::new(pattern) else {
+            return Vec::new();
+        };
+        let options = glob::MatchOptions {
+            case_sensitive: false,
+            require_literal_separator: true,
+            ..Default::default()
+        };
+        return candidates
+            .iter()
+            .filter(|(provider, model)| {
+                glob.matches_with(model, options)
+                    || glob.matches_with(&format!("{provider}/{model}"), options)
+            })
+            .collect();
+    }
+    let pattern = pattern.to_ascii_lowercase();
+    candidates
+        .iter()
+        .filter(|(provider, model)| {
+            format!("{provider}/{model}")
+                .to_ascii_lowercase()
+                .contains(&pattern)
+        })
+        .collect()
 }
 
 fn prioritized_model_ids(
@@ -982,7 +1062,7 @@ impl RuntimeConfiguration {
         let source = policy.settings_manager.clone();
         let policy = policy.load_for_session(session, &source)?;
         let runtime = EffectiveSwitch::for_session_switch(session, &policy.settings)
-            .with_cli_selection(&policy.cli);
+            .with_cli_model(&policy.cli, &policy.model_catalog, None)?;
         runtime.apply_validated(session, &policy.settings, &policy.model_catalog)?;
         let resources = policy
             .prepare_resources_for(std::path::Path::new(&session.working_dir))
@@ -1032,11 +1112,23 @@ impl RuntimeConfiguration {
                 &policy.settings,
             )?,
             None => {
-                let runtime = EffectiveSwitch::startup(&policy.settings, &policy.cli);
-                if params.provider.is_none() && params.model.is_none() {
-                    runtime.with_model_scope(&policy.cli, &policy.model_catalog)
-                } else {
+                let mut runtime = EffectiveSwitch::startup(&policy.settings, &policy.cli);
+                if params.model.is_some() {
+                    if let Some(provider) = &policy.cli.provider {
+                        runtime.provider.clone_from(provider);
+                    }
                     runtime
+                } else {
+                    let runtime = runtime.with_cli_model(
+                        &policy.cli,
+                        &policy.model_catalog,
+                        params.provider.as_deref(),
+                    )?;
+                    if params.provider.is_none() {
+                        runtime.with_model_scope(&policy.cli, &policy.model_catalog)
+                    } else {
+                        runtime
+                    }
                 }
             }
         };
@@ -1071,7 +1163,7 @@ impl RuntimeConfiguration {
         let policy = self
             .snapshot()
             .bind_settings(std::path::Path::new(&session.working_dir))?;
-        let options = policy.runtime_build_options(session);
+        let options = policy.initial_build_options(session)?;
         ensure_master_session(session)?;
         preparation.prepare_initial(options).await
     }
@@ -1134,7 +1226,7 @@ impl ResumeRuntime {
 #[path = "tests"]
 pub(crate) mod tests {
     use super::*;
-    use crate::AgentBuildOptions;
+    use crate::runtime::AgentBuildOptions;
     use crate::runtime::TestRuntime;
 
     #[test]
@@ -1394,7 +1486,7 @@ pub(crate) mod tests {
         let policy = TestConfiguration::new(
             cli.clone(),
             settings.clone(),
-            crate::agent_options_from_cli(&cli, &settings),
+            AgentBuildOptions::from_cli(&cli, &settings),
             Vec::new(),
             Arc::new(ModelCatalog::empty()),
         );
@@ -1712,6 +1804,11 @@ pub(crate) mod tests {
                 (["--models", "local/t*", "--thinking", "high"], "high"),
                 (["--models", "local/t*", "--thinking", "invalid"], "low"),
                 (["--models", "missing*", "--model", "test"], "low"),
+                (
+                    ["--models", "missing*", "--model", "LOCAL/te*:high"],
+                    "high",
+                ),
+                (["--model", "local/test:high", "--thinking", "off"], "off"),
             ] {
                 let cli = Cli::parse_from(["phi"].into_iter().chain(args));
                 let mut session = crate::session::new("local", "not-selected", 128_000, &root);
@@ -1727,6 +1824,13 @@ pub(crate) mod tests {
                     resolved.default_thinking_level.as_deref(),
                     Some(expected_thinking),
                     "{args:?}"
+                );
+                let mut build_configuration = configuration.clone();
+                build_configuration.cli = Arc::new(cli);
+                let options = build_configuration.initial_build_options(&session).unwrap();
+                assert_eq!(
+                    options.phi.runtime_cfg.default_thinking_level.as_deref(),
+                    Some(expected_thinking)
                 );
                 let runtime = EffectiveSwitch::from_runtime(&session, &resolved);
                 let next = configuration.new_session(&session, &runtime).unwrap();

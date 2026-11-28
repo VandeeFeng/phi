@@ -58,7 +58,7 @@ async fn codemode_reload_accepts_valid_config_and_preserves_generation_on_error(
         phi_sdk::config::CodemodeCache::Enabled(false)
     );
     assert!(
-        crate::agent_options_from_cli(&config.cli, &config.settings)
+        crate::runtime::AgentBuildOptions::from_cli(&config.cli, &config.settings)
             .codemode
             .is_none()
     );

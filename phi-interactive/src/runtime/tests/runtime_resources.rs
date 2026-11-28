@@ -62,12 +62,13 @@ async fn print_teardown_cancels_background_hooks_but_runs_session_end() {
             });
             entered.notified().await;
             let started = tokio::time::Instant::now();
-            let result = crate::finalize_sessions(
+            let result = crate::finalize_local(
                 &runtime.sessions,
+                None,
                 if failed {
                     Err(anyhow::anyhow!("execution failed"))
                 } else {
-                    Ok(Some("answer".into()))
+                    Ok(())
                 },
             )
             .await;
@@ -132,12 +133,9 @@ async fn unloaded_builtin_mcp_does_not_inherit_a_shared_pool() {
     )
     .unwrap();
     assert!(
-        AgentRuntimeFactory::mcp_manager(
-            &current.cli,
-            &current.settings,
-            resources.sandbox.clone()
-        )
-        .is_none()
+        resources
+            .create_mcp_manager(&current.cli, &current.settings)
+            .is_none()
     );
     let resources = resources.mcp_manager(Some(manager));
     let test_runtime = Arc::new(TestRuntime::new(AgentRuntimeFactory::new(resources)));
@@ -190,11 +188,7 @@ async fn protected_url_mcp_is_blocked_before_connection() {
         &root,
     )
     .unwrap();
-    let manager = AgentRuntimeFactory::mcp_manager(
-        &current.cli,
-        &current.settings,
-        resources.sandbox.clone(),
-    );
+    let manager = resources.create_mcp_manager(&current.cli, &current.settings);
     if let Some(manager) = &manager {
         manager.start().await;
     }
