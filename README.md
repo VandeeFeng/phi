@@ -231,6 +231,7 @@ See [command hooks](phi-interactive/README.md#command-hooks) for event fields, s
   "reserve_tokens": 16384,
   "keep_recent_tokens": 20000,
   "compact_enabled": true,
+  "max_provider_retry_delay_ms": 60000, // Skip the retry if the provider's retry delay exceeds this limit (default: 60 seconds).
   "no_tools": false,
   "no_context_files": false,
 

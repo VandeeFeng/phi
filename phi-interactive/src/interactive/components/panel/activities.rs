@@ -199,12 +199,12 @@ impl TasksOverlay {
             ));
         }
         let hint = match self.region {
-            _ if self.opening_agent => "Loading agent details… · ESC close",
+            _ if self.opening_agent => "Loading agent details… · escape close",
             TaskRegion::Checklist => {
-                "tab / ← → switch tab · ↑↓ select · enter agent · ctrl+↑↓ details · ESC close"
+                "tab / ← → switch tab · ↑↓ select · enter agent · ctrl+↑↓ details · escape close"
             }
             TaskRegion::Activities => {
-                "tab / ← → switch tab · ↑↓ select · enter details · ctrl+d stop · ESC close"
+                "tab / ← → switch tab · ↑↓ select · enter details · ctrl+d stop · escape close"
             }
         };
         let panel_height = height.saturating_sub(5);
@@ -1061,7 +1061,7 @@ impl Widget for BashSelector {
                 }),
         );
         lines.push(StyledLine::new(
-            "↑↓ select · ⏎  confirm · ESC cancel",
+            "↑↓ select · enter confirm · escape cancel",
             ThemeColor::Dim,
         ));
         let max_height = lines.len() + 2;
@@ -1386,7 +1386,7 @@ impl BashDetails {
             ""
         };
         lines.push(StyledLine::new(
-            format!("latest 50 KiB · ↑↓ scroll{controls} · ESC close"),
+            format!("latest 50 KiB · ↑↓ scroll{controls} · escape close"),
             ThemeColor::Dim,
         ));
         Panel {
@@ -2722,7 +2722,7 @@ mod tests {
         let lines = state.runtime.widget(handle).unwrap().render(&context);
         assert!(lines[1].text.contains("[agents & commands]"));
         assert!(lines[2].text.contains(
-            "tab / ← → switch tab · ↑↓ select · enter details · ctrl+d stop · ESC close"
+            "tab / ← → switch tab · ↑↓ select · enter details · ctrl+d stop · escape close"
         ));
         assert!(lines.iter().any(|line| line.text.contains("background")));
         state.bash_views[1].execution.status = BashStatus::Completed;

@@ -633,14 +633,36 @@ async fn cancel<H: RemoteHost>(
     State(state): State<Arc<GatewayState<H>>>,
     RoutePath(id): RoutePath<String>,
     axum::Extension(authorization): axum::Extension<HttpAuthorization>,
-    Json(_): Json<EmptyParams>,
+    Json(request): Json<CancelRequest>,
 ) -> ApiResult {
     session(&state, &id).await?;
     revalidate_http(state.clone(), authorization)
         .await
         .map_err(|_| ErrorCode::Unauthenticated)?;
-    state.manager.interrupt(&AgentInstanceId::new(id)).await?;
+    let id = AgentInstanceId::new(id);
+    if matches!(request.target, CancelTarget::Retry) {
+        let cancelled = state.manager.get(&id)?.cancel_retry().await?;
+        return Ok(Json(
+            json!({"status": if cancelled { "retry_cancelled" } else { "retry_not_waiting" }}),
+        ));
+    }
+    state.manager.interrupt(&id).await?;
     Ok(Json(json!({"status":"interrupted"})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CancelRequest {
+    #[serde(default)]
+    target: CancelTarget,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum CancelTarget {
+    #[default]
+    Run,
+    Retry,
 }
 
 #[derive(Deserialize)]

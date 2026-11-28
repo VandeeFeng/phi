@@ -336,6 +336,7 @@ pub(crate) enum UiAction {
     McpElicitationCancel,
     McpElicitationOpenUrl(String),
     CancelRun,
+    CancelRetry,
     EditQueuedMessages,
     CancelSubagent(String),
     EnterSubagent(String),
@@ -455,13 +456,17 @@ fn route_surface_key(
     agents: &AgentCatalog,
 ) -> anyhow::Result<UiAction> {
     state.runtime.request_interactive_render();
-    if key == KeyInput::Ctrl('v')
-        && matches!(
-            surface,
-            InputSurfaceKind::Editor | InputSurfaceKind::SlashMenu | InputSurfaceKind::FileMentions
-        )
-    {
-        return Ok(UiAction::PasteClipboard);
+    if matches!(
+        surface,
+        InputSurfaceKind::Editor | InputSurfaceKind::SlashMenu | InputSurfaceKind::FileMentions
+    ) {
+        match key {
+            KeyInput::Ctrl('v') => return Ok(UiAction::PasteClipboard),
+            KeyInput::Esc if state.conversation.projected_retry().is_some() => {
+                return Ok(UiAction::CancelRetry);
+            }
+            _ => {}
+        }
     }
     match surface {
         InputSurfaceKind::Picker => Ok(handle_picker_key(state, key)),
@@ -2280,6 +2285,82 @@ mod tests {
             .unwrap(),
             UiAction::EditQueuedMessages,
         ));
+    }
+
+    #[test]
+    fn escape_keeps_retry_intent_after_countdown() {
+        for delay_ms in [60_000, 0] {
+            let mut state = UiState::default();
+            state.conversation.project_main_run_started();
+            state
+                .conversation
+                .project_event(phi_sdk::PhiEvent::ProviderRecovery {
+                    recovery: phi_sdk::ProviderRecovery {
+                        reason: phi_sdk::RecoveryReason::ProviderRetry,
+                        attempt: 1,
+                        max_attempts: 3,
+                        delay_ms,
+                        provider: "local".into(),
+                        model: "test".into(),
+                    },
+                });
+            for surface in [
+                InputSurfaceKind::Editor,
+                InputSurfaceKind::SlashMenu,
+                InputSurfaceKind::FileMentions,
+            ] {
+                let action = route_surface_key(
+                    &mut state,
+                    surface,
+                    KeyInput::Esc,
+                    &mut None,
+                    &AgentCatalog::default(),
+                )
+                .unwrap();
+                assert_eq!(action, UiAction::CancelRetry);
+            }
+        }
+    }
+
+    #[test]
+    fn retry_snapshot_restores_countdown_and_intent() {
+        use phi_sdk::agent_instance::{
+            AgentInstanceId, AgentInstanceSnapshot, AgentInstanceStatus, LiveRunSnapshot,
+            ProviderRetrySnapshot,
+        };
+
+        let mut state = UiState::default();
+        let snapshot = AgentInstanceSnapshot {
+            id: AgentInstanceId::new("main"),
+            definition: None,
+            working_dir: "/tmp".into(),
+            status: AgentInstanceStatus::Running,
+            active_turn_id: Some("turn".into()),
+            live_run: Some(LiveRunSnapshot {
+                provider_retry: Some(ProviderRetrySnapshot {
+                    recovery: phi_sdk::ProviderRecovery {
+                        reason: phi_sdk::RecoveryReason::ProviderRetry,
+                        attempt: 2,
+                        max_attempts: 3,
+                        delay_ms: 60_000,
+                        provider: "local".into(),
+                        model: "test".into(),
+                    },
+                    deadline: chrono::Utc::now() + chrono::Duration::seconds(20),
+                }),
+                ..Default::default()
+            }),
+            progress: None,
+            bash_executions: Vec::new(),
+            pending_interactions: Vec::new(),
+            latest_error: None,
+            revision: 1,
+        };
+        state.conversation.restore_live_run(&snapshot);
+        let status = &state.conversation.run_status_view().render(100)[1].text;
+        assert!(status.contains("Retrying (2/3)"));
+        assert!(!status.contains("60s"));
+        assert!(state.conversation.projected_retry().is_some());
     }
 
     #[test]

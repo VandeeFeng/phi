@@ -808,31 +808,53 @@ async fn canonical_compaction_and_request_retries_never_replay_tools() {
 }
 
 #[tokio::test]
-async fn server_retry_delay_remains_interruptible() {
+async fn cancelling_backoff_keeps_the_retry_context_edit() {
     let root =
         std::path::Path::new("/tmp").join(format!("phi-retry-delay-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&root).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = instance_for_provider(&root, listener.local_addr().unwrap(), false).await;
+    let mut phi = base.phi.clone();
+    phi.cfg.max_provider_retry_delay_ms = Some(309_000);
+    let instance = base
+        .manager
+        .register_agent(
+            phi.agent_instance_builder()
+                .working_dir(root.clone())
+                .build()
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+    let (request_started, in_flight) = tokio::sync::oneshot::channel();
+    let (release_response, respond) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         read_request(&mut socket).await;
-        let body = r#"{"error":{"message":"overloaded"}}"#;
+        request_started.send(()).unwrap();
+        respond.await.unwrap();
+        let chunk = json!({"id":"partial","model":"test","choices":[{"delta":{"content":"interrupted reply"},"finish_reason":null}]});
+        let error = json!({"error":{"message":"overloaded","headers":{"retry-after-ms":"309000"}}});
+        let body = format!("data: {chunk}\n\ndata: {error}\n\n");
         socket.write_all(format!(
-            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nRetry-After-Ms: 309000\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len(),
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len(),
         ).as_bytes()).await.unwrap();
     });
-    let mut events = base.subscribe();
-    base.submit(TurnPrompt {
-        prompt: "retry".into(),
-        source: UserPromptSubmitSource::Sdk,
-        images: Vec::new(),
-        injected_context: Vec::new(),
-        tool_policy: Default::default(),
-    })
-    .await
-    .unwrap();
+    let mut events = instance.subscribe();
+    instance
+        .submit(TurnPrompt {
+            prompt: "retry".into(),
+            source: UserPromptSubmitSource::Sdk,
+            images: Vec::new(),
+            injected_context: Vec::new(),
+            tool_policy: Default::default(),
+        })
+        .await
+        .unwrap();
     let recovery = tokio::time::timeout(Duration::from_secs(5), async {
+        in_flight.await.unwrap();
+        assert!(!instance.cancel_retry().await.unwrap());
+        release_response.send(()).unwrap();
         loop {
             if let AgentInstanceEvent::Phi(envelope) = events.recv().await.unwrap()
                 && let crate::PhiEvent::ProviderRecovery { recovery } = envelope.event
@@ -847,8 +869,54 @@ async fn server_retry_delay_remains_interruptible() {
     assert_eq!(recovery.attempt, 1);
     assert_eq!(recovery.max_attempts, 3);
     tokio::time::timeout(Duration::from_secs(5), async {
-        base.abort().await.unwrap();
-        base.wait_for_quiescence(None).await.unwrap();
+        let view = instance
+            .view_with_event_boundary("during-retry".into())
+            .await
+            .unwrap();
+        let retry = view.snapshot.live_run.unwrap().provider_retry.unwrap();
+        assert_eq!(retry.recovery, recovery);
+        let remaining = retry.deadline - chrono::Utc::now();
+        assert!(remaining > chrono::Duration::seconds(300));
+        assert!(remaining <= chrono::Duration::milliseconds(recovery.delay_ms as i64));
+        assert!(instance.cancel_retry().await.unwrap());
+        assert!(
+            instance
+                .snapshot()
+                .live_run
+                .and_then(|run| run.provider_retry)
+                .is_none()
+        );
+        assert!(!instance.cancel_retry().await.unwrap());
+        let view = instance.wait_for_quiescence(None).await.unwrap();
+        let failure = view.snapshot.latest_error.unwrap();
+        assert_eq!(failure.kind, crate::PhiFailureKind::ProviderUnavailable);
+        assert!(failure.retry_cancelled);
+        let saved = serde_json::to_vec(&view.transcript).unwrap();
+        let reopened: Transcript = serde_json::from_slice(&saved).unwrap();
+        let recorded = reopened
+            .entries
+            .iter()
+            .find_map(|entry| match &entry.kind {
+                TranscriptEntryKind::Failure { failure, .. } => Some(failure),
+                _ => None,
+            })
+            .expect("provider failure must survive replay");
+        assert_eq!(recorded.kind, failure.kind);
+        assert_eq!(recorded.provider_status, failure.provider_status);
+        assert_eq!(recorded.message, failure.message);
+        assert!(!recorded.retry_cancelled);
+        assert!(recorded.retry_attempts.is_none());
+        assert!(reopened.entries.iter().any(|entry| matches!(
+            &entry.kind,
+            TranscriptEntryKind::Message { message: AgentMessage::Assistant { stop_reason, .. } }
+                if stop_reason == "error"
+        )));
+        let context = reopened.effective_context().unwrap().projected_entries();
+        assert!(
+            !serde_json::to_string(&context)
+                .unwrap()
+                .contains("interrupted reply")
+        );
         base.manager.shutdown().await.unwrap();
     })
     .await
@@ -858,7 +926,116 @@ async fn server_retry_delay_remains_interruptible() {
 }
 
 #[tokio::test]
-async fn stream_retry_requests_committed_partial_content() {
+async fn http_throttling_respects_plan_and_delay_limits() {
+    use crate::PhiFailureKind::{ProviderRejected, RateLimited};
+
+    const OVER_LIMIT_SECONDS: u64 = 309;
+    let status = http::StatusCode::TOO_MANY_REQUESTS;
+    for (body, content_type, retry_after, expected_kind, expected_retries) in [
+        (
+            "Monthly usage limit reached",
+            "text/plain",
+            0,
+            ProviderRejected,
+            0,
+        ),
+        (
+            r#"{"error":{"code":"usage_limit_reached","resets_at":1900000000}}"#,
+            "application/json",
+            0,
+            RateLimited,
+            3,
+        ),
+        (
+            r#"{"error":{"message":"try again later"}}"#,
+            "application/json",
+            OVER_LIMIT_SECONDS,
+            RateLimited,
+            0,
+        ),
+    ] {
+        let root =
+            std::path::Path::new("/tmp").join(format!("phi-throttling-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = instance_for_provider(&root, listener.local_addr().unwrap(), false).await;
+        let (requests, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                read_request(&mut socket).await;
+                requests.send(()).unwrap();
+                socket.write_all(format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nRetry-After: {retry_after}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len(),
+                ).as_bytes()).await.unwrap();
+            }
+        });
+        let mut events = base.subscribe();
+        base.submit(TurnPrompt {
+            prompt: "Respond.".into(),
+            source: UserPromptSubmitSource::Sdk,
+            images: Vec::new(),
+            injected_context: Vec::new(),
+            tool_policy: Default::default(),
+        })
+        .await
+        .unwrap();
+        let view = tokio::time::timeout(Duration::from_secs(5), base.wait_for_quiescence(None))
+            .await
+            .unwrap()
+            .unwrap();
+        let failure = view.snapshot.latest_error.unwrap();
+        assert_eq!(failure.kind, expected_kind, "{body}");
+        assert_eq!(failure.provider_status, Some(status.as_u16()), "{body}");
+        assert_eq!(
+            failure
+                .retry_attempts
+                .map_or(0, std::num::NonZeroUsize::get),
+            expected_retries,
+            "{body}"
+        );
+        assert_eq!(
+            std::iter::from_fn(|| received.try_recv().ok()).count(),
+            expected_retries + 1,
+            "{body}"
+        );
+        assert_eq!(
+            std::iter::from_fn(|| events.try_recv().ok())
+                .filter(|event| matches!(event, AgentInstanceEvent::Phi(envelope) if matches!(envelope.event, crate::PhiEvent::ProviderRecovery { .. })))
+                .count(),
+            expected_retries,
+            "{body}"
+        );
+        if retry_after == OVER_LIMIT_SECONDS {
+            assert!(failure.message.contains(&format!("{OVER_LIMIT_SECONDS}s")));
+            assert!(failure.message.contains("60s"));
+        }
+        assert!(
+            !view
+                .transcript
+                .entries
+                .iter()
+                .any(|entry| matches!(entry.kind, TranscriptEntryKind::ContextEdit { .. }))
+        );
+        base.manager.shutdown().await.unwrap();
+        server.abort();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn stream_retry_omits_partial_reply_from_request_not_history() {
+    let gateway_error = concat!(
+        "data: ",
+        r#"{"error":{"code":"upstream_stream_read_error","message":"The upstream stream failed"}}"#,
+        "\n\n"
+    );
+    for (ending, missing_bytes) in [("", 1), ("", 0), (gateway_error, 0)] {
+        assert_partial_stream_retry(ending, missing_bytes).await;
+    }
+}
+
+async fn assert_partial_stream_retry(ending: &'static str, missing_bytes: usize) {
     const HTTP_OK: &str = "HTTP/1.1 200 OK";
     let root =
         std::path::Path::new("/tmp").join(format!("phi-stream-retry-{}", uuid::Uuid::new_v4()));
@@ -870,8 +1047,8 @@ async fn stream_retry_requests_committed_partial_content() {
         let (mut socket, _) = listener.accept().await.unwrap();
         requests.send(read_request(&mut socket).await).unwrap();
         let chunk = json!({"id":"partial","model":"test","choices":[{"delta":{"content":"retained fragment"},"finish_reason":null}]});
-        let body = format!("data: {chunk}\n\n");
-        socket.write_all(format!("{HTTP_OK}\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len() + 1).as_bytes()).await.unwrap();
+        let body = format!("data: {chunk}\n\n{ending}");
+        socket.write_all(format!("{HTTP_OK}\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len() + missing_bytes).as_bytes()).await.unwrap();
         socket.shutdown().await.unwrap();
         drop(socket);
         mock_provider_with_reply(listener, requests, |_| async {
@@ -904,11 +1081,18 @@ async fn stream_retry_requests_committed_partial_content() {
     );
     let requests = std::iter::from_fn(|| received.try_recv().ok()).collect::<Vec<_>>();
     assert_eq!(requests.len(), 2);
-    assert!(
-        requests[1]["messages"]
-            .to_string()
-            .contains("retained fragment")
-    );
+    let retry_messages = requests[1]["messages"].to_string();
+    assert!(retry_messages.contains("Respond."));
+    assert!(!retry_messages.contains("retained fragment"));
+    let failed_reply = view.transcript.entries.iter().find(|entry| matches!(
+        &entry.kind,
+        TranscriptEntryKind::Message { message: AgentMessage::Assistant { stop_reason, .. } }
+            if stop_reason == "error"
+    )).unwrap();
+    assert!(view.transcript.entries.iter().any(|entry| matches!(
+        &entry.kind, TranscriptEntryKind::ContextEdit { target_id, replacement: None }
+            if target_id == &failed_reply.id
+    )));
     let assistants = view
         .transcript
         .entries
@@ -980,7 +1164,24 @@ async fn stream_retry_requests_committed_partial_content() {
 
 #[tokio::test]
 async fn overflow_compacts_canonical_context_once_before_retry() {
-    for (repeated, enabled) in [(false, true), (true, true), (false, false)] {
+    #[derive(Clone, Copy, Debug)]
+    enum OverflowReply {
+        Http,
+        StreamError,
+        Length(Option<(u64, u64)>),
+    }
+    use OverflowReply::*;
+
+    let pressured = Length(Some((127_000, 500)));
+    for (reply, repeated, enabled, recovers) in [
+        (Http, None, true, true),
+        (StreamError, None, false, false),
+        (StreamError, None, true, true),
+        (pressured, None, true, true),
+        (pressured, Some(Http), true, true),
+        (Length(None), None, true, false),
+        (Length(Some((50_000, 500))), None, true, false),
+    ] {
         let root =
             std::path::Path::new("/tmp").join(format!("phi-overflow-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&root).unwrap();
@@ -998,8 +1199,30 @@ async fn overflow_compacts_canonical_context_once_before_retry() {
                     .contains("recovered summary");
                 let (status, content_type, body) = if summarizing {
                     ("200 OK", "application/json", json!({"id":"summary", "object":"chat.completion", "created":0, "model":"test", "choices":[{"index":0,"message":{"role":"assistant","content":"recovered summary"},"finish_reason":"stop"}]}).to_string())
-                } else if !recovered || repeated {
-                    ("400 Bad Request", "application/json", json!({"error":{"code":"context_length_exceeded", "message":"Your input exceeds the context window of this model"}}).to_string())
+                } else if let Some(reply) = if recovered { repeated } else { Some(reply) } {
+                    let error = json!({"error":{"code":"context_length_exceeded", "message":"Your input exceeds the context window of this model"}});
+                    match reply {
+                        Http => ("400 Bad Request", "application/json", error.to_string()),
+                        StreamError => {
+                            let chunk = json!({"id":"partial", "model":"test", "choices":[{"delta":{"content":"interrupted overflow reply"},"finish_reason":null}]});
+                            (
+                                "200 OK",
+                                "text/event-stream",
+                                format!("data: {chunk}\n\ndata: {error}\n\n"),
+                            )
+                        }
+                        Length(usage) => {
+                            let mut chunk = json!({"id":"partial", "model":"test", "choices":[{"delta":{"content":"interrupted overflow reply"},"finish_reason":"length"}]});
+                            if let Some((input, output)) = usage {
+                                chunk["usage"] = json!({"prompt_tokens":input, "completion_tokens":output, "total_tokens":input + output});
+                            }
+                            (
+                                "200 OK",
+                                "text/event-stream",
+                                format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+                            )
+                        }
+                    }
                 } else {
                     let chunk = json!({"id":"answer", "model":"test", "choices":[{"delta":{"content":"finished"},"finish_reason":"stop"}]});
                     (
@@ -1012,6 +1235,7 @@ async fn overflow_compacts_canonical_context_once_before_retry() {
             }
         });
         let mut phi = base.phi.clone();
+        phi.options.max_tokens = Some(2_000);
         phi.cfg.context_window = Some(128_000);
         phi.cfg.compact_enabled = Some(enabled);
         phi.cfg.keep_recent_tokens = Some(1);
@@ -1055,16 +1279,48 @@ async fn overflow_compacts_canonical_context_once_before_retry() {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        assert_eq!(recoveries.len(), 1);
-        assert_eq!(recoveries[0].reason, crate::RecoveryReason::ContextOverflow);
-        assert_eq!(recoveries[0].attempt, 1);
-        assert_eq!(recoveries[0].model, "test");
-        let successful = enabled && !repeated;
+        assert_eq!(recoveries.len(), usize::from(recovers), "{reply:?}");
+        if let Some(recovery) = recoveries.first() {
+            assert_eq!(recovery.reason, crate::RecoveryReason::ContextOverflow);
+            assert_eq!(recovery.attempt, 1);
+            assert_eq!(recovery.model, "test");
+        } else {
+            let failure = view.snapshot.latest_error.as_ref().unwrap();
+            let expected = match reply {
+                Length(_) => "provider response was truncated",
+                _ => "exceeds the context window",
+            };
+            assert!(failure.message.contains(expected));
+        }
+        let successful = recovers && repeated.is_none();
         assert_eq!(view.snapshot.latest_error.is_none(), successful);
         assert_eq!(observed.iter().filter(|event| matches!(event, AgentInstanceEvent::Phi(envelope) if matches!(envelope.event, crate::PhiEvent::TurnFinished { .. }))).count(), usize::from(successful));
         let requests = std::iter::from_fn(|| requests.try_recv().ok()).collect::<Vec<_>>();
-        assert_eq!(requests.len(), if enabled { 3 } else { 1 });
-        if enabled {
+        assert_eq!(requests.len(), if recovers { 3 } else { 1 });
+        if !matches!(reply, Http) {
+            let expected_stop = if matches!(reply, Length(_)) {
+                "length"
+            } else {
+                "error"
+            };
+            let original = view.transcript.entries.iter().find(|entry| {
+                matches!(&entry.kind, TranscriptEntryKind::Message { message: AgentMessage::Assistant { stop_reason, .. } } if stop_reason == expected_stop)
+            }).unwrap();
+            assert_eq!(
+                view.transcript.entries.iter().any(|entry| matches!(
+                    &entry.kind,
+                    TranscriptEntryKind::ContextEdit { target_id, replacement: None }
+                        if target_id == &original.id
+                )),
+                recovers
+            );
+            assert!(requests[1..].iter().all(|request| {
+                !request["messages"]
+                    .to_string()
+                    .contains("interrupted overflow reply")
+            }));
+        }
+        if recovers {
             assert_ne!(requests[1]["stream"], true);
             assert!(
                 requests[2]["messages"]
@@ -1084,7 +1340,7 @@ async fn overflow_compacts_canonical_context_once_before_retry() {
                 .iter()
                 .filter(|entry| matches!(entry.kind, TranscriptEntryKind::Compaction { .. }))
                 .count(),
-            usize::from(enabled)
+            usize::from(recovers)
         );
         base.manager.shutdown().await.unwrap();
         server.abort();

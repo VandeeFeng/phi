@@ -149,6 +149,7 @@ pub struct Settings {
     pub reserve_tokens: Option<u64>,
     pub keep_recent_tokens: Option<u64>,
     pub compact_enabled: Option<bool>,
+    pub max_provider_retry_delay_ms: Option<u64>,
     #[serde(deserialize_with = "deserialize_memory")]
     pub memory: Option<MemoryConfig>,
     #[serde(deserialize_with = "deserialize_permission")]
@@ -210,6 +211,30 @@ fn deserialize_permission<'de, D: serde::Deserializer<'de>>(
             .map_err(serde::de::Error::custom)?;
     }
     Ok(value)
+}
+
+#[cfg(test)]
+#[test]
+fn retry_delay_limit_follows_settings_scope() {
+    use serde_json::json;
+
+    let global =
+        serde_json::from_value::<Settings>(json!({"max_provider_retry_delay_ms": 30_000})).unwrap();
+    for (project, expected) in [
+        (json!({}), 30_000),
+        (json!({"max_provider_retry_delay_ms": 0}), 0),
+    ] {
+        let merged = global
+            .clone()
+            .merge_project(serde_json::from_value(project).unwrap());
+        assert_eq!(
+            phi_sdk::config::RuntimeConfig::from(&merged).max_provider_retry_delay_ms,
+            Some(expected)
+        );
+    }
+    assert!(
+        serde_json::from_value::<Settings>(json!({"max_provider_retry_delay_ms": -1})).is_err()
+    );
 }
 
 #[cfg(test)]
@@ -378,6 +403,7 @@ impl From<&Settings> for phi_sdk::config::RuntimeConfig {
             reserve_tokens: settings.reserve_tokens,
             keep_recent_tokens: settings.keep_recent_tokens,
             compact_enabled: settings.compact_enabled,
+            max_provider_retry_delay_ms: settings.max_provider_retry_delay_ms,
             ..Default::default()
         }
     }
@@ -408,6 +434,9 @@ impl Settings {
         self.reserve_tokens = project.reserve_tokens.or(self.reserve_tokens);
         self.keep_recent_tokens = project.keep_recent_tokens.or(self.keep_recent_tokens);
         self.compact_enabled = project.compact_enabled.or(self.compact_enabled);
+        self.max_provider_retry_delay_ms = project
+            .max_provider_retry_delay_ms
+            .or(self.max_provider_retry_delay_ms);
         self.memory = project.memory.or(self.memory);
         self.permission = project.permission.or(self.permission);
         self.sandbox = project.sandbox.or(self.sandbox);

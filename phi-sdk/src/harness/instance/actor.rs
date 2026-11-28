@@ -147,6 +147,9 @@ pub(crate) enum AgentInstanceCommand {
     Abort {
         reply: oneshot::Sender<()>,
     },
+    CancelRetry {
+        reply: oneshot::Sender<bool>,
+    },
     ReadBashOutput {
         execution_id: String,
         reply: oneshot::Sender<Option<String>>,
@@ -388,6 +391,11 @@ impl AgentInstanceActor {
                 let _ = reply.send(result);
             }
             AgentInstanceCommand::Abort { reply } => self.abort(reply),
+            AgentInstanceCommand::CancelRetry { reply } => {
+                let cancelled = self.state.cancel_retry();
+                self.publish_snapshot(None);
+                let _ = reply.send(cancelled);
+            }
             AgentInstanceCommand::ReadBashOutput {
                 execution_id,
                 reply,
@@ -1128,6 +1136,9 @@ impl AgentInstanceActor {
             .values()
             .cloned()
             .collect::<Vec<_>>();
+        if let Some(run) = &mut self.live_run {
+            run.provider_retry = self.state.provider_retry().cloned();
+        }
         let current = self.snapshot_tx.borrow();
         if current.definition.as_deref() == self.state.definition_name()
             && current.working_dir == self.state.working_dir()

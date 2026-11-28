@@ -316,6 +316,10 @@ impl GatewayAttachment {
         self.client.submit(self.id.as_str(), prompt, dispatch).await
     }
 
+    pub(super) async fn cancel_retry(&self) -> anyhow::Result<()> {
+        self.client.cancel_retry(self.id.as_str()).await
+    }
+
     pub(super) async fn abort(&self) -> anyhow::Result<()> {
         self.client.cancel(self.id.as_str()).await?;
         Ok(())

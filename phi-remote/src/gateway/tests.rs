@@ -1144,6 +1144,20 @@ async fn http_revalidates_pending_bodies_and_deliveries_and_drains_without_waite
             .status(),
         StatusCode::SERVICE_UNAVAILABLE
     );
+    let retry: serde_json::Value = http
+        .post(format!("{base}/api/sessions/{}/cancel", created.id))
+        .bearer_auth("c".repeat(64))
+        .header("origin", &base)
+        .json(&json!({"target":"retry"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(retry, json!({"status":"retry_not_waiting"}));
     assert_eq!(
         http.post(format!("{base}/api/sessions/{}/cancel", created.id))
             .bearer_auth("c".repeat(64))
@@ -1555,6 +1569,27 @@ fn bash_timing_round_trips_through_gateway() {
             }) if id == "bash-call" && start == started_at && duration == duration_ms
         ));
     }
+}
+
+#[test]
+fn provider_retry_round_trips_through_gateway() {
+    let wire = projected_event(phi_sdk::PhiEvent::ProviderRecovery {
+        recovery: phi_sdk::ProviderRecovery {
+            reason: phi_sdk::RecoveryReason::ProviderRetry,
+            attempt: 2,
+            max_attempts: 3,
+            delay_ms: 4_000,
+            provider: "local".into(),
+            model: "test".into(),
+        },
+    });
+    assert!(matches!(
+        crate::RemoteEvent::decode(wire, "root").unwrap(),
+        crate::RemoteEvent::Phi(phi_sdk::PhiEventEnvelope {
+            event: phi_sdk::PhiEvent::ProviderRecovery { recovery }, ..
+        }) if recovery.reason == phi_sdk::RecoveryReason::ProviderRetry
+            && recovery.attempt == 2 && recovery.max_attempts == 3 && recovery.delay_ms == 4_000
+    ));
 }
 
 #[test]

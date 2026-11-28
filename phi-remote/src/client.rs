@@ -252,6 +252,15 @@ impl RemoteClient {
         .await
     }
 
+    pub async fn cancel_retry(&self, id: &str) -> anyhow::Result<()> {
+        self.post::<Value>(
+            &format!("api/sessions/{}/cancel", session_segment(id)?),
+            serde_json::json!({"target": "retry"}),
+        )
+        .await?;
+        Ok(())
+    }
+
     pub async fn cancel(&self, id: &str) -> anyhow::Result<Value> {
         self.post(
             &format!("api/sessions/{}/cancel", session_segment(id)?),

@@ -361,6 +361,65 @@ impl Transcript {
         }))
     }
 
+    pub(crate) fn omit_failed_assistant(&mut self, entry_id: &str) -> anyhow::Result<()> {
+        let context = self.effective_context()?;
+        let mut tail = context
+            .project_entries()
+            .flatten()
+            .skip_while(|entry| entry.id != entry_id);
+        let Some(assistant) = tail.next() else {
+            anyhow::bail!("failed assistant is not in the active context: {entry_id}");
+        };
+        let TranscriptEntryKind::Message {
+            message:
+                AgentMessage::Assistant {
+                    content,
+                    stop_reason,
+                    ..
+                },
+        } = &assistant.kind
+        else {
+            anyhow::bail!("retry context target is not an assistant: {entry_id}");
+        };
+        anyhow::ensure!(
+            super::is_failed_assistant_stop(stop_reason),
+            "retry context target did not fail: {entry_id}"
+        );
+        let calls = content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::ToolCall { id, .. } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect::<std::collections::HashSet<_>>();
+        let targets = std::iter::once(assistant.id.clone())
+            .chain(
+                tail.take_while(|entry| {
+                    !matches!(
+                        &entry.kind,
+                        TranscriptEntryKind::Message {
+                            message: AgentMessage::Assistant { .. }
+                        }
+                    )
+                })
+                .filter_map(|entry| match &entry.kind {
+                    TranscriptEntryKind::Message {
+                        message: AgentMessage::ToolResult { tool_call_id, .. },
+                    } if calls.contains(tool_call_id.as_str()) => Some(entry.id.clone()),
+                    _ => None,
+                }),
+            )
+            .collect::<Vec<_>>();
+        // Projection preserves source IDs; resolve all targets before changing the branch.
+        for target_id in targets {
+            self.append_entry(TranscriptEntryKind::ContextEdit {
+                target_id,
+                replacement: None,
+            });
+        }
+        Ok(())
+    }
+
     pub fn reset_context(
         &mut self,
         handoff: Option<String>,
@@ -450,6 +509,66 @@ mod tests {
         Some(ContextReplacement {
             content: ContextContent::Text(text.into()),
         })
+    }
+
+    #[test]
+    fn retry_omits_only_failed_assistant_and_its_tool_results() {
+        let mut transcript = Transcript::new();
+        let append_tool_call = |transcript: &mut Transcript, stop_reason: &str| {
+            transcript.append_assistant_with_switch(
+                Default::default(),
+                None,
+                vec![ContentBlock::ToolCall {
+                    id: "reused-call".into(),
+                    provider_call_id: None,
+                    provider_item_id: None,
+                    name: "read".into(),
+                    args: serde_json::json!({}),
+                    invalid_arguments: None,
+                    metadata: None,
+                }],
+                "provider".into(),
+                None,
+                "model".into(),
+                None,
+                Usage::default(),
+                stop_reason.into(),
+            )
+        };
+        let succeeded = append_tool_call(&mut transcript, "tool_use");
+        transcript.append_tool_result("reused-call", "earlier result", false, None);
+        let earlier_result = transcript.leaf_id.clone().unwrap();
+        let failed = append_tool_call(&mut transcript, "error");
+        let hidden = append_tool_call(&mut transcript, "tool_use");
+        transcript.append_context_edit(&hidden, None).unwrap();
+        transcript.append_tool_result("reused-call", "interrupted before execution", true, None);
+        let failed_result = transcript.leaf_id.clone().unwrap();
+        let later = append_tool_call(&mut transcript, "tool_use");
+        transcript.append_tool_result("reused-call", "later result", false, None);
+        let later_result = transcript.leaf_id.clone().unwrap();
+
+        transcript.omit_failed_assistant(&failed).unwrap();
+
+        let context = transcript.effective_context().unwrap().projected_entries();
+        let ids = context
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            ids,
+            [
+                succeeded.as_str(),
+                earlier_result.as_str(),
+                later.as_str(),
+                later_result.as_str()
+            ]
+        );
+        assert!(
+            transcript
+                .entries
+                .iter()
+                .any(|entry| entry.id == failed_result)
+        );
     }
 
     #[test]

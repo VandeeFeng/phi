@@ -98,6 +98,7 @@ pub(crate) async fn build_runtime_inner<M: GenerationModel + Clone + 'static>(
             crate::provider::ProviderHistoryPolicy::for_model(descriptor.api, &descriptor.input),
         )
         .model_cost(descriptor.cost)
+        .max_provider_retry_delay(cfg.max_provider_retry_delay_ms)
         .max_tokens(max_tokens)
         .temperature(temperature)
         .static_context(Vec::new())

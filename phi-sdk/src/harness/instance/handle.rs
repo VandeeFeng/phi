@@ -421,6 +421,12 @@ impl AgentInstance {
         .await?
     }
 
+    /// Cancels the current provider backoff, returning false if none is active.
+    pub async fn cancel_retry(&self) -> Result<bool, AgentInstanceError> {
+        self.request(|reply| AgentInstanceCommand::CancelRetry { reply })
+            .await
+    }
+
     pub async fn abort(&self) -> Result<(), AgentInstanceError> {
         self.request(|reply| AgentInstanceCommand::Abort { reply })
             .await
@@ -922,6 +928,14 @@ pub struct LiveRunSnapshot {
     pub assistant_text: String,
     pub reasoning_text: String,
     pub tool: Option<LiveToolSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_retry: Option<ProviderRetrySnapshot>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ProviderRetrySnapshot {
+    pub recovery: crate::ProviderRecovery,
+    pub deadline: chrono::DateTime<chrono::Utc>,
 }
 
 impl LiveRunSnapshot {

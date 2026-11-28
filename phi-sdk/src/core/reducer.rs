@@ -8,6 +8,7 @@ use crate::transcript::{ContentBlock, SwitchSnapshot, Transcript, Usage};
 pub struct CoreRunState {
     switch: Option<SwitchSnapshot>,
     assistant_id: Option<CompactString>,
+    failed_assistant: Option<(CompactString, FailedAssistant)>,
     execution: crate::transcript::AssistantExecution,
     assistant_original: String,
     assistant_display: String,
@@ -18,6 +19,12 @@ pub struct CoreRunState {
     last_response: CompactString,
     last_display: CompactString,
     total_usage: Usage,
+}
+
+#[derive(Debug)]
+enum FailedAssistant {
+    Empty,
+    Committed(CompactString),
 }
 
 impl CoreRunState {
@@ -40,6 +47,7 @@ impl CoreRunState {
 
     pub fn reset(&mut self) {
         self.assistant_id = None;
+        self.failed_assistant = None;
         self.execution = Default::default();
         self.assistant_original.clear();
         self.assistant_display.clear();
@@ -50,6 +58,18 @@ impl CoreRunState {
         self.last_response = CompactString::new("");
         self.last_display = CompactString::new("");
         self.total_usage = Usage::default();
+    }
+
+    pub(crate) fn failed_assistant_entry(&self, id: &str) -> anyhow::Result<Option<&str>> {
+        match self
+            .failed_assistant
+            .as_ref()
+            .filter(|(display_id, _)| display_id == id)
+        {
+            Some((_, FailedAssistant::Committed(entry_id))) => Ok(Some(entry_id.as_str())),
+            Some((_, FailedAssistant::Empty)) => Ok(None),
+            None => anyhow::bail!("cannot resolve failed assistant for retry: {id}"),
+        }
     }
 
     pub(crate) fn unfinished_assistant_event(
@@ -100,9 +120,6 @@ pub fn reduce_agent_event(
             }
             events.push(CoreEvent::NestedToolCall { call });
         }
-        AgentEvent::ProviderRecovery { recovery } => {
-            events.push(CoreEvent::ProviderRecovery { recovery })
-        }
         AgentEvent::AssistantInterrupted {
             execution,
             turn_id,
@@ -115,6 +132,8 @@ pub fn reduce_agent_event(
                 state.unfinished_assistant_event(turn_id, &provider, api, &model, "error")
             {
                 events.extend(reduce_agent_event(session, state, partial));
+            } else if let Some(id) = state.assistant_id.take() {
+                state.failed_assistant = Some((id, FailedAssistant::Empty));
             }
         }
         AgentEvent::SubmissionDiscarded { submission_id } => {
@@ -146,6 +165,7 @@ pub fn reduce_agent_event(
         }
         AgentEvent::AssistantStarted { id, execution } => {
             state.assistant_id = Some(id.clone());
+            state.failed_assistant = None;
             state.execution = execution;
             state.assistant_original.clear();
             state.assistant_display.clear();
@@ -258,7 +278,8 @@ pub fn reduce_agent_event(
                 snapshot.model = model.clone();
                 snapshot
             });
-            session.append_assistant_with_switch(
+            let failed = crate::transcript::is_failed_assistant_stop(&stop_reason);
+            let entry_id = session.append_assistant_with_switch(
                 execution,
                 Some(turn_id),
                 content.clone(),
@@ -270,6 +291,8 @@ pub fn reduce_agent_event(
                 stop_reason,
             );
             state.assistant_id = None;
+            state.failed_assistant =
+                failed.then(|| (id.clone(), FailedAssistant::Committed(entry_id)));
             state.last_response = response.clone();
             state.last_display = display.clone();
             state.total_usage = add_usage(&state.total_usage, &usage);

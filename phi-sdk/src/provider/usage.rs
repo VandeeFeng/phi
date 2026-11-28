@@ -31,6 +31,20 @@ pub(crate) fn input_accounting(api: ProviderApi) -> InputTokenAccounting {
 }
 
 impl ObservedUsage {
+    pub(crate) fn context_tokens(&self, api: ProviderApi) -> Option<(u64, u64)> {
+        let mut input = self.input_tokens?;
+        if matches!(input_accounting(api), InputTokenAccounting::ExcludesCache) {
+            input = input
+                .checked_add(self.cache_read_tokens?)?
+                .checked_add(self.cache_write_tokens?)?;
+        }
+        let mut output = self.output_tokens?;
+        if api == ProviderApi::GeminiGenerateContent {
+            output = output.checked_add(self.reasoning_tokens?)?;
+        }
+        Some((input, output))
+    }
+
     pub(crate) fn output_for_cost(&self, api: ProviderApi, output: u64) -> u64 {
         match api {
             ProviderApi::GeminiGenerateContent => {
@@ -162,9 +176,17 @@ mod tests {
         let anthropic = observe_usage(&response, ProviderApi::AnthropicMessages, 0);
         assert_eq!(anthropic.input_tokens, Some(70));
         assert_eq!(anthropic.output_tokens, Some(30));
+        assert_eq!(
+            anthropic.context_tokens(ProviderApi::AnthropicMessages),
+            Some((100, 30))
+        );
         let gemini = observe_usage(&response, ProviderApi::GeminiGenerateContent, 0);
         assert_eq!(gemini.input_tokens, Some(100));
         assert_eq!(gemini.output_tokens, Some(25));
+        assert_eq!(
+            gemini.context_tokens(ProviderApi::GeminiGenerateContent),
+            Some((100, 30))
+        );
         assert_eq!(
             gemini.output_for_cost(ProviderApi::GeminiGenerateContent, 25),
             30

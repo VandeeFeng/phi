@@ -93,6 +93,7 @@ impl InteractiveFeatures {
             | UiAction::McpElicitationDecline
             | UiAction::McpElicitationCancel
             | UiAction::CancelRun
+            | UiAction::CancelRetry
             | UiAction::CloseActiveOverlay
             | UiAction::Quit => true,
         }

@@ -217,7 +217,7 @@ fn render_panel(panel: &McpPanelState, width: u16) -> Vec<StyledLine> {
     lines.push(row("", inner, ThemeColor::Default));
     if panel.read_only {
         lines.push(row(
-            "↑↓ navigate  ⏎ expand  ctrl+r reconnect  ESC close",
+            "↑↓ navigate  enter expand  ctrl+r reconnect  escape close",
             inner,
             ThemeColor::Dim,
         ));
@@ -228,12 +228,12 @@ fn render_panel(panel: &McpPanelState, width: u16) -> Vec<StyledLine> {
         ));
     } else {
         lines.push(row(
-            "↑↓ navigate  space direct  d disable  ⏎  expand  ctrl+r reconnect",
+            "↑↓ navigate  space direct  d disable  enter expand  ctrl+r reconnect",
             inner,
             ThemeColor::Dim,
         ));
         lines.push(row(
-            "s save  ESC cancel/close  ctrl+c quit",
+            "s save  escape cancel/close  ctrl+c quit",
             inner,
             ThemeColor::Dim,
         ));
@@ -1109,7 +1109,7 @@ impl Widget for ElicitationState {
                     ));
                 }
                 lines.push(StyledLine::new(
-                    "tab/↑↓ field  ←→ choice  enter next/submit  ESC cancel",
+                    "tab/↑↓ field  ←→ choice  enter next/submit  escape cancel",
                     ThemeColor::Dim,
                 ));
             }

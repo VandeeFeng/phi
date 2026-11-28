@@ -1,5 +1,6 @@
 use super::runner::{
-    AgentRunner, CompletionBudget, CompletionDecision, RequestContext, RoundRequest,
+    AgentRunner, CompletionBudget, CompletionDecision, RecoveryDecision, RequestContext,
+    RetryBackoff, RoundRequest,
 };
 use crate::config::RuntimeConfig;
 use crate::context::PromptPreparation;
@@ -10,6 +11,7 @@ use crate::core::event::{
 use crate::core::lifecycle::{CompletionEvent, UserPromptDispatch, UserPromptSubmitSource};
 use crate::core::reducer::{CoreRunState, reduce_agent_event};
 use crate::core::turn::{CoreTurnPreparation, TurnPrompt};
+use crate::harness::instance::handle::ProviderRetrySnapshot;
 use crate::hooks::HookRegistry;
 use crate::provider::AnyClient;
 use crate::transcript::Transcript;
@@ -61,9 +63,22 @@ pub(crate) struct EventPipeline {
     compaction: Option<CompactionStage>,
     round_request: Option<RoundRequest>,
     round_work: Option<RoundWork>,
+    retry_wait: Option<RetryWait>,
     compacted: bool,
     completion_continuations: usize,
     stop_requested: bool,
+}
+
+struct RetryWait {
+    deadline: tokio::time::Instant,
+    cancel: oneshot::Sender<()>,
+    snapshot: ProviderRetrySnapshot,
+}
+
+impl RetryWait {
+    fn is_active(&self) -> bool {
+        !self.cancel.is_closed() && tokio::time::Instant::now() < self.deadline
+    }
 }
 
 #[derive(Clone)]
@@ -84,6 +99,7 @@ impl EventPipeline {
             compaction: None,
             round_request: None,
             round_work: None,
+            retry_wait: None,
             compacted: false,
             completion_continuations: 0,
             stop_requested: false,
@@ -105,6 +121,20 @@ impl EventPipeline {
             hooks,
         });
         self
+    }
+
+    pub(crate) fn cancel_retry(&mut self) -> bool {
+        self.retry_wait
+            .take()
+            .filter(RetryWait::is_active)
+            .is_some_and(|wait| wait.cancel.send(()).is_ok())
+    }
+
+    pub(crate) fn provider_retry(&self) -> Option<&ProviderRetrySnapshot> {
+        self.retry_wait
+            .as_ref()
+            .filter(|wait| wait.is_active())
+            .map(|wait| &wait.snapshot)
     }
 
     pub(crate) fn commit_ready(
@@ -292,6 +322,62 @@ impl EventPipeline {
         // The request is sent after all events for the preceding round.
         self.reduce_ready(transcript);
         match request {
+            RoundRequest::RecoverProvider {
+                recovery,
+                failed_assistant,
+                delay,
+                reply,
+            } => {
+                if reply.is_closed() {
+                    return;
+                }
+                if recovery.reason == crate::RecoveryReason::ContextOverflow
+                    && !self
+                        .compaction
+                        .as_ref()
+                        .is_some_and(|stage| stage.cfg.resolve_compact_enabled())
+                {
+                    let _ = reply.send(Ok(RecoveryDecision::Disabled));
+                    return;
+                }
+                if let Some(id) = failed_assistant.as_deref() {
+                    let omission = self
+                        .reducer
+                        .failed_assistant_entry(id)
+                        .and_then(|entry_id| {
+                            entry_id.map_or(Ok(()), |id| transcript.omit_failed_assistant(id))
+                        });
+                    if let Err(error) = omission {
+                        let _ = reply.send(Err(failure(error)));
+                        return;
+                    }
+                }
+                let decision = if recovery.reason == crate::RecoveryReason::ProviderRetry {
+                    let (backoff, cancel) = RetryBackoff::start(delay);
+                    let remaining = backoff
+                        .deadline
+                        .saturating_duration_since(tokio::time::Instant::now());
+                    let now = chrono::Utc::now();
+                    let deadline = chrono::Duration::from_std(remaining)
+                        .ok()
+                        .and_then(|remaining| now.checked_add_signed(remaining))
+                        .unwrap_or(chrono::DateTime::<chrono::Utc>::MAX_UTC);
+                    self.retry_wait = Some(RetryWait {
+                        deadline: backoff.deadline,
+                        cancel,
+                        snapshot: ProviderRetrySnapshot {
+                            recovery: recovery.clone(),
+                            deadline,
+                        },
+                    });
+                    RecoveryDecision::Retry(backoff)
+                } else {
+                    RecoveryDecision::Compact
+                };
+                self.pending_events
+                    .push_back(CoreEvent::ProviderRecovery { recovery });
+                let _ = reply.send(Ok(decision));
+            }
             RoundRequest::LoadTools(names, reply) => {
                 if reply.is_closed() {
                     return;
@@ -337,6 +423,7 @@ impl EventPipeline {
                 let _ = reply.send(committed);
             }
             RoundRequest::Context(trigger, target, reply) => {
+                self.retry_wait = None;
                 if reply.is_closed() {
                     return;
                 }
@@ -487,6 +574,7 @@ impl EventPipeline {
             work.abort();
         }
         self.round_request = None;
+        self.retry_wait = None;
     }
 }
 
@@ -546,6 +634,94 @@ mod pipeline_tests {
     use crate::core::event::{PhiEvent, PhiEventEnvelope};
     use crate::core::turn::QueuedSubmissionDrainMode;
     use std::sync::Arc;
+
+    #[tokio::test]
+    async fn retry_requires_a_record_for_the_failed_assistant() {
+        enum Attempt {
+            Empty,
+            Unresolved,
+            SourceLost,
+        }
+        for attempt in [Attempt::Empty, Attempt::Unresolved, Attempt::SourceLost] {
+            let (sender, event_rx) = tokio::sync::mpsc::channel(3);
+            let runner = AgentRunner {
+                tool_policy: None,
+                round_requests: None,
+                event_rx,
+                steering: Arc::new(crate::harness::agentic_loop::AgentSteerMailbox::new(
+                    QueuedSubmissionDrainMode::OneAtATime,
+                )),
+                task: tokio::spawn(std::future::pending()),
+            };
+            let mut pipeline = EventPipeline::new(runner, CoreEventScope::default());
+            let mut transcript = Transcript::new();
+            sender
+                .try_send(AgentEvent::AssistantStarted {
+                    id: "attempt".into(),
+                    execution: Default::default(),
+                })
+                .unwrap();
+            if matches!(attempt, Attempt::SourceLost) {
+                sender
+                    .try_send(AgentEvent::AssistantDelta {
+                        original: "partial reply".into(),
+                        display: "".into(),
+                    })
+                    .unwrap();
+            }
+            if matches!(attempt, Attempt::Empty | Attempt::SourceLost) {
+                sender
+                    .try_send(AgentEvent::AssistantInterrupted {
+                        execution: Default::default(),
+                        turn_id: "turn".into(),
+                        provider: "local".into(),
+                        api: None,
+                        model: "test".into(),
+                    })
+                    .unwrap();
+            }
+            if matches!(attempt, Attempt::SourceLost) {
+                pipeline.reduce_ready(&mut transcript);
+                assert_eq!(transcript.entries.len(), 1);
+                transcript.leaf_id = None;
+            }
+            let (reply, result) = oneshot::channel();
+            let delay = std::time::Duration::ZERO;
+            pipeline.round_request = Some(RoundRequest::RecoverProvider {
+                recovery: crate::ProviderRecovery {
+                    reason: crate::RecoveryReason::ProviderRetry,
+                    attempt: 1,
+                    max_attempts: 3,
+                    delay_ms: delay.as_millis() as u64,
+                    provider: "local".into(),
+                    model: "test".into(),
+                },
+                failed_assistant: Some("attempt".into()),
+                delay,
+                reply,
+            });
+            pipeline.progress_round(&mut transcript, &HookRegistry::new(), |_| None, |_| {});
+            let result = result.await.unwrap();
+            if matches!(attempt, Attempt::Empty) {
+                let Ok(RecoveryDecision::Retry(_backoff)) = result else {
+                    panic!("expected a retry backoff");
+                };
+            } else {
+                assert!(matches!(result, Err(error) if error.kind == PhiFailureKind::Internal));
+                assert!(
+                    pipeline
+                        .pending_events
+                        .iter()
+                        .all(|event| !matches!(event, CoreEvent::ProviderRecovery { .. }))
+                );
+            }
+            assert!(!pipeline.cancel_retry());
+            assert_eq!(
+                transcript.entries.len(),
+                usize::from(matches!(attempt, Attempt::SourceLost))
+            );
+        }
+    }
 
     #[tokio::test]
     async fn deferred_completion_stays_cancellable_without_an_orchestration_owner() {

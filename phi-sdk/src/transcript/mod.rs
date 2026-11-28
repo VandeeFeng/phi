@@ -16,6 +16,10 @@ pub use types::{
     UsageObservation, UserContentBlock,
 };
 
+pub(crate) fn is_failed_assistant_stop(stop_reason: &str) -> bool {
+    matches!(stop_reason, "error" | "length")
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Transcript {
     pub id: CompactString,
@@ -146,7 +150,7 @@ impl Transcript {
         switch: Option<SwitchSnapshot>,
         usage: Usage,
         stop_reason: CompactString,
-    ) {
+    ) -> CompactString {
         self.total_tokens = self.total_tokens.saturating_add(usage.output);
         self.total_cache_read = self.total_cache_read.saturating_add(usage.cache_read);
         self.total_cache_write = self.total_cache_write.saturating_add(usage.cache_write);
@@ -164,7 +168,7 @@ impl Transcript {
                 usage,
                 stop_reason,
             },
-        });
+        })
     }
 
     fn register_switch_snapshot(&mut self, snapshot: SwitchSnapshot) -> CompactString {

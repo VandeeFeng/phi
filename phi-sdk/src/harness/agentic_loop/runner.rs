@@ -15,15 +15,16 @@ use crate::hooks::{
     emit_agent_turn_start, emit_before_provider_request, emit_context, emit_post_tool_batch,
     emit_stop_failure, notify_completion,
 };
-use crate::provider::generation::{self, GenerationFinish, GenerationModel, PreparedGeneration};
+use crate::provider::generation::{self, GenerationFinish, GenerationModel};
 use crate::transcript::{Transcript, Usage};
 use compact_str::CompactString;
 use futures::StreamExt;
-use rig::completion::{AssistantContent, Message};
+use rig::completion::{AssistantContent, CompletionRequest, Message};
 use rig::error::ProviderError;
 use rig::streaming::{Item, StreamEvent};
 use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
 #[derive(Debug, thiserror::Error)]
@@ -32,6 +33,8 @@ enum LoopError {
     Provider {
         source: ProviderError,
         retries: usize,
+        retry_cancelled: bool,
+        retry_delay_exceeded: Option<(Duration, Duration)>,
     },
     #[error("maximum turns exceeded ({0})")]
     MaxTurns(usize),
@@ -39,7 +42,12 @@ enum LoopError {
 
 impl From<ProviderError> for LoopError {
     fn from(source: ProviderError) -> Self {
-        Self::Provider { source, retries: 0 }
+        Self::Provider {
+            source,
+            retries: 0,
+            retry_cancelled: false,
+            retry_delay_exceeded: None,
+        }
     }
 }
 
@@ -77,6 +85,44 @@ pub(crate) enum RoundRequest {
         oneshot::Sender<Result<CompletionDecision, PhiFailure>>,
     ),
     CommitInput(PreparedTurnPrompt, AgentInputCommit, oneshot::Sender<bool>),
+    RecoverProvider {
+        recovery: ProviderRecovery,
+        failed_assistant: Option<String>,
+        delay: std::time::Duration,
+        reply: oneshot::Sender<Result<RecoveryDecision, PhiFailure>>,
+    },
+}
+
+pub(crate) enum RecoveryDecision {
+    Disabled,
+    Compact,
+    Retry(RetryBackoff),
+}
+
+pub(crate) struct RetryBackoff {
+    pub(crate) deadline: tokio::time::Instant,
+    cancelled: oneshot::Receiver<()>,
+}
+
+impl RetryBackoff {
+    pub(crate) fn start(delay: std::time::Duration) -> (Self, oneshot::Sender<()>) {
+        let (cancel, cancelled) = oneshot::channel();
+        (
+            Self {
+                deadline: tokio::time::Instant::now() + delay,
+                cancelled,
+            },
+            cancel,
+        )
+    }
+}
+
+enum FailedAttempt {
+    Provider {
+        error: ProviderError,
+        assistant_id: Option<String>,
+    },
+    ContextLength(String),
 }
 
 #[derive(Clone)]
@@ -144,6 +190,25 @@ impl RoundControl {
             .await
             .map_err(|_| unavailable())?;
         result.await.map_err(|_| unavailable())
+    }
+
+    async fn recover_provider(
+        &self,
+        recovery: ProviderRecovery,
+        failed_assistant: Option<String>,
+        delay: std::time::Duration,
+    ) -> Result<RecoveryDecision, PhiFailure> {
+        let (reply, result) = oneshot::channel();
+        self.0
+            .send(RoundRequest::RecoverProvider {
+                recovery,
+                failed_assistant,
+                delay,
+                reply,
+            })
+            .await
+            .map_err(|_| unavailable())?;
+        result.await.map_err(|_| unavailable())?
     }
 
     async fn end_turn(
@@ -361,6 +426,8 @@ impl Drop for AgentRunner {
 struct ProviderRecoveryState {
     retries: usize,
     overflow_recovered: bool,
+    retry_cancelled: bool,
+    retry_delay_exceeded: Option<(Duration, Duration)>,
 }
 
 impl ProviderRecoveryState {
@@ -368,13 +435,16 @@ impl ProviderRecoveryState {
         LoopError::Provider {
             source,
             retries: self.retries,
+            retry_cancelled: self.retry_cancelled,
+            retry_delay_exceeded: self.retry_delay_exceeded,
         }
     }
 }
 
 const DEFAULT_MAX_TURNS: usize = 100;
 const MAX_PROVIDER_RETRIES: usize = 3;
-const PROVIDER_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
+const PROVIDER_RETRY_DELAY: Duration = Duration::from_secs(2);
+const TRUNCATED_RESPONSE: &str = "provider response was truncated";
 
 /// One inner agent-loop turn within a core turn: a model response and, when
 /// requested, its tool batch whose results feed the next agent turn.
@@ -428,7 +498,7 @@ where
         control: &RoundControl,
         turn: &AgentTurn,
         trigger: CompactionTrigger,
-    ) -> Result<PreparedGeneration<M>, LoopError> {
+    ) -> Result<(CompletionRequest, Option<crate::context::RequestBudget>), LoopError> {
         let target = crate::context::HistoryTarget {
             provider: self.runtime.provider_id().to_owned(),
             api: self.runtime.provider_api(),
@@ -476,9 +546,7 @@ where
                 )));
             }
         }
-        self.runtime
-            .prepare_generation(request)
-            .map_err(LoopError::from)
+        Ok((request, context.budget))
     }
 
     fn lifecycle_run_event(&self) -> AgentRunEvent {
@@ -546,7 +614,13 @@ where
                 let result = self
                     .run_events(event_tx.clone(), run_steering, control)
                     .await
-                    .map_err(|error| phi_failure(error, self.runtime.provider_id()));
+                    .map_err(|error| {
+                        phi_failure(
+                            error,
+                            self.runtime.provider_id(),
+                            self.runtime.provider_api(),
+                        )
+                    });
                 if let Err(failure) = &result {
                     emit_stop_failure(&self.hooks, &failure.message).await;
                 }
@@ -586,54 +660,173 @@ where
             emit_agent_turn_start(&self.hooks, self.lifecycle_turn_event(&turn)).await;
             let mut recovery = ProviderRecoveryState::default();
             let mut context_trigger = CompactionTrigger::Threshold;
-            let (response, text, tool_calls, display_message_id) = 'attempts: loop {
-                let request = self
+            let (text, tool_calls, finish_reason) = loop {
+                let (request, budget) = self
                     .prepare_request(&control, &turn, context_trigger)
                     .await?;
+                let output_limit = request.max_tokens;
+                let request = self.runtime.prepare_generation(request)?;
                 emit_before_provider_request(&self.hooks, &turn.id).await;
-                let mut stream = match request.start_attempt().await {
-                    Ok(stream) => stream,
-                    Err(error) => {
-                        context_trigger = self
-                            .recover_attempt(error, &mut recovery, &event_tx, &control, &turn)
-                            .await?;
-                        continue 'attempts;
-                    }
-                };
-                let mut response_text = String::new();
-                let mut reasoning_text = String::new();
-                let mut reasoning_active = false;
-                let mut reasoning_parts = HashSet::new();
-                let mut emitted_tool_call_ids = HashSet::new();
-                let mut emitted_tool_calls = Vec::new();
-                let mut pending_display = String::new();
-                let mut display_index = 0;
-                let display_message_id = uuid::Uuid::new_v4().to_string();
-                let _ = event_tx
-                    .send(AgentEvent::AssistantStarted {
-                        id: CompactString::from(display_message_id.clone()),
-                        execution: self.runtime.execution_facts(&stream.partial()),
-                    })
-                    .await;
+                let attempt = 'attempt: {
+                    let mut stream = match request.start_attempt().await {
+                        Ok(stream) => stream,
+                        Err(error) => {
+                            break 'attempt Err(FailedAttempt::Provider {
+                                error,
+                                assistant_id: None,
+                            });
+                        }
+                    };
+                    let mut response_text = String::new();
+                    let mut reasoning_text = String::new();
+                    let mut reasoning_active = false;
+                    let mut reasoning_parts = HashSet::new();
+                    let mut emitted_tool_call_ids = HashSet::new();
+                    let mut emitted_tool_calls = Vec::new();
+                    let mut pending_display = String::new();
+                    let mut display_index = 0;
+                    let display_message_id = uuid::Uuid::new_v4().to_string();
+                    let _ = event_tx
+                        .send(AgentEvent::AssistantStarted {
+                            id: CompactString::from(display_message_id.clone()),
+                            execution: self.runtime.execution_facts(&stream.partial()),
+                        })
+                        .await;
 
-                let stream_error = loop {
-                    let Some(item) = stream.next().await else {
-                        break None;
-                    };
-                    let item = match item {
-                        Ok(item) => item,
-                        Err(error) => break Some(error),
-                    };
-                    let Item::Event(item) = item else {
-                        continue;
-                    };
-                    match item {
-                        StreamEvent::Text { text, .. } => {
-                            if reasoning_active {
-                                let _ = event_tx.send(AgentEvent::ReasoningDone).await;
-                                reasoning_active = false;
+                    let stream_error = loop {
+                        let Some(item) = stream.next().await else {
+                            break None;
+                        };
+                        let item = match item {
+                            Ok(item) => item,
+                            Err(error) => break Some(error),
+                        };
+                        let Item::Event(item) = item else {
+                            continue;
+                        };
+                        match item {
+                            StreamEvent::Text { text, .. } => {
+                                if reasoning_active {
+                                    let _ = event_tx.send(AgentEvent::ReasoningDone).await;
+                                    reasoning_active = false;
+                                }
+                                response_text.push_str(&text);
+                                let _ = event_tx
+                                    .send(AgentEvent::AssistantDelta {
+                                        original: text.clone().into(),
+                                        display: "".into(),
+                                    })
+                                    .await;
+                                flush_display_delta(
+                                    &self.hooks,
+                                    &event_tx,
+                                    &turn.id,
+                                    &display_message_id,
+                                    &mut display_index,
+                                    &mut pending_display,
+                                    &text,
+                                    false,
+                                )
+                                .await;
                             }
-                            response_text.push_str(&text);
+                            StreamEvent::End {
+                                part,
+                                content: AssistantContent::Reasoning(reasoning),
+                            } if !reasoning_parts.contains(&part) => {
+                                let text = reasoning.text;
+                                if !text.is_empty() {
+                                    if !reasoning_text.is_empty() {
+                                        reasoning_text.push('\n');
+                                    }
+                                    reasoning_text.push_str(&text);
+                                    reasoning_active = true;
+                                    let _ = event_tx
+                                        .send(AgentEvent::Reasoning(CompactString::from(
+                                            reasoning_text.clone(),
+                                        )))
+                                        .await;
+                                }
+                            }
+                            StreamEvent::Reasoning { part, text } => {
+                                reasoning_parts.insert(part);
+                                reasoning_text.push_str(&text);
+                                reasoning_active = true;
+                                let _ = event_tx
+                                    .send(AgentEvent::Reasoning(CompactString::from(
+                                        reasoning_text.clone(),
+                                    )))
+                                    .await;
+                            }
+                            StreamEvent::End {
+                                content: AssistantContent::ToolCall(tool_call),
+                                ..
+                            } => {
+                                if reasoning_active {
+                                    let _ = event_tx.send(AgentEvent::ReasoningDone).await;
+                                    reasoning_active = false;
+                                }
+                                emitted_tool_call_ids.insert(tool_call.id.clone());
+                                emitted_tool_calls.push(tool_call.clone());
+                                let _ = event_tx.send(tool_call_event(&tool_call)).await;
+                            }
+                            _ => {}
+                        }
+                    };
+
+                    let partial_execution = self.runtime.execution_facts(&stream.partial());
+                    let response = match stream_error {
+                        Some(error) => Err(error),
+                        None => stream.finish().await,
+                    };
+                    if response.is_ok() && reasoning_active {
+                        let _ = event_tx.send(AgentEvent::ReasoningDone).await;
+                    }
+                    flush_display_delta(
+                        &self.hooks,
+                        &event_tx,
+                        &turn.id,
+                        &display_message_id,
+                        &mut display_index,
+                        &mut pending_display,
+                        "",
+                        true,
+                    )
+                    .await;
+                    let response = match response {
+                        Ok(response) => response,
+                        Err(error) => {
+                            let _ = event_tx
+                                .send(AgentEvent::AssistantInterrupted {
+                                    execution: partial_execution,
+                                    turn_id: turn.id.clone().into(),
+                                    provider: self.runtime.provider_id().into(),
+                                    api: self.runtime.provider_api(),
+                                    model: self.runtime.model_id().into(),
+                                })
+                                .await;
+                            fail_tool_calls(
+                                &emitted_tool_calls,
+                                &event_tx,
+                                "provider response interrupted before tool execution",
+                            )
+                            .await;
+                            break 'attempt Err(FailedAttempt::Provider {
+                                error,
+                                assistant_id: Some(display_message_id),
+                            });
+                        }
+                    };
+                    emit_after_provider_response(&self.hooks, &turn.id).await;
+
+                    let choice = response.choice.clone();
+                    let text = if response_text.is_empty() {
+                        let text = generation::text_blocks(&choice)
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        // Some adapters flatten reasoning into text; do not publish it again as an answer.
+                        if text.trim() == reasoning_text.trim() {
+                            String::new()
+                        } else {
                             let _ = event_tx
                                 .send(AgentEvent::AssistantDelta {
                                     original: text.clone().into(),
@@ -648,207 +841,121 @@ where
                                 &mut display_index,
                                 &mut pending_display,
                                 &text,
-                                false,
+                                true,
                             )
                             .await;
+                            text
                         }
-                        StreamEvent::End {
-                            part,
-                            content: AssistantContent::Reasoning(reasoning),
-                        } if !reasoning_parts.contains(&part) => {
-                            let text = reasoning.text;
-                            if !text.is_empty() {
-                                if !reasoning_text.is_empty() {
-                                    reasoning_text.push('\n');
-                                }
-                                reasoning_text.push_str(&text);
-                                reasoning_active = true;
-                                let _ = event_tx
-                                    .send(AgentEvent::Reasoning(CompactString::from(
-                                        reasoning_text.clone(),
-                                    )))
-                                    .await;
-                            }
-                        }
-                        StreamEvent::Reasoning { part, text } => {
-                            reasoning_parts.insert(part);
-                            reasoning_text.push_str(&text);
-                            reasoning_active = true;
-                            let _ = event_tx
-                                .send(AgentEvent::Reasoning(CompactString::from(
-                                    reasoning_text.clone(),
-                                )))
-                                .await;
-                        }
-                        StreamEvent::End {
-                            content: AssistantContent::ToolCall(tool_call),
-                            ..
-                        } => {
-                            if reasoning_active {
-                                let _ = event_tx.send(AgentEvent::ReasoningDone).await;
-                                reasoning_active = false;
-                            }
-                            emitted_tool_call_ids.insert(tool_call.id.clone());
-                            emitted_tool_calls.push(tool_call.clone());
-                            let _ = event_tx.send(tool_call_event(&tool_call)).await;
-                        }
-                        _ => {}
-                    }
-                };
-
-                let partial_execution = self.runtime.execution_facts(&stream.partial());
-                let response = match stream_error {
-                    Some(error) => Err(error),
-                    None => stream.finish().await,
-                };
-                let response = match response {
-                    Ok(response) => response,
-                    Err(error) => {
-                        flush_display_delta(
-                            &self.hooks,
-                            &event_tx,
-                            &turn.id,
-                            &display_message_id,
-                            &mut display_index,
-                            &mut pending_display,
-                            "",
-                            true,
-                        )
-                        .await;
-                        let _ = event_tx
-                            .send(AgentEvent::AssistantInterrupted {
-                                execution: partial_execution,
-                                turn_id: turn.id.clone().into(),
-                                provider: self.runtime.provider_id().into(),
-                                api: self.runtime.provider_api(),
-                                model: self.runtime.model_id().into(),
-                            })
-                            .await;
-                        fail_tool_calls(
-                            &emitted_tool_calls,
-                            &event_tx,
-                            "provider response interrupted before tool execution",
-                        )
-                        .await;
-                        context_trigger = self
-                            .recover_attempt(error, &mut recovery, &event_tx, &control, &turn)
-                            .await?;
-                        continue 'attempts;
-                    }
-                };
-                if reasoning_active {
-                    let _ = event_tx.send(AgentEvent::ReasoningDone).await;
-                }
-                flush_display_delta(
-                    &self.hooks,
-                    &event_tx,
-                    &turn.id,
-                    &display_message_id,
-                    &mut display_index,
-                    &mut pending_display,
-                    "",
-                    true,
-                )
-                .await;
-                emit_after_provider_response(&self.hooks, &turn.id).await;
-
-                let choice = response.choice.clone();
-                let text = if response_text.is_empty() {
-                    let text = generation::text_blocks(&choice)
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    // Some adapters flatten reasoning into text; do not publish it again as an answer.
-                    if text.trim() == reasoning_text.trim() {
-                        String::new()
                     } else {
-                        let _ = event_tx
-                            .send(AgentEvent::AssistantDelta {
-                                original: text.clone().into(),
-                                display: "".into(),
-                            })
-                            .await;
-                        flush_display_delta(
-                            &self.hooks,
-                            &event_tx,
-                            &turn.id,
-                            &display_message_id,
-                            &mut display_index,
-                            &mut pending_display,
-                            &text,
-                            true,
-                        )
-                        .await;
-                        text
-                    }
-                } else {
-                    response_text
-                };
-                let tool_calls = collect_tool_calls(&choice);
-                for content in choice.iter() {
-                    match content {
-                        AssistantContent::ToolCall(call)
-                            if !emitted_tool_call_ids.contains(&call.id) =>
-                        {
-                            let _ = event_tx.send(tool_call_event(call)).await;
-                        }
-                        AssistantContent::Image(image) => {
-                            if let Some(source) = assistant_image_source(image) {
-                                let _ = event_tx.send(AgentEvent::AssistantImage { source }).await;
+                        response_text
+                    };
+                    let tool_calls = collect_tool_calls(&choice);
+                    for content in choice.iter() {
+                        match content {
+                            AssistantContent::ToolCall(call)
+                                if !emitted_tool_call_ids.contains(&call.id) =>
+                            {
+                                let _ = event_tx.send(tool_call_event(call)).await;
                             }
+                            AssistantContent::Image(image) => {
+                                if let Some(source) = assistant_image_source(image) {
+                                    let _ =
+                                        event_tx.send(AgentEvent::AssistantImage { source }).await;
+                                }
+                            }
+                            _ => {}
                         }
-                        _ => {}
+                    }
+                    let canonical_content = transcript_content(&response.choice);
+                    let mut execution = self.runtime.execution_facts(&response);
+                    let usage = transcript_usage(
+                        self.runtime.provider_id(),
+                        self.runtime.provider_api(),
+                        self.runtime.cost(),
+                        &execution.observed_usage,
+                        &text,
+                    );
+                    execution.estimated_output_tokens = usage.estimated_output_tokens();
+                    let response_failure = generation::response_failure(&response);
+                    let finish_reason = if response_failure.is_some() {
+                        GenerationFinish::Unknown
+                    } else {
+                        GenerationFinish::from_reason(
+                            response.finish_reason().as_ref(),
+                            self.runtime.provider_api(),
+                        )
+                    };
+                    let constrained = matches!(finish_reason, GenerationFinish::Length)
+                        && tool_calls.is_empty()
+                        && emitted_tool_calls.is_empty()
+                        && budget.zip(output_limit).is_some_and(|(budget, limit)| {
+                            self.runtime
+                                .provider_api()
+                                .and_then(|api| execution.observed_usage.context_tokens(api))
+                                .is_some_and(|tokens| budget.output_constrained(limit, tokens))
+                        });
+                    let stop_reason = CompactString::new(if response.aborted.is_some() {
+                        "aborted"
+                    } else if response.error.is_some() {
+                        "error"
+                    } else {
+                        finish_reason.as_str()
+                    });
+                    total_usage.record(&usage);
+                    let _ = event_tx
+                        .send(AgentEvent::AssistantFinished {
+                            id: CompactString::from(display_message_id.as_str()),
+                            execution,
+                            turn_id: CompactString::from(turn.id.clone()),
+                            provider: CompactString::from(self.runtime.provider_id()),
+                            api: self.runtime.provider_api(),
+                            model: CompactString::from(self.runtime.model_id()),
+                            content: canonical_content,
+                            response: CompactString::from(text.clone()),
+                            display: CompactString::new(""),
+                            usage: usage.into_usage(),
+                            stop_reason,
+                            has_tool_calls: !tool_calls.is_empty(),
+                        })
+                        .await;
+
+                    if let Some(message) = response_failure {
+                        fail_tool_calls(&tool_calls, &event_tx, message).await;
+                        let detail =
+                            generation::response_failure_detail(&response).unwrap_or(message);
+                        let error = ProviderError::Response(detail.into());
+                        if response.aborted.is_some() {
+                            control.end_turn(self.lifecycle_turn_event(&turn)).await?;
+                            return Err(recovery.failure(error));
+                        }
+                        break 'attempt Err(FailedAttempt::Provider {
+                            error,
+                            assistant_id: Some(display_message_id),
+                        });
+                    }
+                    if constrained {
+                        break 'attempt Err(FailedAttempt::ContextLength(display_message_id));
+                    }
+                    Ok((text, tool_calls, finish_reason))
+                };
+                match attempt {
+                    Ok(completed) => break completed,
+                    Err(failed) => {
+                        context_trigger = self
+                            .recover_attempt(failed, &mut recovery, &control, &turn)
+                            .await?;
                     }
                 }
-                break (response, text, tool_calls, display_message_id);
             };
-            let canonical_content = transcript_content(&response.choice);
-            let mut execution = self.runtime.execution_facts(&response);
-            let usage = transcript_usage(
-                self.runtime.provider_id(),
-                self.runtime.provider_api(),
-                self.runtime.cost(),
-                &execution.observed_usage,
-                &text,
-            );
-            execution.estimated_output_tokens = usage.estimated_output_tokens();
-            let response_failure = generation::response_failure(&response);
-            let finish_reason = if response_failure.is_some() {
-                GenerationFinish::Unknown
-            } else {
-                GenerationFinish::from_reason(
-                    response.finish_reason().as_ref(),
-                    self.runtime.provider_api(),
-                )
-            };
-            let stop_reason = CompactString::new(finish_reason.as_str());
-            total_usage.record(&usage);
-            let _ = event_tx
-                .send(AgentEvent::AssistantFinished {
-                    id: CompactString::from(display_message_id),
-                    execution,
-                    turn_id: CompactString::from(turn.id.clone()),
-                    provider: CompactString::from(self.runtime.provider_id()),
-                    api: self.runtime.provider_api(),
-                    model: CompactString::from(self.runtime.model_id()),
-                    content: canonical_content,
-                    response: CompactString::from(text.clone()),
-                    display: CompactString::new(""),
-                    usage: usage.into_usage(),
-                    stop_reason,
-                    has_tool_calls: !tool_calls.is_empty(),
-                })
-                .await;
 
             if !matches!(
                 finish_reason,
                 GenerationFinish::Stop | GenerationFinish::ToolCalls
             ) {
                 let fallback = match &finish_reason {
-                    GenerationFinish::Length => "provider response was truncated",
+                    GenerationFinish::Length => TRUNCATED_RESPONSE,
                     GenerationFinish::ContentFilter => "provider response was filtered",
-                    _ => {
-                        response_failure.unwrap_or("provider response has an unknown finish reason")
-                    }
+                    _ => "provider response has an unknown finish reason",
                 };
                 fail_tool_calls(&tool_calls, &event_tx, fallback).await;
                 control.end_turn(self.lifecycle_turn_event(&turn)).await?;
@@ -861,8 +968,7 @@ where
                         .await?;
                     continue;
                 }
-                let message = generation::response_failure_detail(&response).unwrap_or(fallback);
-                return Err(recovery.failure(ProviderError::Response(message.into())));
+                return Err(recovery.failure(ProviderError::Response(fallback.into())));
             }
 
             if tool_calls.is_empty() {
@@ -983,63 +1089,78 @@ where
         Err(LoopError::MaxTurns(self.max_turns))
     }
 
-    fn recovery_event(
-        &self,
-        reason: RecoveryReason,
-        attempt: usize,
-        delay: std::time::Duration,
-    ) -> AgentEvent {
-        AgentEvent::ProviderRecovery {
-            recovery: ProviderRecovery {
-                reason,
-                attempt,
-                max_attempts: match reason {
-                    RecoveryReason::ProviderRetry => MAX_PROVIDER_RETRIES,
-                    RecoveryReason::ContextOverflow => 1,
-                },
-                delay_ms: delay.as_millis() as u64,
-                provider: self.runtime.provider_id().to_string(),
-                model: self.runtime.model_id().to_string(),
-            },
-        }
-    }
-
     async fn recover_attempt(
         &self,
-        error: ProviderError,
+        failed: FailedAttempt,
         recovery: &mut ProviderRecoveryState,
-        events: &mpsc::Sender<AgentEvent>,
         control: &RoundControl,
         turn: &AgentTurn,
     ) -> Result<CompactionTrigger, LoopError> {
+        let (error, assistant_id, constrained) = match failed {
+            FailedAttempt::Provider {
+                error,
+                assistant_id,
+            } => (error, assistant_id, false),
+            FailedAttempt::ContextLength(id) => (
+                ProviderError::Response(TRUNCATED_RESPONSE.into()),
+                Some(id),
+                true,
+            ),
+        };
         let facts = crate::provider::error_facts(&error);
-        if facts.context_overflow {
-            if !recovery.overflow_recovered {
-                recovery.overflow_recovered = true;
-                let _ = events
-                    .send(self.recovery_event(
-                        RecoveryReason::ContextOverflow,
-                        1,
-                        std::time::Duration::ZERO,
-                    ))
-                    .await;
-                return Ok(CompactionTrigger::Overflow);
-            }
-        } else if recovery.retries < MAX_PROVIDER_RETRIES
-            && matches!(
-                completion_failure_kind(facts.kind),
-                PhiFailureKind::RateLimited | PhiFailureKind::ProviderUnavailable
-            )
-        {
+        let overflow = constrained || facts.context_overflow;
+        let retryable = facts.retryable && recovery.retries < MAX_PROVIDER_RETRIES;
+        if retryable {
+            let limit = self.runtime.provider_retry_limit();
+            recovery.retry_delay_exceeded = facts
+                .retry_after
+                .filter(|delay| *delay > limit)
+                .map(|requested| (requested, limit));
+        }
+        let plan = if overflow && !recovery.overflow_recovered {
+            recovery.overflow_recovered = true;
+            Some((RecoveryReason::ContextOverflow, 1, 1, Duration::ZERO))
+        } else if retryable && recovery.retry_delay_exceeded.is_none() {
             let delay = facts
                 .retry_after
                 .unwrap_or_else(|| PROVIDER_RETRY_DELAY * 2_u32.pow(recovery.retries as u32));
             recovery.retries += 1;
-            let _ = events
-                .send(self.recovery_event(RecoveryReason::ProviderRetry, recovery.retries, delay))
-                .await;
-            tokio::time::sleep(delay).await;
-            return Ok(CompactionTrigger::Threshold);
+            Some((
+                RecoveryReason::ProviderRetry,
+                recovery.retries,
+                MAX_PROVIDER_RETRIES,
+                delay,
+            ))
+        } else {
+            None
+        };
+        if let Some((reason, attempt, max_attempts, delay)) = plan {
+            let event = ProviderRecovery {
+                reason,
+                attempt,
+                max_attempts,
+                delay_ms: delay.as_millis() as u64,
+                provider: self.runtime.provider_id().into(),
+                model: self.runtime.model_id().into(),
+            };
+            match control
+                .recover_provider(event, assistant_id, delay)
+                .await
+                .map_err(|error| prompt_error(error.into()))?
+            {
+                RecoveryDecision::Compact => return Ok(CompactionTrigger::Overflow),
+                RecoveryDecision::Retry(RetryBackoff {
+                    deadline,
+                    cancelled,
+                }) => {
+                    tokio::select! {
+                        biased;
+                        Ok(()) = cancelled => recovery.retry_cancelled = true,
+                        _ = tokio::time::sleep_until(deadline) => return Ok(CompactionTrigger::Threshold),
+                    }
+                }
+                RecoveryDecision::Disabled => {}
+            }
         }
         control.end_turn(self.lifecycle_turn_event(turn)).await?;
         Err(recovery.failure(error))
@@ -1102,21 +1223,34 @@ fn prompt_error(error: anyhow::Error) -> LoopError {
     ProviderError::request(error).into()
 }
 
-fn phi_failure(error: LoopError, provider_id: &str) -> PhiFailure {
+fn phi_failure(
+    error: LoopError,
+    provider_id: &str,
+    api: Option<crate::provider::ProviderApi>,
+) -> PhiFailure {
     match &error {
         LoopError::Provider {
             source: error,
             retries,
+            retry_cancelled,
+            retry_delay_exceeded,
         } => {
             let facts = crate::provider::error_facts(error);
             let kind = completion_failure_kind(facts.kind);
             let message = if kind == PhiFailureKind::Internal {
                 error.to_string()
             } else {
-                crate::provider::failure_message(error, facts, provider_id)
+                crate::provider::failure_message(error, &facts, provider_id, api)
+            };
+            let message = match retry_delay_exceeded {
+                Some((requested, limit)) => format!(
+                    "provider requested a {requested:?} retry wait (limit {limit:?}); retry skipped: {message}"
+                ),
+                None => message,
             };
             let mut failure = PhiFailure::new(kind, message, facts.status);
             failure.retry_attempts = std::num::NonZeroUsize::new(*retries);
+            failure.retry_cancelled = *retry_cancelled;
             failure
         }
         LoopError::MaxTurns(_) => {
@@ -1159,6 +1293,7 @@ mod tests {
         Truncated,
         Pending,
         Failed,
+        RetryableFailure,
         Unauthorized,
         Aborted,
         Unknown,
@@ -1188,7 +1323,11 @@ mod tests {
             use rig::message::{Origin, Reasoning};
             use rig::streaming::{CompletionStream, Part, PartKind, Relayed};
 
-            self.requests.lock().unwrap().push(request);
+            let attempt = {
+                let mut requests = self.requests.lock().unwrap();
+                requests.push(request);
+                requests.len()
+            };
             if matches!(self.end, ReplyEnd::Unauthorized) {
                 return Err(ProviderError::from_http_response(
                     http::StatusCode::UNAUTHORIZED,
@@ -1245,7 +1384,11 @@ mod tests {
                 if matches!(self.end, ReplyEnd::Failed) {
                     response.error = Some("provider failure".into());
                 }
+                if matches!(self.end, ReplyEnd::RetryableFailure) && attempt == 1 {
+                    response.error = Some("model is at capacity".into());
+                }
                 if matches!(self.end, ReplyEnd::Aborted) {
+                    response.error = Some("model is at capacity".into());
                     response.aborted = Some("provider aborted".into());
                 }
                 events.push(Ok(Relayed::Done(Arc::new(response))));
@@ -1329,6 +1472,19 @@ mod tests {
                         completion_count.fetch_add(1, Ordering::SeqCst);
                         let _ = reply.send(Ok(CompletionDecision::Finish));
                     }
+                    RoundRequest::RecoverProvider {
+                        recovery,
+                        delay,
+                        reply,
+                        ..
+                    } => {
+                        let decision = if recovery.reason == RecoveryReason::ProviderRetry {
+                            RecoveryDecision::Retry(RetryBackoff::start(delay).0)
+                        } else {
+                            RecoveryDecision::Compact
+                        };
+                        let _ = reply.send(Ok(decision));
+                    }
                     _ => panic!("unexpected round request"),
                 }
             }
@@ -1345,6 +1501,22 @@ mod tests {
         host.await.unwrap();
         let attempts = requests.lock().unwrap().len();
         (events, attempts, completed.load(Ordering::SeqCst))
+    }
+
+    #[tokio::test]
+    async fn terminal_stream_error_enters_attempt_recovery() {
+        let (events, attempts, completed) = relay_events(
+            ReplyEnd::RetryableFailure,
+            crate::provider::ProviderApi::OpenAiResponses,
+            None,
+            &HookRegistry::default(),
+        )
+        .await;
+        assert_eq!((attempts, completed), (2, 1));
+        assert!(matches!(
+            events.last(),
+            Some(AgentEvent::RunFinished { .. })
+        ));
     }
 
     #[tokio::test]
@@ -1484,7 +1656,7 @@ mod tests {
                 );
                 assert_eq!(
                     failure.message,
-                    "test error: the reply ended before the provider ended it"
+                    "OpenAI Responses stream ended before a terminal response event"
                 );
                 assert!(
                     !events
@@ -1544,7 +1716,7 @@ mod tests {
 
     #[test]
     fn classifies_prompt_failures_and_retryability() {
-        let phi_failure = |error| super::phi_failure(error, "openai");
+        let phi_failure = |error| super::phi_failure(error, "openai", None);
         let max_turns = phi_failure(LoopError::MaxTurns(1));
         let internal = phi_failure(prompt_error(anyhow::anyhow!("steering unavailable")));
         let ambiguous_provider =

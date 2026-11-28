@@ -213,6 +213,7 @@ Switch 将服务商、模型、思考级别、模式及可选的提示词覆盖�
   "reserve_tokens": 16384,
   "keep_recent_tokens": 20000,
   "compact_enabled": true,
+  "max_provider_retry_delay_ms": 60000, // 服务商返回的重试延迟超过此值时，跳过重试（默认：60 秒）。
   "no_tools": false,
   "no_context_files": false,
 

@@ -506,7 +506,7 @@ AgentInstance canonical Transcript
   -> next generation when required
 ```
 
-AgentInstance remains the only owner of canonical execution history. Every retry reads the appropriate committed context. Partial response settlement, tool-call correlation, Steer and terminal event ordering retain their existing contracts.
+AgentInstance owns canonical execution history. Every retry reads the committed effective context after [failed-attempt settlement](design-harnes.md#provider-recovery). The Agent loop owns tool-call correlation, Steer and terminal event ordering.
 
 A Messages API call is not an alternative implementation of AgentInstance query/stream. Existing one-shot Agent helpers continue to use Instance and the event/reducer pipeline.
 
@@ -546,7 +546,7 @@ Separate invalid input, unsupported capability, authorization failure, provider 
 
 The standalone contract has one explicit provider attempt and no Phi-managed automatic retries. Do not claim network exactly-once execution: transport/provider behavior may be uncertain. Caller-managed retries must be explicit, bounded and separately counted.
 
-Agent execution retains its existing transient retry and context-overflow recovery policy above the shared generation core. Compaction accepts only nonempty, nontruncated summaries without provider `error`/`aborted`. Do not move Transcript mutation or automatic compaction into a generic retry helper. Never invisibly restart a partially consumed stream and splice attempts into one answer.
+Agent execution owns [transient retry and context-overflow recovery](design-harnes.md#provider-recovery) above the shared generation core. Compaction accepts only nonempty, nontruncated summaries without provider `error`/`aborted`. Do not move Transcript mutation or automatic compaction into a generic retry helper. Never invisibly restart a partially consumed stream and splice attempts into one answer.
 
 ### Accounting and persistence
 

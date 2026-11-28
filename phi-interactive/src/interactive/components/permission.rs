@@ -125,7 +125,7 @@ impl HookTrustScreen {
                 title: "Workspace trust".into(),
                 message: "Run configured hooks?".into(),
                 choice: Choice::new(["Disable hooks", "Trust"]),
-                help: "Arrows: select, Enter: save, Esc: cancel".into(),
+                help: "Arrows: select, enter: save, escape: cancel".into(),
             },
         }
     }
@@ -400,7 +400,7 @@ fn project_permission_request(
         title,
         message: request.input.clone(),
         choice: Choice::new(["Allow once", "Always", "Deny"]),
-        help: String::from("←→ / tab navigate  enter select  ESC cancel"),
+        help: String::from("←→ / tab navigate  enter select  escape cancel"),
     };
     state.set_interaction(InteractionPrompt::Permission(confirm));
 }
@@ -417,7 +417,7 @@ mod tests {
             title: "allow bash?".into(),
             message: "set -euo pipefail\nsrc=\"$PWD\"\r\ndst=\"$HOME/project\"\n\techo 中文".into(),
             choice: Choice::new(["Allow once", "Always", "Deny"]),
-            help: "←→ / tab navigate  enter select  ESC cancel".into(),
+            help: "←→ / tab navigate  enter select  escape cancel".into(),
         };
         let theme = phi_tui::Theme::default();
         for width in 8..=120 {

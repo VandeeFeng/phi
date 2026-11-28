@@ -567,7 +567,7 @@ mod tests {
                     live_run: Some(LiveRunSnapshot {
                         assistant_text: "live text".into(),
                         reasoning_text: "live reasoning".into(),
-                        tool: None,
+                        ..Default::default()
                     }),
                     progress: None,
                     bash_executions: Vec::new(),
@@ -791,6 +791,38 @@ mod tests {
         assert_eq!(exchange.call.args, json!({"command":"cargo test"}));
         assert!(!exchange.result.is_error);
         assert!(exchange.result.details.is_some());
+    }
+
+    #[test]
+    fn snapshot_round_trips_active_provider_retry() {
+        let retry = phi_sdk::agent_instance::ProviderRetrySnapshot {
+            recovery: phi_sdk::ProviderRecovery {
+                reason: phi_sdk::RecoveryReason::ProviderRetry,
+                attempt: 2,
+                max_attempts: 3,
+                delay_ms: 4_000,
+                provider: "local".into(),
+                model: "test".into(),
+            },
+            deadline: chrono::Utc::now() + chrono::Duration::seconds(4),
+        };
+        let mut source = snapshot(Transcript::new());
+        source
+            .view
+            .snapshot
+            .live_run
+            .as_mut()
+            .unwrap()
+            .provider_retry = Some(retry.clone());
+        let wire = serde_json::to_value(Snapshot::from(source)).unwrap();
+        let recovered = serde_json::from_value::<Snapshot<Value>>(wire)
+            .unwrap()
+            .into_internal()
+            .unwrap();
+        assert_eq!(
+            recovered.view.snapshot.live_run.unwrap().provider_retry,
+            Some(retry)
+        );
     }
 
     #[test]

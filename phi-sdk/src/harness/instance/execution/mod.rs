@@ -255,10 +255,15 @@ impl AgentInstanceState {
     }
 
     pub(super) fn record_failure(&mut self, turn_id: Option<&str>, failure: &crate::PhiFailure) {
+        let mut failure = failure.clone();
+        if failure.retry_cancelled {
+            failure.retry_cancelled = false;
+            failure.retry_attempts = None;
+        }
         self.transcript
             .append_entry(crate::transcript::TranscriptEntryKind::Failure {
                 turn_id: turn_id.map(CompactString::new),
-                failure: failure.clone(),
+                failure,
             });
     }
 
@@ -617,6 +622,18 @@ impl AgentInstanceState {
             .as_ref()
             .and_then(EventPipeline::turn_id)
             .map(ToString::to_string)
+    }
+
+    pub(super) fn cancel_retry(&mut self) -> bool {
+        self.main_run
+            .as_mut()
+            .is_some_and(EventPipeline::cancel_retry)
+    }
+
+    pub(super) fn provider_retry(&self) -> Option<&super::handle::ProviderRetrySnapshot> {
+        self.main_run
+            .as_ref()
+            .and_then(EventPipeline::provider_retry)
     }
 
     pub(crate) fn abort(&mut self) -> Vec<PhiEventEnvelope> {

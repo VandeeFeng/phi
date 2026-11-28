@@ -217,7 +217,8 @@ impl ConversationView {
                 self.push_text_block(BlockRole::Event, message);
             }
             PhiEvent::ProviderRecovery { recovery } => {
-                self.provider_recovery = Some((recovery, Instant::now()));
+                let delay = Duration::from_millis(recovery.delay_ms);
+                self.project_provider_recovery(recovery, delay);
             }
             PhiEvent::TurnStarted { .. } => self.project_main_run_started(),
             PhiEvent::AssistantStarted { .. } => {
@@ -293,7 +294,12 @@ impl ConversationView {
                 self.reset_live_assistant_display();
             }
             PhiEvent::TurnFinished { .. } => self.project_main_run_finished(),
-            PhiEvent::TurnFailed { .. } => {
+            PhiEvent::TurnFailed { failure } => {
+                if failure.retry_cancelled {
+                    self.notify_retry_cancelled(
+                        failure.retry_attempts.map(std::num::NonZeroUsize::get),
+                    );
+                }
                 if self.assistant_visible {
                     self.reset_live_assistant_display();
                 }
@@ -402,6 +408,17 @@ impl ConversationView {
     ) {
         if snapshot.active_turn_id.is_some() {
             self.restore_live_content(snapshot.live_run.as_ref());
+            if let Some(retry) = snapshot
+                .live_run
+                .as_ref()
+                .and_then(|run| run.provider_retry.as_ref())
+            {
+                let remaining = (retry.deadline - chrono::Utc::now())
+                    .to_std()
+                    .unwrap_or_default()
+                    .min(Duration::from_millis(retry.recovery.delay_ms));
+                self.project_provider_recovery(retry.recovery.clone(), remaining);
+            }
         }
     }
 
@@ -467,6 +484,18 @@ impl ConversationView {
         view
     }
 
+    fn project_provider_recovery(&mut self, recovery: phi_sdk::ProviderRecovery, delay: Duration) {
+        let now = Instant::now();
+        self.provider_recovery = Some((recovery, now.checked_add(delay).unwrap_or(now)));
+    }
+
+    pub(in crate::interactive) fn projected_retry(&self) -> Option<&phi_sdk::ProviderRecovery> {
+        self.provider_recovery
+            .as_ref()
+            .map(|(recovery, _)| recovery)
+            .filter(|recovery| recovery.reason == phi_sdk::RecoveryReason::ProviderRetry)
+    }
+
     pub(in crate::interactive) fn run_status_view(&self) -> RunStatusView {
         RunStatusView {
             active: self.run_active_projection(),
@@ -474,16 +503,15 @@ impl ConversationView {
             label: self
                 .provider_recovery
                 .as_ref()
-                .and_then(|(recovery, started)| match recovery.reason {
+                .and_then(|(recovery, deadline)| match recovery.reason {
                     phi_sdk::RecoveryReason::ContextOverflow => {
                         Some("Recovering context...".into())
                     }
                     phi_sdk::RecoveryReason::ProviderRetry => {
-                        let remaining = std::time::Duration::from_millis(recovery.delay_ms)
-                            .saturating_sub(started.elapsed());
+                        let remaining = deadline.saturating_duration_since(Instant::now());
                         (!remaining.is_zero()).then(|| {
                             format!(
-                                "Retrying ({}/{}) in {}s... (ESC to cancel)",
+                                "Retrying ({}/{}) in {}s... (Esc to cancel)",
                                 recovery.attempt,
                                 recovery.max_attempts,
                                 remaining.as_millis().div_ceil(1000),
@@ -565,19 +593,20 @@ impl ConversationView {
     }
 
     pub(in crate::interactive) fn notify_run_cancelled(&mut self) {
-        if let Some((recovery, _)) = &self.provider_recovery
-            && recovery.reason == phi_sdk::RecoveryReason::ProviderRetry
-        {
-            self.notify(
-                NotifyKind::Error,
-                format!(
-                    "Retry failed after {} attempts: Retry cancelled",
-                    recovery.attempt,
-                ),
-            );
+        if let Some(recovery) = self.projected_retry() {
+            self.notify_retry_cancelled(Some(recovery.attempt));
         } else {
             self.notify_operation_canceled();
         }
+    }
+
+    fn notify_retry_cancelled(&mut self, attempts: Option<usize>) {
+        const REASON: &str = "Retry cancelled";
+        let message = match attempts {
+            Some(attempts) => format!("Retry failed after {attempts} attempts: {REASON}"),
+            None => REASON.into(),
+        };
+        self.notify(NotifyKind::Error, message);
     }
 
     pub(in crate::interactive) fn project_run_cancelled(&mut self) {
@@ -1065,9 +1094,17 @@ mod tests {
                 failure: failure.clone(),
             });
         let mut view = ConversationView::default();
-        view.notify(NotifyKind::Info, "retained notice");
+        let mut failure = failure;
+        failure.retry_cancelled = true;
+        failure.retry_attempts = std::num::NonZeroUsize::new(1);
         view.project_event(PhiEvent::TurnFailed { failure });
         assert_eq!(view.blocks.len(), 1);
+        assert!(matches!(
+            &view.blocks[0].block.body,
+            BlockBody::Notify(notice)
+                if notice.kind == NotifyKind::Error
+                    && notice.message == "Retry failed after 1 attempts: Retry cancelled"
+        ));
         let mut snapshot = AgentInstanceSnapshot {
             id: AgentInstanceId::new(session.id.as_str()),
             definition: None,
@@ -1178,10 +1215,9 @@ mod tests {
         assert!(
             view.run_status_view().render(100)[1]
                 .text
-                .contains("Retrying (1/3) in 309s... (ESC to cancel)")
+                .contains("Retrying (1/3) in 309s... (Esc to cancel)")
         );
-        view.provider_recovery.as_mut().unwrap().1 =
-            Instant::now() - std::time::Duration::from_secs(310);
+        view.provider_recovery.as_mut().unwrap().1 = Instant::now();
         assert!(
             view.run_status_view().render(100)[1]
                 .text
@@ -1466,7 +1502,7 @@ mod tests {
         let mut live = LiveRunSnapshot {
             assistant_text: "before".into(),
             reasoning_text: "reason".into(),
-            tool: None,
+            ..Default::default()
         };
         view.observe_child(&session, Some(&live), true).unwrap();
         let source = view.source().clone();
@@ -1787,16 +1823,10 @@ mod tests {
     }
 
     #[test]
-    fn retry_failure_notice_places_error_after_attempt_count() {
+    fn retry_failure_notice_uses_error_label() {
         for (count, expected) in [
-            (
-                1,
-                "Retry failed after 1 attempt: Error: service unavailable",
-            ),
-            (
-                3,
-                "Retry failed after 3 attempts: Error: service unavailable",
-            ),
+            (1, "Retry failed after 1 attempt: service unavailable"),
+            (3, "Retry failed after 3 attempts: service unavailable"),
         ] {
             let mut failure = PhiFailure::new(
                 PhiFailureKind::ProviderUnavailable,
@@ -1805,10 +1835,7 @@ mod tests {
             );
             failure.retry_attempts = std::num::NonZeroUsize::new(count);
             let notice = failure_notice(&failure);
-            assert_eq!(
-                notice,
-                NotifyMessage::new(NotifyKind::Error, expected).without_label()
-            );
+            assert_eq!(notice, NotifyMessage::new(NotifyKind::Error, expected));
         }
     }
 
@@ -1818,9 +1845,9 @@ mod tests {
         for (failure_kind, message, severity, expected) in [
             (
                 PhiFailureKind::ProviderUnavailable,
-                "could not connect to provider",
-                NotifyKind::Warning,
-                "could not connect to provider",
+                "Request timed out: Connection timed out (os error 110)",
+                NotifyKind::Error,
+                "Request timed out: Connection timed out (os error 110)",
             ),
             (
                 PhiFailureKind::RateLimited,
@@ -1850,9 +1877,7 @@ mod tests {
 
 fn failure_notice(failure: &PhiFailure) -> NotifyMessage {
     let kind = match failure.kind {
-        PhiFailureKind::ProviderUnavailable
-        | PhiFailureKind::MaxTurns
-        | PhiFailureKind::Cancelled => NotifyKind::Warning,
+        PhiFailureKind::MaxTurns | PhiFailureKind::Cancelled => NotifyKind::Warning,
         _ => NotifyKind::Error,
     };
     let message = failure.message.as_str();
@@ -1880,7 +1905,12 @@ fn failure_notice(failure: &PhiFailure) -> NotifyMessage {
         PhiFailureKind::InvalidToolCall => "model returned an invalid tool call",
         _ => message,
     };
-    if let Some(attempts) = failure.retry_attempts {
+    if let Some(attempts) = failure.retry_attempts.filter(|_| !failure.retry_cancelled) {
+        let detail = if message.trim().is_empty() {
+            "Unknown error"
+        } else {
+            message
+        };
         let unit = if attempts.get() == 1 {
             "attempt"
         } else {
@@ -1888,9 +1918,8 @@ fn failure_notice(failure: &PhiFailure) -> NotifyMessage {
         };
         return NotifyMessage::new(
             NotifyKind::Error,
-            format!("Retry failed after {attempts} {unit}: Error: {message}"),
-        )
-        .without_label();
+            format!("Retry failed after {attempts} {unit}: {detail}"),
+        );
     }
     NotifyMessage::new(kind, message)
 }

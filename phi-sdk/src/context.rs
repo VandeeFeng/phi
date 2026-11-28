@@ -844,6 +844,16 @@ impl RequestBudget {
         let reserved = self.reserve_tokens.max(request.max_tokens.unwrap_or(0));
         Ok(estimate_request(request)?.saturating_add(reserved) > self.context_window)
     }
+
+    pub(crate) fn output_constrained(&self, limit: u64, (input, output): (u64, u64)) -> bool {
+        let margin = self.context_window / 100;
+        let output_room = self.context_window.saturating_sub(input);
+        self.context_window != 0
+            && input > 0
+            && output < limit
+            && limit > output_room
+            && output >= output_room.saturating_sub(margin)
+    }
 }
 
 fn estimate_request(request: &CompletionRequest) -> anyhow::Result<u64> {
@@ -2814,6 +2824,22 @@ mod tests {
                 reserve_tokens: 129,
             };
             assert!(budget.exceeds(&request).unwrap());
+        }
+
+        proptest::proptest! {
+            #[test]
+            fn length_recovery_requires_context_pressure(
+                window in 1_000_u64..1_000_000,
+                minimum in 1_u64..100,
+            ) {
+                let budget = RequestBudget { context_window: window, reserve_tokens: 0 };
+                let room = window / 100 + minimum;
+                let input = window - room;
+                assert!(budget.output_constrained(room + 1, (input, minimum)));
+                assert!(!budget.output_constrained(room, (input, minimum)));
+                assert!(!budget.output_constrained(room + 1, (input, room + 1)));
+                assert!(!budget.output_constrained(room + 1, (input, minimum - 1)));
+            }
         }
 
         #[test]

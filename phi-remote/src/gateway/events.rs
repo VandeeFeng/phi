@@ -68,10 +68,7 @@ pub(super) fn project(event: AgentInstanceEvent) -> Value {
                 }
                 PhiEvent::System { message } => json!({"type":"system","message":message}),
                 PhiEvent::ProviderRecovery { recovery } => {
-                    json!({"type":"provider_recovery","recovery":{
-                        "provider":recovery.provider,"model":recovery.model,"reason":recovery.reason,
-                        "attempt":recovery.attempt,"delay_ms":recovery.delay_ms,
-                    }})
+                    json!({"type":"provider_recovery","recovery":recovery})
                 }
                 PhiEvent::UserInputInjected { .. } => return refresh("history"),
             };

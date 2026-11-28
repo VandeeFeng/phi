@@ -9,6 +9,9 @@ use crate::tools::ToolRegistry;
 use rig::completion::{Document, Message};
 use rig::message::ToolChoice;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+const DEFAULT_PROVIDER_RETRY_LIMIT: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
 pub struct AgentRuntime<M>
@@ -28,6 +31,7 @@ where
     static_context: Vec<Document>,
     temperature: Option<f64>,
     max_tokens: Option<u64>,
+    provider_retry_limit: Duration,
     reasoning: ReasoningSettings,
     thinking_level: Option<String>,
     tool_choice: Option<ToolChoice>,
@@ -53,6 +57,7 @@ where
             static_context: Vec::new(),
             temperature: None,
             max_tokens: None,
+            provider_retry_limit: DEFAULT_PROVIDER_RETRY_LIMIT,
             reasoning: ReasoningSettings::default(),
             thinking_level: None,
             tool_choice: None,
@@ -112,6 +117,13 @@ where
 
     pub fn temperature(mut self, temperature: Option<f64>) -> Self {
         self.temperature = temperature;
+        self
+    }
+
+    pub(crate) fn max_provider_retry_delay(mut self, milliseconds: Option<u64>) -> Self {
+        if let Some(milliseconds) = milliseconds {
+            self.provider_retry_limit = Duration::from_millis(milliseconds);
+        }
         self
     }
 
@@ -247,6 +259,10 @@ where
 }
 
 impl<M: GenerationModel> AgentRuntime<M> {
+    pub(super) fn provider_retry_limit(&self) -> Duration {
+        self.provider_retry_limit
+    }
+
     pub(super) fn provider_id(&self) -> &str {
         &self.provider_id
     }

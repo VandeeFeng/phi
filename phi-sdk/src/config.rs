@@ -220,6 +220,9 @@ pub struct RuntimeConfig {
     pub reserve_tokens: Option<u64>,
     pub keep_recent_tokens: Option<u64>,
     pub compact_enabled: Option<bool>,
+    /// Maximum provider-requested retry wait, in milliseconds. Defaults to 60 seconds.
+    /// Zero rejects positive provider delays without changing the local fallback.
+    pub max_provider_retry_delay_ms: Option<u64>,
     pub custom_providers: HashMap<String, CustomProviderConfig>,
 }
 

@@ -2279,7 +2279,7 @@ mod tests {
         let mut live = phi_sdk::agent_instance::LiveRunSnapshot {
             assistant_text: "partial private assistant".into(),
             reasoning_text: "partial private reasoning".into(),
-            tool: None,
+            ..Default::default()
         };
         let view = |live| crate::runtime::SubagentView {
             link: link.clone(),

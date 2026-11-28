@@ -592,6 +592,15 @@ async fn run(
                     overlays::close_active(&mut state);
                     needs_render = true;
                 }
+                UiAction::CancelRetry => {
+                    if let Err(error) = agent_instance.cancel_retry().await {
+                        state.notify(
+                            NotifyKind::Error,
+                            format!("failed to cancel retry: {error}"),
+                        );
+                    }
+                    needs_render = true;
+                }
                 UiAction::CancelRun => {
                     cancel_run(&agent_instance, &mut state).await;
                     needs_render = true;

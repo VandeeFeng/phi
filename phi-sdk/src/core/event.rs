@@ -39,6 +39,8 @@ pub struct PhiFailure {
     pub provider_status: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_attempts: Option<std::num::NonZeroUsize>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retry_cancelled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cancellation_reason: Option<CancellationReason>,
 }
@@ -54,6 +56,7 @@ impl PhiFailure {
             message: message.into(),
             provider_status,
             retry_attempts: None,
+            retry_cancelled: false,
             cancellation_reason: None,
         }
     }
@@ -157,7 +160,7 @@ pub enum RecoveryReason {
     ContextOverflow,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderRecovery {
     pub reason: RecoveryReason,
     pub attempt: usize,
@@ -202,9 +205,6 @@ pub enum AgentEvent {
     NestedToolCall {
         entry_id: Option<CompactString>,
         call: NestedToolCall,
-    },
-    ProviderRecovery {
-        recovery: ProviderRecovery,
     },
     AssistantInterrupted {
         execution: crate::transcript::AssistantExecution,

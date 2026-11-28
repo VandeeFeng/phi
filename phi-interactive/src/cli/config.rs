@@ -123,12 +123,12 @@ impl ConfigScreen {
         let (title, hint, file) = match self.scope {
             Scope::Global => (
                 "Global Resources",
-                "tab switch mode · space toggle · ESC close",
+                "tab switch mode · space toggle · escape close",
                 crate::config::settings::settings_file_path(),
             ),
             Scope::Project => (
                 "Project Local Resources",
-                "tab switch mode · space cycle inherit/+/- · ESC close",
+                "tab switch mode · space cycle inherit/+/- · escape close",
                 self.project_scope
                     .as_ref()
                     .expect("project scope is required for project config")

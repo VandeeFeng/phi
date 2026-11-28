@@ -787,7 +787,7 @@ async fn execute(
         stream = async {
             attempt_id = Some(GenerationAttemptId(uuid::Uuid::new_v4()));
             attempt.await
-        } => stream.map_err(|error| provider_error(error, &descriptor.provider)),
+        } => stream.map_err(|error| provider_error(error, &descriptor.provider, descriptor.api)),
     };
     let Some(attempt_id) = attempt_id else {
         return Err(opened.err().unwrap_or_else(|| {
@@ -841,19 +841,27 @@ async fn collect_generation(
     deadline: Instant,
 ) -> Result<GenerationReport, MessageError> {
     let provider = &descriptor.provider;
-    let collection = collect(&mut stream, limits, cancellation, deadline, provider).await;
+    let collection = collect(&mut stream, limits, cancellation, deadline, descriptor).await;
     let partial = stream.partial();
     let (response, mut failure) = match collection {
         Ok(()) => match stream.finish().await {
             Ok(response) => {
-                let failure = generation::response_failure_detail(&response)
-                    .map(|error| provider_error(CompletionError::Response(error.into()), provider));
+                let failure = generation::response_failure_detail(&response).map(|error| {
+                    provider_error(
+                        CompletionError::Response(error.into()),
+                        provider,
+                        descriptor.api,
+                    )
+                });
                 if failure.is_none() {
                     report.completion = GenerationCompletion::Complete;
                 }
                 (response, failure)
             }
-            Err(error) => (partial, Some(provider_error(error, provider))),
+            Err(error) => (
+                partial,
+                Some(provider_error(error, provider, descriptor.api)),
+            ),
         },
         Err(error) => (partial, Some(error)),
     };
@@ -1164,7 +1172,7 @@ async fn collect(
     limits: &MessageLimits,
     cancellation: &CancellationToken,
     deadline: Instant,
-    provider: &str,
+    descriptor: &ModelDescriptor,
 ) -> Result<(), MessageError> {
     let mut budget = OutputBudget::new(limits.max_output_bytes.get());
     loop {
@@ -1176,7 +1184,8 @@ async fn collect(
             item = stream.next() => item,
         };
         let Some(item) = item else { break };
-        let item = item.map_err(|error| provider_error(error, provider))?;
+        let item =
+            item.map_err(|error| provider_error(error, &descriptor.provider, descriptor.api))?;
         budget.observe(&item)?;
         tokio::task::consume_budget().await;
     }
@@ -1228,7 +1237,11 @@ fn timed_out() -> MessageError {
     )
 }
 
-fn provider_error(error: CompletionError, provider: &str) -> MessageError {
+fn provider_error(
+    error: CompletionError,
+    provider: &str,
+    api: crate::provider::ProviderApi,
+) -> MessageError {
     let facts = crate::provider::error_facts(&error);
     let kind = if matches!(
         facts.kind,
@@ -1239,7 +1252,7 @@ fn provider_error(error: CompletionError, provider: &str) -> MessageError {
     } else {
         MessageErrorKind::Provider
     };
-    let message = crate::provider::failure_message(&error, facts, provider);
+    let message = crate::provider::failure_message(&error, &facts, provider, Some(api));
     let mut failure = MessageError::new(kind, message).with_source(error.into());
     failure.provider_status = facts.status;
     failure
@@ -1482,7 +1495,7 @@ mod tests {
             let original = CompletionError::from_http_response(status, "context_length_exceeded");
             let diagnostic = original.to_string();
             let source_diagnostic = original.source().map(ToString::to_string);
-            let failure = provider_error(original, "openai");
+            let failure = provider_error(original, "openai", ProviderApi::OpenAiResponses);
             assert_eq!(failure.kind(), expected);
             assert_eq!(failure.provider_status(), Some(status.as_u16()));
             let source = failure.source().unwrap();

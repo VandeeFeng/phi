@@ -651,6 +651,7 @@ mod tests {
                         display: None,
                         started_at: None,
                     }),
+                    ..Default::default()
                 }),
                 progress: None,
                 bash_executions: Vec::new(),

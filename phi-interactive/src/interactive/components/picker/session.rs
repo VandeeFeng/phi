@@ -215,7 +215,7 @@ fn begin_delete_confirmation(
         return ResumePickerAction::None;
     };
     *confirming_delete = Some(item.value.clone());
-    picker.title = String::from("delete session? enter confirm · ESC/ctrl+c cancel");
+    picker.title = String::from("delete session? enter confirm · escape/ctrl+c cancel");
     ResumePickerAction::None
 }
 
@@ -350,7 +350,7 @@ pub(crate) fn open_rewind_picker(
         MenuKind::Other,
         PickerState::with_kind(
             PickerKind::Rewind,
-            "rewind conversation · / search · enter restore · ESC cancel",
+            "rewind conversation · / search · enter restore · escape cancel",
             items,
         ),
     );

@@ -826,6 +826,18 @@ impl AgentAttachment {
             .await
     }
 
+    pub(crate) async fn cancel_retry(&self) -> Result<(), AgentInstanceError> {
+        if let Some(gateway) = self.gateway() {
+            return gateway.cancel_retry().await.map_err(operation_error);
+        }
+        self.session_binding()
+            .map_err(operation_error)?
+            .instance()
+            .cancel_retry()
+            .await?;
+        Ok(())
+    }
+
     pub(crate) async fn abort(&self) -> Result<(), AgentInstanceError> {
         if let Some(gateway) = self.gateway() {
             gateway.abort().await.map_err(operation_error)?;
