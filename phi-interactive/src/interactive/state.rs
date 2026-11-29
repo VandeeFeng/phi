@@ -433,6 +433,7 @@ mod tests {
             switch: None,
             usage: Default::default(),
             stop_reason: "stop".into(),
+            error_message: None,
         };
         project_transcript_message(&mut state.conversation, &parent, &mut calls);
         assert_eq!(state.conversation.blocks.len(), 1);
@@ -466,6 +467,7 @@ mod tests {
                 switch: None,
                 usage: Default::default(),
                 stop_reason: "stop".into(),
+                error_message: None,
             },
             &mut tool_calls,
         );

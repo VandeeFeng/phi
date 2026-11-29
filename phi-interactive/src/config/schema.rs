@@ -150,6 +150,7 @@ pub struct Settings {
     pub keep_recent_tokens: Option<u64>,
     pub compact_enabled: Option<bool>,
     pub max_provider_retry_delay_ms: Option<u64>,
+    pub max_provider_http_retries: Option<u32>,
     #[serde(deserialize_with = "deserialize_memory")]
     pub memory: Option<MemoryConfig>,
     #[serde(deserialize_with = "deserialize_permission")]
@@ -215,26 +216,29 @@ fn deserialize_permission<'de, D: serde::Deserializer<'de>>(
 
 #[cfg(test)]
 #[test]
-fn retry_delay_limit_follows_settings_scope() {
+fn provider_retry_follows_settings_scope() {
     use serde_json::json;
 
-    let global =
-        serde_json::from_value::<Settings>(json!({"max_provider_retry_delay_ms": 30_000})).unwrap();
-    for (project, expected) in [
-        (json!({}), 30_000),
-        (json!({"max_provider_retry_delay_ms": 0}), 0),
+    let global = serde_json::from_value::<Settings>(json!({
+        "max_provider_retry_delay_ms": 30_000,
+        "max_provider_http_retries": 2,
+    }))
+    .unwrap();
+    for (project, delay, retries) in [
+        (json!({}), 30_000, 2),
+        (json!({"max_provider_retry_delay_ms": 0}), 0, 2),
+        (json!({"max_provider_http_retries": 0}), 30_000, 0),
     ] {
         let merged = global
             .clone()
             .merge_project(serde_json::from_value(project).unwrap());
-        assert_eq!(
-            phi_sdk::config::RuntimeConfig::from(&merged).max_provider_retry_delay_ms,
-            Some(expected)
-        );
+        let config = phi_sdk::config::RuntimeConfig::from(&merged);
+        assert_eq!(config.max_provider_retry_delay_ms, Some(delay));
+        assert_eq!(config.max_provider_http_retries, Some(retries));
     }
-    assert!(
-        serde_json::from_value::<Settings>(json!({"max_provider_retry_delay_ms": -1})).is_err()
-    );
+    for key in ["max_provider_retry_delay_ms", "max_provider_http_retries"] {
+        assert!(serde_json::from_value::<Settings>(json!({(key): -1})).is_err());
+    }
 }
 
 #[cfg(test)]
@@ -404,6 +408,7 @@ impl From<&Settings> for phi_sdk::config::RuntimeConfig {
             keep_recent_tokens: settings.keep_recent_tokens,
             compact_enabled: settings.compact_enabled,
             max_provider_retry_delay_ms: settings.max_provider_retry_delay_ms,
+            max_provider_http_retries: settings.max_provider_http_retries,
             ..Default::default()
         }
     }
@@ -437,6 +442,9 @@ impl Settings {
         self.max_provider_retry_delay_ms = project
             .max_provider_retry_delay_ms
             .or(self.max_provider_retry_delay_ms);
+        self.max_provider_http_retries = project
+            .max_provider_http_retries
+            .or(self.max_provider_http_retries);
         self.memory = project.memory.or(self.memory);
         self.permission = project.permission.or(self.permission);
         self.sandbox = project.sandbox.or(self.sandbox);

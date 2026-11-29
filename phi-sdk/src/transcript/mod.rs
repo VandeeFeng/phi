@@ -136,6 +136,7 @@ impl Transcript {
             None,
             usage,
             stop_reason,
+            None,
         );
     }
 
@@ -150,6 +151,7 @@ impl Transcript {
         switch: Option<SwitchSnapshot>,
         usage: Usage,
         stop_reason: CompactString,
+        error_message: Option<CompactString>,
     ) -> CompactString {
         self.total_tokens = self.total_tokens.saturating_add(usage.output);
         self.total_cache_read = self.total_cache_read.saturating_add(usage.cache_read);
@@ -167,6 +169,7 @@ impl Transcript {
                 switch,
                 usage,
                 stop_reason,
+                error_message,
             },
         })
     }
@@ -562,7 +565,7 @@ mod tests {
                 transcript.select_branch(Some(&root)).unwrap();
                 transcript.append_assistant_with_switch(
                     Default::default(), None, Vec::new(), snapshot.provider.clone(), Some(crate::provider::ProviderApi::OpenAiCompletions), snapshot.model.clone(),
-                    Some(snapshot), Usage::default(), "stop".into(),
+                    Some(snapshot), Usage::default(), "stop".into(), None,
                 );
                 let TranscriptEntryKind::Message { message: AgentMessage::Assistant { switch, .. } } =
                     &transcript.entries.last().unwrap().kind else { unreachable!() };
@@ -578,7 +581,7 @@ mod tests {
             transcript.select_branch(Some(&root)).unwrap();
             transcript.append_assistant_with_switch(
                 Default::default(), None, Vec::new(), first.provider.clone(), Some(crate::provider::ProviderApi::OpenAiCompletions), first.model.clone(),
-                Some(first), Usage::default(), "stop".into(),
+                Some(first), Usage::default(), "stop".into(), None,
             );
             proptest::prop_assert_eq!(transcript.switch_snapshots.len(), expected.len());
             proptest::prop_assert!(matches!(&transcript.entries.last().unwrap().kind,
@@ -611,6 +614,7 @@ mod tests {
             Some(snapshot),
             Usage::default(),
             "stop".into(),
+            None,
         );
         let mut missing = transcript.clone();
         missing.switch_snapshots.clear();

@@ -368,12 +368,14 @@ impl Drop for Candidate {
 #[derive(Clone)]
 pub(super) struct ChatGPTClient {
     store: AuthStore,
+    http_retries: u32,
 }
 
 impl ChatGPTClient {
-    pub(super) fn new(path: PathBuf) -> Self {
+    pub(super) fn new(path: PathBuf, http_retries: u32) -> Self {
         Self {
             store: AuthStore::new(path),
+            http_retries,
         }
     }
 
@@ -381,6 +383,8 @@ impl ChatGPTClient {
         ChatGPTModel {
             store: self.store.clone(),
             model: model.into(),
+            transport: super::transport::ProviderTransport::codex()
+                .with_http_retries(self.http_retries),
             #[cfg(test)]
             base_url: None,
         }
@@ -391,6 +395,7 @@ impl ChatGPTClient {
 pub(crate) struct ChatGPTModel {
     store: AuthStore,
     model: String,
+    transport: super::transport::ProviderTransport,
     #[cfg(test)]
     base_url: Option<String>,
 }
@@ -418,7 +423,7 @@ impl ChatGPTModel {
             config = config.with_base_url(base_url);
         }
         Ok(config
-            .connect(super::transport::ProviderTransport::default())
+            .connect(self.transport.clone())
             .responses(self.model.clone())
             .erase())
     }
@@ -696,6 +701,7 @@ mod tests {
         fixture.seed();
         let client = ChatGPTClient {
             store: fixture.store.clone(),
+            http_retries: 0,
         };
         let model = client.completion_model("test");
         let request = CompletionRequest::new("test");
@@ -743,8 +749,10 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let client = ChatGPTClient {
             store: fixture.store.clone(),
+            http_retries: 0,
         };
         let mut model = client.completion_model("test-codex");
+        model.transport = super::super::transport::ProviderTransport::default();
         model.base_url = Some(format!(
             "http://{}/backend-api/codex",
             listener.local_addr().unwrap()

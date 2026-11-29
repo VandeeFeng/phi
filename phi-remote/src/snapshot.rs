@@ -470,6 +470,7 @@ impl From<Message> for AgentMessage {
                 turn_id: None,
                 switch: None,
                 stop_reason: "".into(),
+                error_message: None,
                 content: content.into_iter().map(Into::into).collect(),
                 provider: provider.into(),
                 api: None,

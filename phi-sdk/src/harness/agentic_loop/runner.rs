@@ -792,6 +792,15 @@ where
                         true,
                     )
                     .await;
+                    let format_attempt_error = |error: &ProviderError| {
+                        provider_failure_message(
+                            error,
+                            &crate::provider::error_facts(error),
+                            self.runtime.provider_id(),
+                            self.runtime.provider_api(),
+                        )
+                        .into()
+                    };
                     let response = match response {
                         Ok(response) => response,
                         Err(error) => {
@@ -802,6 +811,7 @@ where
                                     provider: self.runtime.provider_id().into(),
                                     api: self.runtime.provider_api(),
                                     model: self.runtime.model_id().into(),
+                                    error_message: format_attempt_error(&error),
                                 })
                                 .await;
                             fail_tool_calls(
@@ -876,7 +886,8 @@ where
                         &text,
                     );
                     execution.estimated_output_tokens = usage.estimated_output_tokens();
-                    let response_failure = generation::response_failure(&response);
+                    let response_failure = generation::response_failure(&response)
+                        .map(|(message, detail)| (message, ProviderError::Response(detail.into())));
                     let finish_reason = if response_failure.is_some() {
                         GenerationFinish::Unknown
                     } else {
@@ -901,6 +912,10 @@ where
                     } else {
                         finish_reason.as_str()
                     });
+                    let error_message = response_failure
+                        .as_ref()
+                        .filter(|_| stop_reason == "error")
+                        .map(|(_, error)| format_attempt_error(error));
                     total_usage.record(&usage);
                     let _ = event_tx
                         .send(AgentEvent::AssistantFinished {
@@ -915,15 +930,13 @@ where
                             display: CompactString::new(""),
                             usage: usage.into_usage(),
                             stop_reason,
+                            error_message,
                             has_tool_calls: !tool_calls.is_empty(),
                         })
                         .await;
 
-                    if let Some(message) = response_failure {
+                    if let Some((message, error)) = response_failure {
                         fail_tool_calls(&tool_calls, &event_tx, message).await;
-                        let detail =
-                            generation::response_failure_detail(&response).unwrap_or(message);
-                        let error = ProviderError::Response(detail.into());
                         if response.aborted.is_some() {
                             control.end_turn(self.lifecycle_turn_event(&turn)).await?;
                             return Err(recovery.failure(error));
@@ -1107,7 +1120,7 @@ where
                 true,
             ),
         };
-        let facts = crate::provider::error_facts(&error);
+        let facts = crate::provider::agent_error_facts(&error, self.runtime.provider_api());
         let overflow = constrained || facts.context_overflow;
         let retryable = facts.retryable && recovery.retries < MAX_PROVIDER_RETRIES;
         if retryable {
@@ -1237,11 +1250,7 @@ fn phi_failure(
         } => {
             let facts = crate::provider::error_facts(error);
             let kind = completion_failure_kind(facts.kind);
-            let message = if kind == PhiFailureKind::Internal {
-                error.to_string()
-            } else {
-                crate::provider::failure_message(error, &facts, provider_id, api)
-            };
+            let message = provider_failure_message(error, &facts, provider_id, api);
             let message = match retry_delay_exceeded {
                 Some((requested, limit)) => format!(
                     "provider requested a {requested:?} retry wait (limit {limit:?}); retry skipped: {message}"
@@ -1256,6 +1265,19 @@ fn phi_failure(
         LoopError::MaxTurns(_) => {
             PhiFailure::new(PhiFailureKind::MaxTurns, error.to_string(), None)
         }
+    }
+}
+
+fn provider_failure_message(
+    error: &ProviderError,
+    facts: &crate::provider::ProviderErrorFacts,
+    provider_id: &str,
+    api: Option<crate::provider::ProviderApi>,
+) -> String {
+    if completion_failure_kind(facts.kind) == PhiFailureKind::Internal {
+        error.to_string()
+    } else {
+        crate::provider::failure_message(error, facts, provider_id, api)
     }
 }
 

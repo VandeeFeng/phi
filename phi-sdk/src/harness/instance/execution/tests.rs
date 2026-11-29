@@ -1846,8 +1846,8 @@ async fn terminal_failure_history_is_committed_once_during_drain_or_abort() {
             ));
             if partial_reply.is_some() {
                 assert!(matches!(&entries[0].kind, TranscriptEntryKind::Message {
-                    message: AgentMessage::Assistant { stop_reason, .. }
-                } if stop_reason == "error"));
+                    message: AgentMessage::Assistant { stop_reason, error_message, .. }
+                } if stop_reason == "error" && error_message.as_deref() == Some(failure.message.as_str())));
             }
             let entry_count = entries.len();
             assert!(client.drain_events().await.unwrap().0.is_empty());
@@ -1990,6 +1990,7 @@ async fn abort_commits_queued_tool_call_before_stopping_run() {
             display: "".into(),
             usage: crate::transcript::Usage::default(),
             stop_reason: "tool_use".into(),
+            error_message: None,
             has_tool_calls: true,
         },
     ] {

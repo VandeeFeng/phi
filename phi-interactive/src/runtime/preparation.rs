@@ -2128,6 +2128,7 @@ pub(crate) mod tests {
                     switch: Some("deleted-switch-1".into()),
                     usage: Default::default(),
                     stop_reason: "stop".into(),
+                    error_message: None,
                 },
             });
         let history = serde_json::to_value(&session.transcript).unwrap();

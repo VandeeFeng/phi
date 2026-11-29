@@ -740,6 +740,7 @@ async fn resume_uses_current_selection_not_historical_switch() {
                 switch: Some("deleted-switch-1".into()),
                 usage: Default::default(),
                 stop_reason: "stop".into(),
+                error_message: None,
             },
         });
     crate::session::storage::save_session(&target).unwrap();

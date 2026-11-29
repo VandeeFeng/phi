@@ -43,6 +43,7 @@ async fn progress_recovers_usage_parallel_tools_and_terminal_state() {
             display: "".into(),
             usage: usage.clone(),
             stop_reason: "tool_use".into(),
+            error_message: None,
             has_tool_calls: true,
         })
         .await

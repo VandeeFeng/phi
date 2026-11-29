@@ -59,7 +59,7 @@ SDK `RuntimeConfig.extensions` contains builtin exclusions and typed Memory/Code
 
 The only image setting is the global `images.autoResize`. Per-model resize limits come from the model catalog. See [Read images](design-tools.md#read-images).
 
-`settings.json` accepts `max_provider_retry_delay_ms` as a nonnegative integer. A project value overrides the global value; when both are absent, the SDK supplies the default. Preparation passes the merged value to `RuntimeConfig`; the SDK owns [retry admission and delay semantics](design-harnes.md#provider-recovery).
+`settings.json` accepts two independent nonnegative retry settings: `max_provider_http_retries` (default `0`) enables [pre-stream HTTP status retries](design-sdk.md#http-status-retries); `max_provider_retry_delay_ms` (default `60000`) limits provider-requested waits for [Agent recovery](design-harnes.md#provider-recovery). Project values override global values per field, including explicit zero. Preparation passes both to `RuntimeConfig`; the SDK owns retry scheduling.
 
 `settings()` returns a copy of the stored merged configuration. `resource_policy_for()` derives policy from the same manager's stored global/project settings; it never reads settings files. Missing managers and scope mismatches are errors at resource consumers, never permission to load a replacement. Target-directory preparation explicitly supplies a matching manager. Same-scope children share the parent's manager; a different scope is prepared separately.
 

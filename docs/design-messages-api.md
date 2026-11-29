@@ -19,7 +19,7 @@ Related: [global architecture](design.md), [SDK](design-sdk.md), [harness](desig
 | --- | --- |
 | Messages API | Phi SDK capability for explicit-context model generation; not an HTTP server |
 | Generation | One logical request for the next model response, not a complete Agent task |
-| Provider attempt | One underlying provider request; retries, where allowed, are distinct attempts |
+| Provider attempt | One dispatch through the provider adapter. Agent retries are distinct attempts; HTTP status retries and Codex reconnect/fallback are internal transport operations |
 | Message | Ordered model input or output content, not an Agent mailbox message |
 | Generation result | Completed model response with content, finish reason and usage facts |
 | Agent turn | Phi's outer execution from dispatched prompt to completion, potentially containing several generations and tool batches |
@@ -137,7 +137,7 @@ The public facade is `phi_sdk::messages`. It curates typed Rust Messages contrac
 | `GenerationReport` | Facts observed from one provider attempt, including incomplete output | Messages content/stop/usage; interrupted output is not a successful Message |
 | `MessageResponse` | Completed generation accepted by the standalone surface | Client SDK Message plus locally validated JSON; not Agent SDK `SDKResultMessage` |
 | `GenerationId` | Local identity of one admitted logical generation | Not Claude message ID, Agent ID, Session ID or WorkflowRunId |
-| `GenerationAttemptId` | Local identity of one actual provider attempt | Allows Agent retries without merging responses or accounting |
+| `GenerationAttemptId` | Local identity of one provider attempt, not of each transport operation | Allows Agent retries without merging responses or accounting |
 | `MessageError` | Failure with bounded diagnostic and available generation evidence | Distinguishes API failure, interrupted output and local validation |
 | `GenerationCore` | Private shared model mechanism | Reuses Rig completion requests, streams and erased native models through private provider integration; no claim about Claude Code internal classes |
 
@@ -156,6 +156,7 @@ struct MessagesOptions {
     default_model: Option<ModelSelection>,
     defaults: GenerationSettings,
     limits: MessageLimits,
+    max_http_retries: u32,
 }
 
 struct MessagePolicy {
@@ -200,7 +201,7 @@ enum MessageOutput {
 }
 ```
 
-`MessagesOptions` is trusted preparation intent; private `MessagePolicy` is its validated, normalized snapshot. They are not independently mutable stores. Clone the capability to share prepared resources, not conversation state. No separate public client builder or injectable backend is required.
+`MessagesOptions` is trusted preparation intent. Private `MessagePolicy` retains validated selections, defaults and limits; prepared clients capture the HTTP retry budget. Neither is independently mutable. Clone the capability to share prepared resources, not conversation state. No separate public client builder or injectable backend is required.
 
 Reuse existing `transcript::SharedText` and `models::ThinkingLevel`. `InputMessage` is intentionally not `AgentMessage`: it carries no history identity, usage, Context source, tool authority or Session semantics. The text-only shape is intentional, not a placeholder for arbitrary JSON content.
 
@@ -211,7 +212,8 @@ Reuse existing `transcript::SharedText` and `models::ThinkingLevel`. `InputMessa
 | `allowed_models` | Nonempty, deduplicated configured provider/model pairs; every selection must resolve during preparation |
 | `default_model` | Optional member of `allowed_models`; omission in both policy and request is an invalid request, never a catalog-order fallback |
 | `defaults` | Trusted generation defaults only; no inherited Agent instructions or transient turn settings |
-| `limits` | Positive validated ceilings; callers cannot enlarge them through a request |
+| `limits` | Validated capability ceilings, with an explicit choice for the cumulative response budget; a request cannot loosen them |
+| `max_http_retries` | Extra pre-stream HTTP status retries on supported protocols; defaults to zero, set with `MessagesOptions::with_max_http_retries`. Not inherited from Agent settings |
 | `ModelSelection.provider` | Configured provider identity, not an adapter name, protocol guess or URL |
 | `ModelSelection.model` | Catalog model ID within that provider, not an Agent role or display label |
 | `MessageRequest.model` | Optional selection override within the allowed set; the resolved choice is captured for this generation |
@@ -234,7 +236,7 @@ Schema validation includes local schema compilation and backend-subset checks be
 struct MessageLimits {
     max_input_bytes: NonZeroUsize,
     max_output_bytes: NonZeroUsize,
-    max_response_bytes: NonZeroUsize,
+    max_response_bytes: Option<NonZeroUsize>,
     max_schema_bytes: NonZeroUsize,
     max_schema_nodes: NonZeroUsize,
     max_schema_depth: NonZeroUsize,
@@ -247,11 +249,15 @@ struct MessageLimits {
 | --- | --- |
 | `max_input_bytes` | Instructions and message content combined, measured as UTF-8 bytes before provider adaptation |
 | `max_output_bytes` | All retained output content and reasoning metadata, not only visible text; stop collection while consuming the stream |
-| `max_response_bytes` | Provider response entity bytes before adapter parsing, including stream framing and error bodies; independent of retained output |
+| `max_response_bytes` | Optional cumulative provider response bytes before adapter parsing, independent of retained output |
 | `max_schema_bytes` | Serialized schema bytes, independently bounded rather than hidden inside the prompt allowance |
 | `max_schema_nodes`, `max_schema_depth` | Bound schema traversal/compilation; external reference fetching is disabled and recursive references require explicit bounded support |
-| `max_concurrent_generations` | Active attempts across clones of this capability; one attempt holds one permit, never one per consumer |
-| `max_duration` | Positive wall-clock duration covering admission wait, provider IO and output validation |
+| `max_concurrent_generations` | Active calls across clones of this capability; one permit per call, including transport retries and backoff |
+| `max_duration` | Positive wall-clock duration covering admission wait, provider IO, transport backoff, and output validation |
+
+`MessageLimits::new` requires an explicit response budget choice: a positive byte count or `None`, with no SDK-wide default. A configured budget is shared across HTTP retries and Codex transport recovery within one `Messages.create()` call, not across calls. HTTP counts body bytes, including SSE framing and error bodies. Codex WebSocket counts received text/binary message payloads before JSON parsing, including rejected messages that trigger reconnect. Synthetic SSE framing is not counted. Exceeding the budget returns `LimitExceeded` without retry or transport fallback.
+
+`None` disables only the cumulative response budget. Output, duration, concurrency, and the HTTP error diagnostic buffer remain bounded. This policy is specific to standalone Messages and does not apply to Agent execution or compaction.
 
 `Messages.create()` does not maintain an unbounded pending queue: the operation remains owned by its awaiting caller. Cloned capabilities share concurrency enforcement. Direct SDK callers own the number of outstanding futures, aggregate input and retained completed responses; per-call limits do not imply caller-wide retention or spend limits.
 
@@ -310,7 +316,7 @@ Reuse `transcript::ContentBlock` and its reasoning/image/tool identity types as 
 | Field / state | Fixed meaning and invariant |
 | --- | --- |
 | `generation_id` | Assigned at logical admission; cannot be supplied to impersonate an earlier operation or request remote idempotency |
-| `attempt_id` | Assigned when dispatch begins; fresh for each Agent retry; standalone calls dispatch at most one attempt |
+| `attempt_id` | Assigned when dispatch begins; fresh for each Agent retry. Standalone calls dispatch at most one provider attempt, even when transport retries internally |
 | `provider_message_id` | Provider's assistant-message identity, used only under that provider's replay rules |
 | `provider_response_id` | Response-level identifier; never substituted for message identity |
 | `provider_request_id` | Transport/support request identifier; never a Session or correlation authority |
@@ -391,7 +397,7 @@ struct MessageError {
 | `source` | Private Rust source chain; never serialized |
 | `UnsupportedCapability` / `UnsupportedOutput` | Request cannot be supported before dispatch / provider produced content outside the standalone contract |
 | `OutputValidation` | Requested JSON is incomplete, malformed, schema-invalid or lacks acceptable normal termination; no hidden repair |
-| `LimitExceeded` | Local input/output/schema/deadline ceiling, distinct from a provider Length finish reason |
+| `LimitExceeded` | Local input/output/response/schema/deadline ceiling, distinct from a provider Length finish reason |
 | `Cancelled` | Local cancellation won settlement; partial report remains evidence, never success |
 | `Provider` | Provider/transport failure, preserving available status and partial facts |
 | `Coordination` | Lost owner, invalid settlement or other internal supervision failure |
@@ -453,7 +459,7 @@ These signatures fix semantic ownership and return types, not Rust visibility. P
 | `Phi::messages(options)` | Trusted MessagesOptions -> `Result<Messages, MessageError>` | Validate capability defaults, selections and limits; capture catalog/clients without preparing an Instance or loading Agent runtime resources |
 | `Messages::create(request)` | MessageRequest -> async `Result<MessageResponse, MessageError>` | Own admission, deadline, concurrency permit, collection and standalone acceptance; no hidden Agent loop |
 | `GenerationCore::prepare_message(...)` | Selection + MessageRequest + resolved settings -> deferred attempt future | Resolve model, configure and validate the request without provider IO; dispatch begins only when the caller polls the future |
-| `PreparedGeneration::start_attempt(self)` / `complete(self)` | Prepared model/request -> Rig stream / response | Dispatch through the guarded model; callers own attempt IDs, terminal acceptance and retry policy |
+| `PreparedGeneration::start_attempt(self)` / `complete(self)` | Prepared model/request -> Rig stream / response | Dispatch through the guarded model; callers own attempt IDs and terminal acceptance. Transport owns pre-stream HTTP retries |
 | `collect_generation(...)` | Private stream + limits + cancellation -> GenerationReport or error evidence | One drain owner; bound all retained content/metadata, distinguish terminal/incomplete states, release transport resources |
 | `validate_output(...)` | Complete GenerationReport + MessageOutput -> MessageResponse or MessageError | Reject unsupported content; parse and validate schema only under acceptable finish conditions |
 | `MessageResponse::text()` | Response -> derived String | Concatenate only text blocks in order with no injected separators; never substitute for content or strip reasoning metadata |
@@ -486,7 +492,7 @@ request
   -> validate model, input and settings
   -> resolve configured model and request policy
   -> build Rig request
-  -> dispatch one provider attempt
+  -> dispatch one provider attempt (optional pre-stream HTTP retries)
   -> collect bounded normalized response
   -> validate requested structured output
   -> settle accounting and return outcome
@@ -544,7 +550,7 @@ Response conversion and metadata rules are shared across collected and streamed 
 
 Separate invalid input, unsupported capability, authorization failure, provider failure, output validation, limits, cancellation and coordination failure. Preserve provider status and source chains internally; expose bounded, redacted domain diagnostics.
 
-The standalone contract has one explicit provider attempt and no Phi-managed automatic retries. Do not claim network exactly-once execution: transport/provider behavior may be uncertain. Caller-managed retries must be explicit, bounded and separately counted.
+A standalone call has one provider attempt and never enters Agent recovery or writes Transcript. Opt-in [HTTP status retries](design-sdk.md#http-status-retries) may resend before a stream is delivered, within the same deadline, permit, and response byte budget. Report only the final outcome. A retry after stream delivery, if desired, is a new caller-managed generation. Do not claim network exactly-once execution.
 
 Agent execution owns [transient retry and context-overflow recovery](design-harnes.md#provider-recovery) above the shared generation core. Compaction accepts only nonempty, nontruncated summaries without provider `error`/`aborted`. Do not move Transcript mutation or automatic compaction into a generic retry helper. Never invisibly restart a partially consumed stream and splice attempts into one answer.
 

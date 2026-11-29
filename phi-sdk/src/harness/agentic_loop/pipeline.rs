@@ -15,6 +15,7 @@ use crate::harness::instance::handle::ProviderRetrySnapshot;
 use crate::hooks::HookRegistry;
 use crate::provider::AnyClient;
 use crate::transcript::Transcript;
+use compact_str::CompactString;
 use futures::future::BoxFuture;
 use std::collections::VecDeque;
 use tokio::sync::oneshot;
@@ -162,7 +163,7 @@ impl EventPipeline {
         self.runner.abort();
         self.reduce_ready(transcript);
         self.cancel_round();
-        self.commit_unfinished(transcript, provider, model, "aborted");
+        self.commit_unfinished(transcript, provider, model, "aborted", None);
         envelope_core_events(&self.scope, self.pending_events.drain(..).collect())
     }
 
@@ -231,8 +232,14 @@ impl EventPipeline {
 
     fn reduce_event(&mut self, transcript: &mut Transcript, event: AgentEvent) {
         // Keep committed frames in pipeline state before any post-reduction await.
-        if matches!(&event, AgentEvent::Error(_)) {
-            self.commit_unfinished(transcript, "", "", "error");
+        if let AgentEvent::Error(failure) = &event {
+            self.commit_unfinished(
+                transcript,
+                "",
+                "",
+                "error",
+                Some(failure.message.as_str().into()),
+            );
         }
         let mut events = reduce_agent_event(transcript, &mut self.reducer, event);
         for event in &mut events {
@@ -249,6 +256,7 @@ impl EventPipeline {
         provider: &str,
         model: &str,
         stop_reason: &str,
+        error_message: Option<CompactString>,
     ) {
         let (provider, api, model) = self
             .compaction
@@ -267,6 +275,7 @@ impl EventPipeline {
             api,
             model,
             stop_reason,
+            error_message,
         ) {
             self.reduce_event(transcript, partial);
         }
@@ -677,6 +686,7 @@ mod pipeline_tests {
                         provider: "local".into(),
                         api: None,
                         model: "test".into(),
+                        error_message: "stream interrupted".into(),
                     })
                     .unwrap();
             }
@@ -914,7 +924,7 @@ mod pipeline_tests {
         use crate::transcript::{AgentMessage, ContentBlock, TranscriptEntryKind};
 
         let client =
-            crate::provider::create_client("openai", Some("test-key"), &Default::default())
+            crate::provider::build_client("openai", Some("test-key"), &Default::default(), 0)
                 .unwrap();
         for termination in ["error", "aborted"] {
             let (_sender, event_rx) = tokio::sync::mpsc::channel(1);

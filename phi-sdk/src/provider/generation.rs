@@ -96,24 +96,20 @@ impl GenerationFinish {
     }
 }
 
-pub(crate) fn response_failure(response: &CompletionResponse) -> Option<&'static str> {
-    if response.error.is_some() {
-        Some("provider response failed")
+pub(crate) fn response_failure(response: &CompletionResponse) -> Option<(&'static str, &str)> {
+    let fallback = if response.error.is_some() {
+        "provider response failed"
     } else if response.aborted.is_some() {
-        Some("provider response was aborted")
+        "provider response was aborted"
     } else {
-        None
-    }
-}
-
-pub(crate) fn response_failure_detail(response: &CompletionResponse) -> Option<&str> {
-    response_failure(response).map(|fallback| {
-        response
-            .error
-            .as_deref()
-            .filter(|message| !message.trim().is_empty())
-            .unwrap_or(fallback)
-    })
+        return None;
+    };
+    let detail = response
+        .error
+        .as_deref()
+        .filter(|detail| !detail.trim().is_empty())
+        .unwrap_or(fallback);
+    Some((fallback, detail))
 }
 
 pub(crate) fn supports_output_schema(descriptor: &ModelDescriptor) -> bool {
@@ -183,6 +179,7 @@ impl GenerationCore {
     pub(crate) fn capture(
         phi: &crate::Phi,
         selections: &[ModelSelection],
+        max_http_retries: u32,
     ) -> Result<Self, MessageError> {
         let catalog = phi
             .runtime_services
@@ -232,15 +229,19 @@ impl GenerationCore {
                 let api_key = (selection.provider() == phi.model.provider)
                     .then_some(phi.api_key.as_deref())
                     .flatten();
-                let client =
-                    super::create_client(selection.provider(), api_key, &phi.cfg.custom_providers)
-                        .map_err(|error| {
-                            MessageError::new(
-                                MessageErrorKind::Provider,
-                                "configured provider client could not be prepared",
-                            )
-                            .with_source(error)
-                        })?;
+                let client = super::build_client(
+                    selection.provider(),
+                    api_key,
+                    &phi.cfg.custom_providers,
+                    max_http_retries,
+                )
+                .map_err(|error| {
+                    MessageError::new(
+                        MessageErrorKind::Provider,
+                        "configured provider client could not be prepared",
+                    )
+                    .with_source(error)
+                })?;
                 clients.insert(selection.provider().to_owned(), client);
             }
             let descriptor = catalog
@@ -512,12 +513,22 @@ pub(crate) fn history_assistant(message: &AgentMessage, replay: ProtocolReplay) 
     else {
         return None;
     };
+    replay_assistant(content, provider, *api, model, replay)
+}
+
+fn replay_assistant(
+    content: &[ContentBlock],
+    provider: &str,
+    api: Option<ProviderApi>,
+    model: &str,
+    replay: ProtocolReplay,
+) -> Option<Message> {
     let blocks = content.iter().filter_map(|block| {
         let converted = match block {
             ContentBlock::Text { text, metadata } => {
                 let block = AssistantContent::text(text.to_string());
                 if replay == ProtocolReplay::Preserve {
-                    replay_text(block, metadata.as_ref(), *api)
+                    replay_text(block, metadata.as_ref(), api)
                 } else {
                     block
                 }
@@ -536,7 +547,7 @@ pub(crate) fn history_assistant(message: &AgentMessage, replay: ProtocolReplay) 
                 });
                 let reasoning = AssistantContent::Reasoning(reasoning);
                 match metadata {
-                    Some(metadata) => replay_reasoning(reasoning, text, metadata, *api),
+                    Some(metadata) => replay_reasoning(reasoning, text, metadata, api),
                     None => reasoning,
                 }
             }
@@ -596,6 +607,63 @@ pub(crate) fn history_assistant(message: &AgentMessage, replay: ProtocolReplay) 
         reply.origin = api.map(|api| wire_origin(provider, api, model));
     }
     Some(Message::Assistant(reply))
+}
+
+pub(super) fn codex_replay_items(
+    model: &str,
+    terminal: &serde_json::Value,
+) -> Option<Vec<serde_json::Value>> {
+    use rig::providers::{chatgpt, openai};
+    use rig::wire::{Body, Mode, Wire, WireFrame, decode_reply};
+    use serde_json::Value;
+
+    let original = terminal.get("output")?.as_array()?;
+    if terminal["status"] != "completed" || original.is_empty() {
+        return None;
+    }
+    // Use the same assistant projection and wire encoder as the next request.
+    let wire = openai::responses_api::wire::Responses::new(
+        openai::OpenAIConfig::with_key(&chatgpt::DIALECT, ""),
+        model,
+    );
+    let response = decode_reply(
+        &wire,
+        &CompletionRequest::new(Message::user("")),
+        Mode::Unary,
+        [WireFrame::Bytes(serde_json::to_vec(terminal).ok()?)],
+    )
+    .ok()?;
+    let content = response
+        .choice
+        .iter()
+        .map(content_block)
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    let assistant = replay_assistant(
+        &content,
+        chatgpt::DIALECT.name,
+        Some(ProviderApi::OpenAiCodexResponses),
+        model,
+        ProtocolReplay::Preserve,
+    )?;
+    let encoded = wire
+        .encode(CompletionRequest::new(assistant), Mode::Streaming)
+        .ok()?;
+    let Body::Bytes(bytes) = encoded.request.into_body() else {
+        return None;
+    };
+    let Value::Array(items) = serde_json::from_slice::<Value>(&bytes).ok()?["input"].take() else {
+        return None;
+    };
+    // An item dropped or assigned a different wire identity requires full history.
+    (original.len() == items.len()
+        && original.iter().zip(&items).all(|(before, after)| {
+            before["type"] == after["type"]
+                && before["id"].as_str().is_some()
+                && before["id"] == after["id"]
+                && before["call_id"] == after["call_id"]
+        }))
+    .then_some(items)
 }
 
 fn wire_origin(provider: &str, api: ProviderApi, model: &str) -> Origin {
@@ -1039,6 +1107,7 @@ mod tests {
                 switch: None,
                 usage: Default::default(),
                 stop_reason: "stop".into(),
+                error_message: None,
             };
             let restored: AgentMessage =
                 serde_json::from_value(serde_json::to_value(&message).unwrap()).unwrap();
@@ -1119,6 +1188,7 @@ mod tests {
             switch: None,
             usage: Default::default(),
             stop_reason: "tool_use".into(),
+            error_message: None,
         };
         let Message::Assistant(reply) =
             history_assistant(&message, ProtocolReplay::Preserve).unwrap()

@@ -205,7 +205,7 @@ impl MessageRequest {
 pub struct MessageLimits {
     max_input_bytes: NonZeroUsize,
     max_output_bytes: NonZeroUsize,
-    max_response_bytes: NonZeroUsize,
+    max_response_bytes: Option<NonZeroUsize>,
     max_schema_bytes: NonZeroUsize,
     max_schema_nodes: NonZeroUsize,
     max_schema_depth: NonZeroUsize,
@@ -214,10 +214,11 @@ pub struct MessageLimits {
 }
 
 impl MessageLimits {
+    /// Pass `None` to disable the cumulative provider response byte limit.
     pub fn new(
         max_input_bytes: NonZeroUsize,
         max_output_bytes: NonZeroUsize,
-        max_response_bytes: NonZeroUsize,
+        max_response_bytes: impl Into<Option<NonZeroUsize>>,
         max_schema_bytes: NonZeroUsize,
         max_schema_nodes: NonZeroUsize,
         max_schema_depth: NonZeroUsize,
@@ -238,7 +239,7 @@ impl MessageLimits {
         Ok(Self {
             max_input_bytes,
             max_output_bytes,
-            max_response_bytes,
+            max_response_bytes: max_response_bytes.into(),
             max_schema_bytes,
             max_schema_nodes,
             max_schema_depth,
@@ -255,8 +256,8 @@ impl MessageLimits {
         self.max_output_bytes
     }
 
-    /// Maximum response entity bytes, including stream framing and error bodies.
-    pub fn max_response_bytes(&self) -> NonZeroUsize {
+    /// Maximum provider response bytes before parsing, or `None` for no cumulative limit.
+    pub fn max_response_bytes(&self) -> Option<NonZeroUsize> {
         self.max_response_bytes
     }
 
@@ -287,6 +288,7 @@ pub struct MessagesOptions {
     default_model: Option<ModelSelection>,
     defaults: GenerationSettings,
     limits: MessageLimits,
+    max_http_retries: u32,
 }
 
 impl MessagesOptions {
@@ -305,6 +307,7 @@ impl MessagesOptions {
             default_model: None,
             defaults: GenerationSettings::default(),
             limits,
+            max_http_retries: 0,
         })
     }
 
@@ -315,6 +318,14 @@ impl MessagesOptions {
 
     pub fn with_defaults(mut self, defaults: GenerationSettings) -> Self {
         self.defaults = defaults;
+        self
+    }
+
+    /// Extra HTTP status retries before stream delivery for Codex SSE, OpenAI
+    /// Responses/Chat Completions, and Anthropic Messages. Defaults to zero.
+    /// All attempts share the same call deadline, permit, and response budget.
+    pub fn with_max_http_retries(mut self, max_retries: u32) -> Self {
+        self.max_http_retries = max_retries;
         self
     }
 }
@@ -355,6 +366,7 @@ impl Messages {
             default_model,
             defaults,
             limits,
+            max_http_retries,
         } = options;
         allowed_models.sort();
         allowed_models.dedup();
@@ -367,7 +379,7 @@ impl Messages {
                 "default model must belong to allowed models",
             ));
         }
-        let core = GenerationCore::capture(phi, &allowed_models)?;
+        let core = GenerationCore::capture(phi, &allowed_models, max_http_retries)?;
         for model in &allowed_models {
             resolve_settings(
                 &GenerationSettings::default(),
@@ -401,8 +413,9 @@ impl Messages {
     ) -> Result<MessageResponse, MessageError> {
         let generation_id = GenerationId::new();
         let deadline = Instant::now() + self.limits().max_duration;
-        let scope =
-            crate::provider::transport::ResponseScope::new(self.limits().max_response_bytes.get());
+        let scope = crate::provider::transport::ResponseScope::new(
+            self.limits().max_response_bytes().map(NonZeroUsize::get),
+        );
         let result = scope
             .run(execute(
                 self,
@@ -846,7 +859,7 @@ async fn collect_generation(
     let (response, mut failure) = match collection {
         Ok(()) => match stream.finish().await {
             Ok(response) => {
-                let failure = generation::response_failure_detail(&response).map(|error| {
+                let failure = generation::response_failure(&response).map(|(_, error)| {
                     provider_error(
                         CompletionError::Response(error.into()),
                         provider,
@@ -2136,6 +2149,15 @@ mod tests {
         }
 
         fn messages(&self, descriptor: ModelDescriptor, limits: MessageLimits) -> Messages {
+            self.prepare_messages(descriptor, limits, |options| options)
+        }
+
+        fn prepare_messages(
+            &self,
+            descriptor: ModelDescriptor,
+            limits: MessageLimits,
+            configure: impl FnOnce(MessagesOptions) -> MessagesOptions,
+        ) -> Messages {
             let selection = ModelSelection::new(&descriptor.provider, &descriptor.id).unwrap();
             let mut factory =
                 phi().with_runtime_services(crate::PhiRuntimeServices::new().model_catalog(
@@ -2150,13 +2172,10 @@ mod tests {
                     api_key: Some(String::new()),
                 },
             );
-            factory
-                .messages(
-                    MessagesOptions::new(vec![selection.clone()], limits)
-                        .unwrap()
-                        .with_default_model(selection),
-                )
+            let options = MessagesOptions::new(vec![selection.clone()], limits)
                 .unwrap()
+                .with_default_model(selection);
+            factory.messages(configure(options)).unwrap()
         }
 
         async fn next_request(&mut self) -> (String, Value) {
@@ -2462,20 +2481,25 @@ mod tests {
     #[tokio::test]
     async fn oversized_error_body_is_not_retained_as_a_diagnostic() {
         let body = serde_json::json!({"error":{"message":"not for display"}, "extra":"a".repeat(32 * 1024)}).to_string();
-        let mut server = TestProvider::new(body, None, http::StatusCode::BAD_REQUEST).await;
-        let error = server
-            .messages(descriptor(), limits())
-            .create(request())
-            .await
-            .unwrap_err();
-        server.next_request().await;
-        assert_eq!(error.kind(), MessageErrorKind::Provider);
-        assert_eq!(
-            error.message(),
-            "ollama error: provider rejected the request (HTTP 400)"
-        );
-        let source = std::error::Error::source(&error).unwrap();
-        assert!(!source.to_string().contains("not for display"));
+        let mut bounds = limits();
+        for budget in [bounds.max_response_bytes(), None] {
+            bounds.max_response_bytes = budget;
+            let mut server =
+                TestProvider::new(body.clone(), None, http::StatusCode::BAD_REQUEST).await;
+            let error = server
+                .messages(descriptor(), bounds.clone())
+                .create(request())
+                .await
+                .unwrap_err();
+            server.next_request().await;
+            assert_eq!(error.kind(), MessageErrorKind::Provider);
+            assert_eq!(
+                error.message(),
+                "ollama error: provider rejected the request (HTTP 400)"
+            );
+            let source = std::error::Error::source(&error).unwrap();
+            assert!(!source.to_string().contains("not for display"));
+        }
     }
 
     #[tokio::test]
@@ -2492,7 +2516,7 @@ mod tests {
             };
             let mut server = TestProvider::new(body, None, status).await;
             let mut bounds = limits();
-            bounds.max_response_bytes = NonZeroUsize::new(512).unwrap();
+            bounds.max_response_bytes = NonZeroUsize::new(512);
             let capability = server.messages(schema_model(), bounds);
             let error = tokio::time::timeout(Duration::from_secs(5), capability.create(request()))
                 .await
@@ -2512,12 +2536,120 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn http_retries_share_call_limits() {
+        use http::StatusCode;
+
+        let body = r#"{"error":{"message":"temporarily unavailable"}}"#;
+        for (retries, budget, duration, expected, expected_requests) in [
+            (
+                0,
+                body.len() * 2,
+                Duration::from_secs(5),
+                MessageErrorKind::Provider,
+                1,
+            ),
+            (
+                1,
+                body.len() * 2,
+                Duration::from_secs(5),
+                MessageErrorKind::Provider,
+                2,
+            ),
+            (
+                2,
+                body.len() + 1,
+                Duration::from_secs(5),
+                MessageErrorKind::LimitExceeded,
+                2,
+            ),
+            (
+                1,
+                body.len() * 2,
+                Duration::from_millis(500),
+                MessageErrorKind::LimitExceeded,
+                1,
+            ),
+        ] {
+            let status = StatusCode::SERVICE_UNAVAILABLE;
+            let mut server = TestProvider::new(body.into(), None, status).await;
+            let mut bounds = limits();
+            bounds.max_response_bytes = NonZeroUsize::new(budget);
+            bounds.max_duration = duration;
+            bounds.max_concurrent_generations = NonZeroUsize::MIN;
+            let capability = server.prepare_messages(schema_model(), bounds, |options| {
+                if retries == 0 {
+                    options
+                } else {
+                    options.with_max_http_retries(retries)
+                }
+            });
+            let error = capability.create(request()).await.unwrap_err();
+            assert_eq!(error.kind(), expected, "{error:?}");
+            if expected_requests == 2 || retries == 0 {
+                assert_eq!(error.provider_status(), Some(status.as_u16()));
+            }
+            let (_, initial) = server.next_request().await;
+            for _ in 1..expected_requests {
+                assert_eq!(server.next_request().await.1, initial);
+            }
+            assert!(server.requests.try_recv().is_err());
+            assert_eq!(capability.permits.available_permits(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn disabling_response_budget_keeps_output_limit() {
+        let bound = NonZeroUsize::new(1024).unwrap();
+        let output_bound = NonZeroUsize::new(256).unwrap();
+        let limits = MessageLimits::new(
+            bound,
+            output_bound,
+            None,
+            bound,
+            bound,
+            bound,
+            bound,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(limits.max_response_bytes(), None);
+
+        let oversized_output = "a".repeat(output_bound.get() + 1);
+        for (output, expected) in [
+            ("ok", Ok("ok")),
+            (
+                oversized_output.as_str(),
+                Err(MessageErrorKind::LimitExceeded),
+            ),
+        ] {
+            let body = format!(
+                "{}{}",
+                ": ignored framing\n\n".repeat(128),
+                openai_body(output, "stop")
+            );
+            let mut server = TestProvider::new(body, None, http::StatusCode::OK).await;
+            let result = server
+                .messages(schema_model(), limits.clone())
+                .create(request())
+                .await;
+            assert_eq!(
+                result
+                    .as_ref()
+                    .map(|reply| reply.text())
+                    .map_err(|error| error.kind()),
+                expected.map(str::to_owned)
+            );
+            server.next_request().await;
+        }
+    }
+
+    #[tokio::test]
     async fn response_limit_preserves_partial_content_and_releases_capacity() {
         let body = ollama_body();
         let split = body.find('\n').unwrap() + 1;
         let mut server = TestProvider::new(body, Some(split), http::StatusCode::OK).await;
         let mut bounds = limits();
-        bounds.max_response_bytes = NonZeroUsize::new(split).unwrap();
+        bounds.max_response_bytes = NonZeroUsize::new(split);
         bounds.max_concurrent_generations = NonZeroUsize::new(1).unwrap();
         let capability = server.messages(descriptor(), bounds);
         let mut active = Box::pin(capability.create(request()));
@@ -2548,7 +2680,7 @@ mod tests {
         let body = ollama_body();
         let mut server = TestProvider::new(body.clone(), None, http::StatusCode::OK).await;
         let mut bounds = limits();
-        bounds.max_response_bytes = NonZeroUsize::new(body.len()).unwrap();
+        bounds.max_response_bytes = NonZeroUsize::new(body.len());
         let capability = server.messages(descriptor(), bounds);
         let cloned = capability.clone();
         let (first, second) = tokio::join!(capability.create(request()), cloned.create(request()));

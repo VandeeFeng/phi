@@ -212,6 +212,7 @@ pub enum AgentEvent {
         provider: CompactString,
         api: Option<crate::provider::ProviderApi>,
         model: CompactString,
+        error_message: CompactString,
     },
     SubmissionDiscarded {
         submission_id: crate::core::turn::SubmissionId,
@@ -264,6 +265,7 @@ pub enum AgentEvent {
         display: CompactString,
         usage: Usage,
         stop_reason: CompactString,
+        error_message: Option<CompactString>,
         has_tool_calls: bool,
     },
     RunFinished {

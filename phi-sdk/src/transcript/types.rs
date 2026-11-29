@@ -187,6 +187,8 @@ pub enum AgentMessage {
         switch: Option<CompactString>,
         usage: Usage,
         stop_reason: CompactString,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error_message: Option<CompactString>,
     },
     ToolResult {
         /// Refers to the Phi tool-call ID stored in `ContentBlock::ToolCall.id`.
@@ -449,5 +451,14 @@ mod tests {
         let restored: AgentMessage = serde_json::from_value(stored.clone()).unwrap();
         assert_eq!(serde_json::to_value(restored).unwrap(), stored);
         assert!(!stored.to_string().contains("\"native\""));
+
+        let mut failed = stored;
+        failed["stop_reason"] = "error".into();
+        let legacy: AgentMessage = serde_json::from_value(failed.clone()).unwrap();
+        assert_eq!(serde_json::to_value(legacy).unwrap(), failed);
+
+        failed["error_message"] = "WebSocket closed 1009 message too big".into();
+        let restored: AgentMessage = serde_json::from_value(failed.clone()).unwrap();
+        assert_eq!(serde_json::to_value(restored).unwrap(), failed);
     }
 }

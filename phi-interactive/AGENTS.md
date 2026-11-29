@@ -64,7 +64,7 @@ Architecture: [application](../docs/design-interactive.md), [runtime boundaries]
 
 ## Configuration, Session and persistence
 
-- Keep CLI precedence explicit; settings changes require parsing, defaults, validation and runtime/UI wiring.
+- Keep CLI precedence explicit; settings changes require parsing, defaults, validation and runtime/UI wiring. Merge `max_provider_http_retries` and `max_provider_retry_delay_ms` independently and pass them to the SDK. An explicit project zero overrides the global value; the application does not schedule retries.
 - Runtime preparation owns CLI model resolution and picker scope; adapters consume prepared results. Keep temporary model descriptors out of catalog updates and Session persistence. CLI tool filters feed SDK runtime availability. See [CLI input and filters](../docs/design-interactive.md#cli-input-filters-and-diagnostics).
 - SDK builtin configuration belongs to `RuntimeConfig.extensions`. Preparation resolves exclusions after CLI/runtime overrides and before resource preparation; `ExtensionConfig::is_enabled` determines effective builtin enablement. Settings files define an `extensions` selection array and top-level Memory/Codemode blocks; SettingsManager owns scoped merging.
 - Follow [settings ownership](../docs/design-interactive.md#settings-ownership): share one SettingsManager across application/resource consumers for the prepared scope. Keep raw global/project settings alongside merged settings; queries use memory only. Resource consumers reject missing managers/scope mismatches, never load settings as fallback.

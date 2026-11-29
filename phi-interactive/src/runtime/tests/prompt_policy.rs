@@ -790,6 +790,7 @@ async fn rewind_branches_keep_history_and_current_switch_independent() {
                 switch: Some("default-1".into()),
                 usage: Default::default(),
                 stop_reason: "stop".into(),
+                error_message: None,
             },
         });
     let original_leaf = session.leaf_id.clone().unwrap();

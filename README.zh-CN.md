@@ -213,7 +213,8 @@ Switch 将服务商、模型、思考级别、模式及可选的提示词覆盖�
   "reserve_tokens": 16384,
   "keep_recent_tokens": 20000,
   "compact_enabled": true,
-  "max_provider_retry_delay_ms": 60000, // 服务商返回的重试延迟超过此值时，跳过重试（默认：60 秒）。
+  "max_provider_retry_delay_ms": 60000, // 服务商要求的等待时间超过此值时，Agent 跳过重试（默认：60 秒）。
+  "max_provider_http_retries": 0, // Codex SSE、OpenAI 和 Anthropic 开始流式响应前的 HTTP 重试次数，独立于 Agent 重试。
   "no_tools": false,
   "no_context_files": false,
 

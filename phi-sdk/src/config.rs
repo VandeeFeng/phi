@@ -223,6 +223,8 @@ pub struct RuntimeConfig {
     /// Maximum provider-requested retry wait, in milliseconds. Defaults to 60 seconds.
     /// Zero rejects positive provider delays without changing the local fallback.
     pub max_provider_retry_delay_ms: Option<u64>,
+    /// Extra HTTP status retries per Agent streaming request. Defaults to zero.
+    pub max_provider_http_retries: Option<u32>,
     pub custom_providers: HashMap<String, CustomProviderConfig>,
 }
 

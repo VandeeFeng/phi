@@ -5629,6 +5629,7 @@ dependencies = [
  "regex",
  "reqwest 0.13.4",
  "rig",
+ "rig-tungstenite",
  "rmcp",
  "serde",
  "serde_json",
@@ -5639,6 +5640,7 @@ dependencies = [
  "smallvec",
  "thiserror 2.0.18",
  "tokio",
+ "tokio-tungstenite",
  "tokio-util",
  "tracing",
  "tracing-subscriber",
@@ -5646,6 +5648,7 @@ dependencies = [
  "tree-sitter-bash",
  "tree-sitter-javascript",
  "uuid",
+ "zstd",
 ]
 
 [[package]]

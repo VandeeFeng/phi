@@ -2226,6 +2226,7 @@ mod tests {
                     None,
                     crate::transcript::Usage::default(),
                     stop_reason.into(),
+                    None,
                 );
                 transcript.append_tool_result("phi-call", "tool output", false, None);
                 if boundary == ContextBoundary::Compaction {
@@ -2659,6 +2660,7 @@ mod tests {
                 None,
                 Default::default(),
                 "tool_use".into(),
+                None,
             );
             let before = serde_json::to_value(&transcript).unwrap();
             let request = responses_request(&transcript, &target);

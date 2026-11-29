@@ -528,10 +528,11 @@ async fn request_compaction_uses_selected_model_and_commits_only_complete_summar
         base_url: Some(format!("http://{}/v1", listener.local_addr().unwrap())),
         api_key: None,
     };
-    let client = crate::provider::create_client(
+    let client = crate::provider::build_client(
         "local",
         Some("test-key"),
         &std::collections::HashMap::from([("local".into(), provider)]),
+        0,
     )
     .unwrap();
     let (requests, mut received) = tokio::sync::mpsc::unbounded_channel();
@@ -635,7 +636,12 @@ async fn canonical_compaction_and_request_retries_never_replay_tools() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     const HTTP_OK: &str = "HTTP/1.1 200 OK";
     const HTTP_UNAVAILABLE: &str = "HTTP/1.1 503 Service Unavailable";
-    for failures in [3, 4] {
+    for (http_retries, failures, expected_success) in [
+        (None, 3, true),
+        (None, 4, false),
+        (Some(1), 7, true),
+        (Some(1), 8, false),
+    ] {
         let root = std::path::Path::new("/tmp")
             .join(format!("phi-canonical-round-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
@@ -683,8 +689,13 @@ async fn canonical_compaction_and_request_retries_never_replay_tools() {
                 } else {
                     HTTP_OK
                 };
+                let retry_header = if unavailable && http_retries.is_some() {
+                    "Retry-After-Ms: 0\r\n"
+                } else {
+                    ""
+                };
                 let response = format!(
-                    "{status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "{status}\r\n{retry_header}Content-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 let _ = socket.write_all(response.as_bytes()).await;
@@ -701,6 +712,7 @@ async fn canonical_compaction_and_request_retries_never_replay_tools() {
         phi.cfg.reserve_tokens = Some(0);
         phi.options.max_tokens = Some(128);
         phi.cfg.keep_recent_tokens = Some(1);
+        phi.cfg.max_provider_http_retries = http_retries;
         let calls = Arc::new(AtomicUsize::new(0));
         phi.hooks.register_hook(crate::hooks::Hook::pre_tool_use({
             let calls = calls.clone();
@@ -757,7 +769,7 @@ async fn canonical_compaction_and_request_retries_never_replay_tools() {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         let observed = std::iter::from_fn(|| events.try_recv().ok()).collect::<Vec<_>>();
         let finished = observed.iter().any(|event| matches!(event, AgentInstanceEvent::Phi(envelope) if matches!(envelope.event, crate::PhiEvent::TurnFinished { compacted: true, .. })));
-        assert_eq!(finished, failures == 3);
+        assert_eq!(finished, expected_success);
         let delays = observed
             .iter()
             .filter_map(|event| match event {
@@ -772,10 +784,31 @@ async fn canonical_compaction_and_request_retries_never_replay_tools() {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        assert_eq!(delays, [2000, 4000, 8000]);
-        assert_eq!(view.snapshot.latest_error.is_some(), failures == 4);
+        let expected_delays = if http_retries.is_some() {
+            [0, 0, 0]
+        } else {
+            [2000, 4000, 8000]
+        };
+        assert_eq!(delays, expected_delays);
+        assert_eq!(view.snapshot.latest_error.is_none(), expected_success);
         let requests = std::iter::from_fn(|| requests.try_recv().ok()).collect::<Vec<_>>();
-        assert_eq!(requests.len(), 6);
+        assert_eq!(
+            requests.len(),
+            2 + 4 * (1 + http_retries.unwrap_or(0) as usize)
+        );
+        assert_eq!(
+            view.transcript
+                .entries
+                .iter()
+                .filter(|entry| matches!(
+                    &entry.kind,
+                    TranscriptEntryKind::Message {
+                        message: AgentMessage::Assistant { .. }
+                    }
+                ))
+                .count(),
+            2 + usize::from(expected_success)
+        );
         assert!(
             !requests[0]
                 .to_string()
@@ -1056,8 +1089,20 @@ async fn assert_partial_stream_retry(ending: &'static str, missing_bytes: usize)
         }).await;
     });
     let base = instance_for_provider(&root, address, false).await;
-    let mut events = base.instance.subscribe();
-    base.instance
+    let mut phi = base.phi.clone();
+    phi.cfg.max_provider_http_retries = Some(1);
+    let instance = base
+        .manager
+        .register_agent(
+            phi.agent_instance_builder()
+                .working_dir(root.clone())
+                .build()
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+    let mut events = instance.subscribe();
+    instance
         .submit(TurnPrompt {
             prompt: "Respond.".into(),
             source: UserPromptSubmitSource::Sdk,
@@ -1067,13 +1112,10 @@ async fn assert_partial_stream_retry(ending: &'static str, missing_bytes: usize)
         })
         .await
         .unwrap();
-    let view = tokio::time::timeout(
-        Duration::from_secs(5),
-        base.instance.wait_for_quiescence(None),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    let view = tokio::time::timeout(Duration::from_secs(5), instance.wait_for_quiescence(None))
+        .await
+        .unwrap()
+        .unwrap();
     assert!(
         view.snapshot.latest_error.is_none(),
         "{:?}",
@@ -1084,6 +1126,14 @@ async fn assert_partial_stream_retry(ending: &'static str, missing_bytes: usize)
     let retry_messages = requests[1]["messages"].to_string();
     assert!(retry_messages.contains("Respond."));
     assert!(!retry_messages.contains("retained fragment"));
+    assert!(!retry_messages.contains("The upstream stream failed"));
+    assert!(
+        !view
+            .transcript
+            .entries
+            .iter()
+            .any(|entry| matches!(&entry.kind, TranscriptEntryKind::Failure { .. }))
+    );
     let failed_reply = view.transcript.entries.iter().find(|entry| matches!(
         &entry.kind,
         TranscriptEntryKind::Message { message: AgentMessage::Assistant { stop_reason, .. } }
@@ -1116,6 +1166,7 @@ async fn assert_partial_stream_retry(ending: &'static str, missing_bytes: usize)
             model,
             content,
             stop_reason,
+            error_message,
             usage,
             ..
         } = message
@@ -1131,7 +1182,17 @@ async fn assert_partial_stream_retry(ending: &'static str, missing_bytes: usize)
         assert_eq!(model, "test");
         assert_eq!(stop_reason, expected_stop);
         if expected_stop == "stop" {
+            assert!(error_message.is_none());
             assert_eq!(usage.output, Transcript::estimate_tokens(expected_text));
+        } else {
+            let error_message = error_message.as_deref().expect("missing attempt error");
+            assert!(!error_message.is_empty());
+            if !ending.is_empty() {
+                assert!(
+                    error_message.contains("The upstream stream failed"),
+                    "{error_message}"
+                );
+            }
         }
         assert!(
             matches!(content.as_slice(), [crate::transcript::ContentBlock::Text { text, ..  }] if text == &expected_text)

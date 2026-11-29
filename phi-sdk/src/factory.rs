@@ -100,10 +100,11 @@ impl Phi {
         if catalog.offline() {
             anyhow::bail!("model discovery disabled by PHI_OFFLINE");
         }
-        let client = crate::provider::create_client(
+        let client = crate::provider::build_client(
             &self.model.provider,
             self.api_key.as_deref(),
             &self.cfg.custom_providers,
+            0,
         )?;
         client.discover_models(&catalog).await
     }

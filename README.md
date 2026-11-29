@@ -231,7 +231,8 @@ See [command hooks](phi-interactive/README.md#command-hooks) for event fields, s
   "reserve_tokens": 16384,
   "keep_recent_tokens": 20000,
   "compact_enabled": true,
-  "max_provider_retry_delay_ms": 60000, // Skip the retry if the provider's retry delay exceeds this limit (default: 60 seconds).
+  "max_provider_retry_delay_ms": 60000, // Agent skips retries above this provider-requested delay (default: 60 seconds).
+  "max_provider_http_retries": 0, // Extra HTTP attempts before streaming for Codex SSE, OpenAI and Anthropic. Separate from Agent retries.
   "no_tools": false,
   "no_context_files": false,
 

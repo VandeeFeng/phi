@@ -79,6 +79,7 @@ impl CoreRunState {
         api: Option<crate::provider::ProviderApi>,
         model: &str,
         stop_reason: &str,
+        error_message: Option<CompactString>,
     ) -> Option<AgentEvent> {
         let id = self.assistant_id.clone()?;
         if self.assistant_original.trim().is_empty()
@@ -99,6 +100,7 @@ impl CoreRunState {
             display: "".into(),
             usage: Usage::default(),
             stop_reason: stop_reason.into(),
+            error_message,
             has_tool_calls: self
                 .assistant_blocks
                 .iter()
@@ -126,11 +128,17 @@ pub fn reduce_agent_event(
             provider,
             api,
             model,
+            error_message,
         } => {
             state.execution = execution;
-            if let Some(partial) =
-                state.unfinished_assistant_event(turn_id, &provider, api, &model, "error")
-            {
+            if let Some(partial) = state.unfinished_assistant_event(
+                turn_id,
+                &provider,
+                api,
+                &model,
+                "error",
+                Some(error_message),
+            ) {
                 events.extend(reduce_agent_event(session, state, partial));
             } else if let Some(id) = state.assistant_id.take() {
                 state.failed_assistant = Some((id, FailedAssistant::Empty));
@@ -259,6 +267,7 @@ pub fn reduce_agent_event(
             display,
             usage,
             stop_reason,
+            error_message,
             has_tool_calls,
         } => {
             finalize_reasoning(state, &mut events);
@@ -289,6 +298,7 @@ pub fn reduce_agent_event(
                 switch,
                 usage.clone(),
                 stop_reason,
+                error_message,
             );
             state.assistant_id = None;
             state.failed_assistant =
@@ -426,6 +436,7 @@ mod tests {
             display: CompactString::new(""),
             usage: Usage::default(),
             stop_reason: CompactString::new("stop"),
+            error_message: None,
             has_tool_calls: false,
         }
     }
@@ -464,7 +475,7 @@ mod tests {
                 turn_id: "turn".into(),
                 provider: "openai".into(), api: Some(crate::provider::ProviderApi::OpenAiResponses),
                 model: "model".into(), content, response: answer.clone().into(), display: "".into(),
-                usage: Usage::default(), stop_reason: "tool_use".into(), has_tool_calls: true,
+                usage: Usage::default(), stop_reason: "tool_use".into(), error_message: None, has_tool_calls: true,
             });
             for event in events {
                 let public = crate::core::event::PhiEventEnvelope::from(
@@ -514,6 +525,7 @@ mod tests {
                             execution: Default::default(),
                             turn_id: "turn-1".into(), provider: "test".into(),
                             api: Some(crate::provider::ProviderApi::OpenAiResponses), model: "test".into(),
+                            error_message: "stream interrupted".into(),
                         }
                     } else {
                         AgentEvent::AssistantFinished {
@@ -528,6 +540,7 @@ mod tests {
                             display: "response".into(),
                             usage: Usage::default(),
                             stop_reason: "stop".into(),
+                            error_message: None,
                             has_tool_calls: false,
                         }
                     },

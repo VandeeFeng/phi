@@ -33,6 +33,7 @@ fn detail_message(detail: &Value) -> Option<&str> {
 pub(crate) fn error_facts(error: &CompletionError) -> ProviderErrorFacts {
     use ProviderErrorKind::*;
 
+    let error = super::transport::codex_rejection(error).map_or(error, |(source, _)| source);
     let status = error.provider_response_status();
     let detail = error
         .provider_response()
@@ -60,6 +61,19 @@ pub(crate) fn error_facts(error: &CompletionError) -> ProviderErrorFacts {
     }
 }
 
+pub(crate) fn agent_error_facts(
+    error: &CompletionError,
+    api: Option<super::ProviderApi>,
+) -> ProviderErrorFacts {
+    let mut facts = error_facts(error);
+    if api == Some(super::ProviderApi::OpenAiCodexResponses)
+        && facts.detail.as_ref().is_some_and(is_codex_usage_limit)
+    {
+        facts.retryable = false;
+    }
+    facts
+}
+
 fn classify_error(error: &CompletionError) -> (ProviderErrorKind, bool) {
     use ProviderErrorKind::*;
 
@@ -72,6 +86,9 @@ fn classify_error(error: &CompletionError) -> (ProviderErrorKind, bool) {
     };
     let message = match error {
         CompletionError::Truncated | CompletionError::Stalled(_) => return (Unavailable, true),
+        CompletionError::Http(transport) if super::transport::is_protocol_error(transport) => {
+            return (InvalidResponse, false);
+        }
         CompletionError::Http(transport) => return (Unavailable, retryable_transport(transport)),
         CompletionError::Response(message) | CompletionError::Provider(message) => message,
         CompletionError::Relayed(report) => {
@@ -96,6 +113,13 @@ pub(crate) fn failure_message(
 ) -> String {
     use super::ProviderApi;
 
+    if let Some((rejection, kind)) = super::transport::codex_rejection(error) {
+        let reason = failure_reason(rejection, facts).unwrap_or_else(|| "generation failed".into());
+        return match kind {
+            super::transport::RejectionKind::Error => format!("Codex error: {reason}"),
+            super::transport::RejectionKind::ResponseFailed => reason,
+        };
+    }
     let stream_ended = matches!(error, CompletionError::Truncated)
         || matches!(error, CompletionError::Http(transport)
             if matches!(transport.as_ref(), rig::http_client::Error::StreamEnded));
@@ -115,12 +139,74 @@ pub(crate) fn failure_message(
     }
     let reason = failure_reason(error, facts);
     let reason = reason.as_deref().unwrap_or("generation failed");
+    if api == Some(ProviderApi::OpenAiCodexResponses)
+        || (api.is_none() && matches!(provider_id, "openai-codex" | "chatgpt"))
+    {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .map(|duration| duration.as_secs_f64());
+        let usage = codex_usage_notice(facts, now);
+        return format!(
+            "Codex request failed: {}",
+            usage.as_deref().unwrap_or(reason)
+        );
+    }
     match provider_id {
         "" => reason.into(),
         "openai" => format!("OpenAI error: {reason}"),
-        "openai-codex" | "chatgpt" => format!("Codex error: {reason}"),
         provider => format!("{provider} error: {reason}"),
     }
+}
+
+fn is_codex_usage_limit(detail: &Value) -> bool {
+    let code = detail
+        .get("code")
+        .and_then(Value::as_str)
+        .filter(|code| !code.is_empty())
+        .or_else(|| detail.get("type").and_then(Value::as_str));
+    code.is_some_and(|code| {
+        ["usage_limit_reached", "usage_not_included"]
+            .iter()
+            .any(|known| code.eq_ignore_ascii_case(known))
+    })
+}
+
+fn codex_usage_notice(facts: &ProviderErrorFacts, now: Option<f64>) -> Option<String> {
+    let status = facts.status?;
+    let detail = facts.detail.as_ref()?;
+    let plan = detail
+        .get("plan_type")
+        .and_then(Value::as_str)
+        .filter(|plan| {
+            !plan.is_empty()
+                && plan.len() <= 32
+                && plan
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+                && !SENSITIVE_VALUE.is_match(plan)
+        });
+    let reset = detail
+        .get("resets_at")
+        .and_then(Value::as_i64)
+        .filter(|reset| *reset > 0);
+    // A bare 429 can be a short throttle or a gateway error, not a plan limit.
+    if !is_codex_usage_limit(detail)
+        && (status != StatusCode::TOO_MANY_REQUESTS.as_u16() || (plan.is_none() && reset.is_none()))
+    {
+        return None;
+    }
+
+    let mut notice = "You have hit your ChatGPT usage limit".to_owned();
+    if let Some(plan) = plan {
+        notice.push_str(&format!(" ({} plan)", plan.to_ascii_lowercase()));
+    }
+    notice.push('.');
+    if let (Some(reset), Some(now)) = (reset, now) {
+        let minutes = ((reset as f64 - now) / 60.0).round().max(0.0) as u64;
+        notice.push_str(&format!(" Try again in ~{minutes} min."));
+    }
+    Some(notice)
 }
 
 fn failure_reason(error: &CompletionError, facts: &ProviderErrorFacts) -> Option<String> {
@@ -183,16 +269,43 @@ fn error_causes<'a>(
     std::iter::successors(cause, |&cause| cause.source()).take(MAX_CAUSE_DEPTH)
 }
 
+pub(super) fn record_codex_socket_failure(
+    transport: &rig::http_client::Error,
+    phase: &'static str,
+    fallback_transport: Option<&'static str>,
+    request_bytes: usize,
+) {
+    tracing::debug!(
+        phase,
+        fallback_transport,
+        request_bytes,
+        reason = %transport_diagnostic(transport),
+        "Codex WebSocket transport failure"
+    );
+}
+
 fn transport_diagnostic(transport: &rig::http_client::Error) -> String {
+    if super::transport::is_protocol_error(transport) {
+        return transport
+            .source()
+            .and_then(|source| response_message(&source.to_string()))
+            .unwrap_or_else(|| "Invalid Codex WebSocket JSON".into());
+    }
     if matches!(transport, rig::http_client::Error::StreamEnded) {
         return "Stream ended before a terminal response event".into();
     }
     let mut cause = transport.source();
-    let outer = match cause.and_then(|source| source.downcast_ref::<reqwest::Error>()) {
-        Some(source) if source.is_timeout() => "Request timed out",
-        Some(source) if source.is_body() || source.is_decode() => "Error reading response body",
-        _ => "Connection error",
-    };
+    let outer = super::transport::websocket_failure(transport)
+        .map(|(phase, _)| phase)
+        .unwrap_or_else(|| {
+            match cause.and_then(|source| source.downcast_ref::<reqwest::Error>()) {
+                Some(source) if source.is_timeout() => "Request timed out",
+                Some(source) if source.is_body() || source.is_decode() => {
+                    "Error reading response body"
+                }
+                _ => "Connection error",
+            }
+        });
     // reqwest's outer Display includes the request URL; use its type, not that text.
     if cause.is_some_and(|source| source.is::<reqwest::Error>()) {
         cause = cause.and_then(Error::source);
@@ -391,6 +504,9 @@ fn retryable_text(text: &str) -> bool {
 }
 
 fn retryable_transport(transport: &rig::http_client::Error) -> bool {
+    if let Some((_, source)) = super::transport::websocket_failure(transport) {
+        return retryable_transport(source);
+    }
     match transport {
         rig::http_client::Error::StreamEnded => true,
         rig::http_client::Error::Instance(source) => {
@@ -439,32 +555,39 @@ fn retry_after(
     };
     let millis = header("retry-after-ms");
     let seconds = header("retry-after");
-    let valid = |delay: &std::time::Duration| {
-        u64::try_from(delay.as_millis()).is_ok()
-            && std::time::Instant::now().checked_add(*delay).is_some()
-    };
-    for (value, units_per_second) in [(millis, 1000.0), (seconds, 1.0)] {
-        if let Some(delay) = value
-            .flatten()
-            .and_then(|value| value.parse::<f64>().ok())
-            .and_then(|value| std::time::Duration::try_from_secs_f64(value / units_per_second).ok())
-            .filter(valid)
-        {
-            return Some(delay);
-        }
-    }
     if millis.is_none() && seconds.is_none() {
         error.provider_response_body()?;
         return error
             .report()
             .retry_after(std::time::SystemTime::now())
-            .filter(valid);
+            .filter(valid_retry_delay);
     }
-    let date = chrono::DateTime::parse_from_rfc2822(seconds.flatten()?).ok()?;
+    parse_retry_headers(millis.flatten(), seconds.flatten())
+}
+
+fn valid_retry_delay(delay: &std::time::Duration) -> bool {
+    u64::try_from(delay.as_millis()).is_ok()
+        && std::time::Instant::now().checked_add(*delay).is_some()
+}
+
+pub(super) fn parse_retry_headers(
+    millis: Option<&str>,
+    seconds: Option<&str>,
+) -> Option<std::time::Duration> {
+    for (value, units_per_second) in [(millis, 1000.0), (seconds, 1.0)] {
+        if let Some(delay) = value
+            .and_then(|value| value.parse::<f64>().ok())
+            .and_then(|value| std::time::Duration::try_from_secs_f64(value / units_per_second).ok())
+            .filter(valid_retry_delay)
+        {
+            return Some(delay);
+        }
+    }
+    let date = chrono::DateTime::parse_from_rfc2822(seconds?).ok()?;
     (date.with_timezone(&chrono::Utc) - chrono::Utc::now())
         .to_std()
         .ok()
-        .filter(valid)
+        .filter(valid_retry_delay)
 }
 
 fn is_context_overflow(error: &CompletionError) -> bool {
@@ -602,21 +725,21 @@ mod tests {
                 CompletionError::from_provider_body(
                     r#"{"type":"error","message":"The usage limit has been reached","code":"usage_limit_reached","detail":"not for display"}"#,
                 ),
-                "Codex error: The usage limit has been reached",
+                "Codex request failed: The usage limit has been reached",
             ),
             (
                 CompletionError::from_http_response(
                     StatusCode::TOO_MANY_REQUESTS,
-                    r#"{"error":{"message":" ","code":"usage_limit_reached"}}"#,
+                    r#"{"error":{"message":" ","code":"rate_limit_exceeded"}}"#,
                 ),
-                "Codex error: rate limit reached; try again later (usage_limit_reached)",
+                "Codex request failed: rate limit reached; try again later (rate_limit_exceeded)",
             ),
             (
                 CompletionError::from_http_response(
                     StatusCode::BAD_GATEWAY,
                     "<html>unexpected proxy response</html>",
                 ),
-                "Codex error: provider temporarily unavailable; try again later (HTTP 502)",
+                "Codex request failed: provider temporarily unavailable; try again later (HTTP 502)",
             ),
         ] {
             assert_eq!(
@@ -624,6 +747,63 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn codex_agent_retry_excludes_known_usage_limits_only() {
+        use super::super::ProviderApi;
+
+        for (body, retryable) in [
+            (r#"{"error":{"code":"usage_limit_reached"}}"#, false),
+            (r#"{"error":{"type":"usage_not_included"}}"#, false),
+            (r#"{"error":{"code":"rate_limit_exceeded"}}"#, true),
+            ("", true),
+        ] {
+            let error = CompletionError::from_http_response(StatusCode::TOO_MANY_REQUESTS, body);
+            assert!(error_facts(&error).retryable);
+            let codex = agent_error_facts(&error, Some(ProviderApi::OpenAiCodexResponses));
+            assert_eq!(codex.retryable, retryable, "{body}");
+            assert_eq!(codex.kind, ProviderErrorKind::RateLimited);
+            assert!(agent_error_facts(&error, Some(ProviderApi::OpenAiResponses)).retryable);
+        }
+    }
+
+    #[test]
+    fn codex_usage_notice_uses_only_valid_server_metadata() {
+        let now = 1_800_000_000.0;
+        for (body, expected) in [
+            (
+                r#"{"error":{"code":"usage_limit_reached","plan_type":"Plus","resets_at":1800001771}}"#,
+                Some("You have hit your ChatGPT usage limit (plus plan). Try again in ~30 min."),
+            ),
+            (
+                r#"{"error":{"code":"usage_limit_reached","plan_type":"https://internal","resets_at":"unknown"}}"#,
+                Some("You have hit your ChatGPT usage limit."),
+            ),
+            (
+                r#"{"error":{"type":"usage_not_included","resets_at":1799999900}}"#,
+                Some("You have hit your ChatGPT usage limit. Try again in ~0 min."),
+            ),
+            (r#"{"error":{"code":"rate_limit_exceeded"}}"#, None),
+        ] {
+            let error = CompletionError::from_http_response(StatusCode::TOO_MANY_REQUESTS, body);
+            let facts = error_facts(&error);
+            assert_eq!(codex_usage_notice(&facts, Some(now)).as_deref(), expected);
+            assert!(facts.retryable);
+        }
+
+        let error = CompletionError::from_http_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            r#"{"error":{"code":"usage_limit_reached","message":"The usage limit has been reached","plan_type":"Plus"}}"#,
+        );
+        assert_eq!(
+            failure_message(&error, &error_facts(&error), "openai-codex", None),
+            "Codex request failed: You have hit your ChatGPT usage limit (plus plan)."
+        );
+        assert_eq!(
+            failure_message(&error, &error_facts(&error), "openai", None),
+            "OpenAI error: The usage limit has been reached"
+        );
     }
 
     proptest! {

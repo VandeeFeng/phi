@@ -533,6 +533,7 @@ mod tests {
                 None,
                 Usage::default(),
                 stop_reason.into(),
+                None,
             )
         };
         let succeeded = append_tool_call(&mut transcript, "tool_use");

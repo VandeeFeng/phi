@@ -243,7 +243,7 @@ where
         .complete()
         .await
         .map_err(|error| anyhow::anyhow!("Compression failed: {error}"))?;
-    if let Some(error) = generation::response_failure(&response) {
+    if let Some((error, _)) = generation::response_failure(&response) {
         anyhow::bail!("Compression failed: {error}");
     }
     anyhow::ensure!(
@@ -447,10 +447,11 @@ impl AnyRuntime {
     }
 }
 
-pub(crate) fn create_client(
+pub(crate) fn build_client(
     provider_name: &str,
     api_key: Option<&str>,
     custom_providers: &HashMap<String, CustomProviderConfig>,
+    http_retries: u32,
 ) -> anyhow::Result<AnyClient> {
     let provider = resolve_provider(provider_name, custom_providers).ok_or_else(|| {
         anyhow::anyhow!(
@@ -465,29 +466,31 @@ pub(crate) fn create_client(
         resolve_api_key(provider.adapter, provider.api_key.as_deref(), api_key)?
     };
 
-    let openai_client = |dialect: &openai::wire::Dialect| {
+    let openai_client = |dialect: &openai::wire::Dialect, http_retries| {
         let mut config = openai::OpenAIConfig::with_key(dialect, key.clone());
         if let Some(base_url) = &provider.base_url {
             config = config.with_base_url(base_url.clone());
         }
-        config.connect(ProviderTransport::default())
+        config.connect(ProviderTransport::default().with_http_retries(http_retries))
     };
     let backend = match (provider.adapter, provider.api) {
         (ProviderAdapter::OpenAI, ProviderApi::OpenAiResponses) => {
-            ClientBackend::OpenAI(openai_client(&openai::wire::OPENAI))
+            ClientBackend::OpenAI(openai_client(&openai::wire::OPENAI, http_retries))
         }
         (ProviderAdapter::OpenAI, ProviderApi::OpenAiCompletions) => {
-            ClientBackend::OpenAICompletions(openai_client(&openai::wire::OPENAI))
+            ClientBackend::OpenAICompletions(openai_client(&openai::wire::OPENAI, http_retries))
         }
         (ProviderAdapter::ChatGPT, ProviderApi::OpenAiCodexResponses) => {
-            ClientBackend::ChatGPT(create_chatgpt_client(provider.id())?)
+            ClientBackend::ChatGPT(create_chatgpt_client(provider.id(), http_retries)?)
         }
         (ProviderAdapter::Anthropic, ProviderApi::AnthropicMessages) => {
             let mut config = anthropic::AnthropicConfig::new(key.clone());
             if let Some(base_url) = &provider.base_url {
                 config = config.with_base_url(base_url);
             }
-            ClientBackend::Anthropic(config.connect(ProviderTransport::default()))
+            ClientBackend::Anthropic(
+                config.connect(ProviderTransport::default().with_http_retries(http_retries)),
+            )
         }
         (ProviderAdapter::Gemini, ProviderApi::GeminiGenerateContent) => {
             let mut config = gemini::GeminiConfig::new(key.clone());
@@ -497,7 +500,7 @@ pub(crate) fn create_client(
             ClientBackend::Gemini(config.connect(ProviderTransport::default()))
         }
         (ProviderAdapter::DeepSeek, ProviderApi::DeepSeekChat) => {
-            ClientBackend::DeepSeek(openai_client(&openai::wire::DEEPSEEK))
+            ClientBackend::DeepSeek(openai_client(&openai::wire::DEEPSEEK, 0))
         }
         (ProviderAdapter::Ollama, ProviderApi::OllamaChat) => {
             let mut config = ollama::OllamaConfig::new();
@@ -510,7 +513,7 @@ pub(crate) fn create_client(
             ClientBackend::Ollama(config.connect(ProviderTransport::default()))
         }
         (ProviderAdapter::OpenRouter, ProviderApi::OpenAiCompletions) => {
-            ClientBackend::OpenRouter(openai_client(&openai::wire::OPENROUTER))
+            ClientBackend::OpenRouter(openai_client(&openai::wire::OPENROUTER, http_retries))
         }
         _ => anyhow::bail!("provider adapter and API protocol are incompatible"),
     };
@@ -713,7 +716,7 @@ mod tests {
                 api_key: None,
             },
         )]);
-        let client = create_client("openai", Some("test-key"), &providers).unwrap();
+        let client = build_client("openai", Some("test-key"), &providers, 0).unwrap();
         let ClientBackend::OpenAI(client) = client.backend else {
             panic!("expected Responses client");
         };
@@ -804,7 +807,7 @@ mod tests {
             ("deepseek", ProviderApi::DeepSeekChat),
             ("ollama", ProviderApi::OllamaChat),
         ] {
-            let client = create_client(provider, Some("test-key"), &HashMap::new()).unwrap();
+            let client = build_client(provider, Some("test-key"), &HashMap::new(), 0).unwrap();
             let resolved = client
                 .resolve_model(&test_descriptor(provider, api))
                 .unwrap();
@@ -820,7 +823,7 @@ mod tests {
 
     #[test]
     fn erased_runtime_replacement_preserves_protocol_validation() {
-        let client = create_client("openai", Some("test-key"), &HashMap::new()).unwrap();
+        let client = build_client("openai", Some("test-key"), &HashMap::new(), 0).unwrap();
         let descriptor = test_descriptor("openai", ProviderApi::OpenAiResponses);
         let AnyModel::Native { model, api } = client.resolve_model(&descriptor).unwrap().backend
         else {
@@ -861,7 +864,7 @@ mod tests {
                 .with_model(&client, Some(&replacement), &options, &config)
                 .is_err()
         );
-        let anthropic = create_client("anthropic", Some("test-key"), &HashMap::new()).unwrap();
+        let anthropic = build_client("anthropic", Some("test-key"), &HashMap::new(), 0).unwrap();
         for descriptor in [
             None,
             Some(&test_descriptor(
@@ -881,7 +884,7 @@ mod tests {
     #[test]
     fn model_resolution_rejects_provider_and_protocol_mismatches() {
         let anthropic = test_descriptor("anthropic", ProviderApi::AnthropicMessages);
-        let openai = create_client("openai", Some("test-key"), &HashMap::new()).unwrap();
+        let openai = build_client("openai", Some("test-key"), &HashMap::new(), 0).unwrap();
         assert!(openai.resolve_model(&anthropic).is_err());
 
         let providers = HashMap::from([(
@@ -892,7 +895,7 @@ mod tests {
                 api_key: None,
             },
         )]);
-        let completions = create_client("openai", Some("test-key"), &providers).unwrap();
+        let completions = build_client("openai", Some("test-key"), &providers, 0).unwrap();
         let gpt = test_descriptor("openai", ProviderApi::OpenAiResponses);
         assert!(completions.resolve_model(&gpt).is_err());
     }

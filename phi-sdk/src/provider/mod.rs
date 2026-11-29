@@ -9,9 +9,11 @@ pub(crate) mod transport;
 pub(crate) mod usage;
 
 pub(crate) use backend::{
-    AnyClient, AnyRuntime, ProviderHistoryPolicy, build_runtime, create_client,
+    AnyClient, AnyRuntime, ProviderHistoryPolicy, build_client, build_runtime,
 };
-pub(crate) use error::{ProviderErrorKind, error_facts, failure_message};
+pub(crate) use error::{
+    ProviderErrorFacts, ProviderErrorKind, agent_error_facts, error_facts, failure_message,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderAdapter {
@@ -275,8 +277,14 @@ fn provider_auth_file(provider_name: &str) -> anyhow::Result<std::path::PathBuf>
     Ok(auth_file)
 }
 
-fn create_chatgpt_client(provider_name: &str) -> anyhow::Result<auth::ChatGPTClient> {
-    Ok(auth::ChatGPTClient::new(provider_auth_file(provider_name)?))
+fn create_chatgpt_client(
+    provider_name: &str,
+    http_retries: u32,
+) -> anyhow::Result<auth::ChatGPTClient> {
+    Ok(auth::ChatGPTClient::new(
+        provider_auth_file(provider_name)?,
+        http_retries,
+    ))
 }
 
 pub async fn login_chatgpt<F>(provider_name: &str, on_device_code: F) -> anyhow::Result<()>

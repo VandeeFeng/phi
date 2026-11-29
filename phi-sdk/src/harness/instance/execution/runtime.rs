@@ -359,7 +359,13 @@ impl<'a> AgentInstanceBuilder<'a> {
             }
             phi
         };
-        let client = create_client(&phi).map_err(|source| AgentInstanceBuildError::Provider {
+        let client = provider::build_client(
+            &phi.model.provider,
+            phi.api_key.as_deref(),
+            &phi.cfg.custom_providers,
+            phi.cfg.max_provider_http_retries.unwrap_or_default(),
+        )
+        .map_err(|source| AgentInstanceBuildError::Provider {
             provider: phi.model.provider.clone(),
             source,
         })?;
@@ -460,14 +466,6 @@ fn resolve_runtime_config(
         cfg.mode_prompt_override = Some(prompt.clone());
     }
     cfg
-}
-
-fn create_client(phi: &Phi) -> anyhow::Result<AnyClient> {
-    provider::create_client(
-        &phi.model.provider,
-        phi.api_key.as_deref(),
-        &phi.cfg.custom_providers,
-    )
 }
 
 fn permission_interaction_channel(

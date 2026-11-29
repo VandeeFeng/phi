@@ -771,6 +771,7 @@ mod tests {
                         switch: Some(snapshot.into()),
                         usage: Default::default(),
                         stop_reason: "stop".into(),
+                        error_message: None,
                     },
                 });
         };
