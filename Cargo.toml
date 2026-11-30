@@ -8,3 +8,9 @@ strip = true
 lto = true
 codegen-units = 1
 panic = "abort"
+
+[profile.fast-release]
+inherits = "release"
+lto = "off"
+codegen-units = 16
+incremental = true

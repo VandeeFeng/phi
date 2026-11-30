@@ -172,8 +172,13 @@ async fn task_tools_use_registry_policy_and_preserve_unfinished_work() {
                 results.iter().all(|(_, error, _)| !error),
                 "{policy:?}: {results:?}"
             );
+            let crate::transcript::ContentBlock::Text { text, .. } = &results[0].2[0] else {
+                panic!("expected a JSON create result");
+            };
+            let created: Value = serde_json::from_str(text).unwrap();
             let record: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
             assert_eq!(record["status"], "in_progress");
+            assert_eq!(created["task"]["status"], record["status"]);
             assert_eq!(record["owner"]["instance_id"], instance.id().as_str());
         } else {
             assert_eq!(results.len(), 1, "{policy:?}");

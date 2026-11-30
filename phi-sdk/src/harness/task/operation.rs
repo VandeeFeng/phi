@@ -306,6 +306,7 @@ pub(crate) enum TaskResult {
     Created {
         id: TaskId,
         subject: String,
+        status: TaskStatus,
     },
     Found(Option<TaskDetails>),
     Listed {
@@ -390,6 +391,7 @@ impl PreparedTaskRequest {
                 TaskResult::Created {
                     id: task.id,
                     subject: task.subject,
+                    status: task.status,
                 }
             }
             TaskRequest::Get(id) => TaskResult::Found(list.get(id).await?),

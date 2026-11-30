@@ -275,7 +275,13 @@ fn insert_optional(input: &mut Value, field: &str, value: &Option<impl Serialize
 
 fn tool_output(result: TaskResult) -> Value {
     match result {
-        TaskResult::Created { id, subject } => json!({"task": {"id": id, "subject": subject}}),
+        TaskResult::Created {
+            id,
+            subject,
+            status,
+        } => {
+            json!({"task": {"id": id, "subject": subject, "status": status}})
+        }
         TaskResult::Found(task) => json!({"task": task.map(task_detail)}),
         TaskResult::Listed { tasks, next } => {
             let tasks = tasks.into_iter().map(|details| {

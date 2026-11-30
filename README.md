@@ -45,6 +45,12 @@ From the repository root, install Phi into Cargo's binary directory (normally `~
 cargo install --path phi-interactive --locked
 ```
 
+For faster local installs and rebuilds, use `fast-release`. It keeps release optimizations on, disables LTO, and enables incremental compilation:
+
+```bash
+cargo install --path phi-interactive --locked --profile fast-release
+```
+
 Install `bubblewrap` (`bwrap`) for the default Linux sandbox, or explicitly set `sandbox.enabled` to `false` if you cannot use it. Configure a provider and model before sending a prompt. Create `~/.phi/settings.json`:
 
 ```json

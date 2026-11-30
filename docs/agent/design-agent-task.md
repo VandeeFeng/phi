@@ -164,7 +164,7 @@ One `Task` tool requires an `action`: `create`, `get`, `list` or `update`.
 
 | Action | Input | Result |
 | --- | --- | --- |
-| `create` | Required `subject`, `description`; optional `active_form`, `metadata`, `status` (`in_progress` by default, or `pending`). | `task: { id, subject }`. |
+| `create` | Required `subject`, `description`; optional `active_form`, `metadata`, `status` (`in_progress` by default, or `pending`). | `task: { id, subject, status }`. |
 | `get` | `task_id`. | Full Task plus derived dependency detail, or `task: null`. |
 | `list` | Optional `after` cursor and `limit` from 1 to 100; default 100. | Summaries and optional `next` cursor. |
 | `update` | `task_id`; optional content, `status`, `owner`, `add_blocks`, `add_blocked_by`, `metadata`. | Updated Task detail, or deletion acknowledgement. |

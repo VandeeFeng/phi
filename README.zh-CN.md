@@ -43,6 +43,12 @@ Phi 将可复用的执行库、UI 库与应用工作流、远程通信分开。
 cargo install --path phi-interactive --locked
 ```
 
+若想加快本地安装和重复构建，可使用 `fast-release`。它保留发布构建的优化级别，关闭 LTO，并启用增量编译：
+
+```bash
+cargo install --path phi-interactive --locked --profile fast-release
+```
+
 Linux 默认沙箱需要安装 `bubblewrap`（`bwrap`）。如果无法使用，请显式将 `sandbox.enabled` 设为 `false`。发送提示词前，先配置服务商和模型。创建 `~/.phi/settings.json`：
 
 ```json
