@@ -17,7 +17,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 pub(crate) struct RuntimeBuildContext<'a> {
-    pub(crate) descriptor: crate::models::ModelDescriptor,
+    pub(crate) definition: Option<&'a crate::agents::AgentDefinition>,
+    pub(crate) tool_policy: crate::tools::ToolPolicy,
     pub(crate) options: &'a AgentOptions,
     pub(crate) cfg: &'a RuntimeConfig,
     pub(crate) context: &'a ContextFiles,
@@ -45,10 +46,12 @@ struct ToolBuildContext<'a> {
 pub(crate) async fn build_runtime_inner<M: GenerationModel + Clone + 'static>(
     model: M,
     provider_api: ProviderApi,
+    descriptor: crate::models::ModelDescriptor,
     build: RuntimeBuildContext<'_>,
 ) -> anyhow::Result<AgentRuntime<M>> {
     let RuntimeBuildContext {
-        descriptor,
+        definition,
+        tool_policy,
         options,
         cfg,
         context,
@@ -81,9 +84,11 @@ pub(crate) async fn build_runtime_inner<M: GenerationModel + Clone + 'static>(
         tool_declarations,
         mcp_manager,
     })
-    .await?;
+    .await?
+    .with_policy(tool_policy.allowed, tool_policy.disallowed);
     let preamble = crate::context::build_system_prompt(
         context,
+        definition.map(crate::agents::AgentDefinition::prompt),
         cfg.agent_mode,
         cfg.mode_prompt_override.as_deref(),
         &tools.prompt_summary(),
@@ -92,6 +97,7 @@ pub(crate) async fn build_runtime_inner<M: GenerationModel + Clone + 'static>(
     );
 
     Ok(AgentRuntime::new(model, Some(preamble), tools)
+        .with_turn_limit(definition.and_then(crate::agents::AgentDefinition::max_turns_limit))
         .usage_model(&descriptor.provider, &descriptor.id)
         .history_policy(
             descriptor.api,

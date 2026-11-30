@@ -57,6 +57,11 @@ impl ContextFiles {
         Ok(())
     }
 
+    /// Looks up a definition in the same captured context used for runtime construction.
+    pub fn agent_definition(&self, name: &str) -> Option<&AgentDefinition> {
+        self.agent_catalog.get(name)
+    }
+
     pub fn agent_diagnostics(&self) -> &[crate::agent::custom::AgentDiagnostic] {
         &self.agent_diagnostics
     }
@@ -216,13 +221,15 @@ fn render_injected_context(context: &InjectedContext) -> String {
 
 pub(crate) fn build_system_prompt(
     context: &ContextFiles,
+    base_prompt: Option<&str>,
     mode: AgentMode,
     mode_prompt_override: Option<&str>,
     available_tools: &str,
     tool_guidelines: &str,
     working_dir: &std::path::Path,
 ) -> String {
-    let mut preamble = SYSTEM_PROMPT
+    let mut preamble = base_prompt
+        .unwrap_or(SYSTEM_PROMPT)
         .replace(AVAILABLE_TOOLS_PLACEHOLDER, available_tools)
         .replace(TOOL_GUIDELINES_PLACEHOLDER, tool_guidelines);
     append_mode_prompt(&mut preamble, mode, mode_prompt_override);

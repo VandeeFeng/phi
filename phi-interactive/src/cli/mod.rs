@@ -40,7 +40,7 @@ use crate::interactive::{
         .header(clap::builder::styling::Style::new().bold())
         .usage(clap::builder::styling::Style::new().bold()),
     after_help = concat!(
-        "\x1b[1mExamples:\x1b[0m\n  # Interactive mode\n  phi\n\n  # Start with a prompt\n  phi \"Explain this repository\"\n\n  # Attach a text file and an image\n  phi @prompt.md @image.png \"Does the screenshot match the notes?\"\n\n  # Print a response and exit\n  phi -p \"Summarize this repository\"\n\n  # Allow only specific tools\n  phi --tools read,grep,glob -p \"Review the code in src/\"\n\n  # Exclude specific tools\n  phi --exclude-tools bash,edit \"Review this design\"\n\n  # Set the startup thinking level\n  phi --thinking high \"Analyze the trade-offs of this design\"\n\n  # Prompt beginning with a dash\n  phi -p -- \"- Summarize these points\"\n\n  # Continue the most recent session\n  phi --continue\n\n  # Start a named session\n  phi --name \"Review phi staged files\"\n\n  # Machine control over stdin/stdout\n  phi --rpc\n\n",
+        "\x1b[1mExamples:\x1b[0m\n  # Interactive mode\n  phi\n\n  # Start with a prompt\n  phi \"Explain this repository\"\n\n  # Start with an existing Agent definition\n  phi --agent reviewer \"Review the staged changes\"\n\n  # Attach a text file and an image\n  phi @prompt.md @image.png \"Does the screenshot match the notes?\"\n\n  # Print a response and exit\n  phi -p \"Summarize this repository\"\n\n  # Allow only specific tools\n  phi --tools read,grep,glob -p \"Review the code in src/\"\n\n  # Exclude specific tools\n  phi --exclude-tools bash,edit \"Review this design\"\n\n  # Set the startup thinking level\n  phi --thinking high \"Analyze the trade-offs of this design\"\n\n  # Prompt beginning with a dash\n  phi -p -- \"- Summarize these points\"\n\n  # Continue the most recent session\n  phi --continue\n\n  # Start a named session\n  phi --name \"Review phi staged files\"\n\n  # Machine control over stdin/stdout\n  phi --rpc\n\n",
         "\x1b[1mEnvironment Variables:\x1b[0m\n",
         "  PHI_AUTH_DIR         Provider auth directory (default: <config dir>/auth)\n",
         "  PHI_CLEAR_ON_SHRINK  Set to 1 to redraw the TUI on shrink (default: off)\n",
@@ -56,6 +56,14 @@ use crate::interactive::{
 pub struct Cli {
     #[command(subcommand)]
     pub command: Option<Command>,
+
+    #[arg(
+        long,
+        value_name = "name",
+        conflicts_with_all = ["resume", "continue_session", "session", "rpc", "web", "gateway"],
+        help = "Start a new local session as a named agent"
+    )]
+    pub agent: Option<String>,
 
     #[arg(
         long = "provider",
@@ -620,6 +628,31 @@ mod tests {
         command_with_help, prepare_cli_turn,
     };
     use crate::config::SandboxConfig;
+
+    #[test]
+    fn agent_requires_new_session() {
+        for args in [
+            &["--continue"][..],
+            &["--resume"],
+            &["--session", "saved"],
+            &["--rpc"],
+            &["--web"],
+            &["--gateway"],
+        ] {
+            let error = Cli::try_parse_from(
+                ["phi", "--agent", "reviewer"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )
+            .unwrap_err();
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+                "{args:?}"
+            );
+        }
+        assert!(Cli::try_parse_from(["phi", "list", "--agent", "reviewer"]).is_err());
+    }
 
     #[test]
     fn cli_attachments_reject_missing_files_and_directories() {

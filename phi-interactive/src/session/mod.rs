@@ -28,6 +28,7 @@ pub(crate) fn new(
         task_list_id: None,
         agent_kind: phi_sdk::agents::AgentKind::Master,
         definition: None,
+        startup_agent: None,
         alias: None,
         sidechain: None,
         children: Vec::new(),

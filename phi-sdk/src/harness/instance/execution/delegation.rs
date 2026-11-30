@@ -1,7 +1,5 @@
 use super::*;
 use crate::agent::tools::AgentToolOutput;
-use crate::extension::delegated_tool_denials;
-
 use crate::core::event::{PhiFailure, PhiFailureKind};
 use crate::harness::agentic_loop::AgenticLoop;
 use crate::harness::manager::policy::MAX_CHILD_WORKERS_PER_PARENT;
@@ -1336,19 +1334,17 @@ impl AnyRuntime {
                 })
             })
             .transpose()?;
-        let runtime = self.with_model(client, descriptor.as_ref(), options, cfg)?;
+        let runtime = self
+            .with_model(client, descriptor.as_ref(), options, cfg)?
+            .delegated_tools(definition);
         Ok(crate::harness::agentic_loop::dispatch_runtime!(
             runtime,
             |runtime| {
                 AgenticLoop::new(
-                    runtime.tool_policy(
-                        definition.tools_policy().map(<[String]>::to_vec),
-                        delegated_tool_denials(definition.disallowed_tools_policy().to_vec()),
-                    ),
+                    runtime.with_turn_limit(definition.max_turns_limit()),
                     &hooks,
                 )
                 .interaction_scope(scope)
-                .max_turns(definition.max_turns_limit())
                 .tool_policy(tool_policy)
                 .spawn_events_with_prompt(Some(
                     crate::core::lifecycle::BuildSystemPromptEvent {
@@ -1364,6 +1360,7 @@ impl AnyRuntime {
 #[cfg(test)]
 mod specialization_tests {
     use super::*;
+    use crate::extension::delegated_tool_denials;
 
     #[tokio::test]
     async fn initial_hook_policy_is_validated_before_commit() {

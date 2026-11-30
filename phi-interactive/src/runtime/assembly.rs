@@ -18,10 +18,30 @@ use crate::session::Session;
 
 use super::subagents::ChildRuntimePolicy;
 
+pub(super) fn require_agent<'a>(
+    context: &'a ContextFiles,
+    name: &str,
+) -> anyhow::Result<&'a phi_sdk::agents::AgentDefinition> {
+    context.agent_definition(name).ok_or_else(|| {
+        let mut message = format!("unknown or invalid agent {name:?}");
+        for diagnostic in context.agent_diagnostics() {
+            message.push('\n');
+            message.push_str(&crate::resources::format_diagnostic(
+                "Agent",
+                &diagnostic.path,
+                &diagnostic.message,
+            ));
+        }
+        anyhow::anyhow!(message)
+    })
+}
+
 pub(crate) struct AgentInstanceBuildOptions {
     pub(crate) transcript: Transcript,
     working_dir: std::path::PathBuf,
     delegated_child: bool,
+    startup_agent: Option<Arc<phi_sdk::agents::AgentDefinition>>,
+    pub(super) check_startup_agent: bool,
     team_capability: phi_sdk::agent_manager::TeamCapability,
     task_list_id: Option<String>,
     task_list: Option<Option<phi_sdk::tasks::TaskListBinding>>,
@@ -43,6 +63,8 @@ impl AgentInstanceBuildOptions {
             transcript,
             working_dir: session.working_dir.as_str().into(),
             delegated_child: session.is_delegated(),
+            startup_agent: session.startup_agent.clone(),
+            check_startup_agent: false,
             team_capability: Default::default(),
             task_list_id: session.task_list_id.as_ref().map(ToString::to_string),
             task_list: None,
@@ -963,6 +985,11 @@ impl AgentRuntimeAssembler {
             .phi
             .context
             .validate_agent_tool_declarations(&validate_tool_rule)?;
+        if options.instance.check_startup_agent
+            && let Some(agent) = &options.instance.startup_agent
+        {
+            require_agent(&options.phi.context, agent.name())?;
+        }
         let prompts = Arc::new(match prompt_snapshot {
             Some(prompts) => prompts.revalidated(&validate_tool_rule),
             None => crate::resources::prompts::PromptResources::load_with_validation(
@@ -1137,6 +1164,9 @@ impl AgentRuntimeAssembler {
             .team_capability(team_capability)
             .working_dir(options.working_dir)
             .transcript(options.transcript);
+        if let Some(definition) = options.startup_agent {
+            builder = builder.definition(definition);
+        }
         if let Some(binding) = task_list {
             builder = builder.task_list(binding);
         }

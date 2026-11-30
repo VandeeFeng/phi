@@ -18,7 +18,7 @@ pub struct SwitchConfig {
     pub provider: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "thinkingLevel", skip_serializing_if = "Option::is_none")]
     pub thinking_level: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
@@ -892,6 +892,18 @@ mod tests {
             settings.switch_mode_names(),
             ["none", "default", "plan", "custom"]
         );
+    }
+
+    #[test]
+    fn switch_thinking_level_uses_camel_case() {
+        let config = serde_json::json!({"name": "review", "thinkingLevel": "high"});
+        let switch: SwitchConfig = serde_json::from_value(config.clone()).unwrap();
+        assert_eq!(switch.thinking_level.as_deref(), Some("high"));
+        assert_eq!(serde_json::to_value(switch).unwrap(), config);
+
+        let legacy: SwitchConfig =
+            serde_json::from_str(r#"{"name":"review","thinking_level":"high"}"#).unwrap();
+        assert!(legacy.thinking_level.is_none());
     }
 
     #[test]

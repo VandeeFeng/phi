@@ -86,6 +86,9 @@ fn footer_lines(
 
 fn footer_left(session: &Session, git_branch: Option<&str>) -> String {
     let mut pwd = path_with_git_branch(&home_to_tilde(session.working_dir.as_str()), git_branch);
+    if let Some(agent) = &session.startup_agent {
+        pwd = format!("{pwd} @{}", agent.name());
+    }
     if !session.name.is_empty() {
         pwd = format!("{pwd} • {}", session.name);
     }
@@ -185,6 +188,15 @@ mod tests {
         assert_eq!(
             footer_left(&session, None),
             "/tmp/phi-selected-workspace • selected"
+        );
+        session.startup_agent = Some(std::sync::Arc::new(phi_sdk::agents::AgentDefinition::new(
+            "reviewer",
+            "Reviews changes",
+            "Review only.",
+        )));
+        assert_eq!(
+            footer_left(&session, Some("main")),
+            "/tmp/phi-selected-workspace (main) @reviewer • selected"
         );
     }
 

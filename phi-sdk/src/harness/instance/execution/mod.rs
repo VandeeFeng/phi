@@ -772,12 +772,7 @@ impl AgentInstanceState {
         let permission = self.generation.resources.permission().clone();
         let mut runtime = self.generation.runtime.clone();
         if let Some(agent) = &self.delegated_agent {
-            runtime = runtime.tool_policy(
-                agent.definition.tools_policy().map(<[String]>::to_vec),
-                crate::extension::delegated_tool_denials(
-                    agent.definition.disallowed_tools_policy().to_vec(),
-                ),
-            );
+            runtime = runtime.delegated_tools(&agent.definition);
         }
         let hooks = self.generation.hooks.clone();
         tokio::spawn(async move {

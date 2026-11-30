@@ -710,7 +710,7 @@ async fn resume_uses_current_selection_not_historical_switch() {
     target.current_switch = "deleted-switch".into();
     let target_dir = root.join("target");
     std::fs::create_dir_all(target_dir.join(".phi")).unwrap();
-    std::fs::write(target_dir.join(".phi/settings.json"), r#"{"switches":[{"name":"plan","thinking_level":"low","prompt":"target plan instructions"}]}"#).unwrap();
+    std::fs::write(target_dir.join(".phi/settings.json"), r#"{"switches":[{"name":"plan","thinkingLevel":"low","prompt":"target plan instructions"}]}"#).unwrap();
     target.working_dir = target_dir.to_string_lossy().into();
     target
         .transcript
@@ -744,7 +744,7 @@ async fn resume_uses_current_selection_not_historical_switch() {
             },
         });
     crate::session::storage::save_session(&target).unwrap();
-    let history = serde_json::to_value(&target.transcript.entries).unwrap();
+    let history = serde_json::to_value(&target.transcript).unwrap();
     let resumed = workflows
         .replace_with_saved(
             current.instance().id(),
@@ -756,7 +756,7 @@ async fn resume_uses_current_selection_not_historical_switch() {
     assert_eq!(resumed.accepted.session.provider, "local");
     assert_eq!(resumed.accepted.session.model, "test");
     assert_eq!(
-        serde_json::to_value(&resumed.accepted.session.transcript.entries).unwrap(),
+        serde_json::to_value(&resumed.accepted.session.transcript).unwrap(),
         history
     );
     let config = test_runtime
@@ -765,6 +765,7 @@ async fn resume_uses_current_selection_not_historical_switch() {
         .unwrap()
         .runtime()
         .runtime_config();
+    assert_eq!(config.switch.as_deref(), Some("plan"));
     assert_eq!(config.agent_mode, phi_sdk::config::AgentMode::Plan);
     assert_eq!(config.default_thinking_level.as_deref(), Some("high"));
     assert_eq!(
@@ -778,6 +779,74 @@ async fn resume_uses_current_selection_not_historical_switch() {
         .await
         .unwrap();
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn resume_preserves_source_reasoning_effort() {
+    use phi_sdk::config::{OpenAiReasoningConfig, OpenAiReasoningEffort, OpenAiReasoningSummary};
+
+    for effort in [None, Some(OpenAiReasoningEffort::High)] {
+        let (root, policy, test_runtime) = session_test_runtime();
+        policy
+            .configuration
+            .generation
+            .write()
+            .unwrap()
+            .settings
+            .openai_reasoning = effort.map(|effort| OpenAiReasoningConfig {
+            effort: Some(effort),
+            ..Default::default()
+        });
+        policy.install(&test_runtime.preparation);
+        let workflows = crate::runtime::session::SessionActivation::new(
+            test_runtime.sessions.clone(),
+            test_runtime.preparation.clone(),
+        )
+        .unwrap();
+        let current = Box::pin(workflows.start_new_session(NewSessionOptions {
+            provider: None,
+            model: None,
+            switch: None,
+            persist: true,
+        }))
+        .await
+        .unwrap();
+        let target_dir = root.join("target");
+        std::fs::create_dir_all(target_dir.join(".phi")).unwrap();
+        std::fs::write(
+            target_dir.join(".phi/settings.json"),
+            r#"{"openaiReasoning":{"effort":"low","summary":"detailed"}}"#,
+        )
+        .unwrap();
+        let mut target = crate::session::new("local", "test", 128_000, &target_dir);
+        target
+            .workflow_run_ids
+            .push(uuid::Uuid::new_v4().to_string().parse().unwrap());
+        crate::session::storage::save_session(&target).unwrap();
+        let resumed = workflows
+            .replace_with_saved(
+                current.instance().id(),
+                crate::runtime::SavedSessionLocator::Id(&target.id),
+            )
+            .await
+            .unwrap();
+        let config = test_runtime
+            .sessions
+            .get(resumed.attachment.id())
+            .unwrap()
+            .runtime()
+            .runtime_config();
+        assert_eq!(config.default_thinking_level, None);
+        let reasoning = config.openai_reasoning.unwrap();
+        assert_eq!(reasoning.effort, effort);
+        assert_eq!(reasoning.summary, Some(OpenAiReasoningSummary::Detailed));
+        test_runtime
+            .sessions
+            .stop(resumed.attachment.id(), SessionEndReason::Quit)
+            .await
+            .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
 
 #[tokio::test]
@@ -1183,7 +1252,7 @@ async fn new_session_keeps_accepted_switch_and_process_policy() {
     std::fs::create_dir_all(root.join(".phi")).unwrap();
     std::fs::write(root.join(".phi/settings.json"), serde_json::to_vec(&serde_json::json!({
         "defaultThinkingLevel":"medium",
-        "switches":[{"name":"review", "provider":"local", "model":"test", "thinking_level":"low", "mode":"default", "prompt":"unaccepted switch prompt"}]
+        "switches":[{"name":"review", "provider":"local", "model":"test", "thinkingLevel":"low", "mode":"default", "prompt":"unaccepted switch prompt"}]
     })).unwrap()).unwrap();
     let selected = Box::pin(test_runtime.preparation.configure_runtime(
         &test_runtime.sessions.session_access(agent.instance().id()),

@@ -30,6 +30,8 @@ pub struct Session {
     pub agent_kind: phi_sdk::agents::AgentKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub definition: Option<CompactString>,
+    #[serde(skip)]
+    pub(crate) startup_agent: Option<std::sync::Arc<phi_sdk::agents::AgentDefinition>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alias: Option<phi_sdk::agent_manager::AgentAlias>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

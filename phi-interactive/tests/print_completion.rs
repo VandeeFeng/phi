@@ -68,17 +68,26 @@ impl TestDirectory {
     }
 
     fn command_for(&self, model: &str) -> tokio::process::Command {
+        let mut command = self.print_command();
+        command.args(["--model", model]);
+        command
+    }
+
+    fn print_command(&self) -> tokio::process::Command {
+        let mut command = self.process_command();
+        command.args([
+            "--print",
+            "--permission-mode",
+            "allow",
+            "--no-context-files",
+            "delegate inspection",
+        ]);
+        command
+    }
+
+    fn process_command(&self) -> tokio::process::Command {
         let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_phi"));
         command
-            .args([
-                "--print",
-                "--model",
-                model,
-                "--permission-mode",
-                "allow",
-                "--no-context-files",
-                "delegate inspection",
-            ])
             .current_dir(self.0.join("project"))
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
@@ -124,6 +133,12 @@ async fn read_request(connection: &mut TcpStream) -> Value {
             }
         }
     }
+}
+
+async fn reply_text(connection: &mut TcpStream, model: &str, text: &str) {
+    let chunk = json!({"id":"completion","model":model,"choices":[{"delta":{"content":text},"finish_reason":"stop"}]});
+    let body = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+    connection.write_all(format!("HTTP/1.1 {HTTP_STATUS_OK}\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
 }
 
 #[tokio::test]
@@ -233,9 +248,7 @@ async fn print_custom_model_inherits_attachment_support() {
     let served = tokio::spawn(async move {
         let (mut connection, _) = listener.accept().await.unwrap();
         let request = read_request(&mut connection).await;
-        let chunk = json!({"id":"completion","model":model,"choices":[{"delta":{"content":"attachments received"},"finish_reason":"stop"}]});
-        let body = format!("data: {chunk}\n\ndata: [DONE]\n\n");
-        connection.write_all(format!("HTTP/1.1 {HTTP_STATUS_OK}\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+        reply_text(&mut connection, model, "attachments received").await;
         request
     });
     let output = tokio::time::timeout(PROCESS_TIMEOUT, child.wait_with_output())
@@ -307,9 +320,7 @@ async fn print_applies_cli_tool_selection_and_exclusion() {
         .to_string();
     assert!(system.contains("Use Read") && system.contains("Use Glob"));
     assert!(!system.contains("Use Grep"));
-    let chunk = json!({"id":"completion","model":"test","choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]});
-    let body = format!("data: {chunk}\n\ndata: [DONE]\n\n");
-    connection.write_all(format!("HTTP/1.1 {HTTP_STATUS_OK}\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+    reply_text(&mut connection, "test", "done").await;
     let output = tokio::time::timeout(PROCESS_TIMEOUT, child.wait_with_output())
         .await
         .unwrap()
@@ -319,6 +330,50 @@ async fn print_applies_cli_tool_selection_and_exclusion() {
     assert!(stderr.contains("No models match pattern \"missing-model*\""));
     assert!(stderr.contains("Invalid thinking level \"hgh\""));
     assert!(!stderr.contains("basch") && !stderr.contains("missing*"));
+}
+
+#[tokio::test]
+async fn print_uses_named_agent() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let directory = TestDirectory::new(
+        listener.local_addr().unwrap(),
+        json!({"defaultProvider":"local","defaultModel":"test","memory":{"enabled":false}}),
+    );
+    let child = directory
+        .print_command()
+        .args(["--agent", "probe"])
+        .spawn()
+        .unwrap();
+    let (mut connection, _) = tokio::time::timeout(PROCESS_TIMEOUT, listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let request = tokio::time::timeout(PROCESS_TIMEOUT, read_request(&mut connection))
+        .await
+        .unwrap();
+    assert_eq!(request["model"], "child");
+    let system = request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "system")
+        .unwrap();
+    assert!(
+        system["content"]
+            .to_string()
+            .contains("Perform the delegated task.")
+    );
+
+    reply_text(&mut connection, "child", "done").await;
+    let output = tokio::time::timeout(PROCESS_TIMEOUT, child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[tokio::test]
@@ -401,7 +456,7 @@ async fn print_requires_model_with_explicit_provider() {
 }
 
 #[tokio::test]
-async fn restored_session_reads_target_directory_settings() {
+async fn cli_resume_uses_current_selection() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let directory = TestDirectory::new(
         listener.local_addr().unwrap(),
@@ -414,7 +469,7 @@ async fn restored_session_reads_target_directory_settings() {
     std::fs::write(source.join(".phi/settings.json"), "invalid JSON").unwrap();
     std::fs::write(
         target.join(".phi/settings.json"),
-        r#"{"no_tools":true,"memory":{"enabled":false}}"#,
+        r#"{"no_tools":true,"memory":{"enabled":false},"switches":[{"name":"default","thinkingLevel":"low","prompt":"Current default instructions."},{"name":"review","model":"child","prompt":"Current review instructions."}]}"#,
     )
     .unwrap();
     let session_id = uuid::Uuid::new_v4().to_string();
@@ -427,66 +482,111 @@ async fn restored_session_reads_target_directory_settings() {
             ));
     std::fs::create_dir_all(&session_dir).unwrap();
     let path = session_dir.join(format!("20260101T000000Z-{session_id}.jsonl"));
-    std::fs::write(
-        &path,
-        format!(
-            "{}\n",
-            json!({
-                "type":"metadata", "version":1, "id":session_id, "name":"", "created_at":"2026-01-01T00:00:00Z",
-                "updated_at":"2026-01-01T00:00:00Z", "total_tokens":0, "total_cost":0.0,
-                "context_window":128000, "model":"test", "provider":"local",
-                "working_dir":target, "agent_kind":{"kind":"master"}
-            })
-        ),
-    )
-    .unwrap();
-    let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_phi"))
-        .arg("--print")
-        .arg("--session")
-        .arg(&path)
-        .arg("verify target settings")
-        .current_dir(&source)
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("HOME", &directory.0)
-        .env("PHI_CONFIG_DIR", directory.0.join("config"))
-        .env("PHI_SESSION_DIR", directory.0.join("sessions"))
-        .env("PHI_AUTH_DIR", directory.0.join("auth"))
-        .env("PHI_OFFLINE", "1")
-        .env("XDG_CONFIG_HOME", directory.0.join("xdg-config"))
-        .env("XDG_CACHE_HOME", directory.0.join("xdg-cache"))
-        .env("XDG_DATA_HOME", directory.0.join("xdg-data"))
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let served = tokio::spawn(async move {
-        let (mut connection, _) = listener.accept().await.unwrap();
-        let request = read_request(&mut connection).await;
-        let chunk = json!({"id":"completion","model":"test","choices":[{"delta":{"content":"target-settings-loaded"},"finish_reason":"stop"}]});
-        let body = format!("data: {chunk}\n\ndata: [DONE]\n\n");
-        connection.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
-        request
+    let timestamp = "2026-01-01T00:00:00Z";
+    let historical_switch = json!({
+        "type":"switch_snapshot", "id":"review-1",
+        "switch":{"name":"review", "provider":"retired-provider", "model":"retired-model", "thinking_level":"high",
+            "mode":"plan", "prompt":"Historical review instructions."}
     });
-    let output = tokio::time::timeout(PROCESS_TIMEOUT, child.wait_with_output())
-        .await
-        .unwrap()
+    let historical_reply = json!({
+        "type":"entry", "entry":{"id":"old-reply", "parent_id":null, "timestamp":timestamp,
+            "kind":"message", "message":{"role":"assistant", "turn_id":null,
+                "execution":{"observed_usage":{}}, "content":[{"type":"text", "text":"Historical answer."}],
+                "provider":"retired-provider", "api":null, "model":"retired-model", "switch":"review-1",
+                "usage":{"input":0,"output":0,"total_tokens":0,"cost":0.0}, "stop_reason":"stop"}}
+    });
+    let metadata = json!({
+        "type":"metadata", "version":1, "id":session_id, "name":"", "created_at":timestamp,
+        "updated_at":timestamp, "total_tokens":0, "total_cost":0.0, "context_window":128000,
+        "model":"retired-model", "provider":"retired-provider", "working_dir":target, "current_switch":"review",
+        "agent_kind":{"kind":"master"}
+    });
+    for (overrides, model, thinking) in [
+        (&[][..], "test", "low"),
+        (
+            &[
+                "--provider",
+                "local",
+                "--model",
+                "child",
+                "--thinking",
+                "medium",
+            ][..],
+            "child",
+            "medium",
+        ),
+    ] {
+        std::fs::write(
+            &path,
+            format!("{metadata}\n{historical_switch}\n{historical_reply}\n"),
+        )
         .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let request = tokio::time::timeout(PROCESS_TIMEOUT, served)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(
-        request.get("tools").is_none() || request["tools"].as_array().is_some_and(Vec::is_empty)
-    );
-    assert!(String::from_utf8_lossy(&output.stdout).contains("target-settings-loaded"));
+        let child = directory
+            .process_command()
+            .args(["--print", "--session"])
+            .arg(&path)
+            .args(overrides)
+            .arg("verify target settings")
+            .spawn()
+            .unwrap();
+        let request = tokio::time::timeout(PROCESS_TIMEOUT, async {
+            let (mut connection, _) = listener.accept().await.unwrap();
+            let request = read_request(&mut connection).await;
+            reply_text(&mut connection, model, "target-settings-loaded").await;
+            request
+        });
+        let (request, output) = tokio::join!(
+            request,
+            tokio::time::timeout(PROCESS_TIMEOUT, child.wait_with_output()),
+        );
+        let output = output.unwrap().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("target-settings-loaded"));
+        let request = request.unwrap();
+        assert!(
+            request.get("tools").is_none()
+                || request["tools"].as_array().is_some_and(Vec::is_empty)
+        );
+        assert_eq!(request["model"], model);
+        let messages = request["messages"].to_string();
+        assert!(messages.contains("Historical answer."));
+        assert!(messages.contains("Current default instructions."));
+        assert!(!messages.contains("Historical review instructions."));
+        assert!(!messages.contains("Current review instructions."));
+
+        let records: Vec<Value> = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(records.contains(&historical_switch));
+        let assistants: Vec<_> = records
+            .iter()
+            .map(|record| &record["entry"]["message"])
+            .filter(|message| message["role"] == "assistant")
+            .collect();
+        assert_eq!(assistants.len(), 2);
+        assert_eq!(assistants[0]["switch"], "review-1");
+        assert_eq!(assistants[0]["provider"], "retired-provider");
+        assert_eq!(assistants[0]["model"], "retired-model");
+        assert_eq!(assistants[1]["switch"], "default-1");
+        assert_eq!(assistants[1]["model"], model);
+        let snapshot = records
+            .iter()
+            .find(|record| record["type"] == "switch_snapshot" && record["id"] == "default-1")
+            .unwrap();
+        assert_eq!(snapshot["switch"]["provider"], "local");
+        assert_eq!(snapshot["switch"]["model"], model);
+        assert_eq!(snapshot["switch"]["thinking_level"], thinking);
+        assert_eq!(
+            snapshot["switch"]["prompt"],
+            "Current default instructions."
+        );
+    }
 }
 
 #[tokio::test]

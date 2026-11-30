@@ -1,4 +1,4 @@
-use crate::tools::{ToolRule, ToolRuleError, ToolRules, canonical_tool_name};
+use crate::tools::{ToolPolicy, ToolRule, ToolRuleError, ToolRules, canonical_tool_name};
 use ignore::WalkBuilder;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
@@ -112,6 +112,10 @@ impl AgentDefinition {
         &self.disallowed_tools
     }
 
+    pub(crate) fn restrict_tools(&self, policy: &mut ToolPolicy) {
+        policy.restrict(self.tools_policy(), self.disallowed_tools_policy());
+    }
+
     pub fn model_override(&self) -> Option<&str> {
         self.model.as_deref()
     }
@@ -150,6 +154,13 @@ impl AgentDefinition {
             return Err(AgentValidationReason::ConflictingToolPolicy);
         }
         Ok(())
+    }
+
+    pub(crate) fn validate_mcp_tools(
+        &self,
+        contracts: &crate::extension::mcp::McpToolContracts,
+    ) -> Result<(), ToolRuleError> {
+        self.validate_tool_rules(&|rule| contracts.validate_tool_rule(rule))
     }
 
     fn validate_tool_rules(&self, validate: &ToolRuleValidator<'_>) -> Result<(), ToolRuleError> {

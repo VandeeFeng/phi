@@ -235,40 +235,7 @@ async fn run_local(cli: cli::Cli, startup_dir: PathBuf, mode: LocalMode) -> anyh
         session.name = name.into();
     }
 
-    let (startup, startup_error) = if matches!(mode, LocalMode::Interactive | LocalMode::Print) {
-        let (startup, model_warning) =
-            runtime::preparation::resolve_startup(&cli, &settings, &mut session, &model_catalog)?;
-        if let Some(warning) = model_warning {
-            eprintln!("{warning}");
-        }
-        if let Some(warning) =
-            cli.startup_warning(&model_catalog, &session.provider, &session.model)
-        {
-            startup_warnings.push(warning);
-        }
-        (
-            Some(startup),
-            missing_auth_message(session.provider.as_str()),
-        )
-    } else {
-        (None, None)
-    };
-    for warning in
-        runtime::preparation::model_scope_warnings(&cli, &model_catalog, &session.provider)
-    {
-        eprintln!("{warning}");
-    }
-    if matches!(mode, LocalMode::Rpc) {
-        let session_directory = phi_sdk::workspace::session_scope_dir(session.working_dir.as_str());
-        session::storage::cleanup_stale_session_locks(&session_directory)?;
-    }
     let mcp_manager = resources.create_mcp_manager(&cli, &settings);
-    if !matches!(mode, LocalMode::Interactive)
-        && let Some(manager) = &mcp_manager
-    {
-        manager.start().await;
-    }
-
     let resources = resources.mcp_manager(mcp_manager.clone());
     let workflows = Arc::new(phi_sdk::workflow::WorkflowRuntime::default());
     let agent_manager = phi_sdk::agent_manager::AgentManager::new();
@@ -283,8 +250,41 @@ async fn run_local(cli: cli::Cli, startup_dir: PathBuf, mode: LocalMode) -> anyh
         settings.clone(),
         settings_manager,
         Vec::new(),
-        model_catalog,
+        model_catalog.clone(),
     );
+    if matches!(mode, LocalMode::Rpc | LocalMode::Gateway { .. }) {
+        for warning in
+            runtime::preparation::model_scope_warnings(&cli, &model_catalog, &session.provider)
+        {
+            eprintln!("{warning}");
+        }
+        if matches!(mode, LocalMode::Rpc) {
+            let session_directory =
+                phi_sdk::workspace::session_scope_dir(session.working_dir.as_str());
+            session::storage::cleanup_stale_session_locks(&session_directory)?;
+        }
+        if let Some(manager) = &mcp_manager {
+            manager.start().await;
+        }
+    }
+
+    let prepare_local = |persist, warnings: &mut Vec<String>| -> anyhow::Result<_> {
+        let activation =
+            runtime::session::SessionActivation::new(sessions.clone(), preparation.clone())?;
+        let (startup, model_warning) =
+            activation.prepare_local_startup(session, persist, session_lock)?;
+        if let Some(warning) = model_warning {
+            eprintln!("{warning}");
+        }
+        let (provider, model) = startup.provider_model();
+        if let Some(warning) = cli.startup_warning(&model_catalog, provider, model) {
+            warnings.push(warning);
+        }
+        for warning in runtime::preparation::model_scope_warnings(&cli, &model_catalog, provider) {
+            eprintln!("{warning}");
+        }
+        Ok((activation, startup))
+    };
     match mode {
         LocalMode::Rpc => match rpc::RpcSession::open(sessions.clone(), preparation, models) {
             Ok(mut rpc) => {
@@ -295,24 +295,18 @@ async fn run_local(cli: cli::Cli, startup_dir: PathBuf, mode: LocalMode) -> anyh
             Err(error) => finalize_local(&sessions, mcp_manager, Err(error)).await,
         },
         LocalMode::Print => {
+            let (_, startup) = prepare_local(!cli.no_session, &mut startup_warnings)?;
+            if let Some(manager) = &mcp_manager {
+                manager.start().await;
+            }
             let result = async {
                 let startup_turn = cli::prepare_cli_turn(
                     &cli.message,
                     &startup_dir,
                     phi_sdk::lifecycle::UserPromptSubmitSource::Print,
                 )?;
-                let activation =
-                    runtime::session::SessionActivation::new(sessions.clone(), preparation)?;
-                cli::print::run_print(
-                    activation,
-                    sessions.clone(),
-                    &session,
-                    startup_turn,
-                    !cli.no_session,
-                    session_lock,
-                    startup,
-                )
-                .await
+                let binding = startup.start().await?;
+                cli::print::run_print(&binding, &sessions, startup_turn).await
             }
             .await;
             let result = finalize_local(&sessions, mcp_manager, result).await;
@@ -348,6 +342,8 @@ async fn run_local(cli: cli::Cli, startup_dir: PathBuf, mode: LocalMode) -> anyh
             }
         }
         LocalMode::Interactive => {
+            let (activation, startup) = prepare_local(true, &mut startup_warnings)?;
+            let startup_error = missing_auth_message(startup.provider_model().0);
             let result = async {
                 let startup_turn = cli::prepare_cli_turn(
                     &cli.message,
@@ -363,13 +359,8 @@ async fn run_local(cli: cli::Cli, startup_dir: PathBuf, mode: LocalMode) -> anyh
                     &startup_dir,
                 );
                 let mcp_auth = config::McpAuthDiagnostics::new(&settings);
-                let activation = runtime::session::SessionActivation::new(
-                    sessions.clone(),
-                    preparation.clone(),
-                )?;
-                let binding = activation
-                    .start_from_session(session.clone(), true, session_lock, startup)
-                    .await?;
+                let binding = startup.start().await?;
+                let mut session = binding.session().await;
                 let attachment = runtime::attachment::AgentAttachment::new(
                     &binding,
                     sessions.session_access(binding.instance().id()),

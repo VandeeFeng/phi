@@ -31,6 +31,7 @@ where
     static_context: Vec<Document>,
     temperature: Option<f64>,
     max_tokens: Option<u64>,
+    turn_limit: Option<usize>,
     provider_retry_limit: Duration,
     reasoning: ReasoningSettings,
     thinking_level: Option<String>,
@@ -57,6 +58,7 @@ where
             static_context: Vec::new(),
             temperature: None,
             max_tokens: None,
+            turn_limit: None,
             provider_retry_limit: DEFAULT_PROVIDER_RETRY_LIMIT,
             reasoning: ReasoningSettings::default(),
             thinking_level: None,
@@ -125,6 +127,15 @@ where
             self.provider_retry_limit = Duration::from_millis(milliseconds);
         }
         self
+    }
+
+    pub(crate) fn with_turn_limit(mut self, limit: Option<usize>) -> Self {
+        self.turn_limit = limit;
+        self
+    }
+
+    pub(super) fn turn_limit(&self) -> Option<usize> {
+        self.turn_limit
     }
 
     pub fn max_tokens(mut self, max_tokens: Option<u64>) -> Self {
@@ -354,7 +365,10 @@ impl AnyRuntime {
         map_runtime!(self, |runtime| runtime.directed_delegation(admitted))
     }
 
-    pub fn tool_policy(self, selected: Option<Vec<String>>, excluded: Vec<String>) -> Self {
+    pub(crate) fn delegated_tools(self, definition: &crate::agents::AgentDefinition) -> Self {
+        let selected = definition.tools_policy().map(<[String]>::to_vec);
+        let excluded =
+            crate::extension::delegated_tool_denials(definition.disallowed_tools_policy().to_vec());
         map_runtime!(self, |runtime| runtime.tool_policy(selected, excluded))
     }
 

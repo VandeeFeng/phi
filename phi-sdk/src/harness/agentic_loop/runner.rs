@@ -468,10 +468,10 @@ where
 {
     pub fn new(runtime: AgentRuntime<M>, hooks: &HookRegistry) -> Self {
         Self {
+            max_turns: runtime.turn_limit().unwrap_or(DEFAULT_MAX_TURNS),
             runtime,
             hooks: hooks.clone(),
             interaction_scope: crate::core::event::CoreEventScope::default(),
-            max_turns: DEFAULT_MAX_TURNS,
             tool_policy: Default::default(),
         }
     }
@@ -483,13 +483,6 @@ where
 
     pub(crate) fn tool_policy(mut self, policy: crate::core::turn::TurnToolPolicy) -> Self {
         self.tool_policy = policy;
-        self
-    }
-
-    pub fn max_turns(mut self, max_turns: Option<usize>) -> Self {
-        if let Some(max_turns) = max_turns {
-            self.max_turns = max_turns;
-        }
         self
     }
 

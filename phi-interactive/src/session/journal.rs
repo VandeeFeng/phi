@@ -373,6 +373,7 @@ fn session_from_jsonl(reader: impl BufRead) -> anyhow::Result<Session> {
         task_list_id: metadata.task_list_id,
         agent_kind: metadata.agent_kind,
         definition: metadata.definition,
+        startup_agent: None,
         alias: metadata.alias,
         sidechain: metadata.sidechain,
         children: metadata.children,
@@ -851,6 +852,26 @@ mod tests {
             serde_json::to_value(&reopened.transcript).unwrap()
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn agent_stays_out_of_journal() {
+        let mut session = crate::session::new("local", "test", 128_000, Path::new("/tmp"));
+        let prompt = "Private role instructions.";
+        session.startup_agent = Some(std::sync::Arc::new(phi_sdk::agents::AgentDefinition::new(
+            "reviewer",
+            "Review changes",
+            prompt,
+        )));
+
+        let mut bytes = Vec::new();
+        write_checkpoint(&mut bytes, &session, &session.transcript).unwrap();
+        let saved = std::str::from_utf8(&bytes).unwrap();
+        assert!(!saved.contains("reviewer"));
+        assert!(!saved.contains(prompt));
+        let reopened = session_from_jsonl(Cursor::new(bytes)).unwrap();
+        assert!(reopened.startup_agent.is_none());
+        assert_eq!(reopened.model, "test");
     }
 
     #[test]

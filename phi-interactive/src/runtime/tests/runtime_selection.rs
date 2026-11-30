@@ -160,6 +160,13 @@ async fn temporary_thinking_and_model_selection_record_actual_switch_snapshots()
         .unwrap(),
     );
     configuration.settings.default_thinking_level = Some("low".into());
+    configuration.settings.no_tools = Some(false);
+    configuration.settings.switches = Some(vec![crate::config::SwitchConfig {
+        name: "review".into(),
+        model: Some("test".into()),
+        mode: Some("plan".into()),
+        ..Default::default()
+    }]);
     configuration.settings.memory = Some(phi_sdk::extension::memory::MemoryConfig {
         enabled: false,
         ..Default::default()
@@ -177,6 +184,11 @@ async fn temporary_thinking_and_model_selection_record_actual_switch_snapshots()
     let mut session =
         crate::session::new("local", "test", 128_000, &std::env::current_dir().unwrap());
     session.working_dir = root.to_string_lossy().into();
+    const ROLE_PROMPT: &str = "Review changes without editing.";
+    session.startup_agent = Some(Arc::new(
+        phi_sdk::agents::AgentDefinition::new("reviewer", "Review changes", ROLE_PROMPT)
+            .tools(["Read"]),
+    ));
     let agent = SessionActivation::new(
         test_runtime.sessions.clone(),
         test_runtime.preparation.clone(),
@@ -234,7 +246,14 @@ async fn temporary_thinking_and_model_selection_record_actual_switch_snapshots()
         (2, "test", ThinkingLevel::Low),
     ] {
         let before = agent.session().await;
-        if index != 0 {
+        if index == 0 {
+            attachment
+                .configure_runtime(RuntimeSelection::Switch {
+                    name: "review".into(),
+                })
+                .await
+                .unwrap();
+        } else {
             attachment
                 .configure_runtime(RuntimeSelection::Model {
                     selection: format!("model:local:{model}"),
@@ -247,7 +266,7 @@ async fn temporary_thinking_and_model_selection_record_actual_switch_snapshots()
                 .unwrap();
         }
         let selected = agent.recovery().await.unwrap();
-        assert_eq!(selected.session.current_switch, "default");
+        assert_eq!(selected.session.current_switch, "review");
         assert_eq!(selected.session.model, model);
         assert_eq!(
             selected.declarations.capabilities.thinking_level.as_deref(),
@@ -290,6 +309,20 @@ async fn temporary_thinking_and_model_selection_record_actual_switch_snapshots()
                 .unwrap()
                 .unwrap();
         assert_eq!(request["model"], model);
+        if index == 1 {
+            let system = request["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|message| message["role"] == "system")
+                .unwrap();
+            let system = system["content"][0]["text"].as_str().unwrap();
+            assert!(system.starts_with(ROLE_PROMPT));
+            assert!(system.contains("Plan mode is active."));
+            let tools = request["tools"].as_array().unwrap();
+            assert_eq!(tools.len(), 1);
+            assert_eq!(tools[0]["function"]["name"], "Read");
+        }
         assert!(
             attachment
                 .configure_runtime(RuntimeSelection::ThinkingLevel {
@@ -328,7 +361,7 @@ async fn temporary_thinking_and_model_selection_record_actual_switch_snapshots()
             .iter()
             .find(|record| &record.id == snapshot_id)
             .unwrap();
-        assert_eq!(record.switch.name, "default");
+        assert_eq!(record.switch.name, "review");
         assert_eq!(record.switch.model, model);
         assert_eq!(
             record.switch.thinking_level.as_deref(),
@@ -336,7 +369,7 @@ async fn temporary_thinking_and_model_selection_record_actual_switch_snapshots()
         );
         assert_eq!(
             snapshot_id.as_str(),
-            if index == 1 { "default-2" } else { "default-1" }
+            if index == 1 { "review-2" } else { "review-1" }
         );
     }
     provider.await.unwrap();
@@ -766,7 +799,7 @@ async fn selections_keep_loaded_switch_definitions() {
         .unwrap();
     std::fs::create_dir_all(root.join(".phi")).unwrap();
     std::fs::write(root.join(".phi/settings.json"), serde_json::to_vec(&serde_json::json!({
-        "switches":[{"name":"review","alias":"unloaded","thinking_level":"high","mode":"plan","prompt":"new prompt"}]
+        "switches":[{"name":"review","alias":"unloaded","thinkingLevel":"high","mode":"plan","prompt":"new prompt"}]
     })).unwrap()).unwrap();
     let access = test_runtime.sessions.session_access(agent.instance().id());
     let model = Box::pin(test_runtime.preparation.configure_runtime(

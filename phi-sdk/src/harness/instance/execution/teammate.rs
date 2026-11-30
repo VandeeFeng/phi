@@ -176,12 +176,11 @@ impl AgentInstanceState {
         };
         let access = scope.access()?;
         let tasks = access.teammate_tasks(self.generation.hooks.clone())?;
-        let runtime = self.generation.runtime.clone().tool_policy(
-            agent.definition.tools_policy().map(<[String]>::to_vec),
-            crate::extension::delegated_tool_denials(
-                agent.definition.disallowed_tools_policy().to_vec(),
-            ),
-        );
+        let runtime = self
+            .generation
+            .runtime
+            .clone()
+            .delegated_tools(&agent.definition);
         let permission = runtime
             .is_tool_available(crate::agent::tools::task::TASK_TOOL_NAME)
             .then(|| self.generation.resources.permission().clone());

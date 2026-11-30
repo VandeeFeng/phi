@@ -7,6 +7,164 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
 #[tokio::test]
+async fn instance_definition_is_local() {
+    use crate::agents::{AgentDefinition, AgentValidationReason};
+    use crate::config::AgentMode;
+    use crate::harness::instance::builder::AgentInstanceBuildError;
+    use crate::hooks::Hook;
+    use crate::lifecycle::BuildSystemPromptOutcome;
+
+    let root =
+        std::path::Path::new("/tmp").join(format!("phi-definition-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (requests, mut received) = mpsc::unbounded_channel();
+    const AGENT_NAME: &str = "reviewer";
+    const ROLE_PROMPT: &str = "Specialized root prompt.";
+    const CATALOG_PROMPT: &str = "Delegated reviewer prompt.";
+    let server = tokio::spawn(mock_provider(listener, requests, |request| {
+        if !system_text(request).starts_with(ROLE_PROMPT) {
+            return json!({"id":"completion", "model":"test", "choices":[{"delta":{"content":"done"}, "finish_reason":"stop"}]});
+        }
+        json!({"id":"completion", "model":"test", "choices":[{"delta":{"tool_calls":[
+            {"index":0, "id":"call_read", "type":"function", "function":{
+                "name":"Read", "arguments":"{\"path\":\"models.json\"}"}}
+        ]}, "finish_reason":"tool_calls"}]})
+    }));
+    let base = instance_for_provider(&root, address, false).await;
+    let mut context = crate::context::load(true);
+    context.append_agent_instructions("Project instructions.");
+    let hook = Hook::build_system_prompt(|event| async move {
+        if event.system_prompt.starts_with(ROLE_PROMPT) {
+            let (_, summary) = event.system_prompt.split_once("<available_tools>").unwrap();
+            let (summary, _) = summary.split_once("</available_tools>").unwrap();
+            assert_eq!(summary.trim(), "- Read: Read file contents");
+        }
+        Ok(BuildSystemPromptOutcome {
+            system_prompt: format!("{}\nPrompt hook ran.", event.system_prompt),
+        })
+    });
+    let definition = AgentDefinition::new(
+        AGENT_NAME, "Inspect code",
+        concat!("Specialized root prompt.", "\n<available_tools>{{AVAILABLE_TOOLS}}</available_tools>\n<tool_guidelines>{{TOOL_GUIDELINES}}</tool_guidelines>"),
+    )
+    .model("child")
+    .tools(["Read", "Write", "Grep"])
+    .max_turns(1);
+    let phi = crate::Phi::builder()
+        .model(base.phi.model().clone())
+        .runtime_config(base.phi.cfg.clone())
+        .context(context)
+        .hooks([hook])
+        .agent(AgentDefinition::new(
+            AGENT_NAME,
+            "Review code",
+            CATALOG_PROMPT,
+        ))
+        .build()
+        .unwrap()
+        .with_runtime_services(base.phi.runtime_services.clone());
+    let builder = || {
+        phi.agent_instance_builder()
+            .working_dir(root.to_path_buf())
+            .agent_mode(AgentMode::Plan)
+            .tools(["read", "Write", "Grep", "Glob"])
+            .disallowed_tools(["Grep"])
+    };
+    let invalid = builder()
+        .definition(definition.clone().max_turns(0))
+        .build()
+        .await;
+    assert!(
+        matches!(invalid, Err(AgentInstanceBuildError::InvalidAgent {
+        name, reason: AgentValidationReason::ZeroMaxTurns
+    }) if name == AGENT_NAME)
+    );
+
+    let candidate = builder().definition(definition).build().await.unwrap();
+    let instance = base.manager.register_agent(candidate).unwrap();
+    let prompt = TurnPrompt {
+        prompt: "inspect".into(),
+        source: UserPromptSubmitSource::Sdk,
+        injected_context: Vec::new(),
+        images: Vec::new(),
+        tool_policy: Default::default(),
+    };
+    instance.submit(prompt.clone()).await.unwrap();
+    let request = tokio::time::timeout(Duration::from_secs(5), received.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(request["model"], "test");
+    let tools = request["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["function"]["name"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(tools, ["Read"]);
+    let system = system_text(&request);
+    assert!(system.starts_with(ROLE_PROMPT));
+    assert!(!system.contains("expert coding assistant"));
+    for expected in [
+        "Plan mode is active.",
+        "Project instructions.",
+        "Current date:",
+        &format!("Current working directory: {}", root.display()),
+        "- Read: Read file contents",
+        "Use Read to examine files before editing.",
+        "Prompt hook ran.",
+    ] {
+        assert!(
+            system.contains(expected),
+            "missing {expected:?} in {system}"
+        );
+    }
+    let view = tokio::time::timeout(Duration::from_secs(5), instance.wait_for_quiescence(None))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        view.snapshot.latest_error.unwrap().kind,
+        crate::PhiFailureKind::MaxTurns
+    );
+    assert!(received.try_recv().is_err());
+
+    let plain = base
+        .manager
+        .register_agent(builder().build().await.unwrap())
+        .unwrap();
+    plain.submit(prompt).await.unwrap();
+    let request = tokio::time::timeout(Duration::from_secs(5), received.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let system = system_text(&request);
+    assert!(!system.contains(ROLE_PROMPT));
+    assert!(!system.contains(CATALOG_PROMPT));
+    assert_eq!(
+        phi.agents().get(AGENT_NAME).unwrap().prompt(),
+        CATALOG_PROMPT
+    );
+    assert!(
+        request["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["function"]["name"] == "Glob")
+    );
+    tokio::time::timeout(Duration::from_secs(5), plain.wait_for_quiescence(None))
+        .await
+        .unwrap()
+        .unwrap();
+
+    base.manager.shutdown().await.unwrap();
+    server.abort();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn system_prompt_waits_for_session_start_readiness() {
     use crate::hooks::{Hook, SessionStartMode};
     use crate::lifecycle::{BuildSystemPromptOutcome, SessionStartReason};

@@ -8,7 +8,7 @@ Phi 借鉴了 [Claude Code](https://github.com/anthropics/claude-code) 和 [pi](
 
 Phi 最初的想法很简单：每个人都应该有一套属于自己的 Agent 框架和起步工具。它不打算像 Claude Code/Pi 那样全能，而是提供一个可以自由扩展的基础，专注于自己的个性化需求。
 
-Phi 的 70% 代码由 AI 生成，它是我学习和构建 agent 的一个实验，它仍然有一些细小问题或 bug。经过大半年的日常使用和自迭代, it just works！(Linux only)
+Phi 的 70% 代码由 AI 生成，它是我学习和构建 agent 的一个实验，它仍然有一些细小问题或 bug。经过大半年的日常使用和自迭代, it just works！（Best on Linux.）
 
 ## 核心能力
 
@@ -111,7 +111,7 @@ Switch 将服务商、模型、思考级别、模式及可选的提示词覆盖�
       "alias": "f",
       "provider": "anthropic",
       "model": "your-fast-model-id",
-      "thinking_level": "low",
+      "thinkingLevel": "low",
       "mode": "default"
     },
     {
@@ -224,7 +224,7 @@ Switch 将服务商、模型、思考级别、模式及可选的提示词覆盖�
       "alias": "r",
       "provider": "anthropic",
       "model": "your-model-id",
-      "thinking_level": "medium", // 预设中的此字段使用 snake_case。
+      "thinkingLevel": "medium",
       "mode": "plan", // 阻止直接调用 Write/Edit，而非所有可能的写入。
       "prompt": "先审查改动，再提出编辑建议。"
     }

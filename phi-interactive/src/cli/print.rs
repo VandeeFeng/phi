@@ -10,24 +10,10 @@ use phi_sdk::turn::{SubmissionDisposition, TurnPrompt};
 use phi_sdk::agent_instance::AgentInstanceEvent;
 
 use crate::runtime::session::AgentSession;
+#[cfg(test)]
 use crate::session;
 
 pub(crate) async fn run_print(
-    workflows: crate::runtime::session::SessionActivation,
-    sessions: Arc<crate::runtime::SessionBindings>,
-    session: &session::Session,
-    prompt: TurnPrompt,
-    persist: bool,
-    lock: Option<session::storage::SessionLock>,
-    startup: Option<crate::runtime::preparation::StartupSelection>,
-) -> anyhow::Result<String> {
-    let agent = workflows
-        .start_from_session(session.clone(), persist, lock, startup)
-        .await?;
-    query_text(&agent, &sessions, prompt).await
-}
-
-async fn query_text(
     agent: &Arc<AgentSession>,
     sessions: &crate::runtime::SessionBindings,
     prompt: TurnPrompt,
@@ -269,7 +255,7 @@ mod tests {
                 .await
                 .unwrap();
         let mut events = agent_session.instance().subscribe();
-        let mut query = Box::pin(query_text(
+        let mut query = Box::pin(run_print(
             &agent_session,
             &sessions,
             TurnPrompt {

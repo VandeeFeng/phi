@@ -132,7 +132,7 @@ async fn codemode_reload_accepts_valid_config_and_preserves_generation_on_error(
     assert_ne!(agent.snapshot().await.runtime_generation_id, excluded);
     std::fs::write(
         &settings,
-        r#"{"codemode":{"enabled":false},"defaultThinkingLevel":"medium","switches":[{"name":"default","thinking_level":"high"}]}"#,
+        r#"{"codemode":{"enabled":false},"defaultThinkingLevel":"medium","switches":[{"name":"default","thinkingLevel":"high"}]}"#,
     ).unwrap();
     Box::pin(test_runtime.preparation.reload_resources(&access))
         .await

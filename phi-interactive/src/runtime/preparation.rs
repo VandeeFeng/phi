@@ -113,21 +113,54 @@ pub(crate) struct ModelChoices {
     configuration: Arc<RuntimeConfiguration>,
 }
 
-pub(crate) struct StartupSelection(EffectiveSwitch);
+pub(super) struct StartupSelection {
+    runtime: EffectiveSwitch,
+    context: Option<ContextFiles>,
+}
 
-pub(crate) fn resolve_startup(
+pub(super) enum StartupSession {
+    New,
+    Restored,
+}
+
+fn resolve_startup(
     cli: &Cli,
     settings: &Settings,
     session: &mut Session,
     catalog: &ModelCatalog,
+    startup_session: StartupSession,
 ) -> anyhow::Result<(StartupSelection, Option<String>)> {
     let (mut runtime, warning) =
         EffectiveSwitch::startup(settings, cli).with_cli_model(cli, settings, catalog, None)?;
-    if session.entries.is_empty() {
+    let (agent, context) = if let Some(name) = cli.agent.as_deref() {
+        let context = load_context(cli, settings, session.working_dir.as_ref());
+        let definition = super::assembly::require_agent(&context, name)?;
+        (Some(Arc::new(definition.clone())), Some(context))
+    } else {
+        (None, None)
+    };
+    if cli.model.is_none()
+        && let Some(model) = agent.as_ref().and_then(|agent| agent.model_override())
+    {
+        runtime.model = model.to_owned();
+    } else if matches!(startup_session, StartupSession::New) {
         runtime = runtime.with_model_scope(cli, catalog);
     }
     runtime.apply_validated(session, settings, catalog)?;
-    Ok((StartupSelection(runtime), warning))
+    session.startup_agent = agent;
+    Ok((StartupSelection { runtime, context }, warning))
+}
+
+fn load_context(cli: &Cli, settings: &Settings, working_dir: &std::path::Path) -> ContextFiles {
+    phi_sdk::context::load_with_options_for(
+        cli.resolve_no_context_files(settings),
+        Some(crate::config::settings::global_agents_path()),
+        crate::resources::resource_roots_for(working_dir, "agents")
+            .into_iter()
+            .map(|(_, path)| path)
+            .collect(),
+        working_dir,
+    )
 }
 
 impl EffectiveSwitch {
@@ -477,7 +510,17 @@ impl ConfigurationGeneration {
         session: &'a Session,
         runtime: &EffectiveSwitch,
     ) -> RuntimeBuildOptions<'a> {
+        self.build_options(session, runtime, None)
+    }
+
+    fn build_options<'a>(
+        &'a self,
+        session: &'a Session,
+        runtime: &EffectiveSwitch,
+        context: Option<ContextFiles>,
+    ) -> RuntimeBuildOptions<'a> {
         let mut instance = AgentInstanceBuildOptions::from_session(session);
+        instance.check_startup_agent = context.is_some();
         instance.settings_manager = Some(self.settings_manager.clone());
         instance.resource_settings = Some(Arc::new(self.settings.clone()));
         instance.resource_policy = self.resource_policy.clone();
@@ -490,24 +533,14 @@ impl ConfigurationGeneration {
                 provider: &session.provider,
                 model: &session.model,
                 runtime_cfg: runtime.runtime_config(&self.settings, &self.model_catalog),
-                context: self.context_for(std::path::Path::new(session.working_dir.as_str())),
+                context: context.unwrap_or_else(|| {
+                    load_context(&self.cli, &self.settings, session.working_dir.as_ref())
+                }),
                 agent_options: super::AgentBuildOptions::from_cli(&self.cli, &self.settings),
                 hooks: self.hooks.clone(),
             },
             instance,
         }
-    }
-
-    fn context_for(&self, working_dir: &std::path::Path) -> ContextFiles {
-        phi_sdk::context::load_with_options_for(
-            self.cli.resolve_no_context_files(&self.settings),
-            Some(crate::config::settings::global_agents_path()),
-            crate::resources::resource_roots_for(working_dir, "agents")
-                .into_iter()
-                .map(|(_, path)| path)
-                .collect(),
-            working_dir,
-        )
     }
 }
 
@@ -1380,6 +1413,21 @@ impl RuntimeConfiguration {
         Ok((session, prepared))
     }
 
+    pub(super) fn resolve_local_startup(
+        &self,
+        session: &mut Session,
+        startup_session: StartupSession,
+    ) -> anyhow::Result<(StartupSelection, Option<String>)> {
+        let policy = self.snapshot();
+        resolve_startup(
+            &policy.cli,
+            &policy.settings,
+            session,
+            &policy.model_catalog,
+            startup_session,
+        )
+    }
+
     pub(super) async fn prepare_initial_runtime(
         &self,
         preparation: &RuntimePreparation,
@@ -1389,8 +1437,10 @@ impl RuntimeConfiguration {
         let policy = self
             .snapshot()
             .bind_settings(std::path::Path::new(&session.working_dir))?;
-        let options = match &startup {
-            Some(StartupSelection(runtime)) => policy.build_options_for(session, runtime),
+        let options = match startup {
+            Some(StartupSelection { runtime, context }) => {
+                policy.build_options(session, &runtime, context)
+            }
             None => policy.initial_build_options(session)?,
         };
         ensure_master_session(session)?;
@@ -1463,7 +1513,17 @@ impl ResumeRuntime {
         policy.model_catalog = seed.runtime.model_catalog();
         runtime.apply_validated(target, &policy.settings, &policy.model_catalog)?;
         let mut options = policy.build_options_for(target, &runtime);
-        options.phi.runtime_cfg.custom_providers = accepted_config.custom_providers;
+        let config = &mut options.phi.runtime_cfg;
+        config.custom_providers = accepted_config.custom_providers;
+        let effort = accepted_config
+            .openai_reasoning
+            .and_then(|reasoning| reasoning.effort);
+        if config.openai_reasoning.is_some() || effort.is_some() {
+            config
+                .openai_reasoning
+                .get_or_insert_with(Default::default)
+                .effort = effort;
+        }
         preparation.prepare(options).await
     }
 }
@@ -2084,73 +2144,145 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn startup_uses_current_default_without_reinterpreting_history() {
+    fn startup_agent_precedence() {
         let (root, policy, _) = session_test_runtime();
-        let mut configuration = policy.configuration.snapshot();
-        configuration.settings.switches = Some(vec![crate::config::SwitchConfig {
-            name: "default".into(),
-            thinking_level: Some("low".into()),
-            prompt: Some("current instructions".into()),
-            ..Default::default()
-        }]);
-        let mut session = crate::session::new(
-            "retired-provider",
-            "retired-model",
-            128_000,
-            &std::env::current_dir().unwrap(),
+        let config = policy.configuration.snapshot();
+        let agents = root.join(".phi/agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::write(
+            agents.join("reviewer.md"),
+            "---\nname: reviewer\ndescription: Reviews changes\nmodel: test\n---\nReview only.",
+        )
+        .unwrap();
+        let mut settings = config.settings.clone();
+        settings.default_model = Some("not-in-catalog".into());
+        let mut session = crate::session::new("local", "unused", 128_000, &root);
+        let cli = Cli::parse_from(["phi", "--agent", "reviewer"]);
+        let (startup, _) = resolve_startup(
+            &cli,
+            &settings,
+            &mut session,
+            &config.model_catalog,
+            StartupSession::New,
+        )
+        .unwrap();
+        assert_eq!(
+            (session.provider.as_str(), session.model.as_str()),
+            ("local", "test")
         );
-        session.current_switch = "deleted-switch".into();
-        session
-            .transcript
-            .switch_snapshots
-            .push(phi_sdk::transcript::SwitchSnapshotRecord {
-                id: "deleted-switch-1".into(),
-                switch: phi_sdk::transcript::SwitchSnapshot {
-                    name: "deleted-switch".into(),
-                    provider: "retired-provider".into(),
-                    model: "retired-model".into(),
-                    thinking_level: Some("high".into()),
-                    mode: "plan".into(),
-                    prompt: Some("historical instructions".into()),
-                },
-            });
-        session.transcript.append_user_message("historical request");
-        session
-            .transcript
-            .append_entry(crate::session::TranscriptEntryKind::Message {
-                message: crate::session::AgentMessage::Assistant {
-                    execution: Default::default(),
-                    turn_id: None,
-                    content: Vec::new(),
-                    provider: "retired-provider".into(),
-                    api: None,
-                    model: "retired-model".into(),
-                    switch: Some("deleted-switch-1".into()),
-                    usage: Default::default(),
-                    stop_reason: "stop".into(),
-                    error_message: None,
-                },
-            });
-        let history = serde_json::to_value(&session.transcript).unwrap();
-        for cli in [
-            Cli::parse_from(["phi"]),
-            Cli::parse_from(["phi", "--provider", "local", "--model", "test"]),
+        assert_eq!(session.startup_agent.as_ref().unwrap().name(), "reviewer");
+
+        std::fs::write(
+            agents.join("reviewer.md"),
+            "---\nname: reviewer\ndescription: Reviews changes\nmodel: not-in-catalog\n---\nReview only.",
+        )
+        .unwrap();
+        let options = config.build_options(&session, &startup.runtime, startup.context);
+        assert_eq!(
+            options
+                .phi
+                .context
+                .agent_definition("reviewer")
+                .unwrap()
+                .model_override(),
+            Some("test")
+        );
+        std::fs::write(
+            agents.join("invalid.md"),
+            "---
+name: invalid
+description: Invalid tool example
+tools: [MCP]
+---
+Inspect.",
+        )
+        .unwrap();
+        for (name, expected) in [
+            ("reviewer", "unknown model local/not-in-catalog"),
+            ("missing-startup-agent", "unknown or invalid agent"),
+            ("invalid", "MCP tools must be configured in MCP settings"),
         ] {
-            let (runtime, _) = resolve_startup(
+            let cli = Cli::parse_from(["phi", "--agent", name]);
+            let error = resolve_startup(
                 &cli,
-                &configuration.settings,
+                &settings,
                 &mut session,
-                &configuration.model_catalog,
+                &config.model_catalog,
+                StartupSession::New,
             )
+            .err()
             .unwrap();
-            assert_eq!(session.current_switch, "default");
-            assert_eq!(session.provider, "local");
+            let message = error.to_string();
+            assert!(message.contains(expected), "{message}");
+            if name == "invalid" {
+                for detail in ["invalid.md", "tools", "line"] {
+                    assert!(message.contains(detail), "{message}");
+                }
+            }
             assert_eq!(session.model, "test");
-            assert_eq!(runtime.0.thinking_level.as_deref(), Some("low"));
-            assert_eq!(runtime.0.prompt.as_deref(), Some("current instructions"));
-            assert_eq!(serde_json::to_value(&session.transcript).unwrap(), history);
+            assert_eq!(
+                session.startup_agent.as_ref().unwrap().model_override(),
+                Some("test")
+            );
         }
+        let explicit = Cli::parse_from(["phi", "--agent", "reviewer", "--model", "local/test"]);
+        resolve_startup(
+            &explicit,
+            &settings,
+            &mut session,
+            &config.model_catalog,
+            StartupSession::New,
+        )
+        .unwrap();
+        assert_eq!(session.model, "test");
+        assert_eq!(
+            session.startup_agent.as_ref().unwrap().model_override(),
+            Some("not-in-catalog")
+        );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn startup_model_scope_applies_only_to_new_sessions() {
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let models = root.path().join("models.json");
+        std::fs::write(
+            &models,
+            br#"{"providers":{"local":{"api":"openai-completions","baseUrl":"http://localhost/v1","models":{"startup":{},"scoped":{}}}}}"#,
+        )
+        .unwrap();
+        let catalog = ModelCatalog::load(phi_sdk::models::ModelCatalogOptions {
+            store_path: root.path().join("store.json"),
+            user_paths: vec![models],
+            offline: true,
+        })
+        .unwrap();
+        let settings = Settings {
+            default_provider: Some("local".into()),
+            default_model: Some("startup".into()),
+            ..Default::default()
+        };
+        let cli = Cli::parse_from(["phi", "--models", "local/scoped"]);
+        let mut saved = SessionManager::create("local", "startup", 128_000, root.path());
+        saved
+            .workflow_run_ids
+            .push(uuid::Uuid::new_v4().to_string().parse().unwrap());
+        crate::session::storage::save_session(&saved).unwrap();
+        let (mut restored, _lock) =
+            SessionManager::open(crate::runtime::SavedSessionLocator::Id(&saved.id)).unwrap();
+        assert!(restored.entries.is_empty());
+        resolve_startup(
+            &cli,
+            &settings,
+            &mut restored,
+            &catalog,
+            StartupSession::Restored,
+        )
+        .unwrap();
+        assert_eq!(restored.model, "startup");
+        let mut fresh = SessionManager::create("local", "startup", 128_000, root.path());
+        resolve_startup(&cli, &settings, &mut fresh, &catalog, StartupSession::New).unwrap();
+        assert_eq!(fresh.model, "scoped");
     }
 
     #[test]
@@ -2243,11 +2375,12 @@ pub(crate) mod tests {
                     &configuration.settings,
                     &mut session,
                     &configuration.model_catalog,
+                    StartupSession::New,
                 )
                 .unwrap();
                 assert_eq!(session.model, "test", "{args:?}");
                 assert!(session.entries.is_empty(), "{args:?}");
-                let options = configuration.build_options_for(&session, &resolved.0);
+                let options = configuration.build_options_for(&session, &resolved.runtime);
                 assert_eq!(
                     options.phi.runtime_cfg.default_thinking_level.as_deref(),
                     Some(expected_thinking),
@@ -2324,9 +2457,10 @@ pub(crate) mod tests {
                     &configuration.settings,
                     &mut session,
                     &configuration.model_catalog,
+                    StartupSession::New,
                 )
                 .unwrap();
-                assert_eq!(startup.0.thinking_level.as_deref(), Some("low"));
+                assert_eq!(startup.runtime.thinking_level.as_deref(), Some("low"));
                 let selected =
                     EffectiveSwitch::for_session_switch(&session, &configuration.settings)
                         .select(
@@ -2455,7 +2589,8 @@ pub(crate) mod tests {
                     &configuration.cli,
                     &configuration.settings,
                     &mut session,
-                    &configuration.model_catalog
+                    &configuration.model_catalog,
+                    StartupSession::New,
                 )
                 .is_err()
             );

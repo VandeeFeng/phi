@@ -790,7 +790,7 @@ async fn runtime_changes_respect_refresh_boundaries() {
     let mut saved = agent.recovery().await.unwrap().session;
     saved.transcript.id = uuid::Uuid::new_v4().to_string().into();
     crate::session::storage::save_session(&saved).unwrap();
-    std::fs::write(&path, r#"{"defaultProvider":"local","defaultModel":"test","temperature":0.75,"switches":[{"name":"default","model":"test","thinking_level":"high"}]}"#).unwrap();
+    std::fs::write(&path, r#"{"defaultProvider":"local","defaultModel":"test","temperature":0.75,"switches":[{"name":"default","model":"test","thinkingLevel":"high"}]}"#).unwrap();
     std::fs::write(
         &extension,
         "register_command('reloaded', {handler = function() end})",

@@ -398,7 +398,7 @@ for line in sys.stdin:
             seeded.provider_ids(),
             seeded.diagnostics()
         );
-        std::fs::write(fixture.root.join(".phi/settings.json"), r#"{"defaultProvider":"local","defaultModel":"test","permission":{"bash":"ask"},"switches":[{"name":"default","thinking_level":"high"}]}"#).unwrap();
+        std::fs::write(fixture.root.join(".phi/settings.json"), r#"{"defaultProvider":"local","defaultModel":"test","permission":{"bash":"ask"},"switches":[{"name":"default","thinkingLevel":"high"}]}"#).unwrap();
         std::fs::write(config.join("mcp.json"), serde_json::to_vec(&serde_json::json!({"mcpServers":{"fixture":{"command":"python3","args":[fixture.root.join("mcp.py"),fixture.root.join("schema.json")],"exposure":"direct"}}})).unwrap()).unwrap();
     }
 

@@ -324,6 +324,7 @@ impl<'a> AgentInstanceBuilder<'a> {
         validation: Result<(), AgentInstanceBuildError>,
     ) -> Result<AgentInstanceCandidate, AgentInstanceBuildError> {
         validation?;
+        let definition = self.definition.as_deref();
         let transcript = self.transcript.unwrap_or_else(Transcript::new);
         let working_dir = match self.working_dir {
             Some(path) => path,
@@ -355,6 +356,13 @@ impl<'a> AgentInstanceBuilder<'a> {
                     .map_err(|source| AgentInstanceBuildError::Runtime {
                         source: source.into(),
                     })?;
+                if let Some(definition) = definition {
+                    definition
+                        .validate_mcp_tools(&contracts)
+                        .map_err(|source| AgentInstanceBuildError::Runtime {
+                            source: source.into(),
+                        })?;
+                }
                 phi.runtime_services = phi.runtime_services.clone().mcp_manager(snapshot);
             }
             phi
@@ -383,6 +391,7 @@ impl<'a> AgentInstanceBuilder<'a> {
                 &resources,
                 &client,
                 &self.options,
+                definition,
                 &runtime_cfg,
                 &session.services,
                 elicitation_tx,
@@ -498,6 +507,7 @@ async fn build_runtime(
     resources: &crate::factory::AgentRuntimeResources,
     client: &AnyClient,
     query_options: &AgentInstanceOptions,
+    definition: Option<&AgentDefinition>,
     runtime_cfg: &crate::config::RuntimeConfig,
     session: &RuntimeSessionServices,
     elicitation_tx: Option<crate::core::interaction::McpElicitationSender>,
@@ -546,29 +556,31 @@ async fn build_runtime(
                 .with_sandbox(sandbox.clone())
                 .with_interaction_sender(elicitation_tx)
         });
+    let mut tool_policy = query_options.tool_policy.clone();
+    if let Some(definition) = definition {
+        definition.restrict_tools(&mut tool_policy);
+    }
     let mut runtime = provider::build_runtime(
         resolved_model,
-        &options,
-        runtime_cfg,
-        &phi.context,
-        &session.working_dir,
-        Some(resources.permission().clone()),
-        sandbox,
-        resources.extensions().as_ref(),
-        &phi.tool_declarations,
-        mcp_manager.as_ref(),
+        crate::agent::builder::RuntimeBuildContext {
+            definition,
+            tool_policy,
+            options: &options,
+            cfg: runtime_cfg,
+            context: &phi.context,
+            working_dir: &session.working_dir,
+            permission: Some(resources.permission().clone()),
+            sandbox,
+            extensions: resources.extensions().as_ref(),
+            tool_declarations: &phi.tool_declarations,
+            mcp_manager: mcp_manager.as_ref(),
+        },
     )
     .await
     .map_err(|source| AgentInstanceBuildError::Runtime { source })?;
 
     if let Some(system_prompt) = &query_options.system_prompt {
         runtime = runtime.append_system_prompt(system_prompt);
-    }
-    if query_options.tool_policy.is_restricted() {
-        runtime = runtime.tool_policy(
-            query_options.tool_policy.allowed.clone(),
-            query_options.tool_policy.disallowed.clone(),
-        );
     }
     runtime = runtime.defer_system_prompt(&resources.hooks, &session.working_dir);
     Ok((

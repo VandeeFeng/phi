@@ -315,11 +315,13 @@ impl PhiBuilder {
         self
     }
 
+    /// Registers a named definition for delegation without specializing any instance.
     pub fn agent(mut self, definition: crate::agent::custom::AgentDefinition) -> Self {
         self.agent_definitions.push(definition);
         self
     }
 
+    /// Registers named definitions for delegation without specializing any instance.
     pub fn agents(
         mut self,
         definitions: impl IntoIterator<Item = crate::agent::custom::AgentDefinition>,

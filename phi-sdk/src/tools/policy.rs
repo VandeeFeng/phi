@@ -366,6 +366,38 @@ mod policy_tests {
     }
 
     #[test]
+    fn composed_policy_intersects() {
+        let sets = [
+            None,
+            Some(Vec::new()),
+            Some(vec!["read".into()]),
+            Some(vec!["Glob".into()]),
+            Some(vec!["Read".into(), "Glob".into()]),
+        ];
+        let instance_denials = vec!["Glob".into()];
+        let agent_denials = vec!["grep".into()];
+        for instance in &sets {
+            for agent in &sets {
+                let left = ToolSelection::new(instance.as_deref(), &instance_denials);
+                let right = ToolSelection::new(agent.as_deref(), &agent_denials);
+                let mut policy = ToolPolicy {
+                    allowed: instance.clone(),
+                    disallowed: instance_denials.clone(),
+                };
+                policy.restrict(agent.as_deref(), &agent_denials);
+                let combined = ToolSelection::new(policy.allowed.as_deref(), &policy.disallowed);
+                for name in ["Read", "Glob", "Grep", "Write"] {
+                    let contains = |names: &HashSet<String>| names.contains(name);
+                    assert_eq!(
+                        combined.allows(contains),
+                        left.allows(contains) && right.allows(contains)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn runtime_patterns_match_entire_tool_name() {
         for (pattern, name, expected) in [
             ("*", "Bash", true),
@@ -477,6 +509,19 @@ pub struct ToolPolicy {
 }
 
 impl ToolPolicy {
+    pub(crate) fn restrict(&mut self, allowed: Option<&[String]>, disallowed: &[String]) {
+        if let Some(allowed) = allowed {
+            match &mut self.allowed {
+                Some(current) => {
+                    let allowed: HashSet<_> = allowed.iter().map(canonical_tool_name).collect();
+                    current.retain(|name| allowed.contains(&canonical_tool_name(name)));
+                }
+                None => self.allowed = Some(allowed.to_vec()),
+            }
+        }
+        self.disallowed.extend_from_slice(disallowed);
+    }
+
     pub fn is_restricted(&self) -> bool {
         self.allowed.is_some() || !self.disallowed.is_empty()
     }

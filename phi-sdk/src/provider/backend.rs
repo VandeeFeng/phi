@@ -7,13 +7,9 @@ use super::{
 use crate::agent::options::AgentOptions;
 use crate::agent::{builder, options as prompt};
 use crate::config::{CustomProviderConfig, RuntimeConfig};
-use crate::context::ContextFiles;
-use crate::extension::mcp::McpClientManager;
 use crate::harness::agentic_loop::AgentRuntime;
 use crate::messages::{GenerationSettings, MessageError, MessageErrorKind, MessageRequest};
 use crate::models::{ModelDescriptor, ModelInput};
-use crate::permission::runtime::PermissionRuntime;
-use crate::sandbox::Sandbox;
 use rig::completion::Message;
 use rig::driver::DynModel;
 use rig::error::ProviderError as CompletionError;
@@ -525,41 +521,33 @@ pub(crate) fn build_client(
 
 pub(crate) async fn build_runtime(
     model: ResolvedModel,
-    options: &AgentOptions,
-    cfg: &RuntimeConfig,
-    context: &ContextFiles,
-    working_dir: &std::path::Path,
-    permission: Option<PermissionRuntime>,
-    sandbox: Sandbox,
-    extensions: Option<&std::sync::Arc<crate::extension::ExtensionRuntime>>,
-    tool_declarations: &[crate::tools::ToolDeclaration],
-    mcp_manager: Option<&McpClientManager>,
+    build: builder::RuntimeBuildContext<'_>,
 ) -> anyhow::Result<AnyRuntime> {
     let ResolvedModel {
         descriptor,
         backend,
     } = model;
     let provider_api = backend.api();
-    let build = builder::RuntimeBuildContext {
-        descriptor,
-        options,
-        cfg,
-        context,
-        working_dir,
-        permission,
-        sandbox,
-        extensions,
-        tool_declarations,
-        mcp_manager,
-    };
     // Bound preparation frames across heterogeneous runtime construction branches.
     Ok(match backend {
         AnyModel::Native { model, .. } => AnyRuntime::Native {
             api: provider_api,
-            runtime: Box::pin(builder::build_runtime_inner(model, provider_api, build)).await?,
+            runtime: Box::pin(builder::build_runtime_inner(
+                model,
+                provider_api,
+                descriptor,
+                build,
+            ))
+            .await?,
         },
         AnyModel::ChatGPT(model) => AnyRuntime::ChatGPT(
-            Box::pin(builder::build_runtime_inner(model, provider_api, build)).await?,
+            Box::pin(builder::build_runtime_inner(
+                model,
+                provider_api,
+                descriptor,
+                build,
+            ))
+            .await?,
         ),
     })
 }

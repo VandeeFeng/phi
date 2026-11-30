@@ -1,3 +1,4 @@
+use crate::agents::{AgentDefinition, AgentValidationReason};
 use crate::extension::delegated_tool_denials;
 use crate::factory::Phi;
 use crate::harness::instance::execution::{AgentInstanceState, AgentRuntime};
@@ -11,6 +12,7 @@ use std::sync::Arc;
 pub struct AgentInstanceBuilder<'a> {
     pub(crate) phi: &'a Phi,
     pub(crate) options: AgentInstanceOptions,
+    pub(crate) definition: Option<Arc<AgentDefinition>>,
     pub(crate) transcript: Option<Transcript>,
     pub(crate) delegated_child: bool,
     pub(crate) task_list: Option<crate::tasks::TaskListBinding>,
@@ -25,6 +27,7 @@ impl<'a> AgentInstanceBuilder<'a> {
         Self {
             phi,
             options: AgentInstanceOptions::default(),
+            definition: None,
             transcript: None,
             delegated_child: false,
             task_list: None,
@@ -74,6 +77,13 @@ impl<'a> AgentInstanceBuilder<'a> {
         self
     }
 
+    /// Specializes this instance without registering a delegation entry.
+    /// The selected model is set separately and is not overridden by the definition.
+    pub fn definition(mut self, definition: impl Into<Arc<AgentDefinition>>) -> Self {
+        self.definition = Some(definition.into());
+        self
+    }
+
     pub fn model(mut self, model: crate::models::ModelDescriptor) -> Self {
         self.options.model = Some(model);
         self
@@ -115,7 +125,17 @@ impl<'a> AgentInstanceBuilder<'a> {
         mut self,
     ) -> impl std::future::Future<Output = Result<AgentInstanceCandidate, AgentInstanceBuildError>>
     {
-        let validation = self.options.validate();
+        let validation = self.options.validate().and_then(|()| {
+            if let Some(definition) = &self.definition {
+                definition
+                    .validate()
+                    .map_err(|reason| AgentInstanceBuildError::InvalidAgent {
+                        name: definition.name().to_owned(),
+                        reason,
+                    })?;
+            }
+            Ok(())
+        });
         self.apply_instance_policy();
         // Keep isolated resource assembly out of callers' preparation state.
         Box::pin(self.prepare(validation))
@@ -250,6 +270,11 @@ impl AgentInstanceOptions {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum AgentInstanceBuildError {
+    #[error("invalid Agent definition `{name}`: {reason}")]
+    InvalidAgent {
+        name: String,
+        reason: AgentValidationReason,
+    },
     #[error("invalid Agent Instance option `{field}`: {reason}")]
     InvalidOption {
         field: &'static str,

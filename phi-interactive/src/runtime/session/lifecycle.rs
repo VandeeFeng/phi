@@ -10,7 +10,9 @@ use phi_sdk::agent_manager::{AgentFinalizationStatus, AgentManager};
 use phi_sdk::lifecycle::{SessionEndEvent, SessionEndReason, SessionStartReason};
 use tokio::sync::{Notify, broadcast, watch};
 
-use crate::runtime::preparation::{BranchNavigation, RuntimeConfiguration, StartupSelection};
+use crate::runtime::preparation::{
+    BranchNavigation, RuntimeConfiguration, StartupSelection, StartupSession,
+};
 use crate::session::{Session, storage};
 
 #[cfg(test)]
@@ -1089,6 +1091,28 @@ pub(crate) struct SessionActivation {
     configuration: Arc<RuntimeConfiguration>,
 }
 
+pub(crate) struct LocalStartup {
+    activation: SessionActivation,
+    session: Session,
+    selection: StartupSelection,
+    persist: bool,
+    lock: Option<storage::SessionLock>,
+}
+
+impl LocalStartup {
+    pub(crate) fn provider_model(&self) -> (&str, &str) {
+        (&self.session.provider, &self.session.model)
+    }
+
+    pub(crate) async fn start(self) -> anyhow::Result<Arc<AgentSession>> {
+        self.activation
+            .prepare_startup(self.session, self.persist, self.lock, Some(self.selection))
+            .await?
+            .start()
+            .await
+    }
+}
+
 impl SessionActivation {
     pub(in crate::runtime) fn startup_dir(&self) -> &std::path::Path {
         self.configuration.session_startup_dir()
@@ -1192,27 +1216,52 @@ impl SessionActivation {
         session: Session,
         persist: bool,
     ) -> anyhow::Result<Arc<AgentSession>> {
-        self.start_from_session(session, persist, None, None).await
-    }
-
-    pub(crate) async fn start_from_session(
-        &self,
-        session: Session,
-        persist: bool,
-        lock: Option<crate::session::storage::SessionLock>,
-        startup: Option<StartupSelection>,
-    ) -> anyhow::Result<Arc<AgentSession>> {
-        self.prepare_from_session(session, persist, lock, startup)
+        self.prepare_from_session(session, persist)
             .await?
             .start()
             .await
     }
 
+    pub(crate) fn prepare_local_startup(
+        &self,
+        mut session: Session,
+        persist: bool,
+        lock: Option<storage::SessionLock>,
+    ) -> anyhow::Result<(LocalStartup, Option<String>)> {
+        let kind = if lock.is_some() {
+            StartupSession::Restored
+        } else {
+            StartupSession::New
+        };
+        let (selection, warning) = self
+            .configuration
+            .resolve_local_startup(&mut session, kind)?;
+        Ok((
+            LocalStartup {
+                activation: self.clone(),
+                session,
+                selection,
+                persist,
+                lock,
+            },
+            warning,
+        ))
+    }
+
+    #[cfg(test)]
     pub(in crate::runtime) async fn prepare_from_session(
         &self,
         session: Session,
         persist: bool,
-        lock: Option<crate::session::storage::SessionLock>,
+    ) -> anyhow::Result<PreparedSession> {
+        self.prepare_startup(session, persist, None, None).await
+    }
+
+    async fn prepare_startup(
+        &self,
+        session: Session,
+        persist: bool,
+        lock: Option<storage::SessionLock>,
         startup: Option<StartupSelection>,
     ) -> anyhow::Result<PreparedSession> {
         let prepared = self
