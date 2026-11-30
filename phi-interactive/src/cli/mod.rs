@@ -11,7 +11,9 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, ensure};
-use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, builder::TypedValueParser};
+use clap::{
+    CommandFactory, FromArgMatches, Parser, Subcommand, builder::TypedValueParser, error::ErrorKind,
+};
 use compact_str::CompactString;
 use phi_sdk::lifecycle::UserPromptSubmitSource;
 use phi_sdk::transcript::ContextSource;
@@ -158,8 +160,8 @@ pub struct Cli {
     #[arg(long = "no-tools", help = "Disable all tools")]
     pub no_tools: bool,
 
-    #[arg(short = 't', long, value_name = "patterns", value_delimiter = ',', value_parser = tool_filter_parser(), help = "Allow only these comma-separated tool names or '*' patterns")]
-    pub tools: Vec<String>,
+    #[arg(short = 't', long, value_name = "tools", value_delimiter = ',', allow_hyphen_values = true, value_parser = ToolEntryParser, help = "Allow only listed names or '*' patterns, or modify defaults with +name/-name (do not mix)")]
+    tools: Vec<String>,
 
     #[arg(long, value_name = "patterns", value_delimiter = ',', value_parser = tool_filter_parser(), help = "Exclude these comma-separated tool names or '*' patterns")]
     pub exclude_tools: Vec<String>,
@@ -218,10 +220,70 @@ pub struct Cli {
     pub message: Vec<String>,
 }
 
+#[derive(Clone)]
+struct ToolEntryParser;
+
+impl TypedValueParser for ToolEntryParser {
+    type Value = String;
+
+    fn parse_ref(
+        &self,
+        command: &clap::Command,
+        arg: Option<&clap::Arg>,
+        value: &std::ffi::OsStr,
+    ) -> clap::error::Result<String> {
+        let entry = tool_filter_parser().parse_ref(command, arg, value)?;
+        // Clap also accepts flags as values when allowing `-Name`.
+        if let Some(name) = entry.strip_prefix('-')
+            && (name.starts_with('-')
+                || name.chars().next().is_some_and(|short| {
+                    command
+                        .get_arguments()
+                        .any(|arg| arg.get_short() == Some(short))
+                }))
+        {
+            return Err(clap::Error::raw(
+                ErrorKind::ValueValidation,
+                format!("--tools requires a value, not an option: {entry}"),
+            ));
+        }
+        if let Some(name) = entry.strip_prefix(['+', '-'])
+            && (name.is_empty() || is_tool_modifier(name) || name.contains('*'))
+        {
+            return Err(clap::Error::raw(
+                ErrorKind::ValueValidation,
+                "--tools +name/-name entries require exact registered tool names",
+            ));
+        }
+        Ok(entry)
+    }
+}
+
+fn is_tool_modifier(entry: &str) -> bool {
+    entry.starts_with(['+', '-'])
+}
+
+impl Cli {
+    pub(crate) fn apply_tool_filters(&self, config: &mut phi_sdk::config::RuntimeConfig) {
+        if let Some(first) = self.tools.first() {
+            if is_tool_modifier(first) {
+                config.default_tools = Some(phi_sdk::config::RuntimeConfig::resolve_default_tools(
+                    config.default_tools.as_deref(),
+                    &self.tools,
+                ));
+            } else {
+                config.selected_tools = Some(self.tools.clone());
+            }
+        }
+        if !self.exclude_tools.is_empty() {
+            config.excluded_tools.clone_from(&self.exclude_tools);
+        }
+    }
+}
+
 pub(crate) fn parse() -> anyhow::Result<Cli> {
     let mut command = command_with_help();
-    let mut matches = command.get_matches_mut();
-    let cli = Cli::from_arg_matches_mut(&mut matches)
+    let cli = parse_cli(&mut command, std::env::args_os())
         .unwrap_or_else(|error| error.format(&mut command).exit());
     if let Some(provider) = &cli.provider
         && cli.model.is_none()
@@ -230,6 +292,26 @@ pub(crate) fn parse() -> anyhow::Result<Cli> {
             "--provider requires --model (for example: --provider {} --model <pattern>)",
             provider.escape_debug()
         );
+    }
+    Ok(cli)
+}
+
+fn parse_cli(
+    command: &mut clap::Command,
+    args: impl IntoIterator<Item = impl Into<std::ffi::OsString> + Clone>,
+) -> clap::error::Result<Cli> {
+    let mut matches = command.try_get_matches_from_mut(args)?;
+    let cli = Cli::from_arg_matches_mut(&mut matches)?;
+    if let Some(first) = cli.tools.first()
+        && cli
+            .tools
+            .iter()
+            .any(|entry| is_tool_modifier(entry) != is_tool_modifier(first))
+    {
+        return Err(clap::Error::raw(
+            ErrorKind::ValueValidation,
+            "--tools cannot mix tool names or patterns with +name/-name entries",
+        ));
     }
     Ok(cli)
 }
@@ -625,7 +707,7 @@ mod tests {
 
     use super::{
         Cli, Command, DeviceCommand, GatewayCommand, Settings, UserPromptSubmitSource,
-        command_with_help, prepare_cli_turn,
+        command_with_help, parse_cli, prepare_cli_turn,
     };
     use crate::config::SandboxConfig;
 
@@ -933,7 +1015,7 @@ mod tests {
                 ("  --rpc", "Run machine-control"),
                 ("  --print, -p", "Print response"),
                 ("  --session <path|id>", "Use specific session"),
-                ("  --tools, -t <patterns>", "Allow only"),
+                ("  --tools, -t <tools>", "Allow only"),
                 ("  --help, -h", "Print help"),
             ]
             .into_iter()
@@ -946,6 +1028,61 @@ mod tests {
             let first = columns.next().unwrap();
             assert!(columns.all(|column| column == first));
         }
+    }
+
+    #[test]
+    fn cli_tools_does_not_consume_flags() {
+        for flag in ["--no-tools", "-p", "-pn", "--help", "--version", "--"] {
+            let args = ["phi", "--tools", flag, "--version"];
+            let error = parse_cli(&mut command_with_help(), args).unwrap_err();
+            assert!(
+                error.to_string().contains("requires a value"),
+                "{flag}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn cli_tools_distinguish_allowlists_from_default_modifiers() {
+        let mut command = command_with_help();
+        let allowed = parse_cli(&mut command, ["phi", "--tools", "Task, B*"]).unwrap();
+        let mut config = phi_sdk::config::RuntimeConfig::default();
+        allowed.apply_tool_filters(&mut config);
+        assert_eq!(config.selected_tools.unwrap(), ["Task", "B*"]);
+
+        let modified = parse_cli(
+            &mut command,
+            [
+                "phi",
+                "--tools",
+                "-Write,+Agent",
+                "-t",
+                "+ToolSearch",
+                "--print",
+            ],
+        )
+        .unwrap();
+        assert!(modified.print);
+        let mut config = phi_sdk::config::RuntimeConfig::default();
+        modified.apply_tool_filters(&mut config);
+        assert!(config.selected_tools.is_none());
+        assert_eq!(
+            config.default_tools.unwrap(),
+            ["Read", "Bash", "Edit", "Agent", "ToolSearch"]
+        );
+        for args in [
+            &["phi", "--tools", "Task,+ToolSearch"][..],
+            &["phi", "--tools", "+ToolSearch", "-t", "Task"][..],
+        ] {
+            let error = parse_cli(&mut command, args).unwrap_err();
+            assert!(error.to_string().contains("cannot mix"));
+        }
+        let error = parse_cli(&mut command, ["phi", "--tools", "-W*"]).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("require exact registered tool names")
+        );
     }
 
     #[test]

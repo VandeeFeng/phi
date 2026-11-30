@@ -527,12 +527,14 @@ impl ConfigurationGeneration {
         instance.model_descriptor = runtime
             .descriptor_for(&session.provider, &session.model)
             .cloned();
+        let mut runtime_cfg = runtime.runtime_config(&self.settings, &self.model_catalog);
+        self.cli.apply_tool_filters(&mut runtime_cfg);
         RuntimeBuildOptions {
             phi: PhiBuildOptions {
                 cli: &self.cli,
                 provider: &session.provider,
                 model: &session.model,
-                runtime_cfg: runtime.runtime_config(&self.settings, &self.model_catalog),
+                runtime_cfg,
                 context: context.unwrap_or_else(|| {
                     load_context(&self.cli, &self.settings, session.working_dir.as_ref())
                 }),

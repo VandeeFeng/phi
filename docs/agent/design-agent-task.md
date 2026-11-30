@@ -135,7 +135,7 @@ Records contain work facts, not providers, channels, runtime generations, per-Ta
 
 ### Mutation semantics
 
-Creation publishes unowned work with no dependencies. It defaults to `in_progress` for work starting now. Set `status: "pending"` for deferred work or work an idle teammate should claim. Creating a Task does not start an Agent. Later state changes are explicit.
+Creation publishes unowned work with no dependencies and defaults to `in_progress`. Use `pending` for work that has not started. Status tracks actual progress, not assignment: work underway is `in_progress` even without an owner or teammate. Creating a Task does not start an Agent. Later state changes are explicit.
 
 | Operation | Effect |
 | --- | --- |

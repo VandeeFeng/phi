@@ -87,7 +87,7 @@ impl RpcProcess {
             serde_json::to_vec(&json!({"providers":providers})).unwrap(),
         )
         .unwrap();
-        std::fs::write(config.join("settings.json"),br#"{"memory":{"enabled":false},"sandbox":{"enabled":false},"permission":{"bash":"ask","tools":{"agent":"allow"}}}"#).unwrap();
+        std::fs::write(config.join("settings.json"),br#"{"defaultTools":["+Agent"],"memory":{"enabled":false},"sandbox":{"enabled":false},"permission":{"bash":"ask","tools":{"agent":"allow"}}}"#).unwrap();
         if matches!(tools, Tools::WithTask) {
             std::fs::write(
                 project.join(".phi/settings.json"),

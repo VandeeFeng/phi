@@ -2212,7 +2212,7 @@ mod tests {
                 .join(format!("phi-activity-scope-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir_all(root.join(".phi/agents")).unwrap();
             std::fs::write(root.join(".phi/agents/probe.md"), "---\nname: probe\ndescription: Probe\n---\nFollow the request.").unwrap();
-            std::fs::write(root.join(".phi/settings.json"), r#"{"defaultProvider":"local","defaultModel":"test","permission":{"mode":"allow"},"extensions":["!*.lua"],"memory":{"enabled":false}}"#).unwrap();
+            std::fs::write(root.join(".phi/settings.json"), r#"{"defaultProvider":"local","defaultModel":"test","defaultTools":["+Agent"],"permission":{"mode":"allow"},"extensions":["!*.lua"],"memory":{"enabled":false}}"#).unwrap();
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let models = root.join("models.json");
             std::fs::write(&models, serde_json::json!({"providers":{"local":{
@@ -2280,6 +2280,7 @@ mod tests {
             let mut configuration = crate::config::Settings::default();
             configuration.default_provider = Some("local".into());
             configuration.default_model = Some("test".into());
+            configuration.default_tools = Some(vec!["+Agent".into()]);
             configuration.permission = Some(serde_json::json!({"mode":"allow"}));
             configuration.memory = Some(phi_sdk::extension::memory::MemoryConfig { enabled: false, ..Default::default() });
             let policy = crate::runtime::preparation::tests::TestConfiguration::new(

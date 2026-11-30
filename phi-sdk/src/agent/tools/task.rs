@@ -587,9 +587,9 @@ impl Tool for TaskTool {
     fn description(&self) -> String {
         concat!(
             "Manage shared work records with action: create, get, list or update. Tasks do not start or stop Agents. ",
-            "create records unowned work as in_progress by default. Set status to pending for deferred work or work teammates should claim. Use task.id for later calls. get returns detail or task: null. list returns summaries; pass next as after for pagination. ",
-            "update patches supplied fields only. Self-claim requires unowned, unfinished, unblocked work; ownership alone does not change status. ",
-            "Set pending work to in_progress when starting it. Successfully update to completed before reporting completion. Replies, turn endings and active_form never complete work. Completed tasks can be reopened. ",
+            "create defaults to in_progress. Use pending only for work that has not started. If you are already doing the work, it is in_progress even without an owner or teammate. Use task.id for later calls. get returns detail or task: null. list returns summaries; pass next as after for pagination. ",
+            "update patches supplied fields only. Omit status unless progress changes. Ownership is separate: self-claim requires unowned, unfinished, unblocked work, but assigning or releasing an owner does not change status. ",
+            "When starting pending work, set it to in_progress without waiting for assignment. Successfully update to completed before reporting completion. Replies, turn endings and active_form never complete work. Completed tasks can be reopened. ",
             "add_blocks/add_blocked_by add same-list dependencies. Metadata merges top-level keys; null values remove keys. ",
             "To delete, supply only action update, task_id and status deleted; dependency references are pruned."
         ).into()
@@ -606,7 +606,7 @@ impl Tool for TaskTool {
                 "subject": {"type": "string", "minLength": 1},
                 "description": {"type": "string"},
                 "active_form": {"type": "string", "description": "In-progress display wording only; use status, not this field, to mark completion"},
-                "status": {"type": "string", "enum": ["pending", "in_progress", "completed", "deleted"], "description": "On create, defaults to in_progress; use pending for deferred or claimable work. On update, omission preserves status."},
+                "status": {"type": "string", "enum": ["pending", "in_progress", "completed", "deleted"], "description": "Actual work progress, independent of ownership. Use pending for work not started and in_progress for work underway. Defaults to in_progress on create; omission preserves status on update."},
                 "owner": {"type": ["string", "null"], "minLength": 1, "description": "Live instance ID or same-Team alias; null releases ownership"},
                 "add_blocks": {"type": "array", "items": {"type": "string", "pattern": "^[1-9][0-9]*$"}},
                 "add_blocked_by": {"type": "array", "items": {"type": "string", "pattern": "^[1-9][0-9]*$"}},

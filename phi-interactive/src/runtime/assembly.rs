@@ -920,13 +920,6 @@ impl AgentRuntimeAssembler {
         let no_tools =
             options.phi.agent_options.no_tools || runtime_config.no_tools.unwrap_or(false);
         runtime_config.no_tools = Some(no_tools);
-        let cli = options.phi.cli;
-        if !cli.tools.is_empty() {
-            runtime_config.selected_tools = Some(cli.tools.clone());
-        }
-        if !cli.exclude_tools.is_empty() {
-            runtime_config.excluded_tools.clone_from(&cli.exclude_tools);
-        }
         runtime_config.max_tokens = options
             .phi
             .agent_options

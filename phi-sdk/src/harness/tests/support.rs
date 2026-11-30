@@ -144,6 +144,10 @@ pub(in crate::harness) async fn instance_for_provider(
         .model(crate::models::test_model("local", "test"))
         .context(crate::context::load(true))
         .runtime_config(RuntimeConfig {
+            default_tools: Some(RuntimeConfig::resolve_default_tools(
+                None,
+                &["+Agent".into()],
+            )),
             custom_providers: catalog.custom_providers().into_iter().collect(),
             extensions: crate::extension::ExtensionConfig {
                 memory: Some(crate::extension::memory::MemoryConfig {

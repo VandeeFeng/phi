@@ -513,6 +513,7 @@ mod tests {
         let cli = crate::cli::Cli::parse_from(["phi"]);
         for forced_background in [false, true] {
             let mut config = crate::config::Settings::default();
+            config.default_tools = Some(vec!["+Agent".into()]);
             config.agent.background = Some(forced_background);
             let mut session =
                 crate::session::new("local", "test", 128_000, &std::env::current_dir().unwrap());

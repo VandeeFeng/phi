@@ -1,5 +1,6 @@
 use super::*;
 use crate::agent::tools::{AgentArgs, AgentManagementArgs};
+use crate::config::RuntimeConfig;
 use crate::core::event::{PhiFailure, PhiFailureKind};
 use crate::core::interaction::{InteractionResponse, PermissionDecision};
 use crate::factory::{Phi, PhiRuntimeServices};
@@ -22,7 +23,11 @@ impl AgentInstanceState {
 }
 
 pub(super) async fn test_client() -> AgentInstanceState {
-    test_client_with_agent_options(true).await
+    test_client_with_config(RuntimeConfig {
+        no_tools: Some(true),
+        ..Default::default()
+    })
+    .await
 }
 
 fn accepted_child(state: &mut AgentInstanceState, prompt: &str) -> AgentCreation {
@@ -837,14 +842,14 @@ fn install_main_run(
     event_tx
 }
 
-async fn test_client_with_agent_options(no_tools: bool) -> AgentInstanceState {
+async fn test_client_with_config(config: RuntimeConfig) -> AgentInstanceState {
     let agent = AgentDefinition::new("reviewer", "review code", "review carefully").max_turns(1);
     let mut context = crate::context::load(true);
     context.agent_catalog = AgentCatalog::new(vec![agent]);
     Phi::builder()
         .model(crate::models::test_model("openai-codex", "gpt-5.6-sol"))
         .context(context)
-        .no_tools(no_tools)
+        .runtime_config(config)
         .build()
         .unwrap()
         .with_runtime_services(test_services())
@@ -1276,7 +1281,7 @@ async fn parent_abort_preserves_child_scoped_permission_interaction() {
 
 #[tokio::test]
 async fn directed_turn_validates_agent_and_uses_normal_parent_input() {
-    let mut state = test_client().await;
+    let mut state = test_client_with_config(RuntimeConfig::default()).await;
     assert!(matches!(
         state
             .submit_input(
@@ -1311,7 +1316,14 @@ async fn directed_turn_validates_agent_and_uses_normal_parent_input() {
         Err(PhiSubagentError::PreparationUnavailable)
     ));
     assert!(!state.transcript.has_user_message());
-    let mut state = test_client_with_agent_options(false).await;
+    let mut state = test_client_with_config(RuntimeConfig {
+        default_tools: Some(RuntimeConfig::resolve_default_tools(
+            None,
+            &["+Agent".into()],
+        )),
+        ..Default::default()
+    })
+    .await;
     let start = state
         .submit_input(
             turn_prompt("@reviewer remember this"),
@@ -1643,7 +1655,7 @@ async fn submission_identity_survives_runner_handoff_until_canonical_commit() {
 
 #[tokio::test]
 async fn late_steer_stays_in_the_steer_queue() {
-    let mut client = test_client_with_agent_options(false).await;
+    let mut client = test_client_with_config(RuntimeConfig::default()).await;
     let steering = Arc::new(crate::harness::agentic_loop::AgentSteerMailbox::new(
         QueuedSubmissionDrainMode::OneAtATime,
     ));

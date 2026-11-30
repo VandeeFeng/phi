@@ -1028,7 +1028,10 @@ mod tests {
                     offline: true,
                 })
                 .unwrap();
-            let settings = crate::config::Settings::default();
+            let settings = crate::config::Settings {
+                default_tools: Some(vec!["+Agent".into()]),
+                ..Default::default()
+            };
             let cli = crate::cli::Cli::parse_from(["phi", "--rpc"]);
             let mut session =
                 crate::session::new("local", "test", 128_000, &std::env::current_dir().unwrap());
@@ -1179,7 +1182,7 @@ mod tests {
                     .join(format!("phi-rpc-workflow-{}", uuid::Uuid::new_v4()));
                 std::fs::create_dir_all(directory.join(".phi/agents")).unwrap();
                 std::fs::write(directory.join(".phi/settings.json"), json!({
-                    "defaultProvider":"local", "defaultModel":"worker",
+                    "defaultProvider":"local", "defaultModel":"worker", "defaultTools":["+Agent"],
                     "permission":{"mode":"allow", "bash":"ask"},
                     "extensions":["!*.lua"], "memory":{"enabled":false}
                 }).to_string()).unwrap();

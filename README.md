@@ -89,7 +89,7 @@ Quote multi-word prompts so the shell passes them as one argument, e.g. `phi "Ex
 
 Phi loads global `~/.phi/settings.json` and the workspace root's `.phi/settings.json`. Most project settings replace the corresponding global field; see [settings ownership](docs/design-interactive.md#settings-ownership) for scoped merge rules. CLI options such as `--provider` and `--model` take precedence where applicable. `PHI_CONFIG_DIR` changes the global config directory. These files use strict JSON.
 
-`defaultTools` selects built-in coding, discovery, and Task tools when no applicable explicit tool allowlist is set. The fallback is `Read`, `Bash`, `Edit`, and `Write`. Set `"defaultTools": ["+Task", "+ToolSearch", "+Grep"]` to extend the inherited selection, `"defaultTools": ["Read", "Glob"]` to replace it, or `"defaultTools": []` to select none of the tools covered by this setting. Use exact registered names (for example, `ToolSearch`). Unselected tools are not declared, discoverable, or callable. MCP targets, extension tools with distinct names, and the `Agent` tool are outside this setting's scope. See [tool availability](docs/design-tools.md#2-availability-the-execution-scope).
+`defaultTools` selects built-in coding, discovery, Agent, and Task tools when no applicable explicit tool allowlist is set. The fallback is `Read`, `Bash`, `Edit`, and `Write`. Set `"defaultTools": ["+Agent", "+Task", "+ToolSearch"]` to extend the inherited selection, `"defaultTools": ["Read", "Glob"]` to replace it, or `"defaultTools": []` to select none of the tools covered by this setting. Use exact registered names (for example, `ToolSearch`). Unselected tools are not declared, discoverable, or callable. MCP targets and extension tools with distinct names are outside this setting's scope. See [tool availability](docs/design-tools.md#2-availability-the-execution-scope).
 
 ### Example
 
@@ -158,10 +158,11 @@ While idle, Ctrl+←/→ adjusts the model's thinking level without changing set
 
 ### Agent delegation
 
-Configure delegation under the top-level `agent` block in `settings.json`:
+The `Agent` tool is off by default. Enable it for one launch with `phi --tools +Agent`, or configure it in `settings.json`:
 
 ```json
 {
+  "defaultTools": ["+Agent"],
   "agent": {
     "background": true,
     "team": false

@@ -271,7 +271,10 @@ mod tests {
             offline: true,
         })
         .unwrap();
-        let config = crate::config::Settings::default();
+        let config = crate::config::Settings {
+            default_tools: Some(vec!["+Agent".into()]),
+            ..Default::default()
+        };
         let cli = <crate::cli::Cli as clap::Parser>::parse_from(["phi"]);
         let binding = runtime
             .sessions

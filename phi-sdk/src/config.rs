@@ -208,7 +208,10 @@ pub struct RuntimeConfig {
     pub max_tokens: Option<u64>,
     pub temperature: Option<f64>,
     pub no_tools: Option<bool>,
-    /// Resolved startup selection by exact registered name for built-in coding, discovery, and Task tools.
+    /// Selects built-in coding and discovery tools, Agent, and Task by exact registered name
+    /// when no explicit runtime or Agent allowlist applies.
+    /// If unset, selects Read, Bash, Edit, and Write. An empty list selects none of the
+    /// tools this field controls. MCP tools are unaffected.
     pub default_tools: Option<Vec<String>>,
     /// Runtime-wide tool allowlist by name or `*` pattern; `None` keeps catalog defaults.
     pub selected_tools: Option<Vec<String>>,

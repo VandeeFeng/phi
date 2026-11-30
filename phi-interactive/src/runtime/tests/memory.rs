@@ -56,6 +56,7 @@ async fn directed_memory_keeps_scope_without_retrying_automatic_injection() {
     let test_runtime = Arc::new(TestRuntime::new(AgentRuntimeAssembler::new(resources)));
     let cli = Cli::parse_from(["phi"]);
     let mut settings = Settings::default();
+    settings.default_tools = Some(vec!["+Agent".into()]);
     settings.memory = Some(MemoryConfig {
         enabled: true,
         injection: Some(MemoryInjectionMode::MessageAppend),

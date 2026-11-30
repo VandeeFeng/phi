@@ -282,12 +282,8 @@ where
         .get(&canonical_tool_name(T::NAME))
         .cloned()
         .unwrap_or_default()
-        .with_authorization(authorization);
-    let tool_metadata = if T::NAME == tools::AgentTool::NAME {
-        tool_metadata
-    } else {
-        tool_metadata.with_builtin_defaults()
-    };
+        .with_authorization(authorization)
+        .with_builtin_defaults();
     ToolRegistration::phi(tool, "builtin", ToolOwner::Phi, tool_metadata)
 }
 
@@ -361,6 +357,51 @@ fn base_tool_registrations(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn agent_tool_requires_selection() {
+        let working_dir = std::env::current_dir().unwrap();
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let options = AgentOptions {
+            agent_sender: Some(sender),
+            ..Default::default()
+        };
+        let permission = PermissionRuntime::open();
+        for (entries, available) in [
+            (&[][..], false),
+            (&["+Agent"][..], true),
+            (&["+Agent", "-Agent"][..], false),
+        ] {
+            let config = RuntimeConfig {
+                default_tools: (!entries.is_empty()).then(|| {
+                    let entries = entries
+                        .iter()
+                        .map(|name| (*name).into())
+                        .collect::<Vec<_>>();
+                    RuntimeConfig::resolve_default_tools(None, &entries)
+                }),
+                ..Default::default()
+            };
+            let registry = build_tool_registry(ToolBuildContext {
+                working_dir: &working_dir,
+                options: &options,
+                agents: &crate::agents::AgentCatalog::default(),
+                image_resize: None,
+                permission: Some(permission.clone()),
+                sandbox: Sandbox::new(false, working_dir.clone()).unwrap(),
+                cfg: &config,
+                extensions: None,
+                tool_declarations: &[],
+                mcp_manager: None,
+            })
+            .await
+            .unwrap();
+            assert_eq!(registry.is_available("Agent"), available, "{entries:?}");
+            for &name in RuntimeConfig::DEFAULT_TOOLS {
+                assert!(registry.is_available(name), "{name}");
+            }
+        }
+    }
 
     #[test]
     fn preserves_agent_thinking_precedence() {

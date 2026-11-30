@@ -1625,7 +1625,7 @@ mod tests {
         std::fs::write(
             root.join(".phi/settings.json"),
             json!({
-                "defaultProvider":"local", "defaultModel":"test", "memory":{"enabled":false},
+                "defaultProvider":"local", "defaultModel":"test", "defaultTools":["+Agent"], "memory":{"enabled":false},
                 "sandbox":{"enabled":false}, "permission":{"bash":"ask","tools":{"agent":"allow"}},
                 "extensions":["!*.lua"]
             })
@@ -1710,6 +1710,7 @@ mod tests {
         config.default_provider = Some("local".into());
         config.default_model = Some("test".into());
         config.default_thinking_level = Some("low".into());
+        config.default_tools = Some(vec!["+Agent".into()]);
         config.memory = Some(serde_json::from_value(json!({"enabled":false})).unwrap());
         config.permission = Some(json!({"bash":"ask","tools":{"agent":"allow"}}));
         let resources = RuntimeResources::new_for(

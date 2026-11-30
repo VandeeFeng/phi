@@ -1620,7 +1620,7 @@ mod association_tests {
                 .unwrap();
                 std::fs::write(
                     root.join(".phi/settings.json"),
-                    r#"{"defaultProvider":"local","defaultModel":"test","memory":{"enabled":false},"extensions":["!*.lua"]}"#,
+                    r#"{"defaultProvider":"local","defaultModel":"test","defaultTools":["+Agent"],"memory":{"enabled":false},"extensions":["!*.lua"]}"#,
                 )
                 .unwrap();
                 let catalog = Arc::new(

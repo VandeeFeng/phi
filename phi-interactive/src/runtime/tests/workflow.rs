@@ -29,7 +29,7 @@ async fn model_workflow_launch_uses_governance_and_session_capture() {
             if scenario == "worker" {
                 std::fs::create_dir_all(root.join(".phi/agents")).unwrap();
                 std::fs::write(root.join(".phi/agents/probe.md"), "---\nname: probe\ndescription: Probe\n---\nworker-only-context").unwrap();
-                std::fs::write(root.join(".phi/settings.json"), r#"{"defaultProvider":"local","defaultModel":"test","permission":{"mode":"allow"},"extensions":["!*.lua"],"memory":{"enabled":false}}"#).unwrap();
+                std::fs::write(root.join(".phi/settings.json"), r#"{"defaultProvider":"local","defaultModel":"test","defaultTools":["+Agent"],"permission":{"mode":"allow"},"extensions":["!*.lua"],"memory":{"enabled":false}}"#).unwrap();
             }
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let models = root.join("models.json");
@@ -119,6 +119,7 @@ async fn model_workflow_launch_uses_governance_and_session_capture() {
             runtime.preparation.enable_subagents(&runtime.sessions);
             let settings_manager = crate::config::SettingsManager::load_for(&root).unwrap();
             let mut configuration = settings_manager.settings();
+            configuration.default_tools = Some(vec!["+Agent".into()]);
             configuration.memory = Some(phi_sdk::extension::memory::MemoryConfig { enabled: false, ..Default::default() });
             let mut session = crate::session::new("local", "test", 128_000, &std::env::current_dir().unwrap());
             session.working_dir = root.to_string_lossy().into();
@@ -492,6 +493,7 @@ async fn workflow_settles_before_session_end_for_stop_and_shutdown() {
             });
             let cli = Cli::parse_from(["phi"]);
             let mut configuration = crate::config::SettingsManager::load_for(&root).unwrap().settings();
+            configuration.default_tools = Some(vec!["+Agent".into()]);
             configuration.memory = Some(phi_sdk::extension::memory::MemoryConfig {
                 enabled: false,
                 ..Default::default()

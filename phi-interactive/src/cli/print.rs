@@ -117,7 +117,7 @@ mod tests {
         std::fs::create_dir_all(root.join(".phi/agents")).unwrap();
         std::fs::write(
             root.join(".phi/settings.json"),
-            json!({"defaultProvider": "local", "defaultModel": "child", "permission": {"bash": "ask"}, "extensions": ["!*.lua"], "memory": {"enabled": false}}).to_string(),
+            json!({"defaultProvider": "local", "defaultModel": "child", "defaultTools": ["+Agent"], "permission": {"bash": "ask"}, "extensions": ["!*.lua"], "memory": {"enabled": false}}).to_string(),
         )
         .unwrap();
         std::fs::write(

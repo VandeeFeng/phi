@@ -1031,6 +1031,73 @@ async fn model_selection_uses_latest_catalog_not_retained_snapshot() {
 }
 
 #[tokio::test]
+async fn reload_reapplies_cli_tool_modifiers_to_refreshed_defaults() {
+    if run_isolated_test(concat!(
+        module_path!(),
+        "::reload_reapplies_cli_tool_modifiers_to_refreshed_defaults"
+    )) {
+        return;
+    }
+    let (root, policy, test_runtime) = session_test_runtime();
+    install_reload_catalog(&root, &policy.configuration.snapshot().model_catalog);
+    let mut configuration = policy.configuration.snapshot();
+    configuration.cli = Arc::new(Cli::parse_from([
+        "phi",
+        "--tools",
+        "+ToolSearch,-Write",
+        "--exclude-tools",
+        "Bash",
+    ]));
+    configuration.settings.default_tools = Some(vec!["Read".into(), "Write".into()]);
+    policy.configuration.publish_configuration(configuration);
+    policy.install(&test_runtime.preparation);
+    let mut session =
+        crate::session::new("local", "test", 128_000, &std::env::current_dir().unwrap());
+    session.working_dir = root.to_string_lossy().into();
+    let agent = SessionActivation::new(
+        test_runtime.sessions.clone(),
+        test_runtime.preparation.clone(),
+    )
+    .unwrap()
+    .start_session(session, false)
+    .await
+    .unwrap();
+    let before = agent.runtime().runtime_config();
+    assert_eq!(before.default_tools.unwrap(), ["Read", "ToolSearch"]);
+    assert!(before.selected_tools.is_none());
+
+    std::fs::create_dir_all(root.join(".phi")).unwrap();
+    std::fs::write(
+        root.join(".phi/settings.json"),
+        r#"{"defaultTools":["Task","Write"]}"#,
+    )
+    .unwrap();
+    let access = test_runtime.sessions.session_access(agent.instance().id());
+    Box::pin(test_runtime.preparation.reload_resources(&access))
+        .await
+        .unwrap();
+    let after = agent.runtime().runtime_config();
+    assert_eq!(after.default_tools.unwrap(), ["Task", "ToolSearch"]);
+    assert!(after.selected_tools.is_none());
+    assert_eq!(after.excluded_tools, ["Bash"]);
+    assert_eq!(
+        policy
+            .configuration
+            .snapshot()
+            .settings
+            .default_tools
+            .unwrap(),
+        ["Task", "Write"]
+    );
+    test_runtime
+        .sessions
+        .shutdown(SessionEndReason::Quit)
+        .await
+        .unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn reload_candidate_retains_prepared_resource_policy() {
     let (root, policy, test_runtime) = session_test_runtime();
     let prompt = root.join(".phi/prompts/prepared.md");
