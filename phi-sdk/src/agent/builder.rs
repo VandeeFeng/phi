@@ -281,13 +281,14 @@ where
     let tool_metadata = metadata
         .get(&canonical_tool_name(T::NAME))
         .cloned()
-        .unwrap_or_default();
-    ToolRegistration::phi(
-        tool,
-        "builtin",
-        ToolOwner::Phi,
-        tool_metadata.with_authorization(authorization),
-    )
+        .unwrap_or_default()
+        .with_authorization(authorization);
+    let tool_metadata = if T::NAME == tools::AgentTool::NAME {
+        tool_metadata
+    } else {
+        tool_metadata.with_builtin_defaults()
+    };
+    ToolRegistration::phi(tool, "builtin", ToolOwner::Phi, tool_metadata)
 }
 
 fn base_tool_registrations(

@@ -126,6 +126,7 @@ impl TeamFixture {
             .model(crate::models::test_model("local", "test"))
             .no_tools(matches!(policy, TaskPolicy::Unavailable))
             .runtime_config(crate::config::RuntimeConfig {
+                default_tools: Some(vec!["Task".into()]),
                 custom_providers: std::collections::HashMap::from([(
                     "local".into(),
                     crate::config::CustomProviderConfig {

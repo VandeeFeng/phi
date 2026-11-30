@@ -98,7 +98,8 @@ pub(crate) fn registration() -> ToolRegistration {
                 "Use ToolSearch to discover and load deferred tools before calling them directly.",
             ]),
         )
-        .with_authorization(ToolAuthorization::Invocation),
+        .with_authorization(ToolAuthorization::Invocation)
+        .with_builtin_defaults(),
     )
 }
 
@@ -125,7 +126,10 @@ mod tests {
     async fn invalid_searches_and_empty_catalog_do_not_request_loading() {
         let mut catalog = ToolCatalogBuilder::new(false);
         catalog.register(registration());
-        let tools = catalog.build().unwrap();
+        let tools = catalog
+            .build()
+            .unwrap()
+            .with_policy(Some(vec!["ToolSearch".into()]), Vec::new());
         let (control, mut requests) = RoundControl::channel();
         for input in [
             json!({"query":" "}),

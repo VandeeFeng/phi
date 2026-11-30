@@ -109,6 +109,7 @@ Internal availability predicates should use `is_available`, not `is_allowed`. A 
 Policy boundaries:
 
 - `no_tools` disables tools across owners.
+- The resolved `RuntimeConfig.default_tools` ([`defaultTools` in settings](design-interactive.md#settings-ownership)) is the availability fallback for `Read`, `Bash`, `Edit`, `Write`, `Grep`, `Glob`, `ToolSearch`, and `Task`. Without configuration, it selects only `Read`, `Bash`, `Edit`, and `Write`. It matches exact registered names and does not change registration or exposure. Same-name overrides retain this selection constraint. An explicit runtime allowlist supersedes the fallback across owners. An explicit Agent allowlist supersedes it only for Phi-governed tools. Both must match where both apply; exclusions, mode, and owner constraints still apply. Unselected tools cannot be declared, discovered, or called.
 - Runtime selection and exclusion (`RuntimeConfig.selected_tools` and `excluded_tools`) match exact names or `*` patterns across Phi-governed and delegated tools. Exclusion wins. A tool must also satisfy owner authority, exposure and invocation permission at their respective boundaries. See [CLI filters](design-interactive.md#cli-input-filters-and-diagnostics).
 - Plan removes canonical Write/Edit from availability; it is not general filesystem isolation.
 - Agent selection/exclusion narrows Phi-governed tools, not delegated MCP tools.

@@ -160,7 +160,7 @@ There is no one-in-progress-Task-per-instance restriction. Turn completion, acto
 
 All tool fields use snake_case. Caller identity, list binding and filesystem paths come from trusted runtime context, not model arguments.
 
-One `Task` tool requires an `action`: `create`, `get`, `list` or `update`.
+The `Task` tool requires an `action`: `create`, `get`, `list` or `update`. Select `Task` with `"defaultTools": ["+Task"]` or an applicable explicit tool allowlist. Tool availability does not control checklist observation. See [tool availability](../design-tools.md#2-availability-the-execution-scope).
 
 | Action | Input | Result |
 | --- | --- | --- |

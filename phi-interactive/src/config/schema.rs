@@ -139,6 +139,8 @@ pub struct Settings {
     pub max_tokens: Option<u64>,
     pub temperature: Option<f64>,
     pub no_tools: Option<bool>,
+    #[serde(rename = "defaultTools")]
+    pub default_tools: Option<Vec<String>>,
     /// Global policy for images opened by the builtin Read tool.
     pub images: Option<phi_sdk::config::ImageSettings>,
     #[serde(deserialize_with = "deserialize_feature")]
@@ -400,6 +402,9 @@ impl From<&Settings> for phi_sdk::config::RuntimeConfig {
             max_tokens: settings.max_tokens,
             temperature: settings.temperature,
             no_tools: settings.no_tools,
+            default_tools: settings.default_tools.as_deref().map(|entries| {
+                phi_sdk::config::RuntimeConfig::resolve_default_tools(None, entries)
+            }),
             images: settings.images.unwrap_or_default(),
             agent_background: settings.agent.background.unwrap_or(false),
             no_context_files: settings.no_context_files,
@@ -430,6 +435,17 @@ impl Settings {
         self.max_tokens = project.max_tokens.or(self.max_tokens);
         self.temperature = project.temperature.or(self.temperature);
         self.no_tools = project.no_tools.or(self.no_tools);
+        if let Some(entries) = project.default_tools {
+            use phi_sdk::config::RuntimeConfig;
+            let inherited = self
+                .default_tools
+                .as_deref()
+                .map(|entries| RuntimeConfig::resolve_default_tools(None, entries));
+            self.default_tools = Some(RuntimeConfig::resolve_default_tools(
+                inherited.as_deref(),
+                &entries,
+            ));
+        }
         self.codemode = project.codemode.or(self.codemode);
         self.agent.background = project.agent.background.or(self.agent.background);
         self.agent.team = project.agent.team.or(self.agent.team);
@@ -904,6 +920,50 @@ mod tests {
         let legacy: SwitchConfig =
             serde_json::from_str(r#"{"name":"review","thinking_level":"high"}"#).unwrap();
         assert!(legacy.thinking_level.is_none());
+    }
+
+    #[test]
+    fn default_tools_merge_project_over_global() {
+        use phi_sdk::config::RuntimeConfig;
+        use serde_json::json;
+
+        let settings =
+            |entries| serde_json::from_value::<Settings>(json!({"defaultTools": entries})).unwrap();
+        for (global, project, expected) in [
+            (
+                json!(null),
+                json!(["+ToolSearch", "-Bash"]),
+                vec!["Read", "Edit", "Write", "ToolSearch"],
+            ),
+            (
+                json!(["Read", "-Read", "+Grep", "+ToolSearch"]),
+                json!(["-ToolSearch", "+Glob"]),
+                vec!["Grep", "Glob"],
+            ),
+            (
+                json!(["+Grep"]),
+                json!(["ToolSearch", "-ToolSearch", "+ToolSearch"]),
+                vec!["ToolSearch"],
+            ),
+            (json!([]), json!(["+ToolSearch"]), vec!["ToolSearch"]),
+            (json!(["+ToolSearch"]), json!([]), vec![]),
+            (json!([]), json!(["++Grep"]), vec![]),
+        ] {
+            let merged = settings(global).merge_project(settings(project));
+            assert_eq!(
+                RuntimeConfig::from(&merged).default_tools.unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn default_tools_key_is_case_sensitive() {
+        for key in ["defaulttools", "default_tools", "DefaultTools"] {
+            assert!(
+                serde_json::from_value::<Settings>(serde_json::json!({(key): ["Read"]})).is_err()
+            );
+        }
     }
 
     #[test]

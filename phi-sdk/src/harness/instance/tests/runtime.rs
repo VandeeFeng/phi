@@ -480,7 +480,19 @@ async fn filesystem_tools_use_instance_workspace_for_paths_effects_and_search_de
     let path = root.join("phi-workspace-scope.txt");
     std::fs::write(&path, "workspace-before").unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let instance = instance_for_provider(&root, listener.local_addr().unwrap(), false).await;
+    let base = instance_for_provider(&root, listener.local_addr().unwrap(), false).await;
+    let instance = base
+        .manager
+        .register_agent(
+            base.phi
+                .agent_instance_builder()
+                .working_dir(root.clone())
+                .tools(["Read", "Write", "Edit", "Grep", "Glob"])
+                .build()
+                .await
+                .unwrap(),
+        )
+        .unwrap();
     let (requests, _received) = tokio::sync::mpsc::unbounded_channel();
     let server = tokio::spawn(mock_provider(listener, requests, workspace_completion));
     instance

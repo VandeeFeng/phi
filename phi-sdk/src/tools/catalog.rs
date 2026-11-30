@@ -145,6 +145,7 @@ pub struct ToolRuntimeMetadata {
     pub durable_finalization: bool,
     pub terminate_on_success: bool,
     pub(crate) authorization: Option<ToolAuthorization>,
+    pub(crate) uses_builtin_defaults: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -160,6 +161,11 @@ pub(crate) enum ToolAuthorization {
 }
 
 impl ToolMetadata {
+    pub(crate) fn with_builtin_defaults(mut self) -> Self {
+        self.runtime.uses_builtin_defaults = true;
+        self
+    }
+
     pub fn with_exposure(mut self, exposure: ToolExposure) -> Self {
         self.runtime.exposure = exposure;
         self
@@ -526,9 +532,10 @@ fn resolve_registrations(
             resolved.push(registration);
             continue;
         };
-        let previous = &resolved[index];
+        let previous = &mut resolved[index];
+        let previous_owner = previous_extension_owner(previous);
         if matches!(
-            (previous_extension_owner(previous), previous_extension_owner(&registration)),
+            (previous_owner, previous_extension_owner(&registration)),
             (Some(left), Some(right)) if left != right
         ) {
             anyhow::bail!(
@@ -537,26 +544,25 @@ fn resolve_registrations(
                 previous.source
             );
         }
-        if registration.override_existing {
-            tracing::warn!(
-                "tool `{name}` from {} overrides {}",
-                registration.source,
-                previous.source
-            );
-            resolved[index] = registration;
-        } else if previous.override_existing && previous_extension_owner(previous).is_some() {
-            tracing::warn!(
-                "tool `{name}` from {} overrides {}",
-                previous.source,
-                registration.source
-            );
+        let overridden = if registration.override_existing {
+            std::mem::replace(previous, registration)
+        } else if previous.override_existing && previous_owner.is_some() {
+            registration
         } else {
             anyhow::bail!(
                 "tool `{name}` from {} conflicts with {}; set override = true to replace it",
                 registration.source,
                 previous.source
             );
-        }
+        };
+        tracing::warn!(
+            "tool `{name}` from {} overrides {}",
+            previous.source,
+            overridden.source
+        );
+        // Selection belongs to the tool name, not the replacement implementation.
+        previous.metadata.runtime.uses_builtin_defaults |=
+            overridden.metadata.runtime.uses_builtin_defaults;
     }
     Ok(resolved)
 }
@@ -726,8 +732,7 @@ impl ToolRegistry {
     }
 
     pub(crate) fn with_runtime_policy(mut self, config: &crate::config::RuntimeConfig) -> Self {
-        self.availability
-            .set_runtime_policy(config.selected_tools.as_deref(), &config.excluded_tools);
+        self.availability.set_runtime_policy(config);
         self
     }
 
@@ -916,9 +921,11 @@ impl ToolRegistry {
         !removed
             && self.entry(&name).is_some_and(|entry| {
                 entry.metadata.runtime.exposure != ToolExposure::Hidden
-                    && self
-                        .availability
-                        .is_available(&entry.name, &entry.governance)
+                    && self.availability.is_available(
+                        &entry.name,
+                        &entry.governance,
+                        &entry.metadata.runtime,
+                    )
             })
     }
 
@@ -1640,6 +1647,70 @@ mod runtime_tests {
             })
             .unwrap();
         assert_eq!(finalizer.0.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn builtin_selection_survives_override() {
+        for replacement_first in [false, true] {
+            let mut catalog = ToolCatalogBuilder::new(false);
+            let builtin = ToolRegistration::phi_dynamic(
+                test_tool("Grep", "builtin"),
+                "builtin",
+                ToolOwner::Phi,
+                ToolMetadata::default()
+                    .with_authorization(ToolAuthorization::Invocation)
+                    .with_builtin_defaults(),
+            );
+            let mut replacement = ToolRegistration::delegated(
+                test_tool("Grep", "replacement"),
+                "extension:test",
+                ToolAuthorityId::new("test"),
+                "grep".into(),
+                Arc::new(TestAuthority {
+                    visible: true,
+                    authorized: true,
+                }),
+                ToolMetadata::default()
+                    .with_authorization(ToolAuthorization::Invocation)
+                    .with_exposure(ToolExposure::Deferred),
+            );
+            replacement.override_existing = true;
+            let registrations = if replacement_first {
+                [replacement, builtin]
+            } else {
+                [builtin, replacement]
+            };
+            for registration in registrations {
+                catalog.register(registration);
+            }
+            let registry = catalog
+                .build()
+                .unwrap()
+                .with_policy(Some(vec!["Grep".into()]), Vec::new());
+            assert!(registry.entry("Grep").is_some());
+            assert!(registry.deferred_declarations().is_empty());
+            assert!(registry.script_declarations().is_empty());
+            let restored = registry
+                .loaded_registry(["Grep".into()].into())
+                .await
+                .unwrap();
+            assert!(restored.provider_declarations().is_empty());
+            assert!(
+                restored
+                    .call("Grep", "{}", ToolContext::new())
+                    .await
+                    .is_err()
+            );
+            let selected = restored.with_runtime_policy(&crate::config::RuntimeConfig {
+                selected_tools: Some(vec!["G*".into()]),
+                ..Default::default()
+            });
+            assert_eq!(
+                selected.provider_declarations()[0].description,
+                "replacement"
+            );
+            assert_eq!(selected.script_declarations()[0].name, "Grep");
+        }
     }
 
     #[tokio::test]

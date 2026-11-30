@@ -84,9 +84,9 @@ RMCP owns protocol response caching, TTL, invalidation, pagination, and stale-on
 
 ## Shared tool exposure
 
-There is no `MCP` model tool. Tool discovery belongs to `ToolSearch`, which searches deferred metadata and loads matches into the next model request. Invoke loaded tools by their registered names. Codemode independently discovers and calls tools through its script APIs. Discovery uses cached metadata where valid and connects as needed; actual calls connect automatically. Connection status and explicit connection/reconnection belong to the user-side `/mcp` panel and SDK manager operations.
+When available, `ToolSearch` searches deferred MCP metadata and loads matches into the next model request. Invoke loaded tools by their registered names. Codemode independently discovers and calls tools through its script APIs. Discovery uses cached metadata where valid and connects as needed; actual calls connect automatically. Connection status and explicit connection/reconnection belong to the user-side `/mcp` panel and SDK manager operations.
 
-`ToolSearch` is a normal Phi-governed tool: availability follows Agent selection/exclusion, outer-turn removals and `no_tools`. Loading uses ToolSearch invocation permission and never grants permission for a target invocation. The retired `MCP`/`mcp` names are rejected in Agent/Prompt tool settings; remove them rather than replacing them with server-tool names.
+Select `ToolSearch` with `"defaultTools": ["+ToolSearch"]` or an applicable explicit tool allowlist. Runtime and Agent exclusions, outer-turn removals, and `no_tools` still apply. Loading requires ToolSearch invocation permission and grants no target invocation permission. Configure MCP targets with `exposure`/`toolExposure`; Agent and Prompt tool fields do not accept `MCP`/`mcp` or individual server-tool names.
 
 Top-level `mcp: false` disables the MCP extension independently of tool visibility and permission. It prevents the manager, server-tool registrations, lifecycle, and elicitation from starting; the default is enabled.
 

@@ -285,9 +285,19 @@ async fn tool_search_loads_without_codemode_and_restores_only_the_selected_branc
             search_flow_response(request, "deferred_probe", None)
         }
     }));
+    submit_prompt(&base, "inspect-only").await;
+    let request = requests.try_recv().unwrap();
+    for name in ["Read", "Bash", "Edit", "Write"] {
+        assert!(declares(&request, name), "missing {name}");
+    }
+    for name in ["Grep", "Glob", "ToolSearch"] {
+        assert!(!declares(&request, name), "unexpected {name}");
+    }
+
     let effects = Arc::new(AtomicUsize::new(0));
     let mut phi = base.phi.clone();
     phi.cfg.extensions.codemode.enabled = false;
+    phi.cfg.default_tools = Some(vec!["ToolSearch".into()]);
     let probe_effects = effects.clone();
     phi.tool_declarations.push(
         ToolDeclaration::dynamic(PortableDynamicTool::new(
@@ -321,6 +331,7 @@ async fn tool_search_loads_without_codemode_and_restores_only_the_selected_branc
     let loaded = requests.try_recv().unwrap();
     let executed = requests.try_recv().unwrap();
     assert!(declares(&initial, "ToolSearch"));
+    assert!(!declares(&initial, "Read"));
     assert!(!declares(&initial, "Codemode"));
     assert!(!declares(&initial, "deferred_probe"));
     assert!(declares(&loaded, "deferred_probe"));
@@ -468,6 +479,7 @@ for line in sys.stdin:
     }));
     let mut phi = base.phi.clone();
     phi.cfg.extensions.codemode.enabled = false;
+    phi.cfg.default_tools = Some(vec!["ToolSearch".into()]);
     phi.runtime_services = phi.runtime_services.mcp_manager(mcp.clone());
     let instance = base
         .manager
@@ -484,6 +496,7 @@ for line in sys.stdin:
     let initial = requests.try_recv().unwrap();
     let loaded = requests.try_recv().unwrap();
     let executed = requests.try_recv().unwrap();
+    assert!(declares(&initial, "ToolSearch"));
     assert!(!declares(&initial, "fixture_probe"));
     assert!(!declares(&initial, "Codemode"));
     assert!(declares(&loaded, "fixture_probe"));

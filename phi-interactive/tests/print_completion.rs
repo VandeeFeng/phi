@@ -595,7 +595,7 @@ async fn print_process_waits_for_child_and_reports_final_parent_outcome() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let directory = TestDirectory::new(
             listener.local_addr().unwrap(),
-            json!({"defaultProvider": "local", "defaultModel": "test", "memory": {"enabled": false}}),
+            json!({"defaultProvider": "local", "defaultModel": "test", "defaultTools": ["+Task"], "memory": {"enabled": false}}),
         );
         let extensions = directory.0.join("config/extensions");
         std::fs::create_dir_all(&extensions).unwrap();
@@ -816,7 +816,7 @@ async fn print_named_subagents_claim_message_complete_and_unblock() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let directory = TestDirectory::new(
         listener.local_addr().unwrap(),
-        json!({"memory": {"enabled": false}, "agent": {"team": true}}),
+        json!({"memory": {"enabled": false}, "agent": {"team": true}, "defaultTools": ["+Task"]}),
     );
     let (provider, mut incoming) = controlled_provider(listener);
     let call = |name: &str, arguments: Value| {

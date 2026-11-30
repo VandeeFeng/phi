@@ -208,6 +208,8 @@ pub struct RuntimeConfig {
     pub max_tokens: Option<u64>,
     pub temperature: Option<f64>,
     pub no_tools: Option<bool>,
+    /// Resolved startup selection by exact registered name for built-in coding, discovery, and Task tools.
+    pub default_tools: Option<Vec<String>>,
     /// Runtime-wide tool allowlist by name or `*` pattern; `None` keeps catalog defaults.
     pub selected_tools: Option<Vec<String>>,
     /// Runtime-wide tool exclusions by name or `*` pattern; take precedence over selection.
@@ -229,6 +231,41 @@ pub struct RuntimeConfig {
 }
 
 impl RuntimeConfig {
+    pub const DEFAULT_TOOLS: &[&str] = &["Read", "Bash", "Edit", "Write"];
+
+    /// Applies a settings layer to the inherited startup selection.
+    pub fn resolve_default_tools(inherited: Option<&[String]>, entries: &[String]) -> Vec<String> {
+        let is_delta = |entry: &str| entry.starts_with(['+', '-']);
+        let mut selected = if !entries.is_empty() && entries.iter().all(|entry| is_delta(entry)) {
+            inherited.map_or_else(
+                || {
+                    Self::DEFAULT_TOOLS
+                        .iter()
+                        .map(|name| (*name).into())
+                        .collect()
+                },
+                <[String]>::to_vec,
+            )
+        } else {
+            entries
+                .iter()
+                .filter(|entry| !is_delta(entry))
+                .cloned()
+                .collect()
+        };
+        for entry in entries {
+            if let Some(name) = entry.strip_prefix('+') {
+                // A resolved name must not be interpreted as another modifier.
+                if !is_delta(name) && !selected.iter().any(|current| current == name) {
+                    selected.push(name.to_owned());
+                }
+            } else if let Some(name) = entry.strip_prefix('-') {
+                selected.retain(|current| current != name);
+            }
+        }
+        selected
+    }
+
     pub fn default_thinking_level(&self) -> Option<&str> {
         self.default_thinking_level.as_deref()
     }

@@ -1,5 +1,5 @@
-use super::catalog::ResolvedToolGovernance;
-use crate::config::AgentMode;
+use super::catalog::{ResolvedToolGovernance, ToolRuntimeMetadata};
+use crate::config::{AgentMode, RuntimeConfig};
 use crate::core::turn::TurnToolPolicy;
 use serde::Deserialize;
 use std::collections::HashSet;
@@ -297,6 +297,7 @@ fn matches_tool_pattern(pattern: &str, tool_name: &str) -> bool {
 pub(super) struct ToolAvailabilityPolicy {
     agent: ToolSelection,
     runtime: ToolSelection,
+    default_builtins: Option<HashSet<String>>,
     mode_excluded_tools: HashSet<String>,
     pub(super) globally_disabled: bool,
 }
@@ -306,6 +307,7 @@ impl ToolAvailabilityPolicy {
         Self {
             agent: ToolSelection::default(),
             runtime: ToolSelection::default(),
+            default_builtins: None,
             mode_excluded_tools: HashSet::new(),
             globally_disabled,
         }
@@ -315,8 +317,34 @@ impl ToolAvailabilityPolicy {
         self.agent = ToolSelection::new(selected, excluded);
     }
 
-    pub(super) fn set_runtime_policy(&mut self, selected: Option<&[String]>, excluded: &[String]) {
-        self.runtime = ToolSelection::new(selected, excluded);
+    pub(super) fn set_runtime_policy(&mut self, config: &RuntimeConfig) {
+        self.runtime = ToolSelection::new(config.selected_tools.as_deref(), &config.excluded_tools);
+        self.default_builtins = config
+            .default_tools
+            .as_ref()
+            .map(|names| names.iter().cloned().collect());
+    }
+
+    fn allows_selection(
+        &self,
+        name: &str,
+        governance: &ResolvedToolGovernance,
+        metadata: &ToolRuntimeMetadata,
+    ) -> bool {
+        let agent = matches!(governance, ResolvedToolGovernance::Phi { .. }).then_some(&self.agent);
+        if !self.runtime.allows_runtime(name)
+            || agent.is_some_and(|agent| !agent.allows(|names| names.contains(name)))
+        {
+            return false;
+        }
+        let explicit =
+            self.runtime.selected.is_some() || agent.is_some_and(|agent| agent.selected.is_some());
+        explicit
+            || !metadata.uses_builtin_defaults
+            || self.default_builtins.as_ref().map_or_else(
+                || RuntimeConfig::DEFAULT_TOOLS.contains(&name),
+                |names| names.contains(name),
+            )
     }
 
     pub(super) fn set_mode(&mut self, mode: AgentMode) {
@@ -330,17 +358,18 @@ impl ToolAvailabilityPolicy {
         &self,
         tool_name: &str,
         governance: &ResolvedToolGovernance,
+        metadata: &ToolRuntimeMetadata,
     ) -> bool {
         if self.globally_disabled
             || self.mode_excluded_tools.contains(tool_name)
-            || !self.runtime.allows_runtime(tool_name)
+            || !self.allows_selection(tool_name, governance, metadata)
         {
             return false;
         }
         match governance {
             ResolvedToolGovernance::Phi { owner } => {
                 let _ = owner;
-                self.agent.allows(|names| names.contains(tool_name))
+                true
             }
             ResolvedToolGovernance::Delegated {
                 owner,
@@ -363,6 +392,66 @@ mod policy_tests {
     struct Header {
         #[serde(default, rename = "allowed-tools")]
         tools: ToolRules,
+    }
+
+    #[test]
+    fn default_tools_require_exact_registered_names() {
+        use crate::{config::RuntimeConfig, tools::ToolOwner};
+
+        let governance = ResolvedToolGovernance::Phi {
+            owner: ToolOwner::Phi,
+        };
+        let mut policy = ToolAvailabilityPolicy::new(false);
+        let selected = ["-bash", "+tool_search", "+Grep"].map(str::to_owned);
+        policy.set_runtime_policy(&RuntimeConfig {
+            default_tools: Some(RuntimeConfig::resolve_default_tools(None, &selected)),
+            ..Default::default()
+        });
+        let metadata = ToolRuntimeMetadata {
+            uses_builtin_defaults: true,
+            ..Default::default()
+        };
+        assert!(policy.is_available("Bash", &governance, &metadata));
+        assert!(policy.is_available("Grep", &governance, &metadata));
+        assert!(!policy.is_available("ToolSearch", &governance, &metadata));
+    }
+
+    #[test]
+    fn builtin_defaults_yield_to_explicit_selection() {
+        let governance = ResolvedToolGovernance::Phi {
+            owner: crate::tools::ToolOwner::Phi,
+        };
+        let builtin = ToolRuntimeMetadata {
+            uses_builtin_defaults: true,
+            ..Default::default()
+        };
+        let mut policy = ToolAvailabilityPolicy::new(false);
+        policy.set_runtime_policy(&RuntimeConfig {
+            default_tools: Some(vec![]),
+            ..Default::default()
+        });
+        assert!(!policy.is_available("Read", &governance, &builtin));
+
+        policy.set_agent_policy(Some(&["Grep".into(), "Write".into()]), &[]);
+        assert!(policy.is_available("Grep", &governance, &builtin));
+        assert!(!policy.is_available("Read", &governance, &builtin));
+
+        policy.set_runtime_policy(&RuntimeConfig {
+            default_tools: Some(vec![]),
+            selected_tools: Some(vec!["G*".into(), "Write".into()]),
+            excluded_tools: vec!["Glob".into()],
+            ..Default::default()
+        });
+        policy.set_agent_policy(Some(&["Grep".into(), "Write".into(), "Read".into()]), &[]);
+        policy.set_mode(AgentMode::Plan);
+        assert!(policy.is_available("Grep", &governance, &builtin));
+        assert!(!policy.is_available("Read", &governance, &builtin));
+        assert!(!policy.is_available("Write", &governance, &builtin));
+
+        policy.set_agent_policy(None, &[]);
+        assert!(!policy.is_available("Glob", &governance, &builtin));
+        policy.set_agent_policy(Some(&[]), &[]);
+        assert!(!policy.is_available("Grep", &governance, &builtin));
     }
 
     #[test]

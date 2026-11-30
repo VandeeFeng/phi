@@ -25,6 +25,7 @@ enum ProcessSelection {
 enum Tools {
     Disabled,
     Enabled,
+    WithTask,
 }
 
 struct RpcProcess {
@@ -87,6 +88,13 @@ impl RpcProcess {
         )
         .unwrap();
         std::fs::write(config.join("settings.json"),br#"{"memory":{"enabled":false},"sandbox":{"enabled":false},"permission":{"bash":"ask","tools":{"agent":"allow"}}}"#).unwrap();
+        if matches!(tools, Tools::WithTask) {
+            std::fs::write(
+                project.join(".phi/settings.json"),
+                br#"{"defaultTools":["+Task"]}"#,
+            )
+            .unwrap();
+        }
         let mut command = Command::new(env!("CARGO_BIN_EXE_phi"));
         command.args(["--rpc", "--no-context-files"]);
         if matches!(selection, ProcessSelection::Launch) {
@@ -1240,7 +1248,7 @@ fn nested_question_targets_are_root_scoped_and_task_stop_remains_live() {
 #[test]
 fn task_stop_rejects_checklist_ids_and_preserves_task_files() {
     let provider = Provider::start();
-    let mut process = RpcProcess::with_provider(OutputMode::Read, &provider.url(), Tools::Enabled);
+    let mut process = RpcProcess::with_provider(OutputMode::Read, &provider.url(), Tools::WithTask);
     let root_id = process.initialize();
     process.send(
         json!({"type":"input","input_id":"checklist","dispatch":"immediate",
@@ -1273,16 +1281,12 @@ fn task_stop_rejects_checklist_ids_and_preserves_task_files() {
     );
     provider.request();
     provider.response("checklist recorded");
-    let mut observed_tools = std::collections::HashSet::new();
+    let mut observed_task = false;
     loop {
         let frame = process.receive();
         if frame["type"] == "event" {
             assert!(frame.get("task_id").is_none(), "{frame}");
-            for name in ["Task"] {
-                if frame["payload"].to_string().contains(name) {
-                    observed_tools.insert(name);
-                }
-            }
+            observed_task |= frame["payload"].to_string().contains("Task");
         } else if frame["type"] == "outcome" {
             assert_eq!(frame["agent_id"], root_id);
             assert!(frame.get("task_id").is_none(), "{frame}");
@@ -1291,7 +1295,7 @@ fn task_stop_rejects_checklist_ids_and_preserves_task_files() {
             break;
         }
     }
-    assert_eq!(observed_tools.len(), 1);
+    assert!(observed_task);
     let task_path = process
         .root
         .join("config/tasks")

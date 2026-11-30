@@ -12,7 +12,7 @@ Phi 的 70% 代码由 AI 生成，它是我学习和构建 agent 的一个实验
 
 ## 核心能力
 
-- **开箱即用的工具。** 内置 Bash、Read、Write、Edit、Grep 和 Glob，覆盖命令执行、文件编辑与搜索。支持跟踪前台和后台任务，通过权限规则和人工审批（Human-in-the-loop）控制工具调用，并由沙箱规则限制文件系统访问。
+- **开箱即用的工具。** 默认选用 Bash、Read、Write 和 Edit；可通过工具选集启用 Grep 和 Glob。支持跟踪前台和后台任务，通过权限规则和人工审批（Human-in-the-loop）控制工具调用，并由沙箱规则限制文件系统访问。
 - **内置 Agent 与可复用的运行框架。** 将任务委派给拥有独立历史记录的子 Agent，或通过 Teams 的异步消息和共享任务列表协作。Agent Harness 提供公开的 Agent API，可在自己的应用中执行任务、委派工作和编排流程。
 - **记忆与导航。** 通过 Rewind 回退到之前的节点，在对话树中切换和探索不同分支。按需启用 Memory，跨会话积累知识；用 Tape 锚点标记工作节点，便于搜索和恢复上下文。
 - **按任务切换工作方式。** 将服务商、模型、思考级别和提示词保存为 Switch 预设，随时切换。内置 `default` 和 `plan` 模式分别用于实现和规划；Plan 模式会阻止直接调用 Write/Edit 工具，但并不禁止所有可能的写入方式。
@@ -85,7 +85,9 @@ Phi 首次运行时会初始化模型目录。设置 `PHI_OFFLINE=1` 可关闭�
 
 ## 配置
 
-Phi 先加载全局配置 `~/.phi/settings.json`，再加载当前目录的 `.phi/settings.json`。项目配置按**顶层字段**覆盖全局配置，只有 `agent` 例外：其中的 `background` 和 `team` 分别合并，其他嵌套对象均整体替换，不做深度合并。`--provider`、`--model` 等 CLI 参数在适用时优先于配置文件。可通过 `PHI_CONFIG_DIR` 更改全局配置目录。配置文件必须使用严格 JSON。
+Phi 加载全局配置 `~/.phi/settings.json` 和工作区根目录的 `.phi/settings.json`。项目配置通常按顶层字段覆盖全局配置；各作用域的合并规则见[配置归属](docs/design-interactive.md#settings-ownership)。`--provider`、`--model` 等 CLI 参数在适用时优先于配置文件。可通过 `PHI_CONFIG_DIR` 更改全局配置目录。配置文件必须使用严格 JSON。
+
+没有适用的显式工具允许列表时，`defaultTools` 为内置编码、发现和任务工具提供选集，缺省值为 `Read`、`Bash`、`Edit` 和 `Write`。用 `"defaultTools": ["+Task", "+ToolSearch", "+Grep"]` 扩充继承的选集，用 `"defaultTools": ["Read", "Glob"]` 替换选集，或用 `"defaultTools": []` 不选择任何受此设置约束的工具。名称须与注册名完全一致，例如 `ToolSearch`。未选中的工具不会声明，也无法发现或调用。此设置不控制 MCP 目标、独立命名的扩展工具或 `Agent` 工具。参见[工具可用性](docs/design-tools.md#2-availability-the-execution-scope)。
 
 ### 基本示例
 

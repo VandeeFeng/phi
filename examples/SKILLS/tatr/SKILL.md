@@ -5,7 +5,7 @@ description: Use when a Phi Task result contains tatr_next_step or the user asks
 
 # tatr
 
-- Use the task details from the hook result. If you only have a Task ID, call `Task.get`.
+- Use the task details from the hook result. If you only have a Task ID, call `Task` with `action: get` and `task_id`.
 - Use repository-relative paths. The scripts locate the Git worktree root.
 - Wait for explicit confirmation in chat before adding a TODO, writing `TASK.md`, or closing a tatr task. The creation hook may initialize `tasks/` before confirmation.
 - Relay `tatr_error` or script errors to the user, including any install link.
@@ -20,7 +20,7 @@ description: Use when a Phi Task result contains tatr_next_step or the user asks
    bash scripts/tatr-task.sh convert "$source_path" "$line_number" "$expected_line"
    ```
 
-3. **Link.** Append the approved draft to the returned `task_path`, preserving tatr properties. Store the returned `{id, source_path, task_path}` as `metadata.tatr` via `Task.update`. If a later step fails, reuse the existing comment and task file; do not add another TODO.
+3. **Link.** Append the approved draft to the returned `task_path`, preserving tatr properties. Store the returned `{id, source_path, task_path}` as `metadata.tatr` via `Task` with `action: update` and `task_id`. If a later step fails, reuse the existing comment and task file; do not add another TODO.
 
 ## After Phi Task completion
 
@@ -43,7 +43,7 @@ description: Use when a Phi Task result contains tatr_next_step or the user asks
 ## Enable the example hook
 
 1. Install under `${PHI_CONFIG_DIR:-$HOME/.phi}/skills/tatr`.
-2. Merge this example into global settings, keeping existing hooks:
+2. Select `Task` in the applicable tool allowlists. For the default selection, add `+Task` to `defaultTools`. Merge this hook into global settings, keeping other hook entries:
 
    ```json
    {

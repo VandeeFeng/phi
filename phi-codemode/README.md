@@ -196,8 +196,8 @@ from provider declarations and system-prompt tool lists/guidelines, and always
 omitted from Codemode's inline catalog, regardless of `inlineBudget`. Scripts still find them through
 `ALL_TOOLS`, `searchTools()`, `describeTool()` and `describeNamespace()`, and call
 them through the same governed nested execution path. Discovery includes tool
-guidelines. Codemode discovery does not load direct declarations. ToolSearch can
-load deferred tools for direct model calls from the next request.
+guidelines. Codemode discovery does not load direct declarations. An available
+ToolSearch can load deferred tools for direct model calls from the next request.
 
 `searchTools()` and ToolSearch rank normalized full names and suffixes after
 `__` ahead of BM25 results. For example, `thread_read` matches
@@ -217,8 +217,8 @@ MCP metadata changes enter the existing validated runtime-generation replacement
 flow. Deferred-only lazy servers do not preconnect at startup. Codemode loads
 missing deferred metadata on demand into a validated script-scoped registry;
 provider declarations stay unchanged and nested calls retain turn policy. Deferred-only
-catalog changes do not change Codemode's inline description. Without Codemode,
-direct calls and ToolSearch loading remain available.
+catalog changes do not change Codemode's inline description. Direct calls and
+ToolSearch loading do not depend on Codemode enablement; [tool availability](../docs/design-tools.md#2-availability-the-execution-scope) still applies.
 
 Tool effects and Transcript persistence are not an atomic transaction. Cancellation
 can leave applied filesystem or process effects without a completed result;

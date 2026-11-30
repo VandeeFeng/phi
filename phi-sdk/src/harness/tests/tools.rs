@@ -4,6 +4,7 @@ use super::*;
 async fn task_tools_use_registry_policy_and_preserve_unfinished_work() {
     #[derive(Clone, Copy, Debug)]
     enum Policy {
+        Unselected,
         Allowed,
         Removed,
         NoTools,
@@ -13,6 +14,7 @@ async fn task_tools_use_registry_policy_and_preserve_unfinished_work() {
     }
     use std::sync::atomic::{AtomicUsize, Ordering};
     for policy in [
+        Policy::Unselected,
         Policy::Allowed,
         Policy::Removed,
         Policy::NoTools,
@@ -27,6 +29,9 @@ async fn task_tools_use_registry_policy_and_preserve_unfinished_work() {
         let base = instance_for_provider(&root, listener.local_addr().unwrap(), false).await;
         let mut phi = base.phi.clone();
         phi.options.no_tools = matches!(policy, Policy::NoTools);
+        if !matches!(policy, Policy::Unselected) {
+            phi.cfg.default_tools = Some(vec!["Task".into()]);
+        }
         let permission = match policy {
             Policy::Denied => json!({"mode": "allow", "tools": {"Task": "deny"}}),
             Policy::Preapproved => json!({"mode": "ask"}),
@@ -208,6 +213,7 @@ async fn task_tool_interrupt_keeps_actor_responsive_and_rejects_stale_effects() 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = instance_for_provider(&root, listener.local_addr().unwrap(), false).await;
         let mut phi = base.phi.clone();
+        phi.cfg.default_tools = Some(vec!["Task".into()]);
         let entered = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
         if boundary == "hook" {

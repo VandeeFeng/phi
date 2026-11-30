@@ -160,9 +160,9 @@ impl From<ToolDeclarationMetadata> for ToolMetadata {
                     ToolDeclarationExecution::Sequential => ToolExecutionMode::Sequential,
                 },
                 exposure: metadata.exposure,
-                durable_finalization: false,
                 terminate_on_success: metadata.terminate_on_success,
                 authorization: Some(ToolAuthorization::Invocation),
+                ..ToolRuntimeMetadata::default()
             },
         }
     }
