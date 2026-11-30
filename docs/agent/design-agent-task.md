@@ -135,14 +135,7 @@ Records contain work facts, not providers, channels, runtime generations, per-Ta
 
 ### Mutation semantics
 
-Creation publishes pending, unowned work with no dependencies. Status changes are explicit:
-
-```text
-Task(create) -> pending -> in_progress -> completed
-                 ^            ^            |
-                 +------------+------------+
-                          explicit reopen
-```
+Creation publishes unowned work with no dependencies. It defaults to `in_progress` for work starting now. Set `status: "pending"` for deferred work or work an idle teammate should claim. Creating a Task does not start an Agent. Later state changes are explicit.
 
 | Operation | Effect |
 | --- | --- |
@@ -171,7 +164,7 @@ One `Task` tool requires an `action`: `create`, `get`, `list` or `update`.
 
 | Action | Input | Result |
 | --- | --- | --- |
-| `create` | Required `subject`, `description`; optional `active_form`, `metadata`. | `task: { id, subject }`. |
+| `create` | Required `subject`, `description`; optional `active_form`, `metadata`, `status` (`in_progress` by default, or `pending`). | `task: { id, subject }`. |
 | `get` | `task_id`. | Full Task plus derived dependency detail, or `task: null`. |
 | `list` | Optional `after` cursor and `limit` from 1 to 100; default 100. | Summaries and optional `next` cursor. |
 | `update` | `task_id`; optional content, `status`, `owner`, `add_blocks`, `add_blocked_by`, `metadata`. | Updated Task detail, or deletion acknowledgement. |
@@ -201,7 +194,7 @@ model JSON
   -> tool result JSON
 ```
 
-Permission evidence contains the resolved typed owner rather than an unresolved alias. Access revalidation covers caller registration, owner registration, binding, finalization and invocation lifetime, including work queued on the blocking pool or returning from a hook. Cancelled or stale requests cannot use a successor registration to publish work. Portable tools receive no raw Manager or store access.
+Permission evidence contains the effective initial status on creation and the resolved typed owner rather than an unresolved alias on assignment. Access revalidation covers caller registration, owner registration, binding, finalization and invocation lifetime, including work queued on the blocking pool or returning from a hook. Cancelled or stale requests cannot use a successor registration to publish work. Portable tools receive no raw Manager or store access.
 
 ## Connecting Agents to work
 
@@ -217,7 +210,7 @@ Agent creation and Task creation are independent primitives. Shared list access,
 
 1. Create work, use its returned ID in the worker's prompt, and let the worker inspect, claim, start and complete it.
 2. Admit a worker, assign it work through Task with action `update`, and communicate instructions through a prompt or message.
-3. Give a teammate general work instructions and let it select eligible work from the shared list.
+3. Create work with `status: "pending"`, then give a teammate general work instructions and let it claim eligible unowned work from the shared list.
 4. Create an Agent without a Task and receive its foreground result or automatic background summary.
 
 An Agent prompt contains intent, not access grants. A Task ID in text neither creates a record nor supplies a list binding. Agent has no Task creation-binding parameter. Use `Agent(action="message", recipient, content)` for follow-up work on an authorized retained instance; it preserves history and configuration and returns acceptance, not completion. `Agent(action="list")` discovers authorized members without consuming results or scheduling work.
@@ -405,8 +398,8 @@ Print and RPC use the same runtime/finalization rules. Successful or failed stan
 Lead A starts with Teams enabled
   -> initialize Team scope/config/inbox and resolved shared list
   -> no teammate workers yet
-A calls Task(action=create) for security review               returns "1"
-A calls Task(action=create) for performance review            returns "2"
+A calls Task(action=create, status=pending) for security review       returns "1"
+A calls Task(action=create, status=pending) for performance review    returns "2"
 A calls Task(action=update, task_id="2", add_blocked_by=["1"])
 A creates two Agents with action=create:
   role="code-reviewer", alias="security",

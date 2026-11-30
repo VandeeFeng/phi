@@ -777,7 +777,7 @@ mod tests {
             assert_eq!(schema, &parameters);
             assert_eq!(
                 schema["properties"]["action"]["enum"],
-                json!(["create", "list", "message"])
+                json!(["create", "list", "message", "interrupt"])
             );
             assert_eq!(schema["required"], json!(["action"]));
             assert!(schema["properties"].get("role").is_some());

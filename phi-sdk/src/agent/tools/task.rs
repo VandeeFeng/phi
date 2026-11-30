@@ -1,6 +1,7 @@
 use crate::core::event::CoreEventScope;
 use crate::harness::task::{
-    TaskAssignment, TaskChanges, TaskDetails, TaskId, TaskRequest, TaskResult, TaskStatus,
+    TaskAssignment, TaskChanges, TaskDetails, TaskId, TaskInitialStatus, TaskRequest, TaskResult,
+    TaskStatus,
 };
 use crate::permission::execution_scope::OuterTurnPolicy;
 use crate::permission::runtime::PermissionRuntime;
@@ -27,6 +28,8 @@ pub(crate) struct TaskCreateArgs {
     pub(crate) description: String,
     #[serde(default, deserialize_with = "deserialize_present")]
     pub(crate) active_form: Option<String>,
+    #[serde(default)]
+    status: TaskInitialStatus,
     #[serde(default)]
     pub(crate) metadata: Map<String, Value>,
 }
@@ -106,6 +109,7 @@ impl From<TaskCreateArgs> for TaskRequest {
             subject: args.subject,
             description: args.description,
             active_form: args.active_form,
+            status: args.status,
             metadata: args.metadata,
         }
     }
@@ -225,10 +229,10 @@ fn permission_input(request: &TaskRequest) -> Value {
             subject,
             description,
             active_form,
+            status,
             metadata,
         } => {
-            let mut input =
-                json!({"action": "create", "subject": subject, "description": description});
+            let mut input = json!({"action": "create", "subject": subject, "description": description, "status": status});
             insert_optional(&mut input, "active_form", active_form);
             if !metadata.is_empty() {
                 input["metadata"] = json!(metadata);
@@ -479,6 +483,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn task_create_validates_and_resolves_initial_status() {
+        let input = json!({"action": "create", "subject": "Review", "description": "Inspect"});
+        let args: TaskArgs = serde_json::from_value(input.clone()).unwrap();
+        let request = TaskRequest::try_from(args).unwrap();
+        let mut expected = input.clone();
+        expected["status"] = json!("in_progress");
+        assert_eq!(permission_input(&request), expected);
+
+        for status in ["pending", "in_progress"] {
+            let mut input = input.clone();
+            input["status"] = json!(status);
+            let args: TaskArgs = serde_json::from_value(input.clone()).unwrap();
+            assert_eq!(
+                permission_input(&TaskRequest::try_from(args).unwrap()),
+                input
+            );
+        }
+        for status in [json!("completed"), json!("deleted"), Value::Null] {
+            let mut input = input.clone();
+            input["status"] = status;
+            assert!(serde_json::from_value::<TaskArgs>(input).is_err());
+        }
+    }
+
     #[tokio::test]
     async fn task_permission_preserves_resolved_owner_and_patch_intent() {
         let owner = "agent-security";
@@ -552,9 +581,9 @@ impl Tool for TaskTool {
     fn description(&self) -> String {
         concat!(
             "Manage shared work records with action: create, get, list or update. Tasks do not start or stop Agents. ",
-            "create returns a pending, unowned task; use task.id for later calls. get returns detail or task: null. list returns summaries; pass next as after for pagination. ",
+            "create records unowned work as in_progress by default. Set status to pending for deferred work or work teammates should claim. Use task.id for later calls. get returns detail or task: null. list returns summaries; pass next as after for pagination. ",
             "update patches supplied fields only. Self-claim requires unowned, unfinished, unblocked work; ownership alone does not change status. ",
-            "Set status in_progress when starting and successfully update to completed before reporting completion. Replies, turn endings and active_form never complete work. Completed tasks can be reopened. ",
+            "Set pending work to in_progress when starting it. Successfully update to completed before reporting completion. Replies, turn endings and active_form never complete work. Completed tasks can be reopened. ",
             "add_blocks/add_blocked_by add same-list dependencies. Metadata merges top-level keys; null values remove keys. ",
             "To delete, supply only action update, task_id and status deleted; dependency references are pruned."
         ).into()
@@ -571,7 +600,7 @@ impl Tool for TaskTool {
                 "subject": {"type": "string", "minLength": 1},
                 "description": {"type": "string"},
                 "active_form": {"type": "string", "description": "In-progress display wording only; use status, not this field, to mark completion"},
-                "status": {"type": "string", "enum": ["pending", "in_progress", "completed", "deleted"], "description": "Task state. Set in_progress when starting and completed when finished, before reporting completion. Omission preserves the current status."},
+                "status": {"type": "string", "enum": ["pending", "in_progress", "completed", "deleted"], "description": "On create, defaults to in_progress; use pending for deferred or claimable work. On update, omission preserves status."},
                 "owner": {"type": ["string", "null"], "minLength": 1, "description": "Live instance ID or same-Team alias; null releases ownership"},
                 "add_blocks": {"type": "array", "items": {"type": "string", "pattern": "^[1-9][0-9]*$"}},
                 "add_blocked_by": {"type": "array", "items": {"type": "string", "pattern": "^[1-9][0-9]*$"}},
@@ -579,8 +608,9 @@ impl Tool for TaskTool {
             },
             "required": ["action"],
             "oneOf": [
-                {"properties": {"action": {"const": "create"}}, "required": ["subject", "description"],
-                    "propertyNames": {"enum": ["action", "subject", "description", "active_form", "metadata"]}},
+                {"properties": {"action": {"const": "create"}, "status": {"enum": ["pending", "in_progress"]}},
+                    "required": ["subject", "description"],
+                    "propertyNames": {"enum": ["action", "subject", "description", "active_form", "status", "metadata"]}},
                 {"properties": {"action": {"const": "get"}}, "required": ["task_id"],
                     "propertyNames": {"enum": ["action", "task_id"]}},
                 {"properties": {"action": {"const": "list"}},

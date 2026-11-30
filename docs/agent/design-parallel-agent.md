@@ -147,17 +147,18 @@ See [creation coordination](../../phi-sdk/src/harness/manager/coordinator.rs) an
 
 ## Agent delegation and working directory
 
-One `Agent` tool exposes creation, discovery and messaging through a flat JSON object:
+One `Agent` tool exposes creation, discovery, messaging and interruption through a flat JSON object:
 
 ```jsonl
 {"action":"create","role":"reviewer","prompt":"Review changes."}
 {"action":"list"}
 {"action":"message","recipient":"agent-id","content":"Review authentication next."}
+{"action":"interrupt","recipient":"agent-id"}
 ```
 
 All calls require `action`. For `create`, the `alias`, `working_dir` and `mode` are optional. The provider schema advertises the flat field set; the Agent adapter rejects non-object input, unknown fields and fields mixed across actions before dispatch. OpenAI Responses and Codex convert Agent definitions with explicit `strict: false` at the provider model boundary; HTTP transport does not rewrite tool definitions. Typed SDK creation and messaging are unchanged. Local validation operates on provider-parsed arguments, without separate raw-fragment buffering or duplicate-key detection.
 
-Creation and management inputs are mutually exclusive. Messages reject creation options and preserve recipient configuration. Sending returns acceptance, not recipient completion or a reply. The Agent chooses the recipient and work; Manager does not. The model surface has no executor, receipt-wait or delivery-timeout controls; typed SDK receipt observations remain available.
+Creation and management inputs are mutually exclusive. Messages reject creation options and preserve recipient configuration. Sending returns acceptance, not recipient completion or a reply. The Agent chooses the recipient and work; Manager does not. The model surface has no executor, receipt-wait or delivery-timeout controls; typed SDK receipt observations remain available. `interrupt` uses caller-scoped Manager control: it cancels a descendant's current execution without closing its instance or discarding its history. An authorized `message` can resume it after interruption. If the user explicitly cancelled the subagent, only a direct user or host request can resume it. The model tool does not expose `stop`.
 
 For creation, omitting `working_dir` uses the immediate parent's execution directory; relative paths resolve against that directory, not process CWD. The target must already exist and pass canonical-path and execution-security validation. Invalid, unauthorized, or disappearing directories fail without fallback or recreation.
 

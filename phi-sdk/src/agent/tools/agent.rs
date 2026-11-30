@@ -37,6 +37,9 @@ pub enum AgentManagementArgs {
         recipient: crate::harness::instance::AgentInstanceId,
         content: String,
     },
+    Interrupt {
+        recipient: crate::harness::instance::AgentInstanceId,
+    },
 }
 
 #[derive(Debug)]
@@ -44,6 +47,7 @@ pub(crate) enum AgentToolOutput {
     Created(crate::harness::manager::preparation::AgentCreation),
     Members(Vec<crate::harness::manager::AgentMemberSnapshot>),
     MessageSent(crate::harness::instance::AgentInstanceId),
+    Interrupted,
     Response(String),
 }
 
@@ -69,6 +73,7 @@ impl AgentToolOutput {
                 "recipient": recipient,
             })
             .to_string(),
+            Self::Interrupted => serde_json::json!({ "state": "interrupted" }).to_string(),
             Self::Response(response) if response.is_empty() => "(no output)".into(),
             Self::Response(response) => response,
         }
@@ -114,6 +119,7 @@ impl AgentArgs {
             Self::Manage(action) => match action {
                 AgentManagementArgs::ListAgents {} => "list_agents",
                 AgentManagementArgs::SendMessage { .. } => "send_message",
+                AgentManagementArgs::Interrupt { .. } => "interrupt",
             },
         }
     }
@@ -127,12 +133,13 @@ impl Tool for AgentTool {
 
     fn description(&self) -> String {
         let guidance = concat!(
-            "Create Agents, discover members, and send messages.\n\n",
+            "Create Agents, discover members, send messages, and interrupt descendant Agents.\n\n",
             "- Create: action=create with role and a concrete prompt; optionally alias, working_dir and mode. Foreground waits for the result; background returns a launch receipt. With Teams enabled, the lead sets alias for a teammate; omit it for an ordinary subagent.\n",
             "- Discover: action=list lists authorized members.\n",
-            "- Communicate: action=message with recipient and content sends actionable follow-up work, questions, blockers or findings, not routine status updates. It may start or extend the recipient's execution while preserving history and configuration. Prefer the returned agentId as recipient. Sending returns acceptance, not a reply or work result.\n\n",
+            "- Communicate: action=message with recipient and content sends actionable follow-up work, questions, blockers or findings, not routine status updates. It may start or extend the recipient's execution while preserving history and configuration. Prefer the returned agentId as recipient. Sending returns acceptance, not a reply or work result.\n",
+            "- Interrupt: action=interrupt with recipient cancels a descendant Agent's current execution without closing its instance or discarding history. Use action=message to resume it unless the user cancelled it.\n\n",
             "Background results and teammate idle reports arrive automatically in later turns. Ordinary coordination may join an active turn at safe points; otherwise it starts a later turn. Continue independent work, or end your current turn to wait. Do not poll list, use Bash sleep, or send duplicate result/status messages. A user-cancelled Agent refuses messages until a direct user or host request resumes it.\n\n",
-            "Tasks are optional and separate: creating an Agent does not create or claim a Task. For recorded work, include the shared-list Task ID and instructions in prompt; assign ownership through Task tools. Messages and Team membership grant no additional permissions."
+            "Tasks are optional and separate: creating an Agent does not create or claim a Task. For recorded work, include the shared-list Task ID and instructions in prompt; assign ownership through Task tools. Create Tasks with status pending if idle teammates should claim them. Messages and Team membership grant no additional permissions."
         );
         if self.agents.is_empty() {
             return guidance.into();
@@ -155,7 +162,7 @@ impl Tool for AgentTool {
         serde_json::json!({
             "type": "object",
             "properties": {
-                "action": { "type": "string", "enum": ["create", "list", "message"] },
+                "action": { "type": "string", "enum": ["create", "list", "message", "interrupt"] },
                 "role": role,
                 "alias": { "type": "string", "minLength": 1, "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$", "description": "New instance name, unique within its Team; creation only" },
                 "prompt": { "type": "string", "description": "Work instructions and context; optionally include a shared-list Task ID" },
@@ -266,6 +273,11 @@ mod tests {
                 false,
             ),
             (
+                serde_json::json!({"action":"interrupt", "recipient":"child"}),
+                Ok(AgentToolOutput::Interrupted),
+                false,
+            ),
+            (
                 serde_json::json!({"action":"create", "role":"probe", "prompt":"work", "mode":"background"}),
                 Err("creation failed".into()),
                 false,
@@ -302,6 +314,10 @@ mod tests {
             (
                 "send_message",
                 serde_json::json!({"action":"message", "recipient":"peer", "content":"message"}),
+            ),
+            (
+                "interrupt",
+                serde_json::json!({"action":"interrupt", "recipient":"child"}),
             ),
         ] {
             let config = crate::permission::PermissionConfig::try_from_value(
@@ -342,6 +358,7 @@ mod tests {
             json!({"action":"create", "role":"probe", "prompt":"work", "alias":null, "working_dir":null, "mode":null}),
             json!({"action":"list"}),
             json!({"action":"message", "recipient":"peer", "content":"work"}),
+            json!({"action":"interrupt", "recipient":"child"}),
         ] {
             assert!(serde_json::from_value::<AgentArgs>(input.clone()).is_ok());
             for field in [
@@ -376,6 +393,8 @@ mod tests {
             }
         }
         for invalid in [
+            json!({"action":"stop", "recipient":"child"}),
+            json!({"action":"interrupt", "recipient":"child", "content":"work"}),
             json!({"action":"unsupported"}),
             json!({"action":null}),
             json!([{"action":"list"}]),

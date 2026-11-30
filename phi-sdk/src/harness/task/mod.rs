@@ -5,7 +5,7 @@ mod operation;
 mod store;
 mod teammate;
 
-pub(crate) use model::{TaskId, TaskStatus};
+pub(crate) use model::{TaskId, TaskInitialStatus, TaskStatus};
 pub use model::{TaskListBinding, TaskListBindingError};
 pub use observation::TaskSubscription;
 pub(crate) use operation::{

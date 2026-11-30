@@ -397,9 +397,6 @@ fn rewind_items(
 
 fn rewind_search_text(kind: &TranscriptEntryKind) -> Vec<SharedText> {
     let content = match kind {
-        TranscriptEntryKind::Failure { failure, .. } => {
-            return vec![SharedText::from(failure.message.clone())];
-        }
         TranscriptEntryKind::Message { message } => match message {
             AgentMessage::User { content } => {
                 return user_text_blocks(content).cloned().collect();
@@ -747,13 +744,6 @@ fn rewind_entry_label(
     label_prefix: &str,
     kind: &TranscriptEntryKind,
 ) -> Option<String> {
-    if let TranscriptEntryKind::Failure { failure, .. } = kind {
-        let message = failure.message.replace('\n', " ");
-        return Some(format!(
-            "error: {}",
-            truncate_chars(message.trim(), REWIND_PREVIEW_CHARS, "…")
-        ));
-    }
     let TranscriptEntryKind::Message { message } = kind else {
         return None;
     };
@@ -1028,29 +1018,46 @@ mod tests {
     use super::*;
 
     #[test]
-    fn failed_turn_is_a_selectable_rewind_point() {
+    fn rewind_hides_execution_failures() {
+        use phi_sdk::transcript::{ContextScope, ContextSource};
+
         let mut session =
             crate::session::new("local", "test", 1_000, &std::env::current_dir().unwrap());
-        session.append_user_message("inspect");
-        let id = session
-            .transcript
-            .append_entry(TranscriptEntryKind::Failure {
-                turn_id: Some("failed-turn".into()),
-                failure: phi_sdk::PhiFailure::new(
-                    phi_sdk::PhiFailureKind::Authentication,
-                    "credentials\nrejected",
-                    None,
-                ),
-            });
-        let (items, _) = rewind_items(
-            &session,
-            &RewindAnnotations {
-                anchors: Vec::new(),
-                label_prefix: String::new(),
-            },
+        let transcript = &mut session.transcript;
+        transcript.append_system_instruction("system instruction");
+        transcript.append_user_message("inspect");
+        transcript.append_context_message(ContextSource::Hook, ContextScope::Turn, "hook context");
+        transcript.append_agent_message("injected agent message");
+        transcript.append_tool_result("call", "tool error", true, None);
+        let failure_id = transcript.append_entry(TranscriptEntryKind::Failure {
+            turn_id: Some("failed-turn".into()),
+            failure: phi_sdk::PhiFailure::new(
+                phi_sdk::PhiFailureKind::RateLimited,
+                "Codex error: The usage limit has been reached",
+                None,
+            ),
+        });
+
+        let (items, search) = rewind_items(&session, &RewindAnnotations::default());
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| item.label.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "• system: system instruction",
+                "• user: inspect",
+                "• hook-context: hook context",
+                "• agent: injected agent message",
+                "• [tool]",
+            ]
         );
-        assert!(items.iter().any(|item| item.value == format!("rewind:{id}")
-            && item.label.contains("error: credentials rejected")));
+        assert!(
+            !search
+                .text_by_value
+                .contains_key(&format!("rewind:{failure_id}"))
+        );
+        assert_eq!(session.leaf_id.as_ref(), Some(&failure_id));
     }
 
     #[test]

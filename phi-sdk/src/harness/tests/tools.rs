@@ -71,7 +71,7 @@ async fn task_tools_use_registry_policy_and_preserve_unfinished_work() {
                 )),
                 1 if matches!(policy, Policy::Allowed | Policy::Preapproved) => Some((
                     "Task",
-                    json!({"action": "update", "task_id": "1", "owner": id, "status": "in_progress"}),
+                    json!({"action": "update", "task_id": "1", "owner": id}),
                 )),
                 2 if matches!(policy, Policy::Allowed | Policy::Preapproved) => {
                     Some(("Task", json!({"action": "get", "task_id": "1"})))

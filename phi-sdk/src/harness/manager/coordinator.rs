@@ -2322,6 +2322,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn model_interrupt_cancels_only_descendants_and_retains_registration() {
+        use crate::agent::tools::{AgentArgs, AgentToolOutput, AgentToolRequest};
+
+        let phi = test_phi();
+        let manager = AgentManager::new();
+        let mut candidate = phi.agent_instance_builder().build().await.unwrap();
+        let sender = candidate.install_test_agent_channel();
+        let _source_events = candidate.install_test_main_run("interrupt-turn");
+        let source = manager.register_agent(candidate).unwrap();
+        let mut candidate = phi.agent_instance_builder().build().await.unwrap();
+        let _child_events = candidate.install_test_main_run("child-turn");
+        let child = manager
+            .for_agent(source.id())
+            .unwrap()
+            .register_child(candidate)
+            .unwrap();
+        let child = manager.get(&child.instance.id).unwrap();
+        let mut candidate = phi.agent_instance_builder().build().await.unwrap();
+        let _peer_events = candidate.install_test_main_run("peer-turn");
+        let peer = manager.register_agent(candidate).unwrap();
+
+        for (target, allowed) in [(&peer, false), (&child, true)] {
+            assert_eq!(
+                target.view().await.unwrap().snapshot.status,
+                AgentInstanceStatus::Running
+            );
+            let (reply, response) = tokio::sync::oneshot::channel();
+            let args = serde_json::from_value::<AgentArgs>(serde_json::json!({
+                "action": "interrupt",
+                "recipient": target.id(),
+            }))
+            .unwrap();
+            sender
+                .send(AgentToolRequest {
+                    args,
+                    scope: crate::core::event::CoreEventScope {
+                        session_id: Some(source.id().as_str().into()),
+                        turn_id: Some("interrupt-turn".into()),
+                        parent_tool_call_id: Some("interrupt-call".into()),
+                        ..Default::default()
+                    },
+                    reply,
+                })
+                .unwrap();
+            let result = tokio::time::timeout(std::time::Duration::from_secs(1), response)
+                .await
+                .unwrap()
+                .unwrap();
+            let status = target.view().await.unwrap().snapshot.status;
+            if allowed {
+                assert!(matches!(result.unwrap(), AgentToolOutput::Interrupted));
+                assert_eq!(status, AgentInstanceStatus::Idle);
+                assert!(manager.get(target.id()).is_ok());
+            } else {
+                assert!(result.is_err());
+                assert_eq!(status, AgentInstanceStatus::Running);
+            }
+        }
+        manager.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn model_message_recording_keeps_actor_responsive_and_rejects_reused_sender() {
         use super::super::team::{TeamStorageRoot, TeamStore, team_namespace};
         let directory =

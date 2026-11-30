@@ -890,6 +890,9 @@ impl AgentInstanceState {
                                 AgentToolOutput::MessageSent(receipt.message().recipient.clone())
                             })
                         }
+                        AgentManagementArgs::Interrupt { recipient } => {
+                            access.interrupt(&recipient).await.map(|()| AgentToolOutput::Interrupted)
+                        }
                     }
                 } => {
                     let _ = reply.send(result.map_err(|error| error.to_string()));

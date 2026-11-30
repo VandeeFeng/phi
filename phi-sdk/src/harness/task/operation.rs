@@ -1,5 +1,5 @@
 use super::list::{OwnerUpdate, TaskCreate, TaskList, TaskListError, TaskPatch};
-use super::model::{Task, TaskId, TaskListBinding, TaskOwner, TaskStatus};
+use super::model::{Task, TaskId, TaskInitialStatus, TaskListBinding, TaskOwner, TaskStatus};
 use crate::harness::instance::AgentInstanceId;
 use crate::harness::manager::registry::Registry;
 use crate::harness::manager::{
@@ -273,6 +273,7 @@ pub(crate) enum TaskRequest {
         subject: String,
         description: String,
         active_form: Option<String>,
+        status: TaskInitialStatus,
         metadata: Map<String, Value>,
     },
     Get(TaskId),
@@ -374,6 +375,7 @@ impl PreparedTaskRequest {
                 subject,
                 description,
                 active_form,
+                status,
                 metadata,
             } => {
                 let task = list
@@ -381,6 +383,7 @@ impl PreparedTaskRequest {
                         subject,
                         description,
                         active_form,
+                        status,
                         metadata,
                     })
                     .await?;
@@ -554,6 +557,7 @@ mod tests {
             subject: subject.into(),
             description: "Inspect the work".into(),
             active_form: Some("Reviewing work".into()),
+            status: TaskInitialStatus::Pending,
             metadata: Map::new(),
         }
     }

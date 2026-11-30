@@ -1,4 +1,4 @@
-use super::model::{Task, TaskId, TaskOwner, TaskStatus, TaskValidationError};
+use super::model::{Task, TaskId, TaskInitialStatus, TaskOwner, TaskStatus, TaskValidationError};
 use super::operation::{
     TaskAccessError, TaskDetails, TaskExitAccess, TaskExitError, TaskListAccess,
 };
@@ -53,6 +53,7 @@ pub(super) struct TaskCreate {
     pub(super) subject: String,
     pub(super) description: String,
     pub(super) active_form: Option<String>,
+    pub(super) status: TaskInitialStatus,
     pub(super) metadata: Map<String, Value>,
 }
 
@@ -102,7 +103,10 @@ impl TaskList {
                     subject: input.subject,
                     description: input.description,
                     active_form: input.active_form,
-                    status: TaskStatus::Pending,
+                    status: match input.status {
+                        TaskInitialStatus::Pending => TaskStatus::Pending,
+                        TaskInitialStatus::InProgress => TaskStatus::InProgress,
+                    },
                     owner: None,
                     blocked_by: Vec::new(),
                     metadata: input.metadata,
@@ -846,6 +850,7 @@ mod tests {
             subject: subject.to_owned(),
             description: format!("Finish {subject}"),
             active_form: Some(format!("Working on {subject}")),
+            status: TaskInitialStatus::Pending,
             metadata: Map::new(),
         }
     }
@@ -1494,7 +1499,15 @@ mod tests {
         let claimed = list.get(task.id.clone()).await.unwrap().unwrap().task;
         assert_eq!(claimed.status, TaskStatus::Pending);
         assert!(claimed.owner.is_some());
-        for _ in 0..10 {
+        list.create(input("ordered work")).await.unwrap();
+        let active = list
+            .create(TaskCreate {
+                status: TaskInitialStatus::InProgress,
+                ..input("already started")
+            })
+            .await
+            .unwrap();
+        for _ in 0..8 {
             list.create(input("ordered work")).await.unwrap();
         }
         let assigned = list.create(input("assigned first")).await.unwrap();
@@ -1529,15 +1542,6 @@ mod tests {
         )
         .await
         .unwrap();
-        list.update(
-            TaskId::try_from("3".to_owned()).unwrap(),
-            TaskPatch {
-                status: Some(TaskStatus::InProgress),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
         manager
             .set_team_capability(&team, crate::agent_manager::TeamCapability::Disabled)
             .unwrap();
@@ -1566,6 +1570,9 @@ mod tests {
                 .as_str(),
             "4"
         );
+        let active = list.get(active.id).await.unwrap().unwrap().task;
+        assert_eq!(active.status, TaskStatus::InProgress);
+        assert!(active.owner.is_none());
         for id in ["2", "4", "5", "6", "7", "8", "9", "10", "11"] {
             list.update(
                 TaskId::try_from(id.to_owned()).unwrap(),

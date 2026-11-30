@@ -1269,7 +1269,7 @@ fn task_stop_rejects_checklist_ids_and_preserves_task_files() {
     assert_eq!(checklist_id, "1");
     provider.tool(
         "Task",
-        json!({"action":"update","task_id":checklist_id,"status":"in_progress","owner":root_id}),
+        json!({"action":"update","task_id":checklist_id,"owner":root_id}),
     );
     provider.request();
     provider.response("checklist recorded");

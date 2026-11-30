@@ -107,6 +107,14 @@ pub(crate) enum TaskStatus {
     Completed,
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TaskInitialStatus {
+    Pending,
+    #[default]
+    InProgress,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct TaskOwner {

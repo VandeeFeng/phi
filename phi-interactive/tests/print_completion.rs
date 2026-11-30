@@ -629,7 +629,7 @@ end)
                         message["content"].to_string().contains("Subagent terminal outcome:")
                     });
                     let tool_count = messages.iter().filter(|message| message["role"] == "tool").count();
-                    let replied = tool_count >= 3;
+                    let replied = tool_count >= 2;
                     let (delta, reason) = if child {
                         entered.notify_one();
                         resume.notified().await;
@@ -641,7 +641,6 @@ end)
                     } else {
                         let (name, arguments) = match tool_count {
                             0 => ("Task", json!({"action": "create", "subject": "Unfinished inspection", "description": "Independent checklist work"})),
-                            1 => ("Task", json!({"action": "update", "task_id": "1", "status": "in_progress"})),
                             _ => ("Agent", json!({"action": "create", "role": "probe", "prompt": "inspect"})),
                         };
                         (json!({"tool_calls": [{"index": 0, "id": format!("call-{tool_count}"), "type": "function",
@@ -855,9 +854,9 @@ async fn print_named_subagents_claim_message_complete_and_unblock() {
                 let delta = match count {
                     0 => {
                         assert!(!directory.0.join("config/teams").exists());
-                        call("Task", json!({"action": "create", "subject": "Security review", "description": "Review security"}))
+                        call("Task", json!({"action": "create", "subject": "Security review", "description": "Review security", "status": "pending"}))
                     }
-                    1 => call("Task", json!({"action": "create", "subject": "Performance review", "description": "Review performance after security"})),
+                    1 => call("Task", json!({"action": "create", "subject": "Performance review", "description": "Review performance after security", "status": "pending"})),
                     2 => call("Task", json!({"action": "update", "task_id": "2", "add_blocked_by": ["1"]})),
                     3 => {
                         assert!(read_task("1")["owner"].is_null());
