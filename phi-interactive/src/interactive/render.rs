@@ -218,6 +218,7 @@ pub(super) fn build_ui_frame(
     area: RenderArea,
     theme: &Theme,
 ) -> BuiltUiFrame {
+    let context = RenderContext::new(area, theme);
     let mut built = match target {
         RenderTarget::Main { state, session } => build_main_ui_frame(state, session, area, theme),
         RenderTarget::Subagent {
@@ -229,12 +230,9 @@ pub(super) fn build_ui_frame(
             conversation,
             session,
             *compact_enabled,
-            area,
-            theme,
+            &context,
             super::workspace::git_branch(terminal, session),
-            terminal
-                .bash_selector_lines(&RenderContext::new(area, theme))
-                .unwrap_or_default(),
+            terminal.bash_selector_lines(&context).unwrap_or_default(),
         ),
     };
     // The first paint must preserve pre-existing terminal content and scrollback.
@@ -290,12 +288,11 @@ fn build_child_ui_frame(
     conversation: &mut ConversationView,
     session: &Session,
     compact_enabled: Option<bool>,
-    area: RenderArea,
-    theme: &Theme,
+    context: &RenderContext<'_>,
     git_branch: Option<&str>,
     mut inline_status: Vec<StyledLine>,
 ) -> BuiltUiFrame {
-    let width = area.width;
+    let width = context.area.width;
     let footer_lines = SessionFooter {
         session,
         git_branch,
@@ -304,7 +301,7 @@ fn build_child_ui_frame(
         thinking_level: session.thinking_level.as_deref(),
         mcp_status: None,
     }
-    .render(&RenderContext::width(width, theme));
+    .render(context);
     inline_status.extend(conversation.run_status_view().render(width));
     inline_status.push(StyledLine::new(String::new(), ThemeColor::Default).fit(width));
     finish_ui_frame(
@@ -319,7 +316,7 @@ fn build_child_ui_frame(
             menu_cursor: None,
             transcript_origin: 0,
         },
-        area,
+        context.area,
     )
 }
 
@@ -653,10 +650,206 @@ mod tests {
     }
 
     #[test]
+    fn hide_thinking_blocks_in_main_and_child() {
+        use crate::session::ContentBlock;
+
+        let append_answer = |session: &mut Session, reasoning: &str, answer: &str| {
+            session.append_assistant_message(
+                Default::default(),
+                None,
+                vec![
+                    ContentBlock::Thinking {
+                        text: reasoning.into(),
+                        metadata: None,
+                    },
+                    ContentBlock::Text {
+                        text: answer.into(),
+                        metadata: None,
+                    },
+                ],
+                "test".into(),
+                phi_sdk::providers::ProviderApi::OpenAiCompletions,
+                "test".into(),
+                Default::default(),
+                "stop".into(),
+            );
+        };
+        let mut session = crate::session::new("test", "test", 0, &std::env::current_dir().unwrap());
+        append_answer(&mut session, "historical reasoning", "visible answer");
+        let mut committed = session.clone();
+        append_answer(&mut committed, "committed reasoning", "child answer");
+        let area = RenderArea::width(80);
+        let theme = Theme::default();
+        for hide in [false, true] {
+            let mut state = crate::interactive::state::state_from_session(
+                crate::interactive::assembly::InteractiveFeatures {
+                    thinking_blocks: hide.into(),
+                    ..Default::default()
+                },
+                &session,
+                &Default::default(),
+                Vec::new(),
+                Default::default(),
+            );
+            assert_eq!(state.conversation.toggle_all_collapsible_blocks(), !hide);
+            state.conversation.restore_live_content(Some(
+                &phi_sdk::agent_instance::LiveRunSnapshot {
+                    reasoning_text: "restored reasoning".into(),
+                    ..Default::default()
+                },
+            ));
+            let thinking_count = |view: &ConversationView| {
+                view.blocks
+                    .iter()
+                    .filter(|block| matches!(block.block.body, phi_tui::BlockBody::Thinking(_)))
+                    .count()
+            };
+            assert_eq!(
+                thinking_count(&state.conversation),
+                if hide { 0 } else { 2 }
+            );
+            let revision = state.conversation.projection_revision;
+            for event in [
+                phi_sdk::PhiEvent::ReasoningDelta {
+                    text: "live reasoning".into(),
+                },
+                phi_sdk::PhiEvent::ReasoningFinished {
+                    text: "live reasoning".into(),
+                },
+            ] {
+                assert_eq!(state.conversation.project_event(event), !hide);
+            }
+            assert_eq!(state.conversation.projection_revision == revision, hide);
+            let main = build_main_ui_frame(&mut state, &session, area, &theme).frame;
+            let mut child = ConversationView::new(hide.into());
+            child.blocks_expanded = Some(true);
+            let snapshot = phi_sdk::agent_instance::LiveRunSnapshot {
+                reasoning_text: "child reasoning".into(),
+                ..Default::default()
+            };
+            child
+                .observe_child(&session, Some(&snapshot), true)
+                .unwrap();
+            let revision = child.projection_revision;
+            let updated = phi_sdk::agent_instance::LiveRunSnapshot {
+                reasoning_text: "updated child reasoning".into(),
+                ..snapshot
+            };
+            child.observe_child(&session, Some(&updated), true).unwrap();
+            assert_eq!(child.projection_revision == revision, hide);
+            let child_frame = build_ui_frame(
+                &mut RenderTarget::Subagent {
+                    conversation: &mut child,
+                    session: &session,
+                    compact_enabled: None,
+                    terminal: &mut state,
+                },
+                area,
+                &theme,
+            )
+            .frame;
+            let contains = |frame: &phi_tui::Frame, text| {
+                frame.lines.iter().any(|line| line.text.contains(text))
+            };
+            for frame in [&main, &child_frame] {
+                assert_eq!(contains(frame, "historical reasoning"), !hide);
+                assert!(contains(frame, "visible answer"));
+            }
+            assert_eq!(contains(&main, "live reasoning"), !hide);
+            assert_eq!(contains(&child_frame, "updated child reasoning"), !hide);
+
+            let child_source = child.source().clone();
+            child.observe_child(&committed, None, false).unwrap();
+            assert_eq!(child.source(), &child_source);
+            let committed_frame = build_ui_frame(
+                &mut RenderTarget::Subagent {
+                    conversation: &mut child,
+                    session: &committed,
+                    compact_enabled: None,
+                    terminal: &mut state,
+                },
+                area,
+                &theme,
+            )
+            .frame;
+            assert_eq!(contains(&committed_frame, "committed reasoning"), !hide);
+            assert!(contains(&committed_frame, "child answer"));
+        }
+    }
+
+    #[test]
+    fn main_editor_keeps_status_above_and_switch_below() {
+        let session = crate::session::new("test", "test", 0, &std::env::current_dir().unwrap());
+        let mut state = UiState::default();
+        state.editor.set_text("draft");
+        let theme = Theme::default();
+        let area = RenderArea::width(80);
+        let idle = build_main_ui_frame(&mut state, &session, area, &theme).frame;
+        let cursor = idle.cursor.unwrap();
+        let top = cursor.row - 1;
+        let bottom = cursor.row + 1;
+        let suffix = format!(" {} ──", session.current_switch);
+        assert_eq!(idle.lines[top].text, "─".repeat(80));
+        assert!(idle.lines[bottom].text.ends_with(&suffix));
+        assert_eq!(idle.lines[cursor.row].text.trim_end(), "draft");
+
+        state.conversation.project_main_run_started();
+        let active = build_main_ui_frame(&mut state, &session, area, &theme).frame;
+        assert_eq!(active.cursor, Some(cursor));
+        assert_eq!(active.lines.len(), idle.lines.len());
+        assert!(active.lines[top].text.starts_with("── ⠋ Cooking "));
+        assert_eq!(active.lines[bottom].text, idle.lines[bottom].text);
+        assert_eq!(active.lines[cursor.row].text, idle.lines[cursor.row].text);
+        assert_eq!(
+            active
+                .lines
+                .iter()
+                .filter(|line| line.text.contains("Cooking"))
+                .count(),
+            1
+        );
+
+        state
+            .conversation
+            .project_event(phi_sdk::PhiEvent::ProviderRecovery {
+                recovery: phi_sdk::ProviderRecovery {
+                    reason: phi_sdk::RecoveryReason::ProviderRetry,
+                    attempt: 2,
+                    max_attempts: 3,
+                    delay_ms: 60_000,
+                    provider: "test".into(),
+                    model: "test".into(),
+                },
+            });
+        let retry = build_main_ui_frame(&mut state, &session, area, &theme).frame;
+        assert_eq!(retry.cursor, Some(cursor));
+        assert!(retry.lines[top].text.contains("Retrying (2/3)"));
+        assert!(retry.lines[top].text.contains("(Esc to cancel)"));
+        assert_eq!(retry.lines[bottom].text, idle.lines[bottom].text);
+
+        for width in 0..=80 {
+            let frame =
+                build_main_ui_frame(&mut state, &session, RenderArea::width(width), &theme).frame;
+            assert!(
+                frame
+                    .lines
+                    .iter()
+                    .all(|line| { phi_tui::text::display_width(&line.text) <= usize::from(width) })
+            );
+            if width == 26 {
+                let top = &frame.lines[frame.cursor.unwrap().row - 1].text;
+                assert!(top.starts_with("── ⠋ Retry 2/3 "));
+                assert!(top.contains("s · Esc ─"), "{top:?}");
+            }
+        }
+    }
+
+    #[test]
     fn child_frame_uses_only_conversation_and_keeps_main_editor_chrome_out() {
         let mut session = crate::session::new("test", "test", 0, &std::env::current_dir().unwrap());
         session.transcript.append_user_message("child prompt");
-        let mut conversation = ConversationView::child_from_session(&session, None);
+        let mut conversation =
+            ConversationView::child_from_session(&session, None, Default::default());
         conversation.project_main_run_started();
         let mut terminal = UiState::default();
         terminal.compact_enabled = Some(true);
@@ -693,7 +886,7 @@ mod tests {
                 .frame
                 .lines
                 .iter()
-                .any(|line| line.text.contains("Cooking..."))
+                .any(|line| line.text.contains("Cooking"))
         );
         assert!(
             built

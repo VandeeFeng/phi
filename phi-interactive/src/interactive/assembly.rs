@@ -1,3 +1,4 @@
+use super::components::conversation::ThinkingBlocks;
 use super::components::input::UiAction;
 use super::components::picker::{model, session, switch};
 use super::run;
@@ -27,6 +28,7 @@ pub(super) struct InteractiveFeatures {
     pub(super) agent_mentions: bool,
     pub(super) workflow_observation: bool,
     pub(super) queue_editing: bool,
+    pub(super) thinking_blocks: ThinkingBlocks,
 }
 
 impl InteractiveFeatures {
@@ -159,6 +161,7 @@ pub(super) struct InteractiveComponents<'a> {
     pub(super) agent_mentions: Option<super::components::mentions::AgentMentions>,
     pub(super) workflow_observation: Option<super::components::workflow::WorkflowRefresh>,
     queue_editing: bool,
+    thinking_blocks: ThinkingBlocks,
 }
 
 impl<'a> InteractiveComponents<'a> {
@@ -184,6 +187,7 @@ impl<'a> InteractiveComponents<'a> {
             agent_mentions: None,
             workflow_observation: None,
             queue_editing: false,
+            thinking_blocks: ThinkingBlocks::default(),
         }
     }
 
@@ -209,6 +213,7 @@ impl<'a> InteractiveComponents<'a> {
             agent_mentions: self.agent_mentions.is_some(),
             workflow_observation: self.workflow_observation.is_some(),
             queue_editing: self.queue_editing,
+            thinking_blocks: self.thinking_blocks,
         }
     }
 }
@@ -237,6 +242,7 @@ pub async fn run_interactive(
             .with_deletion(session::SessionDeletion::new(sessions.clone())),
     );
     components.queue_editing = true;
+    components.thinking_blocks = settings.hide_thinking_block.unwrap_or_default().into();
     components.memory = Some(&memory);
     components.navigation = Some(&workflows);
     components.mcp_auth = Some(&mcp_auth);
@@ -273,13 +279,28 @@ pub(crate) async fn run_gateway(cli: &Cli) -> anyhow::Result<()> {
         .await?
         .ok_or_else(|| anyhow::anyhow!("Gateway is not running; start phi gateway on this host"))?;
     let client = service.client()?;
+    let working_dir = std::env::current_dir()?;
     let selected =
-        crate::cli::web::select_session(&client, cli.session.as_deref(), &std::env::current_dir()?)
-            .await?;
+        crate::cli::web::select_session(&client, cli.session.as_deref(), &working_dir).await?;
     let attachment = AgentAttachment::connect_gateway(client, &selected.id).await?;
     let mut session = attachment.session().await?;
-    let components = InteractiveComponents::gateway();
+    let mut components = InteractiveComponents::gateway();
+    components.thinking_blocks = gateway_thinking_blocks(&working_dir);
     run(components, None, attachment, &mut session, None, None, None).await
+}
+
+fn gateway_thinking_blocks(working_dir: &std::path::Path) -> ThinkingBlocks {
+    match crate::config::SettingsManager::load_for(working_dir) {
+        Ok(manager) => manager
+            .settings()
+            .hide_thinking_block
+            .unwrap_or_default()
+            .into(),
+        Err(_) => {
+            tracing::warn!("Cannot load local settings for Gateway TUI; hiding thinking blocks");
+            ThinkingBlocks::Hide
+        }
+    }
 }
 
 #[cfg(test)]
@@ -288,6 +309,22 @@ mod tests {
     use super::super::state::{PickerKind, UiState};
     use super::*;
     use crate::runtime::session::SessionActivation;
+
+    #[test]
+    fn gateway_thinking_blocks_respect_local_settings() {
+        let workspace = tempfile::tempdir().unwrap();
+        let project = workspace.path().join(".phi");
+        std::fs::create_dir(&project).unwrap();
+        let settings = project.join("settings.json");
+        for (contents, expected) in [
+            (r#"{"hideThinkingBlock":false}"#, ThinkingBlocks::Show),
+            (r#"{"hideThinkingBlock":true}"#, ThinkingBlocks::Hide),
+            (r#"{"hideThinkingBlock":}"#, ThinkingBlocks::Hide),
+        ] {
+            std::fs::write(&settings, contents).unwrap();
+            assert_eq!(gateway_thinking_blocks(workspace.path()), expected);
+        }
+    }
 
     #[test]
     fn gateway_features_keep_shared_commands_without_local_administration() {
@@ -695,6 +732,7 @@ impl InteractiveFeatures {
             agent_mentions: true,
             workflow_observation: true,
             queue_editing: true,
+            thinking_blocks: ThinkingBlocks::Show,
         }
     }
 }

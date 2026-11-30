@@ -206,6 +206,9 @@ Switch 将服务商、模型、思考级别、模式及可选的提示词覆盖�
   "defaultModel": "your-model-id",
   "defaultThinkingLevel": "medium", // 使用模型支持的级别。
 
+  "defaultTools": ["Read", "Bash", "Edit", "Write"], // 无适用的显式允许列表时使用的工具。
+  "hideThinkingBlock": false, // 设为 true 隐藏 TUI 思考块。
+
   // 可选，仅适用于 OpenAI；其他服务商请省略。
   "openaiReasoning": {
     "effort": "medium",

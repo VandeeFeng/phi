@@ -22,6 +22,27 @@ use crate::session::{AgentMessage, ContentBlock, Session, TranscriptEntryKind};
 
 pub(in crate::interactive) type BlockId = u64;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::interactive) enum ThinkingBlocks {
+    #[default]
+    Show,
+    Hide,
+}
+
+impl ThinkingBlocks {
+    fn visible_content(self, content: &[ContentBlock]) -> impl Iterator<Item = &ContentBlock> {
+        content.iter().filter(move |part| {
+            self == Self::Show || !matches!(part, ContentBlock::Thinking { .. })
+        })
+    }
+}
+
+impl From<bool> for ThinkingBlocks {
+    fn from(hidden: bool) -> Self {
+        if hidden { Self::Hide } else { Self::Show }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(in crate::interactive) struct UiBlock {
     pub(in crate::interactive) id: BlockId,
@@ -141,6 +162,7 @@ impl Eq for ConversationSource {}
 
 pub(in crate::interactive) struct ConversationView {
     source: ConversationSource,
+    thinking: ThinkingBlocks,
     pub(in crate::interactive) blocks: Vec<UiBlock>,
     pub(in crate::interactive) retired_history_blocks: usize,
     pub(in crate::interactive) block_positions: HashMap<BlockId, usize>,
@@ -171,6 +193,7 @@ impl Default for ConversationView {
     fn default() -> Self {
         Self {
             source: ConversationSource(std::sync::Arc::new(())),
+            thinking: ThinkingBlocks::default(),
             blocks: Vec::new(),
             retired_history_blocks: 0,
             block_positions: HashMap::new(),
@@ -199,6 +222,13 @@ impl Default for ConversationView {
 }
 
 impl ConversationView {
+    pub(in crate::interactive) fn new(thinking: ThinkingBlocks) -> Self {
+        Self {
+            thinking,
+            ..Self::default()
+        }
+    }
+
     fn project_assistant_delta(&mut self, text: &str) {
         self.assistant_visible = true;
         self.append_live_assistant(text);
@@ -230,6 +260,11 @@ impl ConversationView {
             PhiEvent::AssistantDelta { display, .. } => self.project_assistant_delta(&display),
             PhiEvent::AssistantImage { source } => {
                 self.push_live_assistant_image(image_block(&source));
+            }
+            PhiEvent::ReasoningDelta { .. } | PhiEvent::ReasoningFinished { .. }
+                if self.thinking == ThinkingBlocks::Hide =>
+            {
+                return false;
             }
             PhiEvent::ReasoningDelta { text } => {
                 let visible = self.live_reasoning_is_visible();
@@ -350,10 +385,11 @@ impl ConversationView {
     pub(in crate::interactive) fn with_resources(
         session: &Session,
         tool_names: HashMap<String, String>,
+        thinking: ThinkingBlocks,
     ) -> Self {
         let mut view = Self {
             tool_display_name_projection: tool_names,
-            ..Self::default()
+            ..Self::new(thinking)
         };
         view.refresh_usage(session, &session.transcript);
         view
@@ -392,11 +428,8 @@ impl ConversationView {
                     })
                 })
                 .map(|(index, block)| {
-                    block.block.view(
-                        block.id,
-                        block.role,
-                        index == 0 || blocks[index - 1].group_id != block.group_id,
-                    )
+                    let starts_group = index == 0 || blocks[index - 1].group_id != block.group_id;
+                    block.block.view(block.id, block.role, starts_group)
                 }),
             request,
         )
@@ -428,9 +461,7 @@ impl ConversationView {
     ) {
         self.project_main_run_started();
         if let Some(run) = live {
-            if !run.reasoning_text.is_empty() {
-                self.set_live_reasoning(&run.reasoning_text);
-            }
+            self.refresh_live_reasoning(&run.reasoning_text);
             if !run.assistant_text.is_empty() {
                 self.project_assistant_delta(&run.assistant_text);
             }
@@ -475,10 +506,11 @@ impl ConversationView {
     pub(in crate::interactive) fn child_from_session(
         session: &Session,
         expanded: Option<bool>,
+        thinking: ThinkingBlocks,
     ) -> Self {
         let mut view = Self {
             blocks_expanded: expanded,
-            ..Self::default()
+            ..Self::new(thinking)
         };
         view.rebuild_history(session);
         view
@@ -497,29 +529,33 @@ impl ConversationView {
     }
 
     pub(in crate::interactive) fn run_status_view(&self) -> RunStatusView {
-        RunStatusView {
+        let mut view = RunStatusView {
             active: self.run_active_projection(),
             frame: self.status_frame,
-            label: self
-                .provider_recovery
-                .as_ref()
-                .and_then(|(recovery, deadline)| match recovery.reason {
-                    phi_sdk::RecoveryReason::ContextOverflow => {
-                        Some("Recovering context...".into())
+            label: None,
+            compact_label: None,
+        };
+        if let Some((recovery, deadline)) = &self.provider_recovery {
+            match recovery.reason {
+                phi_sdk::RecoveryReason::ContextOverflow => {
+                    view.label = Some("Recovering context...".into());
+                }
+                phi_sdk::RecoveryReason::ProviderRetry => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if !remaining.is_zero() {
+                        let seconds = remaining.as_millis().div_ceil(1000);
+                        let attempt = recovery.attempt;
+                        let max = recovery.max_attempts;
+                        view.label = Some(format!(
+                            "Retrying ({attempt}/{max}) in {seconds}s... (Esc to cancel)"
+                        ));
+                        view.compact_label =
+                            Some(format!("Retry {attempt}/{max} {seconds}s · Esc"));
                     }
-                    phi_sdk::RecoveryReason::ProviderRetry => {
-                        let remaining = deadline.saturating_duration_since(Instant::now());
-                        (!remaining.is_zero()).then(|| {
-                            format!(
-                                "Retrying ({}/{}) in {}s... (Esc to cancel)",
-                                recovery.attempt,
-                                recovery.max_attempts,
-                                remaining.as_millis().div_ceil(1000),
-                            )
-                        })
-                    }
-                }),
+                }
+            }
         }
+        view
     }
 
     pub(in crate::interactive) fn next_clock_deadline(&self) -> Option<Instant> {
@@ -849,7 +885,8 @@ impl ConversationView {
         live: Option<&LiveRunSnapshot>,
         working: bool,
     ) {
-        let mut replacement = Self::child_from_session(session, self.blocks_expanded);
+        let mut replacement =
+            Self::child_from_session(session, self.blocks_expanded, self.thinking);
         observed.tools = replacement.replay_tool_calls.clone();
         if working {
             replacement.restore_live_content(live);
@@ -885,7 +922,7 @@ impl ConversationView {
     ) {
         let mut group = None;
         let mut committed = Vec::new();
-        for part in content {
+        for part in self.thinking.visible_content(content) {
             let grouped = matches!(part, ContentBlock::Text { .. } | ContentBlock::Image { .. });
             if !grouped {
                 group = None;
@@ -1026,13 +1063,16 @@ impl ConversationView {
         if !live.assistant_text.is_empty() {
             self.refresh_child_text(&live.assistant_text);
         }
-        self.refresh_child_reasoning(&live.reasoning_text);
+        self.refresh_live_reasoning(&live.reasoning_text);
         if let Some(tool) = &live.tool {
             self.restore_live_tool(tool);
         }
     }
 
-    fn refresh_child_reasoning(&mut self, text: &str) {
+    fn refresh_live_reasoning(&mut self, text: &str) {
+        if self.thinking == ThinkingBlocks::Hide {
+            return;
+        }
         let block = self
             .live_run
             .as_ref()
@@ -1221,7 +1261,7 @@ mod tests {
         assert!(
             view.run_status_view().render(100)[1]
                 .text
-                .contains("Cooking...")
+                .contains("Cooking")
         );
         view.project_event(PhiEvent::ProviderRecovery {
             recovery: phi_sdk::ProviderRecovery {
@@ -1243,7 +1283,7 @@ mod tests {
         assert!(
             view.run_status_view().render(100)[1]
                 .text
-                .contains("Cooking...")
+                .contains("Cooking")
         );
         view.project_main_run_finished();
         assert!(view.run_status_view().render(100).is_empty());
@@ -1937,7 +1977,7 @@ pub(in crate::interactive) fn project_transcript_message(
         }
         AgentMessage::Assistant { content, .. } => {
             let mut group_id = None;
-            for block in content {
+            for block in state.thinking.visible_content(content) {
                 match block {
                     ContentBlock::Text { text, .. } => {
                         let block_id = state.push_shared_text_block(BlockRole::Assistant, text);

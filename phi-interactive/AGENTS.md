@@ -99,6 +99,7 @@ Architecture: [application](../docs/design-interactive.md), [runtime boundaries]
 ## Interactive and terminal
 
 - UiState owns interaction; ConversationView owns display projection, never canonical history. Project public PhiEventEnvelope, never SDK internal Core events.
+- When startup assembly disables thinking blocks, omit them when projecting live events, snapshots and history in main and child views. Do not add frame-time filtering or alter canonical history.
 - Derive default tool display from invocation and result facts in the application. A supplied live display replaces the default without filling omitted fields. Never pass formatter registries into UI or call live formatters for history. See [tool display projection](../docs/design-interactive.md#tool-display-projection).
 - Reconcile recovery with matching actor boundaries; on lag/missing markers retry or fail, never clear blindly. Queue projection uses submission IDs. Enter is Steer; Alt+Enter is Follow-up; SDK owns draining.
 - Project provider backoff from `ProviderRecovery`. Esc during retry projection requests cancellation of the current backoff. SDK owns expiry; never fall back to run abort. Render the result from typed Failure facts.

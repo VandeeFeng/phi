@@ -327,7 +327,11 @@ pub(crate) fn state_from_session(
         file_mentions: MentionState::for_directory(std::path::Path::new(
             session.working_dir.as_str(),
         )),
-        conversation: ConversationView::with_resources(session, tool_display_names),
+        conversation: ConversationView::with_resources(
+            session,
+            tool_display_names,
+            features.thinking_blocks,
+        ),
         ..UiState::default()
     };
     state.install_capabilities(capabilities);
@@ -540,7 +544,8 @@ mod tests {
             },
             "stop".into(),
         );
-        let mut view = ConversationView::with_resources(&session, HashMap::new());
+        let mut view =
+            ConversationView::with_resources(&session, HashMap::new(), Default::default());
         let initial = view.usage;
         assert_eq!(
             initial.context_tokens,

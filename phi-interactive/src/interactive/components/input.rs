@@ -5,7 +5,8 @@ use phi_sdk::agent_instance::BashCompletion;
 use phi_tui::{
     Cursor, Editor, EditorHistoryEntry, InputContext, InputOutcome, KeyBindingResolver, KeyInput,
     MountOptions, NotifyKind, PickerAction, RenderContext, RuntimeEvent, SelectItem, SelectMenu,
-    StyledLine, Theme, ThemeColor, TuiRuntime, Widget, WidgetHandle, text::pad,
+    StyledLine, StyledSegment, Theme, ThemeColor, TuiRuntime, Widget, WidgetHandle,
+    text::{display_width, pad, truncate},
 };
 
 use super::super::state::{PickerKind, UiState};
@@ -655,7 +656,7 @@ fn handle_global_key(
     last_ctrl_c: &mut Option<Instant>,
 ) -> Option<UiAction> {
     Some(match key {
-        KeyInput::Esc | KeyInput::Ctrl('c') if state.conversation.run_status_view().active => {
+        KeyInput::Esc | KeyInput::Ctrl('c') if state.conversation.run_active_projection() => {
             UiAction::CancelRun
         }
         KeyInput::Ctrl('c') => handle_ctrl_c(state, last_ctrl_c),
@@ -1057,7 +1058,7 @@ pub(crate) struct SlashRange<'a> {
 }
 
 fn dispatch_for_key(state: &UiState, key: &KeyInput) -> phi_sdk::turn::SubmissionDispatch {
-    if state.conversation.run_status_view().active && *key == KeyInput::AltEnter {
+    if state.conversation.run_active_projection() && *key == KeyInput::AltEnter {
         phi_sdk::turn::SubmissionDispatch::FollowUp
     } else {
         phi_sdk::turn::SubmissionDispatch::Steer
@@ -1212,7 +1213,7 @@ pub(super) fn render_queued_submissions(state: &UiState, width: u16) -> Vec<Styl
 
 pub(in crate::interactive) fn render_editor(
     state: &mut UiState,
-    label: &str,
+    switch: &str,
     width: u16,
     theme: &Theme,
 ) -> (Vec<StyledLine>, Option<Cursor>) {
@@ -1230,11 +1231,15 @@ pub(in crate::interactive) fn render_editor(
     let editor = Editor {
         text: editor_text.to_string(),
         height: editor_visual_rows.saturating_add(2).clamp(3, 8) as u16,
-        label: Some(label.to_string()),
+        label: None,
         cursor: Some(state.editor.cursor()),
         cursor_row: state.editor.cursor_row(),
     };
-    let (mut lines, (col, row)) = editor.render_with_cursor(&RenderContext::width(width, theme), 0);
+    let (mut lines, (col, row)) = editor.render_with_borders(
+        &RenderContext::width(width, theme),
+        0,
+        [run_border(state, width), switch_border(switch, width)],
+    );
     let first_line_scrolled = editor_visual_rows > lines.len().saturating_sub(2);
     highlight_bang_command(&mut lines, editor_text, width, first_line_scrolled);
     let inline_hint = input_hint(state).map(|hint| {
@@ -1266,6 +1271,46 @@ pub(in crate::interactive) fn render_editor(
             col,
         }),
     )
+}
+
+const EDITOR_BORDER: ThemeColor = ThemeColor::BorderMuted;
+
+fn border_rail(width: usize) -> StyledLine {
+    StyledLine::new("─".repeat(width), EDITOR_BORDER)
+}
+
+fn run_border(state: &UiState, width: u16) -> StyledLine {
+    const PREFIX: &str = "── ";
+    const MIN_TAIL: usize = 2; // space and one border cell
+    let width = usize::from(width);
+    let prefix_width = display_width(PREFIX);
+    let room = width.saturating_sub(prefix_width + MIN_TAIL);
+    if room == 0 {
+        return border_rail(width);
+    }
+    let status = state.conversation.run_status_view();
+    let Some([spinner, label]) = status.label_segments(room) else {
+        return border_rail(width);
+    };
+    let tail = width - prefix_width - display_width(spinner.text()) - display_width(label.text());
+    StyledLine::rich_segments([
+        StyledSegment::new(PREFIX, EDITOR_BORDER),
+        spinner,
+        label,
+        StyledSegment::new(format!(" {}", "─".repeat(tail - 1)), EDITOR_BORDER),
+    ])
+}
+
+fn switch_border(switch: &str, width: u16) -> StyledLine {
+    const SUFFIX: &str = " ──";
+    let width = usize::from(width);
+    let overhead = display_width(SUFFIX) + 1; // space before the name
+    let switch = truncate(switch, width.saturating_sub(overhead + 1));
+    if switch.is_empty() {
+        return border_rail(width);
+    }
+    let fill = "─".repeat(width - display_width(&switch) - overhead);
+    StyledLine::new(format!("{fill} {switch}{SUFFIX}"), EDITOR_BORDER)
 }
 
 fn highlight_bang_command(

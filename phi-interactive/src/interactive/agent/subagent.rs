@@ -4,8 +4,7 @@ use phi_sdk::agent_instance::AgentInstanceId;
 use phi_sdk::interaction::InteractionEnvelope;
 use phi_tui::{BlockStatus, NotifyKind};
 
-use crate::interactive::components::conversation::BlockId;
-use crate::interactive::components::conversation::ConversationView;
+use crate::interactive::components::conversation::{BlockId, ConversationView, ThinkingBlocks};
 use crate::interactive::components::format::format_agent_title;
 use crate::interactive::render::RenderTarget;
 #[cfg(test)]
@@ -20,6 +19,7 @@ pub(crate) struct SubagentRun {
     detail_generation: Option<String>,
     source_retry_at: Option<Instant>,
     detail: Option<(Session, ConversationView)>,
+    thinking: ThinkingBlocks,
     detail_pending: bool,
     compact_enabled: Option<bool>,
 }
@@ -34,6 +34,7 @@ impl SubagentRun {
             detail_generation: None,
             source_retry_at: None,
             detail: None,
+            thinking: state.features.thinking_blocks,
             detail_pending: false,
             compact_enabled: None,
         };
@@ -589,7 +590,7 @@ fn refresh_detail(
         crate::interactive::release_transcript_snapshot(&mut child);
         *session = child;
     } else {
-        let mut detail = ConversationView::default();
+        let mut detail = ConversationView::new(run.thinking);
         detail.observe_child(&child, live, working)?;
         crate::interactive::release_transcript_snapshot(&mut child);
         run.detail = Some((child, detail));

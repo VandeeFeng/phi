@@ -1847,7 +1847,9 @@ mod tests {
         session.transcript.append_user_message("child transcript");
         let mut conversation =
             crate::interactive::components::conversation::ConversationView::child_from_session(
-                &session, None,
+                &session,
+                None,
+                Default::default(),
             );
         let built = crate::interactive::render::build_ui_frame(
             &mut crate::interactive::render::RenderTarget::Subagent {

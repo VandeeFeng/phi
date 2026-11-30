@@ -39,7 +39,7 @@ Do not add Phi sessions, providers, tools, permissions, MCP, memory, SDK runtime
 - Preserve Unicode grapheme and display-width behavior in editing, wrapping, truncation, padding, and cursor movement.
 - Use `ThemeColor` tokens instead of hardcoded reusable-widget colors.
 - Terminal writes and mode changes belong only in render/terminal modules.
-- `EditorState` owns editing mechanics; callers decide submitted-history policy.
+- `EditorState` owns editing mechanics; callers decide submitted-history policy. `Editor` fits caller-supplied border rows without moving the text viewport or cursor; callers own their content, style and alignment.
 - TUI `Transcript` is a display model, never the SDK transcript. `TrackedBlock` owns display mutation/clocks, not domain identity/routing/retirement; follow the existing [display transcript contract](../docs/tui/design-tui.md#display-transcript).
 - Invalidate derived layout for semantic changes, not storage handoffs. Reuse existing transcript caches rather than adding parallel cache owners.
 - Keep retained-history identity separate from bounded paint-tail coordinates. Renderer alone reconciles append versus replacement; acknowledge history only after successful output.

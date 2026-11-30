@@ -163,7 +163,9 @@ mod tests {
             .session;
         let mut conversation =
             super::super::components::conversation::ConversationView::child_from_session(
-                &child, None,
+                &child,
+                None,
+                Default::default(),
             );
         let frame = super::super::render::build_ui_frame(
             &mut super::super::render::RenderTarget::Subagent {

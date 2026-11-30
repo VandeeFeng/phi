@@ -225,6 +225,9 @@ See [command hooks](phi-interactive/README.md#command-hooks) for event fields, s
   "defaultModel": "your-model-id",
   "defaultThinkingLevel": "medium", // Use a level supported by the model.
 
+  "defaultTools": ["Read", "Bash", "Edit", "Write"], // Fallback tools when no explicit allowlist applies.
+  "hideThinkingBlock": false, // Set to true to hide TUI thinking blocks.
+
   // Optional OpenAI-specific controls; omit for other providers.
   "openaiReasoning": {
     "effort": "medium",

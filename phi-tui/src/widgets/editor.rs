@@ -395,10 +395,20 @@ impl Editor {
         context: &RenderContext<'_>,
         top: u16,
     ) -> (Vec<StyledLine>, (u16, u16)) {
+        self.render_with_borders(context, top, self.borders(context.area.width))
+    }
+
+    /// Fit caller-supplied top and bottom rows without changing the text viewport or cursor.
+    pub fn render_with_borders(
+        &self,
+        context: &RenderContext<'_>,
+        top: u16,
+        borders: [StyledLine; 2],
+    ) -> (Vec<StyledLine>, (u16, u16)) {
         let width = context.area.width;
-        let layout = EditorLayout::new(&self.text, width as usize);
+        let layout = EditorLayout::new(&self.text, usize::from(width));
         (
-            self.render_with_layout(width, &layout),
+            self.render_with_layout(width, &layout, borders),
             self.cursor_with_layout(&layout, width, top),
         )
     }
@@ -427,11 +437,23 @@ impl Editor {
             .min(layout.rows.len().saturating_sub(rows))
     }
 
-    fn render_with_layout(&self, width: u16, layout: &EditorLayout<'_>) -> Vec<StyledLine> {
-        let border_color = ThemeColor::BorderMuted;
-        let mut lines = vec![
-            StyledLine::new(editor_border(width, self.label.as_deref()), border_color).fit(width),
-        ];
+    fn borders(&self, width: u16) -> [StyledLine; 2] {
+        [
+            StyledLine::new(
+                editor_border(width, self.label.as_deref()),
+                ThemeColor::BorderMuted,
+            ),
+            StyledLine::new(editor_border(width, None), ThemeColor::BorderMuted),
+        ]
+    }
+
+    fn render_with_layout(
+        &self,
+        width: u16,
+        layout: &EditorLayout<'_>,
+        [top, bottom]: [StyledLine; 2],
+    ) -> Vec<StyledLine> {
+        let mut lines = vec![top.fit(width)];
         let visible_rows = self.visible_rows();
         let start = self.visible_start(layout, visible_rows);
         for row in 0..visible_rows {
@@ -441,7 +463,7 @@ impl Editor {
                 .map_or("", |line| &self.text[line.clone()]);
             lines.push(StyledLine::new(pad(text, width as usize), ThemeColor::Default).fit(width));
         }
-        lines.push(StyledLine::new(editor_border(width, None), border_color).fit(width));
+        lines.push(bottom.fit(width));
         lines
     }
 }
@@ -452,7 +474,7 @@ impl Widget for Editor {
     fn render(&self, context: &RenderContext<'_>) -> Vec<StyledLine> {
         let width = context.area.width;
         let layout = EditorLayout::new(&self.text, width as usize);
-        self.render_with_layout(width, &layout)
+        self.render_with_layout(width, &layout, self.borders(width))
     }
 
     fn cursor(&self, area: RenderArea) -> Option<CursorPosition> {
@@ -570,6 +592,36 @@ fn normalize_paste(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_borders_preserve_viewport() {
+        let editor = Editor {
+            text: "first\nsecond\nthird".into(),
+            height: 4,
+            label: None,
+            cursor: None,
+            cursor_row: None,
+        };
+        let theme = crate::Theme::default();
+        for width in 0..=80 {
+            let context = RenderContext::width(width, &theme);
+            let (plain, cursor) = editor.render_with_cursor(&context, 2);
+            let top =
+                StyledLine::segments([("e\u{301}", ThemeColor::Accent), ("界", ThemeColor::Muted)]);
+            let bottom = StyledLine::new("快捷界", ThemeColor::Dim);
+            let (custom, custom_cursor) = editor.render_with_borders(&context, 2, [top, bottom]);
+            assert_eq!(custom_cursor, cursor);
+            assert_eq!(custom[1..3], plain[1..3]);
+            for border in [&custom[0], &custom[3]] {
+                assert_eq!(display_width(&border.text), usize::from(width));
+            }
+            if width >= 6 {
+                assert_eq!(custom[0].text.trim_end(), "e\u{301}界");
+                assert_eq!(custom[0].segments[0].color(), ThemeColor::Accent);
+                assert_eq!(custom[3].text.trim_end(), "快捷界");
+            }
+        }
+    }
 
     #[test]
     fn editing_keys_report_consumption_text_and_cursor_changes() {

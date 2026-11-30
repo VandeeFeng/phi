@@ -134,6 +134,8 @@ pub struct Settings {
     pub default_provider: Option<String>,
     #[serde(rename = "defaultThinkingLevel")]
     pub default_thinking_level: Option<String>,
+    #[serde(rename = "hideThinkingBlock")]
+    pub hide_thinking_block: Option<bool>,
     #[serde(rename = "openaiReasoning", alias = "openai_reasoning")]
     pub openai_reasoning: Option<phi_sdk::config::OpenAiReasoningConfig>,
     pub max_tokens: Option<u64>,
@@ -431,6 +433,7 @@ impl Settings {
         self.default_thinking_level = project
             .default_thinking_level
             .or(self.default_thinking_level);
+        self.hide_thinking_block = project.hide_thinking_block.or(self.hide_thinking_block);
         self.openai_reasoning = project.openai_reasoning.or(self.openai_reasoning);
         self.max_tokens = project.max_tokens.or(self.max_tokens);
         self.temperature = project.temperature.or(self.temperature);
@@ -920,6 +923,21 @@ mod tests {
         let legacy: SwitchConfig =
             serde_json::from_str(r#"{"name":"review","thinking_level":"high"}"#).unwrap();
         assert!(legacy.thinking_level.is_none());
+    }
+
+    #[test]
+    fn hide_thinking_block_merges_project_over_global() {
+        let hidden: Settings = serde_json::from_str(r#"{"hideThinkingBlock":true}"#).unwrap();
+        let shown: Settings = serde_json::from_str(r#"{"hideThinkingBlock":false}"#).unwrap();
+        assert!(!Settings::default().hide_thinking_block.unwrap_or_default());
+        assert_eq!(
+            hidden
+                .clone()
+                .merge_project(Settings::default())
+                .hide_thinking_block,
+            Some(true)
+        );
+        assert_eq!(hidden.merge_project(shown).hide_thinking_block, Some(false));
     }
 
     #[test]

@@ -84,7 +84,7 @@ menu
 footer
 ```
 
-Transcript blocks form scrollback-like content, including retained historical notifications. Status combines transient component states and the running indicator. Editor and menu form the input region. Status, editor, menus, footer, dialogs, and overlays are transient chrome. Editor and menu cursors are block-local; CodingFrame translates them after composing preceding regions.
+Transcript blocks form scrollback-like content, including retained historical notifications. Status combines transient component states. Editor and menu form the input region. Status, editor, menus, footer, dialogs, and overlays are transient chrome. Editor and menu cursors are block-local; CodingFrame translates them after composing preceding regions.
 
 `CodingFrame::compose` requires transcript rows already fitted to the supplied width, as returned by `TranscriptTail`. It fits only chrome and concatenates the transcript without another width/grapheme pass. Block rendering normalizes rows before caching, including narrow-width and expanded Prompt Markdown paths; cache hits and resize obey the same contract.
 
@@ -152,6 +152,8 @@ Synchronous consumers can use `poll_key_input_with_timeout` and `TuiRuntime::pol
 - bounded local history.
 
 `EditorState::handle_input` reuses direct editing mechanics for character, paste, backspace and horizontal movement. It returns `EditorChange` (unchanged/cursor/text), or `None` for application keys. Newline/vertical-navigation policy, completion, submitted history and prompt/command mapping remain application-owned.
+
+`Editor::render_with_borders` accepts caller-supplied top and bottom `StyledLine` rows and fits them to the render width without changing the text viewport or cursor calculation. Callers own the content, styling and alignment within those rows.
 
 ### Display transcript
 

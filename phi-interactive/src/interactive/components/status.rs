@@ -1,4 +1,7 @@
-use phi_tui::{RenderContext, StyledLine, ThemeColor};
+use phi_tui::{
+    RenderContext, StyledLine, StyledSegment, ThemeColor,
+    text::{display_width, truncate},
+};
 
 use super::input::render_queued_submissions;
 use crate::interactive::state::UiState;
@@ -18,7 +21,6 @@ pub(in crate::interactive) fn render(
         lines.extend(selector);
     }
     lines.extend(render_queued_submissions(state, width));
-    lines.extend(state.conversation.run_status_view().render(width));
     lines.push(StyledLine::new(String::new(), ThemeColor::Default).fit(width));
     lines
 }
@@ -28,28 +30,40 @@ pub(in crate::interactive) struct RunStatusView {
     pub(in crate::interactive) active: bool,
     pub(in crate::interactive) frame: usize,
     pub(in crate::interactive) label: Option<String>,
+    pub(in crate::interactive) compact_label: Option<String>,
 }
 
 impl RunStatusView {
     pub(in crate::interactive) fn render(&self, width: u16) -> Vec<StyledLine> {
-        if !self.active {
+        let Some(label) = self.label_segments(usize::from(width)) else {
             return Vec::new();
-        }
+        };
         vec![
             StyledLine::new(String::new(), ThemeColor::Default).fit(width),
-            StyledLine::segments([
-                (
-                    SPINNER_FRAMES[self.frame % SPINNER_FRAMES.len()],
-                    ThemeColor::Accent,
-                ),
-                (" ", ThemeColor::Default),
-                (
-                    self.label.as_deref().unwrap_or("Cooking..."),
-                    ThemeColor::Muted,
-                ),
-            ])
-            .fit(width),
+            StyledLine::rich_segments(label).fit(width),
         ]
+    }
+
+    pub(super) fn label_segments(&self, width: usize) -> Option<[StyledSegment; 2]> {
+        if !self.active {
+            return None;
+        }
+        let spinner = SPINNER_FRAMES[self.frame % SPINNER_FRAMES.len()];
+        let mut label = self.label.as_deref().unwrap_or("Cooking");
+        let room = width.saturating_sub(display_width(spinner) + 1);
+        if display_width(label) > room {
+            label = self.compact_label.as_deref().unwrap_or(label);
+        }
+        let label = truncate(label, room);
+        let label = if label.is_empty() {
+            label
+        } else {
+            format!(" {label}")
+        };
+        Some([
+            StyledSegment::new(truncate(spinner, width), ThemeColor::Accent),
+            StyledSegment::new(label, ThemeColor::Muted),
+        ])
     }
 }
 
@@ -58,17 +72,14 @@ mod tests {
     use super::*;
     use crate::interactive::state::QueuedSubmissionView;
     use phi_sdk::turn::SubmissionDispatch;
-    use phi_tui::{NotifyKind, Theme, text::display_width};
+    use phi_tui::{NotifyKind, Theme};
 
     #[test]
-    fn status_combines_queue_and_run_without_history_notices() {
+    fn status_shows_queue_without_run_or_history() {
         let mut state = UiState::default();
         state.features.queue_editing = true;
         state.notify(NotifyKind::Info, "history notice");
         let theme = Theme::default();
-        let idle = render(&state, &RenderContext::width(80, &theme));
-        assert_eq!(idle.len(), 1);
-        assert!(idle[0].text.trim().is_empty());
         state.conversation.project_main_run_started();
 
         for (id, dispatch) in [
@@ -85,7 +96,7 @@ mod tests {
         }
         for width in 0..=80 {
             let lines = render(&state, &RenderContext::width(width, &theme));
-            assert_eq!(lines.len(), 7);
+            assert_eq!(lines.len(), 5);
             assert!(
                 lines
                     .iter()
@@ -106,16 +117,15 @@ mod tests {
                     lines[3].text.trim_end(),
                     "↳ Alt+Up to edit all queued messages"
                 );
-                assert!(lines[5].text.contains("Cooking..."));
+                assert!(!lines.iter().any(|line| line.text.contains("Cooking")));
             }
         }
         assert_eq!(state.queued_submissions.len(), 2);
         assert!(state.conversation.blocks.last().unwrap().local_notification);
         state.queued_submissions.clear();
         let lines = render(&state, &RenderContext::width(80, &theme));
-        assert_eq!(lines.len(), 3);
-        assert!(!lines.iter().any(|line| line.text.contains("Alt+Up")));
-        assert!(lines[1].text.contains("Cooking..."));
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].text.trim().is_empty());
         state.features = crate::interactive::assembly::InteractiveComponents::gateway().features();
         state.queued_submissions.push_back(QueuedSubmissionView {
             submission_id: "gateway-queued".into(),
@@ -130,7 +140,7 @@ mod tests {
     }
 
     #[test]
-    fn queued_multiline_inputs_keep_one_row_and_one_spinner() {
+    fn queued_multiline_inputs_keep_one_row() {
         let theme = Theme::default();
         for dispatch in [SubmissionDispatch::Steer, SubmissionDispatch::FollowUp] {
             for display in [
@@ -141,7 +151,6 @@ mod tests {
             ] {
                 let mut state = UiState::default();
                 state.features.queue_editing = true;
-                state.conversation.project_main_run_started();
                 state.queued_submissions.push_back(QueuedSubmissionView {
                     submission_id: "queued".into(),
                     prompt: display.into(),
@@ -151,7 +160,7 @@ mod tests {
                 });
                 for width in [0, 12, 80] {
                     let lines = render(&state, &RenderContext::width(width, &theme));
-                    assert_eq!(lines.len(), 6);
+                    assert_eq!(lines.len(), 4);
                     assert!(
                         lines
                             .iter()
@@ -159,52 +168,10 @@ mod tests {
                     );
                     if width == 80 {
                         assert!(lines[1].text.contains("first second"));
-                        assert_eq!(
-                            lines
-                                .iter()
-                                .filter(|line| line.text.contains("Cooking..."))
-                                .count(),
-                            1
-                        );
                     }
                 }
                 assert_eq!(state.queued_submissions[0].prompt, display);
                 assert_eq!(state.queued_submissions[0].editor_prompt, display);
-            }
-        }
-    }
-
-    #[test]
-    fn status_is_hidden_when_idle_and_bounded_when_active() {
-        for frame in [0, 1, SPINNER_FRAMES.len(), usize::MAX] {
-            for width in 0..=80 {
-                let idle = RunStatusView {
-                    active: false,
-                    frame,
-                    label: None,
-                };
-                assert!(idle.render(width).is_empty());
-                let active = RunStatusView {
-                    active: true,
-                    frame,
-                    label: None,
-                };
-                let lines = active.render(width);
-                assert_eq!(lines.len(), 2);
-                assert!(
-                    lines
-                        .iter()
-                        .all(|line| display_width(&line.text) <= usize::from(width))
-                );
-                if width == 80 {
-                    assert_eq!(
-                        lines[1].text.trim_end(),
-                        format!(
-                            "{} Cooking...",
-                            SPINNER_FRAMES[frame % SPINNER_FRAMES.len()]
-                        )
-                    );
-                }
             }
         }
     }
