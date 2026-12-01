@@ -29,6 +29,7 @@ pub(super) struct InteractiveFeatures {
     pub(super) workflow_observation: bool,
     pub(super) queue_editing: bool,
     pub(super) thinking_blocks: ThinkingBlocks,
+    pub(super) history_budget: Option<phi_tui::HistoryBudget>,
 }
 
 impl InteractiveFeatures {
@@ -162,6 +163,7 @@ pub(super) struct InteractiveComponents<'a> {
     pub(super) workflow_observation: Option<super::components::workflow::WorkflowRefresh>,
     queue_editing: bool,
     thinking_blocks: ThinkingBlocks,
+    history_budget: Option<phi_tui::HistoryBudget>,
 }
 
 impl<'a> InteractiveComponents<'a> {
@@ -188,6 +190,7 @@ impl<'a> InteractiveComponents<'a> {
             workflow_observation: None,
             queue_editing: false,
             thinking_blocks: ThinkingBlocks::default(),
+            history_budget: None,
         }
     }
 
@@ -197,6 +200,16 @@ impl<'a> InteractiveComponents<'a> {
             switch::SwitchPicker::new(),
             session::SessionPicker::new(SessionSelection::Hosted),
         )
+    }
+
+    fn configure_display(&mut self, settings: &Settings) {
+        self.thinking_blocks = settings.hide_thinking_block.unwrap_or_default().into();
+        self.history_budget = settings
+            .scrollback_limit
+            .map(|limit| phi_tui::HistoryBudget {
+                terminal_bytes: limit.get(),
+                ..Default::default()
+            });
     }
 
     pub(super) fn features(&self) -> InteractiveFeatures {
@@ -214,6 +227,7 @@ impl<'a> InteractiveComponents<'a> {
             workflow_observation: self.workflow_observation.is_some(),
             queue_editing: self.queue_editing,
             thinking_blocks: self.thinking_blocks,
+            history_budget: self.history_budget,
         }
     }
 }
@@ -242,7 +256,7 @@ pub async fn run_interactive(
             .with_deletion(session::SessionDeletion::new(sessions.clone())),
     );
     components.queue_editing = true;
-    components.thinking_blocks = settings.hide_thinking_block.unwrap_or_default().into();
+    components.configure_display(settings);
     components.memory = Some(&memory);
     components.navigation = Some(&workflows);
     components.mcp_auth = Some(&mcp_auth);
@@ -285,20 +299,21 @@ pub(crate) async fn run_gateway(cli: &Cli) -> anyhow::Result<()> {
     let attachment = AgentAttachment::connect_gateway(client, &selected.id).await?;
     let mut session = attachment.session().await?;
     let mut components = InteractiveComponents::gateway();
-    components.thinking_blocks = gateway_thinking_blocks(&working_dir);
+    components.configure_display(&gateway_display_settings(&working_dir));
     run(components, None, attachment, &mut session, None, None, None).await
 }
 
-fn gateway_thinking_blocks(working_dir: &std::path::Path) -> ThinkingBlocks {
+fn gateway_display_settings(working_dir: &std::path::Path) -> Settings {
     match crate::config::SettingsManager::load_for(working_dir) {
-        Ok(manager) => manager
-            .settings()
-            .hide_thinking_block
-            .unwrap_or_default()
-            .into(),
+        Ok(manager) => manager.settings(),
         Err(_) => {
-            tracing::warn!("Cannot load local settings for Gateway TUI; hiding thinking blocks");
-            ThinkingBlocks::Hide
+            tracing::warn!(
+                "Cannot load local settings for Gateway TUI; using fallback display settings"
+            );
+            Settings {
+                hide_thinking_block: Some(true),
+                ..Default::default()
+            }
         }
     }
 }
@@ -322,7 +337,9 @@ mod tests {
             (r#"{"hideThinkingBlock":}"#, ThinkingBlocks::Hide),
         ] {
             std::fs::write(&settings, contents).unwrap();
-            assert_eq!(gateway_thinking_blocks(workspace.path()), expected);
+            let mut components = InteractiveComponents::gateway();
+            components.configure_display(&gateway_display_settings(workspace.path()));
+            assert_eq!(components.thinking_blocks, expected);
         }
     }
 
@@ -733,6 +750,7 @@ impl InteractiveFeatures {
             workflow_observation: true,
             queue_editing: true,
             thinking_blocks: ThinkingBlocks::Show,
+            history_budget: None,
         }
     }
 }

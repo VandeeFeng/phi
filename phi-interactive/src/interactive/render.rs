@@ -218,6 +218,12 @@ pub(super) fn build_ui_frame(
     area: RenderArea,
     theme: &Theme,
 ) -> BuiltUiFrame {
+    if let Some(budget) = target.terminal().features.history_budget {
+        target
+            .conversation()
+            .transcript_tail
+            .set_history_budget(budget);
+    }
     let context = RenderContext::new(area, theme);
     let mut built = match target {
         RenderTarget::Main { state, session } => build_main_ui_frame(state, session, area, theme),
@@ -601,6 +607,63 @@ mod tests {
             terminal: &mut terminal,
         };
         assert!(build(&mut target).replace_history);
+    }
+
+    #[test]
+    fn scrollback_limit_bounds_main_and_child_history() {
+        let mut terminal = UiState::default();
+        let mut child = ConversationView::default();
+        let session = crate::session::new("test", "test", 0, &std::env::current_dir().unwrap());
+        for view in [&mut terminal.conversation, &mut child] {
+            for index in 0..20 {
+                view.push_text_block(
+                    phi_tui::BlockRole::User,
+                    format!("scrollback-fixture-{index}"),
+                );
+            }
+        }
+        let area = RenderArea {
+            width: 80,
+            height: Some(24),
+        };
+        let theme = Theme::default();
+        let mut rows = |budget| {
+            terminal.features.history_budget = budget;
+            let main = build_ui_frame(
+                &mut RenderTarget::Main {
+                    state: &mut terminal,
+                    session: &session,
+                },
+                area,
+                &theme,
+            );
+            let child = build_ui_frame(
+                &mut RenderTarget::Subagent {
+                    terminal: &mut terminal,
+                    conversation: &mut child,
+                    session: &session,
+                    compact_enabled: None,
+                },
+                area,
+                &theme,
+            );
+            [main, child].map(|built| {
+                built
+                    .frame
+                    .lines
+                    .iter()
+                    .filter(|line| line.text.contains("scrollback-fixture-"))
+                    .count()
+            })
+        };
+        let default_rows = rows(None);
+        let limited_rows = rows(Some(phi_tui::HistoryBudget {
+            terminal_bytes: 10_000,
+            ..Default::default()
+        }));
+        for (default, limited) in default_rows.into_iter().zip(limited_rows) {
+            assert!(limited > 0 && limited < default);
+        }
     }
 
     #[test]

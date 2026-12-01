@@ -243,6 +243,9 @@ See [command hooks](phi-interactive/README.md#command-hooks) for event fields, s
   "reserve_tokens": 16384,
   "keep_recent_tokens": 20000,
   "compact_enabled": true,
+  // Phi TUI history budget in bytes (global only). Omit to use this default,
+  // not the terminal’s setting. The terminal still caps visible scrollback.
+  "scrollback-limit": 8000000,
   "max_provider_retry_delay_ms": 60000, // Agent skips retries above this provider-requested delay (default: 60 seconds).
   "max_provider_http_retries": 0, // Extra HTTP attempts before streaming for Codex SSE, OpenAI and Anthropic. Separate from Agent retries.
   "no_tools": false,

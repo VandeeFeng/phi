@@ -224,6 +224,9 @@ Switch 将服务商、模型、思考级别、模式及可选的提示词覆盖�
   "reserve_tokens": 16384,
   "keep_recent_tokens": 20000,
   "compact_enabled": true,
+  // Phi TUI 历史预算，单位为字节（仅全局配置）。省略时使用此默认值，
+  // 不继承终端设置。实际可回滚的历史仍受终端上限限制。
+  "scrollback-limit": 8000000,
   "max_provider_retry_delay_ms": 60000, // 服务商要求的等待时间超过此值时，Agent 跳过重试（默认：60 秒）。
   "max_provider_http_retries": 0, // Codex SSE、OpenAI 和 Anthropic 开始流式响应前的 HTTP 重试次数，独立于 Agent 重试。
   "no_tools": false,

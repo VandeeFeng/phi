@@ -153,6 +153,9 @@ pub struct Settings {
     pub reserve_tokens: Option<u64>,
     pub keep_recent_tokens: Option<u64>,
     pub compact_enabled: Option<bool>,
+    /// Global TUI history budget in terminal bytes.
+    #[serde(rename = "scrollback-limit")]
+    pub scrollback_limit: Option<std::num::NonZeroUsize>,
     pub max_provider_retry_delay_ms: Option<u64>,
     pub max_provider_http_retries: Option<u32>,
     #[serde(deserialize_with = "deserialize_memory")]
@@ -1010,6 +1013,33 @@ mod tests {
             }))
             .is_err()
         );
+    }
+
+    #[test]
+    fn scrollback_limit_is_positive_and_global_only() {
+        let parse = serde_json::from_str::<Settings>;
+        let global = parse(r#"{"scrollback-limit":8000000}"#).unwrap();
+        let project = parse(r#"{"scrollback-limit":16000000}"#).unwrap();
+        assert_eq!(
+            global
+                .merge_project(project.clone())
+                .scrollback_limit
+                .unwrap()
+                .get(),
+            8_000_000
+        );
+        assert!(
+            Settings::default()
+                .merge_project(project)
+                .scrollback_limit
+                .is_none()
+        );
+        for invalid in ["0", "-1", "1.5", "\"8000000\""] {
+            assert!(
+                serde_json::from_str::<Settings>(&format!(r#"{{"scrollback-limit":{invalid}}}"#))
+                    .is_err()
+            );
+        }
     }
 
     #[test]
