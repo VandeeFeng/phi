@@ -428,8 +428,21 @@ impl AgentInstance {
     }
 
     pub async fn abort(&self) -> Result<(), AgentInstanceError> {
-        self.request(|reply| AgentInstanceCommand::Abort { reply })
-            .await
+        self.request(|reply| AgentInstanceCommand::Abort {
+            expected_turn_id: None,
+            reply,
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// Aborts only the specified active turn. Returns false if that turn is no longer active.
+    pub async fn abort_turn(&self, turn_id: String) -> Result<bool, AgentInstanceError> {
+        self.request(|reply| AgentInstanceCommand::Abort {
+            expected_turn_id: Some(turn_id),
+            reply,
+        })
+        .await
     }
 
     pub async fn reset_context(

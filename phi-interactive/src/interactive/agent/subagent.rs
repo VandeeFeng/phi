@@ -426,8 +426,12 @@ impl SubagentProjection {
     }
 
     pub(crate) async fn cancel(&mut self, id: &str, main: &AgentAttachment) -> anyhow::Result<()> {
-        let instance_id = serde_json::from_value(serde_json::Value::String(id.into()))?;
-        main.cancel_subagent(instance_id).await?;
+        if !main.cancel_subagent(AgentInstanceId::new(id)).await? {
+            let child = main.child_attachment(id).await?;
+            if let Some(turn_id) = child.snapshot().active_turn_id {
+                child.abort_turn(turn_id).await?;
+            }
+        }
         Ok(())
     }
 

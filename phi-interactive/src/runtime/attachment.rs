@@ -850,6 +850,14 @@ impl AgentAttachment {
             .await
     }
 
+    pub(crate) async fn abort_turn(&self, turn_id: String) -> Result<bool, AgentInstanceError> {
+        self.session_binding()
+            .map_err(operation_error)?
+            .instance()
+            .abort_turn(turn_id)
+            .await
+    }
+
     pub(crate) async fn pending_interactions(&self) -> anyhow::Result<Vec<InteractionEnvelope>> {
         if let Some(gateway) = self.gateway() {
             return Ok(gateway.pending_interactions());

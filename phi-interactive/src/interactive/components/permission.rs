@@ -92,11 +92,11 @@ pub(crate) fn confirm_hook_workspace(
         "workspace Hook trust requires a local terminal; start phi interactively in {} first",
         root.display()
     );
-    let _guard = TerminalGuard::enter()?;
+    let _terminal = TerminalGuard::enter()?;
     let theme = Theme::default();
     let mut renderer = TuiRenderer::new(theme.clone());
     let mut runtime = TuiRuntime::new();
-    runtime.mount_widget(
+    let prompt = runtime.mount_widget(
         HookTrustScreen::new(root),
         MountOptions::after_root(InputContext::Confirm).focused(),
     );
@@ -106,6 +106,8 @@ pub(crate) fn confirm_hook_workspace(
         if let RuntimeEvent::Key(key) = runtime.poll_event_with_timeout(INPUT_POLL_INTERVAL)?
             && let InputOutcome::Action(answer) = runtime.dispatch_key(key)
         {
+            runtime.remove_widget(prompt);
+            runtime.render_widgets(&mut renderer, &theme)?;
             renderer.finish()?;
             return Ok(answer);
         }

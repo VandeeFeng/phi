@@ -279,6 +279,30 @@ async fn preparation_preserves_input_order_and_stop_cancels_waits() {
 }
 
 #[tokio::test]
+async fn abort_turn_ignores_stale_target() {
+    let (instance, _events) = test_running_instance().await;
+    let turn_id = String::from("active-turn");
+    let mut observer = instance.subscribe();
+
+    assert!(!instance.abort_turn("previous-turn".into()).await.unwrap());
+    assert_eq!(
+        instance.view().await.unwrap().snapshot.status,
+        AgentInstanceStatus::Running
+    );
+
+    assert!(instance.abort_turn(turn_id.clone()).await.unwrap());
+    assert!(!instance.abort_turn(turn_id.clone()).await.unwrap());
+    let cancelled = std::iter::from_fn(|| observer.try_recv().ok())
+        .filter_map(|event| match event {
+            AgentInstanceEvent::RunCancelled { turn_id, .. } => Some(turn_id),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(cancelled, [Some(turn_id)]);
+    instance.stop().await.unwrap();
+}
+
+#[tokio::test]
 async fn abort_publishes_partial_message_completion_before_cancellation() {
     let (instance, events) = test_running_instance().await;
     let mut observer = instance.subscribe();

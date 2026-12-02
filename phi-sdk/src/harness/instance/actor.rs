@@ -145,7 +145,8 @@ pub(crate) enum AgentInstanceCommand {
         reply: oneshot::Sender<Result<Vec<crate::core::turn::SubmissionId>, AgentInstanceError>>,
     },
     Abort {
-        reply: oneshot::Sender<()>,
+        expected_turn_id: Option<String>,
+        reply: oneshot::Sender<bool>,
     },
     CancelRetry {
         reply: oneshot::Sender<bool>,
@@ -390,7 +391,13 @@ impl AgentInstanceActor {
                 self.publish_snapshot(None);
                 let _ = reply.send(result);
             }
-            AgentInstanceCommand::Abort { reply } => self.abort(reply),
+            AgentInstanceCommand::Abort {
+                expected_turn_id,
+                reply,
+            } => {
+                let aborted = self.abort(expected_turn_id.as_deref());
+                let _ = reply.send(aborted);
+            }
             AgentInstanceCommand::CancelRetry { reply } => {
                 let cancelled = self.state.cancel_retry();
                 self.publish_snapshot(None);
@@ -639,9 +646,12 @@ impl AgentInstanceActor {
         let _ = reply.send(result);
     }
 
-    fn abort(&mut self, reply: oneshot::Sender<()>) {
-        self.cancel_preparations();
+    fn abort(&mut self, expected_turn_id: Option<&str>) -> bool {
         let turn_id = self.state.active_turn_id();
+        if expected_turn_id.is_some() && expected_turn_id != turn_id.as_deref() {
+            return false;
+        }
+        self.cancel_preparations();
         self.observe_initial_cancellation();
         let events = self.state.abort();
         self.publish_phi_events(events);
@@ -665,7 +675,7 @@ impl AgentInstanceActor {
             turn_id,
             reason: crate::CancellationReason::Interrupted,
         });
-        let _ = reply.send(());
+        true
     }
 
     fn reset_context(
@@ -1458,8 +1468,7 @@ mod tests {
                     None
                 }
                 Termination::Interrupt => {
-                    let (reply, _) = oneshot::channel();
-                    actor.abort(reply);
+                    actor.abort(None);
                     Some(crate::CancellationReason::Interrupted)
                 }
                 Termination::UserCancel
@@ -1471,8 +1480,7 @@ mod tests {
                     if matches!(termination, Termination::UserCancelThenStop) {
                         actor.shutdown().await;
                     } else if matches!(termination, Termination::UserCancelThenInterrupt) {
-                        let (reply, _) = oneshot::channel();
-                        actor.abort(reply);
+                        actor.abort(None);
                     } else {
                         actor.observe_initial_cancellation();
                     }
@@ -1562,9 +1570,7 @@ mod tests {
             })
             .await
             .unwrap();
-        let (reply, response) = oneshot::channel();
-        actor.abort(reply);
-        response.await.unwrap();
+        assert!(actor.abort(None));
         assert!(actor.reset_context(None).is_ok());
         assert_eq!(actor.status(), AgentInstanceStatus::Idle);
     }

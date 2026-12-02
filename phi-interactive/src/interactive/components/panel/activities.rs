@@ -1,11 +1,14 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use futures_util::FutureExt;
+use phi_sdk::CancellationReason;
 use phi_sdk::agent_instance::{
-    AgentInstanceId, BashCompletion, BashExecution, BashMode, BashStatus,
+    AgentInstanceId, AgentInstanceStatus, BashCompletion, BashExecution, BashMode, BashStatus,
+    ExecutionStatus,
 };
 use phi_sdk::agent_manager::AgentRegistrationId;
+use phi_sdk::agents::SubagentAdmission;
 use phi_sdk::tasks::{TaskItemView, TaskListView, TaskStatusView};
 use phi_tui::{
     InputContext, InputOutcome, KeyInput, MountOptions, NotifyKind, OverlayOptions, OverlaySize,
@@ -679,7 +682,6 @@ pub(in crate::interactive) struct TaskRefresh {
     task_changes: Option<phi_sdk::tasks::TaskSubscription>,
     changes: Option<AgentChanges>,
     children: Vec<(AgentAttachment, AgentChanges)>,
-    observed_children: Vec<SubagentView>,
     activity_read: Option<tokio::task::JoinHandle<anyhow::Result<ActivityRead>>>,
     activity_requested: bool,
 }
@@ -733,9 +735,7 @@ impl TaskRefresh {
         for (_, changes) in &mut self.children {
             activity_changed |= changes.changed();
         }
-        activity_changed |= self.observed_children != state.subagent_views;
         self.activity_requested |= activity_changed;
-        self.observed_children.clone_from(&state.subagent_views);
         if self
             .activity_read
             .as_ref()
@@ -749,7 +749,7 @@ impl TaskRefresh {
                             .iter()
                             .any(|current| current.id() == owner.id())
                     });
-                    for owner in read.children {
+                    for owner in &read.children {
                         if !self
                             .children
                             .iter()
@@ -759,7 +759,7 @@ impl TaskRefresh {
                                 .push((owner.clone(), owner.subscribe_changes()));
                         }
                     }
-                    changed |= project_activities(state, read.activities);
+                    changed |= project_activities(state, read.activities, &read.children);
                     if let Some((owner, commands)) = read.selector {
                         changed |= project_bash_selector(state, &owner, commands);
                     }
@@ -792,22 +792,7 @@ impl TaskRefresh {
             let detail = bash_detail_target(state);
             self.activity_read = Some(tokio::spawn(async move {
                 let activities = root.activities().await?;
-                children.retain(|owner| {
-                    owner.snapshot().status != phi_sdk::agent_instance::AgentInstanceStatus::Stopped
-                        && activities
-                            .agents
-                            .iter()
-                            .any(|agent| agent.child_agent_id == owner.id().as_str())
-                });
-                for agent in &activities.agents {
-                    if !children
-                        .iter()
-                        .any(|owner| owner.id().as_str() == agent.child_agent_id)
-                        && let Ok(owner) = root.child_attachment(&agent.child_agent_id).await
-                    {
-                        children.push(owner);
-                    }
-                }
+                read_activity_children(&root, &activities, &mut children).await;
                 let selector = if let Some(owner) = selector {
                     let commands = match owner_attachment(&root, &owner).await {
                         Ok(attachment) => foreground_commands(&attachment),
@@ -818,7 +803,7 @@ impl TaskRefresh {
                     None
                 };
                 let detail = if let Some((owner, id)) = detail {
-                    read_bash_detail(&root, &owner, &id).await
+                    read_bash_detail(&root, &owner, &id).await.ok()
                 } else {
                     None
                 };
@@ -1420,37 +1405,65 @@ async fn owner_attachment(root: &AgentAttachment, owner: &str) -> anyhow::Result
     }
 }
 
-fn project_agents(
-    state: &UiState,
-    links: &[crate::session::SubagentChildLink],
-) -> Vec<SubagentView> {
-    let agent_ids: HashSet<_> = links
-        .iter()
-        .map(|link| link.child_agent_id.as_str())
-        .collect();
-    state
-        .subagent_views
-        .iter()
-        .filter(|agent| agent_ids.contains(agent.id.as_str()))
-        .cloned()
-        .collect()
-}
-
-pub(in crate::interactive) async fn refresh(root: &AgentAttachment, state: &mut UiState) -> bool {
-    match root.activities().await {
-        Ok(activities) => refresh_views(root, state, activities).await,
-        Err(error) => {
-            state.notify(
-                NotifyKind::Warning,
-                format!("Cannot refresh Agent activities: {error}"),
-            );
-            true
+async fn read_activity_children(
+    root: &AgentAttachment,
+    activities: &AgentActivities,
+    children: &mut Vec<AgentAttachment>,
+) {
+    children.retain(|owner| {
+        owner.snapshot().status != AgentInstanceStatus::Stopped
+            && activities
+                .agents
+                .iter()
+                .any(|agent| agent.child_agent_id == owner.id().as_str())
+    });
+    for agent in &activities.agents {
+        if agent.admission == SubagentAdmission::Accepted
+            && !children
+                .iter()
+                .any(|owner| owner.id().as_str() == agent.child_agent_id)
+            && let Ok(owner) = root.child_attachment(&agent.child_agent_id).await
+        {
+            children.push(owner);
         }
     }
 }
 
-fn project_activities(state: &mut UiState, activities: AgentActivities) -> bool {
-    let agents = project_agents(state, &activities.agents);
+fn project_agents(
+    links: &[crate::session::SubagentChildLink],
+    children: &[AgentAttachment],
+) -> Vec<SubagentView> {
+    links
+        .iter()
+        .filter(|link| link.admission != SubagentAdmission::Pending)
+        .map(|link| {
+            let mut view = SubagentView::from(link);
+            if let Some(progress) = children
+                .iter()
+                .find(|owner| owner.id().as_str() == view.id)
+                .and_then(|owner| owner.snapshot().progress)
+            {
+                view.status = match (progress.status, progress.cancellation_reason) {
+                    (ExecutionStatus::Running, _) => SubagentStatus::Running,
+                    (ExecutionStatus::Completed, _) => SubagentStatus::Success,
+                    (ExecutionStatus::Failed, _) => SubagentStatus::Failed,
+                    (ExecutionStatus::Cancelled, Some(CancellationReason::UserRequested)) => {
+                        SubagentStatus::Cancelled
+                    }
+                    (ExecutionStatus::Cancelled, _) => SubagentStatus::Interrupted,
+                };
+            }
+            view
+        })
+        .collect()
+}
+
+fn project_activities(
+    state: &mut UiState,
+    activities: AgentActivities,
+    children: &[AgentAttachment],
+) -> bool {
+    let agents = project_agents(&activities.agents, children);
     let commands = activities
         .bash_executions
         .into_iter()
@@ -1506,36 +1519,22 @@ async fn read_bash_detail(
     root: &AgentAttachment,
     owner: &str,
     id: &str,
-) -> Option<(BashView, String)> {
-    let attachment = owner_attachment(root, owner).await.ok()?;
-    let output = attachment.read_bash_output(id).await.ok()?;
+) -> anyhow::Result<(BashView, String)> {
+    let attachment = owner_attachment(root, owner).await?;
+    let output = attachment.read_bash_output(id).await?;
     let execution = attachment
         .snapshot()
         .bash_executions
         .into_iter()
-        .find(|execution| execution.id == id)?;
-    Some((
+        .find(|execution| execution.id == id)
+        .ok_or_else(|| anyhow::anyhow!("Bash execution is unavailable"))?;
+    Ok((
         BashView {
             owner: owner.into(),
             execution,
         },
         output,
     ))
-}
-
-async fn refresh_views(
-    root: &AgentAttachment,
-    state: &mut UiState,
-    activities: AgentActivities,
-) -> bool {
-    let mut changed = project_activities(state, activities);
-    changed |= refresh_bash_selector(root, state).await;
-    if let Some((owner, id)) = bash_detail_target(state)
-        && let Some((command, output)) = read_bash_detail(root, &owner, &id).await
-    {
-        changed |= project_bash_detail(state, command, output);
-    }
-    changed
 }
 
 pub(in crate::interactive) async fn background_bash(
@@ -1554,14 +1553,11 @@ pub(in crate::interactive) async fn background_bash(
         Ok::<_, anyhow::Error>(())
     }
     .await;
-    match result {
-        Ok(()) => {
-            refresh(root, state).await;
-        }
-        Err(error) => state.notify(
+    if let Err(error) = result {
+        state.notify(
             NotifyKind::Warning,
             format!("Cannot background Bash: {error}"),
-        ),
+        );
     }
 }
 
@@ -1583,24 +1579,17 @@ pub(in crate::interactive) async fn stop_bash(
 
 pub(in crate::interactive) async fn open_bash_output(
     root: &AgentAttachment,
-    owner: String,
+    owner: &str,
     id: &str,
     state: &mut UiState,
 ) {
-    let result = async {
-        let attachment = owner_attachment(root, &owner).await?;
-        let execution = attachment
-            .snapshot()
-            .bash_executions
-            .into_iter()
-            .find(|execution| execution.id == id)
-            .ok_or_else(|| anyhow::anyhow!("Bash execution is unavailable"))?;
-        let output = attachment.read_bash_output(id).await?;
-        Ok::<_, anyhow::Error>(BashDetails::new(BashView { owner, execution }, output))
-    }
-    .await;
-    match result {
-        Ok(panel) => crate::interactive::overlays::open_bash_output(state, panel),
+    match read_bash_detail(root, owner, id).await {
+        Ok((command, output)) => {
+            crate::interactive::overlays::open_bash_output(
+                state,
+                BashDetails::new(command, output),
+            );
+        }
         Err(error) => state.notify(
             NotifyKind::Warning,
             format!("Cannot read Bash output: {error}"),
@@ -1620,7 +1609,6 @@ pub(in crate::interactive) async fn open_current_bash(
     state.close_bash_selector();
     let result = async {
         let attachment = owner_attachment(root, owner).await?;
-        refresh(root, state).await;
         let commands = foreground_commands(&attachment);
         if !commands.is_empty() {
             crate::interactive::overlays::close_active(state);
@@ -1656,22 +1644,6 @@ fn foreground_commands(attachment: &AgentAttachment) -> Vec<BashExecution> {
         .into_iter()
         .filter(can_handoff)
         .collect()
-}
-
-async fn refresh_bash_selector(root: &AgentAttachment, state: &mut UiState) -> bool {
-    let Some(handle) = state.bash_selector else {
-        return false;
-    };
-    let Some(selector) = state.runtime.widget(handle) else {
-        state.close_bash_selector();
-        return true;
-    };
-    let owner = selector.owner.clone();
-    let commands = match owner_attachment(root, &owner).await {
-        Ok(attachment) => foreground_commands(&attachment),
-        Err(_) => Vec::new(),
-    };
-    project_bash_selector(state, &owner, commands)
 }
 
 fn project_bash_selector(state: &mut UiState, owner: &str, commands: Vec<BashExecution>) -> bool {
@@ -1763,15 +1735,15 @@ mod tests {
             )],
         };
         let revision = state.runtime.render_revision();
-        assert!(!project_activities(&mut state, activities(&command)));
+        assert!(!project_activities(&mut state, activities(&command), &[]));
         assert_eq!(state.bash_views, [command.clone()]);
         assert_eq!(state.runtime.render_revision(), revision);
-        assert!(!project_activities(&mut state, activities(&command)));
+        assert!(!project_activities(&mut state, activities(&command), &[]));
 
         crate::interactive::overlays::open_tasks(&mut state);
         command.execution.status = BashStatus::Completed;
-        assert!(project_activities(&mut state, activities(&command)));
-        assert!(!project_activities(&mut state, activities(&command)));
+        assert!(project_activities(&mut state, activities(&command), &[]));
+        assert!(!project_activities(&mut state, activities(&command), &[]));
         assert_eq!(state.editor.text(), "retained draft");
     }
 
@@ -2159,8 +2131,8 @@ mod tests {
     }
 
     #[test]
-    fn activity_filter_preserves_projected_status() {
-        let links = [crate::session::SubagentChildLink {
+    fn activity_falls_back_to_known_outcome_without_live_progress() {
+        let mut link = crate::session::SubagentChildLink {
             child_session_id: "ordinary".into(),
             child_agent_id: "ordinary".into(),
             child_working_dir: "/tmp".into(),
@@ -2170,29 +2142,12 @@ mod tests {
             outcome: crate::session::SubagentOutcome::Interrupted,
             admission: phi_sdk::agents::SubagentAdmission::Accepted,
             mode: None,
-        }];
-        for status in [
-            SubagentStatus::Running,
-            SubagentStatus::Success,
-            SubagentStatus::Failed,
-            SubagentStatus::Cancelled,
-            SubagentStatus::Interrupted,
-        ] {
-            let mut state = UiState::default();
-            state.subagent_views = ["ordinary", "workflow-worker"]
-                .map(|id| SubagentView {
-                    id: id.into(),
-                    name: "probe".into(),
-                    alias: None,
-                    mode: None,
-                    status,
-                })
-                .into();
-            assert_eq!(
-                project_agents(&state, &links),
-                [state.subagent_views[0].clone()]
-            );
-        }
+        };
+        let agents = project_agents(std::slice::from_ref(&link), &[]);
+        assert_eq!(agents.len(), 1);
+        assert_eq!(agents[0].status, SubagentStatus::Interrupted);
+        link.admission = SubagentAdmission::Pending;
+        assert!(project_agents(&[link], &[]).is_empty());
     }
 
     #[tokio::test]
@@ -2333,11 +2288,8 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             };
             let mut state = UiState::default();
-            state.subagent_views = attachment.subagents().await.unwrap().iter().map(|child| SubagentView {
-                id: child.child_agent_id.clone(), name: child.display_name(), alias: child.alias.clone(), mode: child.mode, status: SubagentStatus::Running,
-            }).collect();
-            assert!(!refresh(&attachment, &mut state).await,
-                "hidden activity changes must not request a paint");
+            let mut task_refresh = TaskRefresh::default();
+            task_refresh.settle(&attachment, &mut state, TaskVisibility::Hidden).await;
             let mut agent_ids: Vec<_> = state.activity_agents.iter().map(|agent| agent.id.as_str()).collect();
             agent_ids.sort();
             let mut expected_agents = vec![ordinary.instance_id().as_str(), foreground.instance_id().as_str()];
@@ -2358,16 +2310,7 @@ mod tests {
                 .find(|agent| agent.child_agent_id == ordinary.instance_id().as_str()).unwrap();
             let history = attachment.subagent_view(worker.instance_id().as_str()).await.unwrap();
             let history = serde_json::to_string(&history.session.transcript).unwrap();
-            let mut task_refresh = TaskRefresh::default();
-            task_refresh.settle(&attachment, &mut state, TaskVisibility::Hidden).await;
-            state.subagent_views.iter_mut().find(|agent| agent.id == ordinary.instance_id().as_str()).unwrap().status = SubagentStatus::Failed;
-            assert!(!task_refresh.settle(&attachment, &mut state, TaskVisibility::Hidden).await);
-            assert_eq!(state.activity_agents.iter().find(|agent| agent.id == ordinary.instance_id().as_str()).unwrap().status, SubagentStatus::Failed);
-            let command = state.bash_views.iter().find(|command| command.owner == attachment.id().as_str()).unwrap().clone();
-            let output = attachment.read_bash_output(&command.execution.id).await.unwrap();
-            crate::interactive::overlays::open_bash_output(&mut state, BashDetails::new(command, output));
-            assert!(!refresh(&attachment, &mut state).await);
-            crate::interactive::overlays::close_active(&mut state);
+            assert_eq!(state.activity_agents.iter().find(|agent| agent.id == ordinary.instance_id().as_str()).unwrap().status, SubagentStatus::Running);
             open_current_bash(&attachment, ordinary.instance_id().as_str(), BashCompletion::Passive, &mut state).await;
             let scoped_selector = state.active_overlay.is_none() && state.bash_selector.is_some();
             let scoped_handoff = state.runtime.dispatch_key(KeyInput::Enter);
@@ -2377,12 +2320,11 @@ mod tests {
                 && child_attachment.activities().await.unwrap().bash_executions.iter().any(|(_, execution)|
                     execution.id == foreground_command.id && execution.mode == BashMode::Background);
             crate::interactive::overlays::close_active(&mut state);
-            state.subagent_views.clear();
-            refresh(&attachment, &mut state).await;
+            task_refresh.settle(&attachment, &mut state, TaskVisibility::Hidden).await;
             let mut without_ui_children: Vec<_> = state.bash_views.iter().map(|view| view.owner.clone()).collect();
             without_ui_children.sort();
             let master_command = attachment.snapshot().bash_executions.into_iter().find(|execution| execution.status == BashStatus::Running).unwrap();
-            open_bash_output(&attachment, attachment.id().to_string(), &master_command.id, &mut state).await;
+            open_bash_output(&attachment, attachment.id().as_str(), &master_command.id, &mut state).await;
             attachment.stop_bash(&master_command.id).await.unwrap();
             let foreground_attachment = attachment.child_attachment(foreground.instance_id().as_str()).await.unwrap();
             let foreground_execution = foreground_attachment.snapshot().bash_executions.into_iter().find(|execution| execution.status == BashStatus::Running).unwrap();
@@ -2408,7 +2350,7 @@ mod tests {
             let mut restored_state = UiState::default();
             let mut projection = crate::interactive::agent::SubagentProjection::default();
             projection.settle(&resumed.attachment, &mut restored_state).await.unwrap();
-            refresh(&resumed.attachment, &mut restored_state).await;
+            task_refresh.settle(&resumed.attachment, &mut restored_state, TaskVisibility::Hidden).await;
             assert!(restored_state.activity_agents.is_empty());
             assert_eq!(resumed.attachment.subagent_view(ordinary.instance_id().as_str()).await.unwrap().session.id.as_str(), ordinary.instance_id().as_str());
             assert!(restored_state.bash_views.is_empty());

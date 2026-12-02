@@ -304,6 +304,7 @@ See [child admission and initial completion](../../phi-sdk/src/harness/instance/
 | Operation | Scope and retained state |
 | --- | --- |
 | Abort ordinary turn / interrupt execution | Interrupt current execution; accepted children and instance context remain |
+| Abort a specific turn (`AgentInstance::abort_turn`) | Interrupt only if the requested `turn_id` matches the active turn at command handling; otherwise return `false` without side effects |
 | Cancel child invocation | Cancel pending admission or initial execution; retain accepted instances, with user-cancellation suspension as below |
 | Stop instance | Close admission and cooperatively stop its fixed creation subtree |
 | Manager shutdown | Close membership/admission and finalize all captured instances |

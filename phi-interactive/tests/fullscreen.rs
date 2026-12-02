@@ -48,6 +48,16 @@ fn transcript_viewer_keeps_the_selected_child_when_closed() {
     run_transcript_viewer("child");
 }
 
+#[test]
+fn child_activities_follow_latest_run() {
+    run_transcript_viewer("child-activity");
+}
+
+#[test]
+fn workspace_trust_prompt_clears_primary_rows() {
+    run_transcript_viewer("workspace-trust");
+}
+
 fn run_transcript_viewer(scenario: &str) {
     let root = tempfile::tempdir().unwrap();
     let config = root.path().join("config");
@@ -61,10 +71,13 @@ fn run_transcript_viewer(scenario: &str) {
     if scenario == "startup-fullscreen" {
         settings["tuiMode"] = serde_json::json!("fullscreen");
     }
+    if scenario == "workspace-trust" {
+        settings.as_object_mut().unwrap().remove("hooks");
+    }
     let settings_path = config.join("settings.json");
     let settings = settings.to_string();
     fs::write(&settings_path, &settings).unwrap();
-    if scenario == "child" {
+    if matches!(scenario, "child" | "child-activity") {
         let agents = root.path().join(".phi/agents");
         fs::create_dir_all(&agents).unwrap();
         fs::write(
@@ -79,6 +92,7 @@ fn run_transcript_viewer(scenario: &str) {
         .env("PHI_CONFIG_DIR", &config)
         .env("PHI_SESSION_DIR", root.path().join("sessions"))
         .env("PHI_OFFLINE", "1")
+        .env("PHI_CLEAR_ON_SHRINK", "0")
         .env("TERM", "xterm-256color")
         .output()
         .unwrap();
@@ -99,18 +113,32 @@ entered_provider = threading.Event()
 release_provider = threading.Event()
 entered_child = threading.Event()
 release_child = threading.Event()
+entered_followup = threading.Event()
+release_followup = threading.Event()
 
-def tool_call(name, arguments):
-    return {'tool_calls': [{'index': 0, 'id': 'viewer-tool', 'type': 'function',
+def tool_call(name, arguments, call_id='viewer-tool'):
+    return {'tool_calls': [{'index': 0, 'id': call_id, 'type': 'function',
                             'function': {'name': name, 'arguments': json.dumps(arguments)}}]}, 'tool_calls'
 
 class Provider(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        last_message = request['messages'][-1]
         if request['model'] == 'child':
+            if 'viewer-child-followup' in json.dumps(request['messages']):
+                entered_followup.set()
+                assert release_followup.wait(25)
+                self.send_error(http.HTTPStatus.BAD_REQUEST, 'follow-up failed')
+                return
             entered_child.set()
             assert release_child.wait(25)
             delta, finish = {'content': 'viewer-child-output'}, 'stop'
+        elif last_message['role'] == 'user' and 'viewer-reassign' in str(last_message.get('content', '')):
+            followup = 'viewer-child-followup'
+            if 'viewer-reassign-again' in str(last_message['content']):
+                followup += '-again'
+            delta, finish = tool_call('Agent', {'action': 'message', 'recipient': 'probe',
+                                              'content': followup}, followup)
         elif any(msg['role'] == 'tool' for msg in request['messages']):
             marker = 'permission-turn-finished' if scenario == 'permission' else 'viewer-parent-output'
             delta, finish = {'content': marker}, 'stop'
@@ -123,8 +151,11 @@ class Provider(http.server.BaseHTTPRequestHandler):
             assert release_provider.wait(25)
             if scenario == 'permission':
                 delta, finish = tool_call('Bash', {'command': 'printf viewer-permission'})
-            elif scenario == 'child':
-                delta, finish = tool_call('Agent', {'action': 'create', 'role': 'probe', 'prompt': 'viewer-child-prompt'})
+            elif scenario in ('child', 'child-activity'):
+                args = {'action': 'create', 'role': 'probe', 'prompt': 'viewer-child-prompt'}
+                if scenario == 'child-activity':
+                    args['alias'] = 'probe'
+                delta, finish = tool_call('Agent', args)
             elif scenario == 'file':
                 delta, finish = tool_call('Write', {'path': 'viewer file.txt', 'content': 'original file content'})
             else:
@@ -165,7 +196,7 @@ if pid == 0:
     height = {'child': 24, 'mouse': 20}.get(scenario, 16)
     fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack('HHHH', height, 100, 0, 0))
     tools = {'permission': ['--tools', 'Bash'], 'child': ['--tools', 'Agent'],
-             'file': ['--tools', 'Write']}.get(scenario, ['--no-tools'])
+             'child-activity': ['--tools', 'Agent'], 'file': ['--tools', 'Write']}.get(scenario, ['--no-tools'])
     os.execv(sys.argv[1], [sys.argv[1], '--local', '--no-session', '--no-context-files', *tools])
 threading.Thread(target=server.serve_forever, daemon=True).start()
 output = b''
@@ -280,6 +311,19 @@ def quit_ui():
 
 try:
     startup = wait_for(lambda data: b'\x1b[?2004h' in data and end in data)
+    if scenario == 'workspace-trust':
+        assert not screen_switch.search(startup), startup
+        assert b'Workspace trust' in startup, startup
+        offset = len(output)
+        send(b'\r')
+        stopped = b'\x1b[?2004l'
+        handoff = wait_for(lambda data: stopped in data and end in data.split(stopped, 1)[1], offset)
+        cleanup, main_ui = handoff.split(stopped, 1)
+        assert b'\x1b[2K' in cleanup and end in cleanup, cleanup
+        assert not screen_switch.search(handoff) and b'\x1b[3J' not in cleanup, handoff
+        assert b'Workspace trust' not in main_ui, main_ui
+        quit_ui()
+        sys.exit(0)
     if scenario == 'startup-fullscreen':
         assert screen_switch.findall(startup) == [enter_alt] and capture_drag in startup, startup
         update(b'/tui\r', lambda rows: contains(rows, b'TUI: fullscreen'))
@@ -342,7 +386,30 @@ try:
     else:
         submit(prompt)
         wait_for(lambda _: entered_provider.is_set())
-        if scenario == 'child':
+        if scenario == 'child-activity':
+            release_provider.set()
+            wait_for(lambda _: entered_child.is_set())
+            release_child.set()
+            wait_view(lambda rows: contains(rows, b'viewer-parent-output'))
+            def agent_status(rows, status):
+                return any(b'[agent] probe' in line and status in line for line in rows.values())
+            update(b'/tasks\r', lambda rows: agent_status(rows, b'completed'))
+            update(b'\x1b', lambda rows: not contains(rows, b'[agent] probe'))
+            submit(b'viewer-reassign')
+            wait_for(lambda _: entered_followup.is_set())
+            update(b'/tasks\r', lambda rows: agent_status(rows, b'running'))
+            offset = len(output)
+            release_followup.set()
+            wait_view(lambda rows: agent_status(rows, b'failed'), offset)
+            update(b'\x1b', lambda rows: not contains(rows, b'[agent] probe'))
+            entered_followup.clear()
+            release_followup.clear()
+            submit(b'viewer-reassign-again')
+            wait_for(lambda _: entered_followup.is_set())
+            update(b'/tasks\r', lambda rows: agent_status(rows, b'running'))
+            update(b'\x04', lambda rows: agent_status(rows, b'interrupted'))
+            release_followup.set()
+        elif scenario == 'child':
             release_provider.set()
             wait_for(lambda _: entered_child.is_set())
             update(b'/tasks\r', lambda rows: contains(rows, b'[agent] probe'))  # Opens Activities.

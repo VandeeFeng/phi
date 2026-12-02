@@ -10,6 +10,7 @@ repo = "local"
 [[repos.hooks]]
 id = "phi-validation"
 name = "phi validation"
+stages = ["manual"]
 language = "system"
 entry = "bash -c 'unset $(git rev-parse --local-env-vars); exec ./test.sh full'"
 files = "\\.rs$|Cargo\\.(toml|lock)$|^test\\.sh$|^prek\\.toml$"

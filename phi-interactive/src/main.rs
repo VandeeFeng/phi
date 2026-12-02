@@ -182,11 +182,8 @@ async fn run_local(cli: cli::Cli, startup_dir: PathBuf, mode: LocalMode) -> anyh
         None => startup_dir.clone(),
     };
     let settings_manager = config::SettingsManager::load_for(&working_directory)?;
-    if matches!(mode, LocalMode::Interactive)
-        && settings_manager
-            .hook_workspace_trust(&working_directory)?
-            .is_none()
-    {
+    let mut hook_trust = settings_manager.hook_workspace_trust(&working_directory)?;
+    if matches!(mode, LocalMode::Interactive) && hook_trust.is_none() {
         let root = phi_sdk::workspace::WorkspaceMeta::discover(&working_directory, None)?
             .root
             .canonicalize()?;
@@ -194,8 +191,8 @@ async fn run_local(cli: cli::Cli, startup_dir: PathBuf, mode: LocalMode) -> anyh
             anyhow::anyhow!("workspace Hook trust cancelled for {}", root.display())
         })?;
         settings_manager.set_hook_workspace_trust(&working_directory, decision)?;
+        hook_trust = Some(decision);
     }
-    let hook_trust = settings_manager.hook_workspace_trust(&working_directory)?;
     let mut settings = settings_manager.settings();
     security::initialize_file_trust(settings.trust_remote)?;
     let offline = settings::offline_mode()?;

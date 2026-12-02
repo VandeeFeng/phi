@@ -88,10 +88,10 @@ phi-sdk/src/
   hooks.rs                                ordered Task and teammate hook registration/dispatch
 
 phi-interactive/src/
-  runtime/                   preparation, Session associations and finalization
-  session/                   journals, storage layout, discovery and locks
-  interactive/activities.rs  Tasks overlay, Checklist/subagent/Bash projection and interaction intents
-  rpc/                       running-work control and wire adaptation
+  runtime/                                   preparation, Session associations and finalization
+  session/                                   journals, storage layout, discovery and locks
+  interactive/components/panel/activities.rs Tasks overlay, Checklist/subagent/Bash projection and interaction intents
+  rpc/                                       running-work control and wire adaptation
 ```
 
 Direct SDK consumers supply typed storage intent without requiring application Sessions. The public `tasks` facade exposes bindings and owned read views; canonical Task types, mutation rules and stores remain internal.
@@ -384,7 +384,7 @@ Storage bounds include 4,096 Tasks and 16 MiB per list, 128 KiB per record, 1 Ki
 The interactive adapter refreshes in the background once per second and rejects results from outgoing registrations. Read errors preserve the last successful projection and appear separately from work status.
 
 - The progress area always shows counts for the full checklist when tasks exist. It is expanded by default and shows up to five tasks, ordered in-progress → pending → completed. Collapsing hides the task rows without changing the counts.
-- Ctrl+T toggles the Tasks overlay; `/tasks` opens it. Checklist shows recorded work, descriptions and dependencies; Activities (`agents & commands`) shows running and finished subagents/Bash commands. Tab or Left/Right switches tabs.
+- Ctrl+T toggles the Tasks overlay; `/tasks` opens it. Checklist shows recorded work, descriptions and dependencies. [Activities](../design-interactive.md#keys-and-notifications) shows eligible subagents and background-managed Bash. Tab or Left/Right switches tabs.
 - Status markers are `[ ]`, `[-]` and `[x]`; marker color distinguishes pending, in-progress and completed work.
 - Enter opens the assigned Agent's existing Session UI only through authorized live/history access. Missing owners or denied access produce a notice, not navigation or execution.
 

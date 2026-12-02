@@ -864,7 +864,7 @@ async fn run(
                     needs_render = true;
                 }
                 UiAction::OpenBashOutput { owner, id } => {
-                    activities::open_bash_output(&agent_instance, owner, &id, &mut state).await;
+                    activities::open_bash_output(&agent_instance, &owner, &id, &mut state).await;
                     needs_render = true;
                 }
                 UiAction::PermissionAllowOnce => {
@@ -2816,7 +2816,22 @@ mod tests {
         };
         assert_eq!(id, before[gated_index].id);
         assert_eq!(completion, BashCompletion::Resume);
+        let mut refresh = activities::TaskRefresh::default();
+        refresh
+            .settle(
+                &ui.attachment,
+                &mut ui.state,
+                activities::TaskVisibility::Hidden,
+            )
+            .await;
         activities::background_bash(&ui.attachment, &owner, &id, completion, &mut ui.state).await;
+        refresh
+            .settle(
+                &ui.attachment,
+                &mut ui.state,
+                activities::TaskVisibility::Hidden,
+            )
+            .await;
         assert_eq!(ui.state.bash_views.len(), 1);
         assert_eq!(ui.state.bash_views[0].execution.id, id);
         assert!(ui.state.active_overlay.is_none());
@@ -2862,14 +2877,6 @@ mod tests {
                 .count(),
             1
         );
-        let mut refresh = activities::TaskRefresh::default();
-        refresh
-            .settle(
-                &ui.attachment,
-                &mut ui.state,
-                activities::TaskVisibility::Hidden,
-            )
-            .await;
         let gated = ui
             .state
             .bash_views
@@ -2879,7 +2886,7 @@ mod tests {
             .clone();
         activities::open_bash_output(
             &ui.attachment,
-            gated.owner,
+            &gated.owner,
             &gated.execution.id,
             &mut ui.state,
         )
