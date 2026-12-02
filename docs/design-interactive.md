@@ -328,9 +328,24 @@ Ctrl+V requests a background clipboard read without taking ownership of terminal
 
 The interactive UI starts in the mode selected by the merged `tuiMode` setting (`classic` or `fullscreen`), defaulting to classic. Fullscreen has a fixed input area and a scrollable conversation. `/tui fullscreen` and `/tui classic` change the renderer in-process; `/tui` reports the active mode. The choice does not restart the Agent or persist settings.
 
-Ctrl+O switches between chat and Transcript Viewer within the alternate screen. The viewer browses the retained display projection of the selected main or child conversation. Use `j`/`k` to scroll, `g`/`G` to jump to the start or tail, and `{`/`}` to jump between user prompts. In both views, clicking a `Write` or `Edit` block opens its file in the configured editor; clicking other collapsible blocks toggles disclosure. Chat and Transcript keep separate disclosure overrides, neither of which affects classic mode. Transcript starts with each block's default disclosure and discards its overrides when closed. Permission and MCP prompts take over from the viewer; returning to chat preserves the draft.
+In fullscreen, chat and Transcript Viewer share a retained layout for the selected main or child conversation, with separate scroll positions and disclosure overrides. Use the wheel in either view and Page Up/Down in chat. Ctrl+O opens the viewer at the tail with no viewer-specific overrides. In the viewer, `j`/`k` scroll, `g`/`G` jump to the start or tail, and `{`/`}` jump between user prompts. Ctrl+O, Esc, `q`, or Ctrl+C closes the viewer and discards its overrides; chat keeps its own position, overrides and draft. Permission and MCP prompts also close the viewer. Fullscreen overrides do not change classic disclosure.
 
-In the viewer, `[` appends an expanded snapshot of retained content to native scrollback and pauses TUI painting until returning to fullscreen. `v` opens the expanded snapshot in a temporary file using the configured editor, temporarily releasing terminal input. Neither export mutates the conversation or reloads evicted history. The terminal library [owns row layout and screen mechanics](tui/design-tui.md#retained-display-viewports).
+In the viewer, `[` leaves the alternate screen, appends expanded retained content to native scrollback, and pauses TUI painting. Esc, `q`, or Ctrl+C returns to fullscreen chat; a permission or MCP prompt can also bring the TUI back. `v` opens the expanded snapshot in a temporary file using the configured editor, temporarily releasing terminal input. Both exports ignore local folds and selection, respect the retained-history cutoff, and neither edits the conversation nor reloads evicted history. The terminal library [owns row layout and screen mechanics](tui/design-tui.md#retained-display-viewports).
+
+#### Fullscreen mouse interaction
+
+Fullscreen captures the mouse; classic leaves selection to the terminal. Fullscreen chat and Transcript Viewer use the same rules for visible block text:
+
+| Target | Left click |
+| --- | --- |
+| Title text outside a file path, or output text | Toggle disclosure if the block is collapsible, including `Write` and `Edit`. |
+| Recognized file path in a `Write` or `Edit` title | Open the original file in the configured editor; resolve relative paths against the displayed Session's working directory. |
+| Recognized path in a `Read`, `Grep`, or `Glob` title | No action. In `Read [file.rs:209-239]`, the range `:209-239` is outside the path and can toggle disclosure. |
+| Padding or block separator | No action. |
+
+A click requires a left press and release in the same terminal cell without an intervening drag. A drag never folds a block or opens an editor, even if it returns to the press cell. Permission and MCP prompts retain input precedence.
+
+Dragging from visible text, including a file path, highlights the selected graphemes across visible rows using ANSI reverse video, not the terminal's native selection colors. Releasing preserves a nonempty selection without copying it. A new press, scroll movement, jump to either end, layout refresh, resize, focus loss, or switch between chat and the viewer clears it. Selection does not change disclosure or conversation content. For native selection and copying, use the terminal's mouse override (often Shift+drag).
 
 ### Passive observation
 
@@ -350,7 +365,7 @@ UiState owns TuiRuntime, editor/overlay state, queue originals and installed run
 
 Main frames compose terminal/editor/menu chrome with the main conversation. Child frames accept only ConversationView + Session; child detail constructs no TuiRuntime/input mount/editor. History replay is display-only, while the main interaction adapter seeds editor history separately. Selected-child refresh validates branch fingerprints, then applies new entries and live changes without replacing block identity, expansion, clocks or the retained/painted history window. Provisional content reconciles in canonical order by content position and tool-call ID; repeated observations do not duplicate content or usage. Non-append history changes, compaction or Session/working-directory changes rebuild the projection; invalid observations preserve it for retry. Passive refresh reads full snapshots through an owned async request, then scans branch fingerprints when applying the result and releases source history after projection. A ready result is applied only if the child still needs that view; data-only changes do not imply parent invalidation.
 
-Startup assembly resolves `hideThinkingBlock` for main and child conversation views (default: `false`). Gateway TUI uses the client's local preference; if local settings fail to load, it warns and hides thinking blocks without blocking attachment. When hidden, live events, snapshot recovery and history projection do not create thinking display blocks. With no block to render or expand, thinking does not participate in `Ctrl+O`. This preference does not change SDK events, model reasoning or saved history.
+Startup assembly resolves `hideThinkingBlock` for main and child conversation views (default: `false`). Gateway TUI uses the client's local preference; if local settings fail to load, it warns and hides thinking blocks without blocking attachment. When hidden, live events, snapshot recovery and history projection do not create thinking display blocks, so neither classic disclosure nor Transcript Viewer can reveal them. This preference does not change SDK events, model reasoning or saved history.
 
 Restore/rewind/compaction rebuild selected-branch display; public events incrementally update it. One message can contain ordered text/image blocks under a visual group. Inline image data becomes semantic terminal images; URL/undecodable sources use fallbacks without UI network fetches.
 
@@ -412,11 +427,11 @@ Only original user-authored input—including directed master input—can produc
 
 ## Retained history and Ctrl+O
 
-Main and opened-child views each use a byte-budgeted history window measured at fully expanded footprint, not terminal height. Child status rows do not read or retain child history. Ctrl+O changes presentation in the current retained range without changing its membership; tool updates/new blocks preserve explicit expansion intent.
+Main and opened-child views each use a byte-budgeted history window measured against both expanded and collapsed footprints, not terminal height. Child status rows do not read or retain child history. In classic, Ctrl+O toggles collapsible blocks in the selected conversation's retained range; in fullscreen it toggles [Transcript Viewer](#transcript-viewer). Fullscreen clicks change disclosure only in the active viewport. Folding preserves canonical content and does not refill evicted history.
 
-Large prompt folding is display-only and preserves canonical content. Buffer/expansion changes request renderer-owned replacement. The terminal retains one selected render target through preparation, paint and acknowledgment; a view-source switch requests replacement independently of numeric history revisions. Prepared frames carry private conversation identity and reject another view's paint/ack path. Only successful paint updates the terminal's displayed source and that view's revision/boundary or retires unpinned groups; failures leave them retryable. Resume does not call terminal-exit cleanup or implement another history replay loop.
+In classic, buffer or expansion changes can require renderer-owned replacement. The application keeps one selected render target through preparation, paint and acknowledgment; a view-source switch requests replacement independently of numeric history revisions. Prepared frames reject another view's paint/ack path. Only successful primary paint acknowledges the selected source and retained boundary or permits retirement of unpinned groups. Fullscreen painting does neither.
 
-Accounting, cache and replacement invariants belong to [TUI performance](tui/design-tui-performance.md); exact folding/layout policy belongs to [block renderer](../phi-tui/src/widgets/transcript.rs) and [UI projection](../phi-interactive/src/interactive/components/blocks.rs).
+See [retention and replacement](tui/design-tui-performance.md), [block rendering](../phi-tui/src/widgets/transcript/render.rs), and [UI projection](../phi-interactive/src/interactive/components/blocks.rs).
 
 ## Event projection and persistence
 
@@ -454,7 +469,7 @@ Child tools, reasoning and messages appear only in child detail. The master's ow
 
 ### Child view: detailed TUI
 
-Opening a live child exposes that instance's detailed history, live tools/content and scoped interactions; Ctrl+O uses its own history range. Historical reads never create a runtime or move files. Only the selected detail view retains child history projection. It releases its source Transcript snapshot after projection.
+Opening a live child exposes that instance's detailed history, live tools/content and scoped interactions. Classic disclosure and fullscreen browsing use the selected child's retained display history. Historical reads never create a runtime or move files. Only the selected detail view retains child history projection. It releases its source Transcript snapshot after projection.
 
 Activities and Checklist open child details through a separate background read. The requesting panel stays open until a current result is applied; closing it, changing selection or replacing the master Agent or its registration invalidates the request. Opening a detail does not read any other child history.
 
@@ -476,7 +491,7 @@ Authorized descendant observation keeps permission requests actionable even when
 | Child Escape | Return to main, not stop |
 | Main cancellation | Abort main turn; accepted children continue |
 | Child invocation cancellation | Cancel initial execution, retaining the accepted instance with automatic activation suspended |
-| Ctrl+O | Toggle expandable blocks in the current view |
+| Ctrl+O | Classic: toggle expandable blocks. Fullscreen: open or close Transcript Viewer. |
 
 The resume shortcut requires a terminal that distinguishes Ctrl+Shift+b from Ctrl+b.
 

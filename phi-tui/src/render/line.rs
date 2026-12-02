@@ -1,3 +1,7 @@
+use std::ops::Range;
+
+use unicode_segmentation::UnicodeSegmentation;
+
 use crate::text::{display_width, fit, truncate};
 use crate::{TerminalImage, ThemeColor};
 
@@ -5,12 +9,15 @@ use crate::{TerminalImage, ThemeColor};
 pub struct StyledSegment {
     text: String,
     fg: ThemeColor,
+    bg: Option<ThemeColor>,
     bold: bool,
     italic: bool,
     underline: bool,
     strikethrough: bool,
+    reversed: bool,
     // URI preserves non-web targets such as mailto: and file:.
     link_uri: Option<String>,
+    hit_region: bool,
 }
 
 impl StyledSegment {
@@ -18,12 +25,33 @@ impl StyledSegment {
         Self {
             text: text.into(),
             fg,
+            bg: None,
             bold: false,
             italic: false,
             underline: false,
             strikethrough: false,
+            reversed: false,
             link_uri: None,
+            hit_region: false,
         }
+    }
+
+    pub(super) fn with_background(mut self, bg: Option<ThemeColor>) -> Self {
+        self.bg = bg;
+        self
+    }
+
+    pub(super) fn background(&self) -> Option<ThemeColor> {
+        self.bg
+    }
+
+    pub(super) fn reversed(mut self) -> Self {
+        self.reversed = true;
+        self
+    }
+
+    pub(super) fn is_reversed(&self) -> bool {
+        self.reversed
     }
 
     pub fn with_bold(mut self, bold: bool) -> Self {
@@ -82,6 +110,11 @@ impl StyledSegment {
     #[inline]
     pub fn is_strikethrough(&self) -> bool {
         self.strikethrough
+    }
+
+    pub(crate) fn mark_hit_region(mut self) -> Self {
+        self.hit_region = true;
+        self
     }
 
     pub(crate) fn with_link_uri(mut self, link_uri: Option<String>) -> Self {
@@ -154,6 +187,19 @@ impl StyledLine {
         }
     }
 
+    /// Whether the display cell belongs to a marked input region.
+    pub fn hits_input_region(&self, column: usize) -> bool {
+        let mut start = 0;
+        for segment in &self.segments {
+            let end = start + display_width(segment.text());
+            if (start..end).contains(&column) {
+                return segment.hit_region;
+            }
+            start = end;
+        }
+        false
+    }
+
     pub fn bold(mut self) -> Self {
         self.bold = true;
         self
@@ -162,6 +208,59 @@ impl StyledLine {
     pub fn bg(mut self, bg: ThemeColor) -> Self {
         self.bg = Some(bg);
         self
+    }
+
+    /// Reverse the graphemes touched by a display-column range, excluding trailing padding.
+    pub(crate) fn reverse_columns(&mut self, columns: Range<usize>) {
+        if columns.is_empty() || self.image.is_some() || self.image_owner.is_some() {
+            return;
+        }
+        let rendered;
+        let text = if self.segments.is_empty() {
+            &self.text
+        } else {
+            rendered = self.segments.iter().map(StyledSegment::text).collect();
+            &rendered
+        };
+        let mut selected = None::<Range<usize>>;
+        let mut column = 0;
+        for (offset, grapheme) in text.trim_end().grapheme_indices(true) {
+            let end = column + display_width(grapheme);
+            if column >= columns.end {
+                break;
+            }
+            if end > columns.start {
+                selected.get_or_insert(offset..offset).end = offset + grapheme.len();
+            }
+            column = end;
+        }
+        let Some(selected) = selected else { return };
+        if self.segments.is_empty() {
+            self.segments = vec![StyledSegment::new(&self.text, self.fg).with_bold(self.bold)];
+        }
+        let mut offset = 0;
+        for segment in std::mem::take(&mut self.segments) {
+            let length = segment.text.len();
+            let start = selected.start.saturating_sub(offset).min(length);
+            let end = selected.end.saturating_sub(offset).min(length);
+            offset += length;
+            if start == end {
+                self.segments.push(segment);
+                continue;
+            }
+            for (part, selected) in [
+                (&segment.text[..start], false),
+                (&segment.text[start..end], true),
+                (&segment.text[end..], false),
+            ] {
+                if !part.is_empty() {
+                    let mut piece = segment.clone();
+                    piece.text = part.to_owned();
+                    piece.reversed |= selected;
+                    self.segments.push(piece);
+                }
+            }
+        }
     }
 
     pub fn prepend_segment(self, text: impl Into<String>, fg: ThemeColor) -> Self {
@@ -235,6 +334,38 @@ impl StyledLine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reverse_columns_preserves_graphemes_styles_and_padding() {
+        let uri = "https://example.com";
+        let mut line = StyledLine::rich_segments([
+            StyledSegment::new("a中e\u{301}", ThemeColor::Accent)
+                .with_bold(true)
+                .with_background(Some(ThemeColor::MdCodeBlock))
+                .with_link_uri(Some(uri.into()))
+                .mark_hit_region(),
+            StyledSegment::new("!   ", ThemeColor::Dim),
+        ]);
+        line.reverse_columns(2..10);
+        assert_eq!(line.text, "a中e\u{301}!   ");
+        assert_eq!(
+            line.segments
+                .iter()
+                .map(|segment| (segment.text(), segment.is_reversed()))
+                .collect::<Vec<_>>(),
+            [
+                ("a", false),
+                ("中e\u{301}", true),
+                ("!", true),
+                ("   ", false)
+            ]
+        );
+        assert_eq!(line.segments[1].color(), ThemeColor::Accent);
+        assert_eq!(line.segments[1].background(), Some(ThemeColor::MdCodeBlock));
+        assert_eq!(line.segments[1].link_uri(), Some(uri));
+        assert!(line.segments[1].is_bold());
+        assert!(line.hits_input_region(2));
+    }
 
     #[test]
     fn fit_truncates_styled_segments() {

@@ -32,7 +32,8 @@ pub use widgets::notification::{Notification, NotifyKind, NotifyMessage};
 pub use widgets::transcript::{
     BlockBody, BlockExpansion, BlockRole, BlockStatus, BlockText, ImageBlock,
     MaterializedTranscript, OutputPreview, OutputSection, Transcript, TranscriptBlock,
-    TranscriptBlockView, TranscriptGroup, TranscriptRenderRequest, TranscriptTail,
+    TranscriptBlockView, TranscriptGroup, TranscriptHit, TranscriptRenderRequest, TranscriptTail,
+    TranscriptViewport,
 };
 pub use widgets::{
     DiffLine, DiffLineKind, DiffView, Editor, EditorChange, EditorHistoryEntry, EditorPasteState,

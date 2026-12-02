@@ -3,7 +3,7 @@ use std::{
     io::{self, Write},
 };
 
-use crossterm::cursor::{Hide, MoveTo, MoveToColumn, Show};
+use crossterm::cursor::{Hide, MoveDown, MoveTo, MoveToColumn, Show};
 use crossterm::queue;
 use crossterm::style::{
     Attribute, Print, ResetColor, SetAttribute, SetBackgroundColor, SetForegroundColor,
@@ -13,7 +13,7 @@ use crossterm::terminal::{BeginSynchronizedUpdate, Clear, ClearType, EndSynchron
 use crate::render::image::{
     delete_kitty_image, detect_image_protocol, encode_iterm2, encode_kitty, read_cell_pixels,
 };
-use crate::{HistorySnapshot, ImageProtocol, StyledLine, StyledSegment, Theme};
+use crate::{HistorySnapshot, ImageProtocol, StyledLine, StyledSegment, Theme, ThemeColor};
 
 mod alternate;
 pub(crate) use alternate::AlternateRenderer;
@@ -56,7 +56,7 @@ fn write_line<W: Write>(
                 SetAttribute(Attribute::Reset),
                 SetForegroundColor(theme.color(segment.color()))
             )?;
-            if let Some(bg) = line.bg {
+            if let Some(bg) = segment.background().or(line.bg) {
                 queue!(stdout, SetBackgroundColor(theme.color(bg)))?;
             }
             if segment.is_bold() {
@@ -70,6 +70,9 @@ fn write_line<W: Write>(
             }
             if segment.is_strikethrough() {
                 queue!(stdout, SetAttribute(Attribute::CrossedOut))?;
+            }
+            if segment.is_reversed() {
+                queue!(stdout, SetAttribute(Attribute::Reverse))?;
             }
             write_segment(stdout, segment)?;
         }
@@ -290,6 +293,7 @@ pub struct TuiRenderer {
 }
 
 impl TuiRenderer {
+    /// Set the retained transcript. Primary frame rows after its tail are transient chrome.
     pub fn set_history(&mut self, history: HistorySnapshot) {
         let current = history
             .image_ids()
@@ -649,6 +653,63 @@ impl TuiRenderer {
         Ok(())
     }
 
+    pub(crate) fn park_primary(&mut self) -> anyhow::Result<()> {
+        self.park_primary_to(&mut io::stdout().lock())
+    }
+
+    fn park_primary_to(&mut self, stdout: &mut impl Write) -> anyhow::Result<()> {
+        let state = self
+            .pending_replay
+            .as_mut()
+            .map(|replay| &mut replay.state)
+            .unwrap_or(&mut self.state);
+        let height = usize::from(state.previous_height);
+        let top = state.previous_viewport_top;
+        let end = state.previous_painted_rows.len().min(top + height);
+        if end <= top {
+            return Ok(());
+        }
+        let transcript_rows = state
+            .previous_history
+            .rows()
+            .saturating_sub(state.previous_logical_origin);
+        let transcript_end: usize = state
+            .previous_logical_row_heights
+            .iter()
+            .take(transcript_rows)
+            .sum();
+        let start = transcript_end.clamp(top, end);
+        let mut output = Vec::new();
+        queue!(output, BeginSynchronizedUpdate, Hide)?;
+        if start < end {
+            let chrome = &state.previous_painted_rows[start..end];
+            delete_kitty_images(&mut output, chrome, self.image_protocol)?;
+            move_to_row(&mut output, state.hardware_cursor_row, top, start, top)?;
+            for row in start..end {
+                if row > start {
+                    queue!(output, MoveDown(1))?;
+                }
+                queue!(output, Clear(ClearType::CurrentLine))?;
+            }
+            move_to_row(&mut output, end - 1, top, start, top)?;
+            queue!(output, MoveToColumn(0))?;
+        } else if state.hardware_cursor_row != end {
+            move_to_row(&mut output, state.hardware_cursor_row, top, end - 1, top)?;
+            queue!(output, Print("\r\n"))?;
+        }
+        queue!(output, EndSynchronizedUpdate)?;
+        if let Err(error) = stdout.write_all(&output).and_then(|()| stdout.flush()) {
+            self.recover_paint(stdout);
+            return Err(error.into());
+        }
+        // Keep the live paint map so returning to primary can diff against what was erased.
+        state.previous_painted_rows[start..end]
+            .fill(StyledLine::new(String::new(), ThemeColor::Default));
+        state.previous_viewport_top = top.max(start.saturating_add(1).saturating_sub(height));
+        state.hardware_cursor_row = start;
+        Ok(())
+    }
+
     pub fn finish(&mut self) -> anyhow::Result<()> {
         self.finish_to(&mut io::stdout())
     }
@@ -723,7 +784,6 @@ fn image_line() -> StyledLine {
 #[cfg(test)]
 mod render_state_tests {
     use super::*;
-    use crate::ThemeColor;
 
     #[test]
     fn native_scrollback_appends_below_primary_content_without_purging() {

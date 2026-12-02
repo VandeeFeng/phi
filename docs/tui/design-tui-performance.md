@@ -34,7 +34,7 @@ Steady-state work should track changed blocks and bounded visible state. Restora
 - Keep editing/focus/overlays responsive during streaming through priority scheduling and coalescing.
 - Avoid full Transcript or accumulated-response copies per delta/frame.
 - Bound retained projection, layout caches, materialized rows, image resources and renderer differential state.
-- Preserve native scrollback for the primary screen and keep the alternate-screen viewer bounded by retained display history.
+- Preserve native scrollback for the primary screen and bound fullscreen chat and Transcript Viewer by retained display history.
 - Append normal Session growth without reconstructing the entire file.
 - Preserve deterministic presentation and canonical content even when display history is evicted.
 
@@ -56,7 +56,7 @@ Display ownership follows [application projection](../design-interactive.md#uist
 
 Indexed block/tool lookup avoids scanning old blocks for every delta. The application supplies semantic display views without cloning complete groups each frame; `phi-tui` does not resolve SDK identity.
 
-After successful primary paint acknowledges the retained boundary, application retires complete unpinned groups and rebuilds lookup indexes. Retirement must not split groups or lose live routes. Pinned routing state outside the display range does not expand Ctrl+O scope. Compaction/rebuild removes unreachable projection/cache identities.
+After successful primary paint acknowledges the retained boundary, application retires complete unpinned groups and rebuilds lookup indexes. Retirement must not split groups or lose live routes. Pinned routing state outside the display range does not extend fullscreen browsing or classic disclosure. Compaction/rebuild removes unreachable projection/cache identities.
 
 Implementation: [UI state](../../phi-interactive/src/interactive/state.rs), [blocks](../../phi-interactive/src/interactive/components/blocks.rs), [render composition](../../phi-interactive/src/interactive/render.rs), and [display transcript](../../phi-tui/src/widgets/transcript.rs).
 
@@ -66,17 +66,19 @@ HistoryBudget independently bounds estimated terminal footprint, resident displa
 
 The estimate includes cells/rows, styles, multi-codepoint graphemes and allocation allowances; text or ANSI length alone is insufficient. Images reserve terminal rows and charge decoded/encoded storage separately. It is conservative policy, not Ghostty allocator ABI or a guarantee against terminal bugs. [Ghostty's PageList incident](https://mitchellh.com/writing/ghostty-memory-leak-fix) motivates headroom; external calibration is separate validation.
 
-Select complete blocks newest-first using **fully expanded** footprint, conservatively covering larger collapsed disclosures too. Retained boundaries follow display order and block identity, never numeric ID ordering; reinserted notifications and nested blocks can have older IDs than preceding blocks. Disclosure can hide or reveal nested rows but cannot refill evicted history. Growth/reflow can advance the boundary; oversized sources are guarded before layout and blocks that do not fit stay outside the retained window.
+Select complete blocks newest-first. For collapsible blocks, each budget dimension uses the larger of the expanded and collapsed footprints. Retained boundaries follow display order and block identity, never numeric ID ordering; reinserted notifications and nested blocks can have older IDs than preceding blocks. Disclosure can hide or reveal nested rows but cannot refill evicted history. Growth/reflow can advance the boundary; oversized sources are guarded before layout and blocks that do not fit stay outside the retained window.
 
 Batch eviction leaves headroom to amortize replacement. Retained lines are immutable shared chunks; unchanged chunks/measurements survive separate layout-cache eviction. Normal frames flatten only a bounded paint tail. Canonical history is unaffected by display eviction.
 
-Ctrl+O applies expansion intent to collapsible blocks inside the retained range. Completion/updates/new blocks preserve explicit intent; display defaults apply only before user override.
+Classic Ctrl+O changes disclosure inside the retained range. Fullscreen applies per-viewport click overrides without changing the source blocks.
 
-## Primary scrollback and Transcript Viewer
+## Primary scrollback and fullscreen
 
 The primary screen uses native scrollback. Phi replaces its retained range without knowing which native scrollback row the user is viewing. A smaller terminal scrollback can retain fewer rows than the application's display budget. Replacement removes evicted rows from native scrollback.
 
-The [Transcript Viewer](../design-interactive.md#transcript-viewer) maintains a separate bounded viewport over the live display projection. It starts from the primary retained layout, shares immutable row chunks, and lays out viewer-local disclosure changes independently. It copies only the displayed row slice for alternate-screen painting. Viewer paints do not advance primary retention or write to primary scrollback.
+[Fullscreen](../design-interactive.md#transcript-viewer) forks the selected conversation's primary retained layout, sharing immutable row chunks but not its paint-tail cache. Chat and Transcript Viewer have separate scroll and disclosure state over one fullscreen layout. The active view's disclosure overrides affect only that layout. Fullscreen paint does not advance primary retention or write to primary scrollback.
+
+Row-window lookup uses cumulative chunk ends to find the starting chunk without scanning the retained prefix. Unchanged layout requests reuse the retained layout; painting copies only visible rows and applies selection styling to those copies. An isolated chat scroll or drag update may reuse chrome when the conversation, geometry and render revision still match. Other pending or intervening render requests require a fresh chrome build. Explicit transcript export materializes expanded retained rows separately.
 
 ## Bounded transcript materialization
 
@@ -85,14 +87,14 @@ The three history ranges have different purposes and limits:
 | Range | Purpose | Limit |
 | --- | --- | --- |
 | Canonical Transcript | Execution/history truth and persistence | Not capped by UI retention |
-| Retained display history | Primary scrollback and viewer layout, shared replay chunks and disclosure scope | Byte-budgeted expanded footprint |
-| Paint tail | Flattened rows used for ordinary frame painting | Per-render row work budget; not history capacity |
+| Retained display history | Primary scrollback, fullscreen layout, and disclosure scope | Byte budget covering expanded and collapsed footprints |
+| Paint slice | Flattened primary paint tail or fullscreen visible rows | Primary row budget or fullscreen viewport height; not history capacity |
 
 Render intent carries width, row budget, revisions and expansion policy. Output carries tail lines, shared history and footprint/boundary facts. Screen-height overscan cannot define the retained display range.
 
-Changed blocks are measured under source/row guards; unchanged blocks reuse reservations/chunks. Only the tail is flattened into the frame. Defensive Renderer row limits do not discard the retained shared prefix on resize/recovery.
+Changed blocks are measured under source/row guards; unchanged blocks reuse reservations and chunks. Each frame flattens only its paint slice. Defensive Renderer row limits do not discard the retained shared prefix on resize/recovery.
 
-Concrete request/result fields and limits: [TranscriptTail](../../phi-tui/src/widgets/transcript.rs), [application paint-tail policy](../../phi-interactive/src/interactive/render.rs), and [Renderer](../../phi-tui/src/render/renderer.rs).
+Concrete request/result fields and limits: [TranscriptTail](../../phi-tui/src/widgets/transcript/tail.rs), [application paint-tail policy](../../phi-interactive/src/interactive/render.rs), and [Renderer](../../phi-tui/src/render/renderer.rs).
 
 ## Block revisions and cache invalidation
 
@@ -100,7 +102,7 @@ Mutation clocks follow the [TrackedBlock contract](design-tui.md#display-transcr
 
 Keys cover identity/revision, width, theme and presentation; incremental parsing uses source epoch rather than unrelated status changes. Width invalidates wrapping, theme invalidates styling, and session/branch/compaction changes retire unreachable IDs. A live delta should invalidate its active block, not unchanged history.
 
-Cache eviction accounts estimated bytes including metadata/empty layouts, not entry count. Cached tails may serve smaller requests; larger requests rematerialize safely. Exact key structures/accounting belong to [display transcript caches](../../phi-tui/src/widgets/transcript.rs).
+Cache eviction accounts estimated bytes including metadata/empty layouts, not entry count. Cached tails may serve smaller requests; larger requests rematerialize safely. Exact key structures/accounting belong to [display transcript caches](../../phi-tui/src/widgets/transcript/tail.rs).
 
 ## Markdown pipeline
 
@@ -181,9 +183,9 @@ For fixed budgets/width, acceptance checks must verify:
 - retained display, layout-cache and renderer differential state remain bounded independently of canonical history length;
 - per-frame line copies are paint-tail bounded; unchanged history is shared, not flattened repeatedly;
 - deltas do not clone the full response/Transcript and unrelated chrome updates do not reparse history;
-- display retirement/expansion follows successful paint acknowledgement without changing canonical data;
+- display retirement follows successful primary paint acknowledgment; disclosure changes do not change canonical data;
 - replacement purges stale/duplicate scrollback while ordinary painting preserves it;
 - journal append avoids rewriting prior history and checkpoint serialization remains buffered;
 - performance failures preserve retryable state, Unicode/image semantics, security and replacement ownership.
 
-These are validation targets, not a claim of zero-copy checkpoints, terminal RSS bounds or constant-time restoration. Core regressions live in [transcript layout](../../phi-tui/src/widgets/transcript.rs), [renderer](../../phi-tui/src/render/renderer.rs), [Markdown](../../phi-tui/src/render/markdown.rs), [application render](../../phi-interactive/src/interactive/render.rs) and [journal](../../phi-interactive/src/session/journal.rs).
+These are validation targets, not a claim of zero-copy checkpoints, terminal RSS bounds or constant-time restoration. Core regressions live in [transcript layout](../../phi-tui/src/widgets/transcript/tail.rs), [renderer](../../phi-tui/src/render/renderer.rs), [Markdown](../../phi-tui/src/render/markdown.rs), [application render](../../phi-interactive/src/interactive/render.rs) and [journal](../../phi-interactive/src/session/journal.rs).

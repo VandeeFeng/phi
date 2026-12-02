@@ -455,14 +455,18 @@ fn slice_line_segments(line: &StyledLine, start: usize, end: usize) -> Vec<Style
             column = next_column;
         }
         if !text.is_empty() {
-            sliced.push(
-                StyledSegment::new(text, segment.color())
-                    .with_bold(segment.is_bold())
-                    .with_italic(segment.is_italic())
-                    .with_underline(segment.is_underlined())
-                    .with_strikethrough(segment.is_strikethrough())
-                    .with_link_uri(segment.link_uri().map(str::to_owned)),
-            );
+            let slice = StyledSegment::new(text, segment.color())
+                .with_background(segment.background())
+                .with_bold(segment.is_bold())
+                .with_italic(segment.is_italic())
+                .with_underline(segment.is_underlined())
+                .with_strikethrough(segment.is_strikethrough())
+                .with_link_uri(segment.link_uri().map(str::to_owned));
+            sliced.push(if segment.is_reversed() {
+                slice.reversed()
+            } else {
+                slice
+            });
         }
         if column >= end {
             break;

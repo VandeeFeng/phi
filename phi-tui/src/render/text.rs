@@ -34,15 +34,21 @@ pub fn truncate(text: &str, width: usize) -> String {
 }
 
 pub fn wrap(text: &str, width: usize) -> Vec<String> {
-    wrap_bounded(text, width, usize::MAX, RetainedRows::Tail).0
+    wrap_head(text, width, usize::MAX).0
 }
 
 pub(crate) fn wrap_head(text: &str, width: usize, max_rows: usize) -> (Vec<String>, usize) {
+    let (lines, total) = wrap_head_slices(text, width, max_rows);
+    (lines.into_iter().map(str::to_owned).collect(), total)
+}
+
+pub(crate) fn wrap_head_slices(text: &str, width: usize, max_rows: usize) -> (Vec<&str>, usize) {
     wrap_bounded(text, width, max_rows, RetainedRows::Head)
 }
 
 pub(crate) fn wrap_tail(text: &str, width: usize, max_rows: usize) -> (Vec<String>, usize) {
-    wrap_bounded(text, width, max_rows, RetainedRows::Tail)
+    let (lines, total) = wrap_bounded(text, width, max_rows, RetainedRows::Tail);
+    (lines.into_iter().map(str::to_owned).collect(), total)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -56,7 +62,7 @@ fn wrap_bounded(
     width: usize,
     max_rows: usize,
     retained_rows: RetainedRows,
-) -> (Vec<String>, usize) {
+) -> (Vec<&str>, usize) {
     let width = width.max(1);
     let mut retained = std::collections::VecDeque::new();
     let mut total = 0;
@@ -65,10 +71,10 @@ fn wrap_bounded(
         for line in wrap_line(source, width) {
             total += 1;
             if retained.len() < max_rows {
-                retained.push_back(line.to_owned());
+                retained.push_back(line);
             } else if retained_rows == RetainedRows::Tail && max_rows > 0 {
                 retained.pop_front();
-                retained.push_back(line.to_owned());
+                retained.push_back(line);
             }
         }
     }

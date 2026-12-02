@@ -261,7 +261,9 @@ async fn run(
     let mut fullscreen = match components.startup_tui_mode {
         crate::config::TuiMode::Classic => None,
         crate::config::TuiMode::Fullscreen => {
-            state.runtime.enter_alternate_screen(&mut terminal_guard)?;
+            state
+                .runtime
+                .enter_alternate_screen(&mut terminal_guard, &mut renderer)?;
             Some(FullscreenView::default())
         }
     };
@@ -480,7 +482,9 @@ async fn run(
         needs_render = false;
         if state.interaction.is_some() {
             if reading_scrollback {
-                state.runtime.enter_alternate_screen(&mut terminal_guard)?;
+                state
+                    .runtime
+                    .enter_alternate_screen(&mut terminal_guard, &mut renderer)?;
                 reading_scrollback = false;
             }
             if let Some(view) = &mut fullscreen
@@ -526,7 +530,9 @@ async fn run(
                                 KeyInput::Esc | KeyInput::Char('q') | KeyInput::Ctrl('c')
                             )
                         ) {
-                            state.runtime.enter_alternate_screen(&mut terminal_guard)?;
+                            state
+                                .runtime
+                                .enter_alternate_screen(&mut terminal_guard, &mut renderer)?;
                             reading_scrollback = false;
                             if let Some(view) = &mut fullscreen {
                                 view.close_transcript();
@@ -550,11 +556,20 @@ async fn run(
                                     phi_tui::InputContext::Editor | phi_tui::InputContext::Global
                                 ));
                         let mut editor_target = None;
-                        if let RuntimeEvent::Key(KeyInput::MouseClick { row }) = event
-                            && (transcript || chat_controls)
+                        let (click, highlight_changed) =
+                            view.mouse((transcript || chat_controls).then_some(&event));
+                        if highlight_changed
+                            && !transcript
+                            && chat_controls
+                            && matches!(event, RuntimeEvent::Key(KeyInput::MouseDrag { .. }))
                         {
+                            view.request_viewport_render(&mut state.runtime);
+                        } else {
+                            needs_render |= highlight_changed;
+                        }
+                        if let Some((row, column)) = click {
                             let mut target = subagents.render_target(&mut state, session);
-                            match view.click_block(row, target.conversation()) {
+                            match view.click_block(row, column, target.conversation()) {
                                 fullscreen::BlockClick::Ignored => break 'input,
                                 fullscreen::BlockClick::Folded => {
                                     needs_render = true;
@@ -569,6 +584,16 @@ async fn run(
                                     ));
                                 }
                             }
+                        } else if matches!(
+                            event,
+                            RuntimeEvent::Key(
+                                KeyInput::MouseDown { .. }
+                                    | KeyInput::MouseUp { .. }
+                                    | KeyInput::MouseDrag { .. }
+                                    | KeyInput::MouseCancel
+                            )
+                        ) {
+                            break 'input;
                         } else if transcript {
                             match event {
                                 RuntimeEvent::Key(
@@ -604,7 +629,7 @@ async fn run(
                                 }
                                 _ => {
                                     let mut target = subagents.render_target(&mut state, session);
-                                    needs_render =
+                                    needs_render |=
                                         view.input(&event, target.conversation().source());
                                 }
                             }
@@ -622,8 +647,9 @@ async fn run(
                                     | KeyInput::MouseScrollDown,
                                 ) => {
                                     let mut target = subagents.render_target(&mut state, session);
-                                    needs_render =
-                                        view.input(&event, target.conversation().source());
+                                    if view.input(&event, target.conversation().source()) {
+                                        view.request_viewport_render(&mut state.runtime);
+                                    }
                                     break 'input;
                                 }
                                 _ => {}
@@ -640,11 +666,13 @@ async fn run(
                                 }
                             };
                             terminal_guard.resume()?;
-                            state.runtime.enter_alternate_screen(&mut terminal_guard)?;
-                            terminal_events = EventStream::new();
                             renderer = TuiRenderer::default();
                             state.painted_conversation = None;
                             state.pending_paint = None;
+                            state
+                                .runtime
+                                .enter_alternate_screen(&mut terminal_guard, &mut renderer)?;
+                            terminal_events = EventStream::new();
                             if let Err(error) = edited {
                                 if matches!(target, EditorTarget::Transcript(_)) {
                                     view.close_transcript();
@@ -985,7 +1013,10 @@ async fn run(
                                     },
                                 ),
                                 TuiCommand::Fullscreen if fullscreen.is_none() => {
-                                    state.runtime.enter_alternate_screen(&mut terminal_guard)?;
+                                    state.runtime.enter_alternate_screen(
+                                        &mut terminal_guard,
+                                        &mut renderer,
+                                    )?;
                                     fullscreen = Some(FullscreenView::default());
                                 }
                                 TuiCommand::Classic if fullscreen.is_some() => {
@@ -1088,7 +1119,9 @@ async fn run(
                         subagents.switch_to_main();
                         if let Some(view) = &mut fullscreen {
                             if reading_scrollback {
-                                state.runtime.enter_alternate_screen(&mut terminal_guard)?;
+                                state
+                                    .runtime
+                                    .enter_alternate_screen(&mut terminal_guard, &mut renderer)?;
                             }
                             view.close_transcript();
                             render_fullscreen(view, &mut subagents, &mut state, session)?;

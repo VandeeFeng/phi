@@ -39,6 +39,12 @@ fn transcript_viewer_starts_in_configured_fullscreen() {
 }
 
 #[test]
+fn tui_mode_switch_hands_the_terminal_back_to_the_shell() {
+    run_transcript_viewer("exit-fullscreen");
+    run_transcript_viewer("exit-classic");
+}
+
+#[test]
 fn transcript_viewer_yields_to_permission_without_leaving_fullscreen() {
     run_transcript_viewer("permission");
 }
@@ -58,7 +64,7 @@ fn run_transcript_viewer(scenario: &str) {
         "permission": {"bash": "ask", "tools": {"agent": "allow", "write": "allow"}},
         "extensions": ["!*.lua"], "hooks": {"trust": [format!("-{}", root.path().display())]}
     });
-    if scenario == "startup-fullscreen" {
+    if matches!(scenario, "startup-fullscreen" | "exit-classic") {
         settings["tuiMode"] = serde_json::json!("fullscreen");
     }
     let settings_path = config.join("settings.json");
@@ -171,6 +177,7 @@ threading.Thread(target=server.serve_forever, daemon=True).start()
 output = b''
 begin, end = b'\x1b[?2026h', b'\x1b[?2026l'
 enter_alt, leave_alt = b'\x1b[?1049h', b'\x1b[?1049l'
+capture_drag, release_drag = b'\x1b[?1002h', b'\x1b[?1002l'
 transcript_bar = b'j/k scroll'
 ctrl_o = b'\x0f'
 csi = re.compile(rb'\x1b\[[0-?]*[ -/]*[@-~]')
@@ -236,8 +243,22 @@ def update(key, condition, switches=()):
     return viewport_rows()
 
 def click_row(text, condition):
-    row = next(row for row, line in viewport_rows().items() if text in line)
-    return update(b'\x1b[<0;1;%dM\x1b[<0;1;%dm' % (row, row), condition)
+    row, line = next((row, line) for row, line in viewport_rows().items() if text in line)
+    col = len(line.split(text)[0].decode()) + 1
+    return update(b'\x1b[<0;%d;%dM\x1b[<0;%d;%dm' % (col, row, col, row), condition)
+
+def drag_and_check(text):
+    before = viewport_rows()
+    row, line = next((row, line) for row, line in before.items() if text in line)
+    col = len(line.split(text)[0].decode()) + 1
+    offset = len(output)
+    send(b'\x1b[<0;%d;%dM\x1b[<32;%d;%dM' % (col, row, col + 2, row))
+    selected = b'\x1b[7m' + text[:3]
+    painted = wait_for(lambda data: end in data and selected in data, offset)
+    assert not screen_switch.search(painted) and viewport_rows() == before, painted
+    # Releasing at the press cell clears the highlight but must not click.
+    update(b'\x1b[<0;%d;%dm' % (col, row), lambda rows: rows == before)
+
 
 def open_transcript():
     return update(ctrl_o, lambda rows: contains(rows, transcript_bar) and not contains(rows, b'viewer-draft'))
@@ -258,12 +279,39 @@ def assert_expanded(text):
         cursor = position + len(marker)
     assert b'viewer-draft' not in text and transcript_bar not in text, text
 
+def quit_ui():
+    offset = len(output)
+    send(b'\x03\x03')
+    return wait_for(lambda data: b'\x1b[?2004l' in data, offset)
+
 try:
     startup = wait_for(lambda data: b'\x1b[?2004h' in data and end in data)
-    if scenario == 'startup-fullscreen':
+    if scenario == 'exit-fullscreen':
+        offset = len(output)
+        send(b'\x1b[200~/tui fullscreen\x1b[201~')
+        wait_classic(b'/tui fullscreen', offset)
+        offset = len(output)
+        send(b'\r')
+        parked = wait_view(bool, offset).split(enter_alt, 1)[0]
+        assert b'\x1b[2K' in parked and b'\x1b[3J' not in parked, parked
+        assert b'/tui fullscreen' not in csi.sub(b'', parked), parked
+        exited = quit_ui()
+        assert screen_switch.findall(exited) == [leave_alt], exited
+        assert b'\x1b[2K' not in exited.split(leave_alt, 1)[1], exited
+        sys.exit(0)
+    if scenario == 'exit-classic':
         assert screen_switch.findall(startup) == [enter_alt], startup
+        offset = len(output)
+        send(b'/tui classic\r')
+        resumed = wait_for(lambda data: leave_alt in data and end in data.split(leave_alt, 1)[1], offset)
+        assert screen_switch.findall(resumed) == [leave_alt], resumed
+        exited = quit_ui()
+        assert not screen_switch.search(exited) and b'\r\n' in exited, exited
+        sys.exit(0)
+    if scenario == 'startup-fullscreen':
+        assert screen_switch.findall(startup) == [enter_alt] and capture_drag in startup, startup
     else:
-        assert not screen_switch.search(startup), startup
+        assert not screen_switch.search(startup) and capture_drag not in startup, startup
         if scenario == 'modes':
             offset = len(output)
             send(b'/tui\r')
@@ -278,7 +326,7 @@ try:
         offset = len(output)
         send(b'/tui classic\r')
         switched = wait_for(lambda data: leave_alt in data and end in data.split(leave_alt, 1)[1], offset)
-        assert screen_switch.findall(switched) == [leave_alt], switched
+        assert screen_switch.findall(switched) == [leave_alt] and release_drag in switched, switched
         offset = len(output)
         send(b'/tui\r')
         wait_classic(b'TUI: classic', offset)
@@ -334,10 +382,13 @@ try:
             for view in ('chat', 'transcript'):
                 before = chat if view == 'chat' else open_transcript()
                 row = next(row for row, line in before.items() if b'viewer file.txt' in line)
+                column = len(before[row].decode().split('viewer file.txt')[0]) + 1
                 offset = len(output)
-                send(b'\x1b[<0;1;%dM\x1b[<0;1;%dm' % (row, row))
+                send(b'\x1b[<0;%d;%dM\x1b[<0;%d;%dm' % (column, row, column, row))
+                chrome = b'viewer-draft' if view == 'chat' else transcript_bar
                 edited = wait_for(lambda data: enter_alt in data and end in data.split(enter_alt, 1)[1]
-                                  and viewport_rows() == before, offset)
+                                  and viewport_rows().get(row) == before[row]
+                                  and contains(viewport_rows(), chrome), offset)
                 assert screen_switch.findall(edited) == [leave_alt, enter_alt], edited
                 assert pathlib.Path('editor-path.txt').read_text() == str(pathlib.Path('viewer file.txt').resolve())
                 assert pathlib.Path('editor-capture.txt').read_bytes() == b'original file content'
@@ -350,9 +401,13 @@ try:
             header, hidden = b'viewer-first-prompt', b'last-hidden-row'
             assert contains(chat, header) and not contains(chat, hidden), chat
             click_row(header, lambda rows: contains(rows, hidden) and contains(rows, b'viewer-draft'))
+            drag_and_check(hidden)
+            click_row(hidden, lambda rows: not contains(rows, hidden))
+            click_row(header, lambda rows: contains(rows, hidden))
             transcript = open_transcript()
             assert contains(transcript, header) and not contains(transcript, hidden), transcript
             click_row(header, lambda rows: contains(rows, transcript_bar) and contains(rows, hidden))
+            drag_and_check(header)
             chat = close_transcript(b'q')
             assert contains(chat, header) and contains(chat, hidden), chat
             transcript = open_transcript()

@@ -6,8 +6,6 @@ use phi_tui::{
 use super::conversation::UsageStats;
 use crate::session::Session;
 
-const FOOTER_MIN_HEIGHT: usize = 3;
-
 pub(in crate::interactive) struct SessionFooter<'a> {
     pub(in crate::interactive) session: &'a Session,
     pub(in crate::interactive) git_branch: Option<&'a str>,
@@ -28,20 +26,15 @@ impl Widget for SessionFooter<'_> {
             self.session.model.as_str(),
             self.thinking_level,
         );
-        let footer = Footer {
+        Footer {
             lines: footer_lines(
                 &footer_left(self.session, self.git_branch),
                 &metrics,
                 &model,
                 mcp_status,
             ),
-        };
-        let mut lines = footer.render(context);
-        let height = FOOTER_MIN_HEIGHT + usize::from(mcp_status.is_some());
-        lines.resize_with(height, || {
-            StyledLine::new(String::new(), ThemeColor::Default).fit(context.area.width)
-        });
-        lines
+        }
+        .render(context)
     }
 }
 
@@ -286,13 +279,12 @@ mod tests {
                 };
                 let lines = footer.render(&RenderContext::width(width, &theme));
                 let has_mcp = mcp_status.is_some_and(|status| !status.trim().is_empty());
-                assert_eq!(lines.len(), if has_mcp { 4 } else { 3 });
+                assert_eq!(lines.len(), if has_mcp { 3 } else { 2 });
                 assert!(
                     lines
                         .iter()
                         .all(|line| display_width(&line.text) <= width as usize)
                 );
-                assert!(lines.last().unwrap().text.trim().is_empty());
                 if width == 160 {
                     assert!(
                         lines[1]

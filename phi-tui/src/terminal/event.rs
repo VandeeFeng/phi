@@ -30,7 +30,10 @@ pub enum KeyInput {
     PageDown,
     MouseScrollUp,
     MouseScrollDown,
-    MouseClick { row: u16 },
+    MouseDown { row: u16, column: u16 },
+    MouseUp { row: u16, column: u16 },
+    MouseDrag { row: u16, column: u16 },
+    MouseCancel,
     CtrlUp,
     CtrlDown,
     CtrlLeft,
@@ -90,10 +93,25 @@ fn normalize_event(event: Event) -> KeyInput {
             Event::Resize(_, _) => KeyInput::Resize,
             Event::FocusGained => KeyInput::FocusGained,
             Event::FocusLost => KeyInput::FocusLost,
-            Event::Mouse(mouse) if mouse.modifiers.is_empty() => match mouse.kind {
-                MouseEventKind::ScrollUp => KeyInput::MouseScrollUp,
-                MouseEventKind::ScrollDown => KeyInput::MouseScrollDown,
-                MouseEventKind::Down(MouseButton::Left) => KeyInput::MouseClick { row: mouse.row },
+            Event::Mouse(mouse) => match (mouse.kind, mouse.modifiers.is_empty()) {
+                (MouseEventKind::ScrollUp, true) => KeyInput::MouseScrollUp,
+                (MouseEventKind::ScrollDown, true) => KeyInput::MouseScrollDown,
+                (MouseEventKind::Down(MouseButton::Left), true) => KeyInput::MouseDown {
+                    row: mouse.row,
+                    column: mouse.column,
+                },
+                (MouseEventKind::Up(MouseButton::Left), true) => KeyInput::MouseUp {
+                    row: mouse.row,
+                    column: mouse.column,
+                },
+                (MouseEventKind::Drag(MouseButton::Left), true) => KeyInput::MouseDrag {
+                    row: mouse.row,
+                    column: mouse.column,
+                },
+                (
+                    MouseEventKind::Drag(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left),
+                    false,
+                ) => KeyInput::MouseCancel,
                 _ => KeyInput::None,
             },
             _ => KeyInput::None,
@@ -219,17 +237,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn normalizes_mouse_wheel_and_left_button_press() {
+    fn normalizes_wheel_and_left_button_gestures() {
         for (kind, modifiers, expected) in [
             (
                 MouseEventKind::Down(MouseButton::Left),
                 KeyModifiers::NONE,
-                KeyInput::MouseClick { row: 4 },
+                KeyInput::MouseDown { row: 4, column: 2 },
             ),
             (
                 MouseEventKind::Up(MouseButton::Left),
                 KeyModifiers::NONE,
-                KeyInput::None,
+                KeyInput::MouseUp { row: 4, column: 2 },
+            ),
+            (
+                MouseEventKind::Drag(MouseButton::Left),
+                KeyModifiers::NONE,
+                KeyInput::MouseDrag { row: 4, column: 2 },
+            ),
+            (
+                MouseEventKind::Up(MouseButton::Left),
+                KeyModifiers::SHIFT,
+                KeyInput::MouseCancel,
             ),
             (
                 MouseEventKind::Down(MouseButton::Left),

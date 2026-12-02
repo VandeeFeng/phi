@@ -61,7 +61,16 @@ impl TrackedBlock {
     }
 
     pub fn set_input(&mut self, input: Option<String>) {
+        self.set_input_region(input, None);
+    }
+
+    pub fn set_input_region(
+        &mut self,
+        input: Option<String>,
+        region: Option<std::ops::Range<usize>>,
+    ) {
         self.block.input = input;
+        self.block.input_region = region;
         self.invalidate_layout();
     }
 

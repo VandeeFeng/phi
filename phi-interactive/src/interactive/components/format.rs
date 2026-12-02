@@ -159,6 +159,31 @@ fn tool_invocation_input(name: &str, value: &serde_json::Value) -> Option<String
     value.get(field)?.as_str().map(str::to_string)
 }
 
+pub(super) fn tool_input_region(
+    name: &str,
+    args: &str,
+    input: Option<&str>,
+) -> Option<std::ops::Range<usize>> {
+    if !matches!(name, "Read" | "read" | "Write" | "Edit" | "Grep" | "Glob") {
+        return None;
+    }
+    let input = input?.strip_prefix('[')?.strip_suffix(']')?;
+    let args: serde_json::Value = serde_json::from_str(args).ok()?;
+    let path = args.get("path")?.as_str()?;
+    if path.trim().is_empty() {
+        return None;
+    }
+    for path in [phi_tui::compact_path(path), path.to_owned()] {
+        let path = phi_tui::abbreviate_home_paths(&path);
+        if input == path
+            || matches!(name, "Read" | "read") && input == format_read_input(&path, &args)
+        {
+            return Some(1..1 + path.len());
+        }
+    }
+    None
+}
+
 fn tool_path(value: &serde_json::Value) -> Option<String> {
     value.get("path")?.as_str().map(phi_tui::compact_path)
 }

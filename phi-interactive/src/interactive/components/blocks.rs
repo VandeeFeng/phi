@@ -15,7 +15,7 @@ use super::conversation::{
 };
 use super::format::{
     bash_execution_label, codemode_output_body, format_default_tool_display, format_tool_input,
-    tool_diff_view,
+    tool_diff_view, tool_input_region,
 };
 
 const TOOL_BODY_INDENT: &str = "   ";
@@ -340,6 +340,7 @@ impl ConversationView {
                 title: title.into(),
                 title_suffix: None,
                 input: None,
+                input_region: None,
                 body: BlockBody::Prompt(text.into()),
                 output_notice: None,
                 footer: None,
@@ -379,6 +380,7 @@ impl ConversationView {
                 title: String::new(),
                 title_suffix: None,
                 input: None,
+                input_region: None,
                 body,
                 output_notice: None,
                 footer: None,
@@ -421,6 +423,7 @@ impl ConversationView {
                 title: String::new(),
                 title_suffix: None,
                 input: None,
+                input_region: None,
                 body: BlockBody::Thinking(text.into()),
                 output_notice: None,
                 footer: None,
@@ -444,6 +447,7 @@ impl ConversationView {
                 title: title.into(),
                 title_suffix: None,
                 input: None,
+                input_region: None,
                 body: BlockBody::Output(BlockText::from(output.into())),
                 output_notice: None,
                 footer: None,
@@ -609,6 +613,7 @@ impl ConversationView {
             title,
             input,
         } = self.resolve_tool_header(&name, &args, display);
+        let input_region = tool_input_region(&name, &args, input.as_deref());
         let title_suffix = display.title_suffix.clone();
         let is_bash = name.eq_ignore_ascii_case("bash");
         let view = ToolBlockMeta {
@@ -623,6 +628,7 @@ impl ConversationView {
             block.output_preview = OutputPreview::Tail;
         }
         block.input = input;
+        block.input_region = input_region;
         block.title_suffix = title_suffix;
         block.set_expanded(view.display.expand || name == "Edit");
         let id = self.push_block(BlockRole::Event, block);
@@ -695,17 +701,19 @@ impl ConversationView {
             title,
             input,
         } = self.resolve_tool_header(name, args, display.cloned());
+        let input_region = tool_input_region(name, args, input.as_deref());
         if self.tool_block_meta.get(&id).is_some_and(|meta| {
             meta.display == display && meta.display_source == source && meta.args == args
-        }) && self
-            .block(id)
-            .is_some_and(|block| block.block.title == title && block.block.input == input)
-        {
+        }) && self.block(id).is_some_and(|block| {
+            block.block.title == title
+                && block.block.input == input
+                && block.block.input_region == input_region
+        }) {
             return;
         }
         if let Some(block) = self.touch_block(id) {
             block.block.set_title(title);
-            block.block.set_input(input);
+            block.block.set_input_region(input, input_region);
             block.block.set_title_suffix(display.title_suffix.clone());
         }
         if let Some(meta) = self.tool_block_meta.get_mut(&id) {

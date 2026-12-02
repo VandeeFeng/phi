@@ -92,16 +92,23 @@ impl HistoryFootprint {
 #[derive(Debug, Clone, Default)]
 pub struct HistorySnapshot {
     chunks: Arc<[Arc<[StyledLine]>]>,
-    rows: usize,
+    chunk_ends: Arc<[usize]>,
     image_ids: Arc<[u32]>,
 }
 
 impl HistorySnapshot {
     pub(crate) fn new(chunks: Vec<Arc<[StyledLine]>>, image_ids: Vec<u32>) -> Self {
-        let rows = chunks.iter().map(|chunk| chunk.len()).sum();
+        let mut rows = 0;
+        let chunk_ends = chunks
+            .iter()
+            .map(|chunk| {
+                rows += chunk.len();
+                rows
+            })
+            .collect();
         Self {
             chunks: chunks.into(),
-            rows,
+            chunk_ends,
             image_ids: image_ids.into(),
         }
     }
@@ -115,7 +122,7 @@ impl HistorySnapshot {
     }
 
     pub(crate) fn rows(&self) -> usize {
-        self.rows
+        self.chunk_ends.last().copied().unwrap_or(0)
     }
 
     pub(crate) fn row_chunks(
@@ -123,7 +130,11 @@ impl HistorySnapshot {
         mut start: usize,
         mut count: usize,
     ) -> impl Iterator<Item = &[StyledLine]> {
-        let mut chunks = self.chunks.iter();
+        let index = self.chunk_ends.partition_point(|&end| end <= start);
+        let mut chunks = self.chunks[index..].iter();
+        if index > 0 {
+            start -= self.chunk_ends[index - 1];
+        }
         std::iter::from_fn(move || {
             while count != 0 {
                 let chunk = chunks.next()?;
@@ -345,6 +356,36 @@ mod tests {
 
         let measure = HistoryMeasure::new(80);
         assert!(measure.line(&linked).resident_bytes > measure.line(&plain).resident_bytes);
+    }
+
+    #[test]
+    fn indexed_windows_match_flat_rows() {
+        let chunks = [0, 3, 0, 1, 5, 0]
+            .into_iter()
+            .enumerate()
+            .map(|(chunk, len)| {
+                (0..len)
+                    .map(|row| StyledLine::new(format!("{chunk}:{row}"), ThemeColor::Default))
+                    .collect::<Arc<[_]>>()
+            })
+            .collect();
+        let snapshot = HistorySnapshot::new(chunks, Vec::new());
+        let flat: Vec<_> = snapshot
+            .chunks()
+            .iter()
+            .flat_map(|chunk| chunk.iter())
+            .collect();
+        for start in 0..=flat.len() + 1 {
+            for count in (0..=flat.len()).chain([usize::MAX]) {
+                assert!(
+                    snapshot.row_chunks(start, count).flatten().eq(flat
+                        .iter()
+                        .skip(start)
+                        .take(count)
+                        .copied())
+                );
+            }
+        }
     }
 
     #[test]

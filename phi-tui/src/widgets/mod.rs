@@ -30,6 +30,6 @@ pub use notification::{Notification, NotifyKind, NotifyMessage};
 pub use panel::Panel;
 pub use transcript::{
     BlockBody, BlockExpansion, BlockRole, BlockStatus, BlockText, MaterializedTranscript,
-    OutputPreview, OutputSection, Transcript, TranscriptBlock, TranscriptBlockView,
-    TranscriptRenderRequest, TranscriptTail,
+    OutputPreview, OutputSection, Transcript, TranscriptBlock, TranscriptBlockView, TranscriptHit,
+    TranscriptRenderRequest, TranscriptTail, TranscriptViewport,
 };

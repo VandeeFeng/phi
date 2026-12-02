@@ -1481,6 +1481,45 @@ mod terminal_tests {
     }
 
     #[test]
+    fn parking_primary_clears_chrome_and_preserves_history_on_resume() {
+        let (width, height) = (79, 8);
+        for mode in [RenderMode::Synchronous, RenderMode::Cooperative] {
+            let (mut renderer, frame) = replacement_fixture(257, width, height);
+            let mut terminal = TestTerminal::new(width + 1, height as u16);
+            let mut output = Vec::new();
+            renderer
+                .paint_frame_step(&mut output, frame.clone(), &[], width, height, mode)
+                .unwrap();
+            terminal.process(&output);
+            let before = terminal.buffer();
+            let chrome_row = before.len() - 2;
+            assert_eq!(&before[chrome_row..], ["editor", "footer"]);
+
+            output.clear();
+            renderer.park_primary_to(&mut output).unwrap();
+            assert!(!String::from_utf8_lossy(&output).contains(PURGE_SCROLLBACK));
+            terminal.process(&output);
+            let parked = terminal.buffer();
+            assert_eq!(&parked[..chrome_row], &before[..chrome_row]);
+            assert_eq!(&parked[chrome_row..], ["", ""]);
+            assert_eq!(terminal.parser.screen().cursor_position(), (6, 0));
+
+            output.clear();
+            renderer
+                .paint_frame_step(&mut output, frame.clone(), &[], width, height, mode)
+                .unwrap();
+            assert!(!String::from_utf8_lossy(&output).contains(PURGE_SCROLLBACK));
+            terminal.process(&output);
+            let resumed = terminal.buffer();
+            assert_eq!(
+                &resumed[resumed.len() - height..],
+                &before[before.len() - height..]
+            );
+            assert_eq!(terminal.parser.screen().cursor_position(), (6, 3));
+        }
+    }
+
+    #[test]
     fn finish_leaves_the_shell_below_the_frame() {
         for mode in [RenderMode::Synchronous, RenderMode::Cooperative] {
             let (width, height) = (79, 8);

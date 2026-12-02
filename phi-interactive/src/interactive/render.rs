@@ -39,6 +39,12 @@ pub(super) fn render_fullscreen(
     state: &mut UiState,
     session: &Session,
 ) -> anyhow::Result<()> {
+    if state.interaction.is_some()
+        || state.active_overlay.is_some()
+        || state.bash_selector.is_some()
+    {
+        view.mouse(None);
+    }
     let area = state.runtime.render_area()?;
     let height = area.height.unwrap_or_default();
     let theme = Theme::default();
@@ -53,16 +59,20 @@ pub(super) fn render_fullscreen(
             ..Default::default()
         }
     } else {
-        let mut frame = build_chrome(&mut target, area, &theme).compose(area.width);
-        let first = frame.lines.len().saturating_sub(height);
-        frame.lines.drain(..first);
-        frame.cursor = frame.cursor.and_then(|cursor| {
-            Some(phi_tui::Cursor {
-                row: cursor.row.checked_sub(first)?,
-                col: cursor.col,
-            })
-        });
-        frame
+        let revision = target.terminal().runtime.render_revision();
+        let source = target.conversation().source().clone();
+        view.chat_chrome(&source, area, revision, || {
+            let mut frame = build_chrome(&mut target, area, &theme).compose(area.width);
+            let first = frame.lines.len().saturating_sub(height);
+            frame.lines.drain(..first);
+            frame.cursor = frame.cursor.and_then(|cursor| {
+                Some(phi_tui::Cursor {
+                    row: cursor.row.checked_sub(first)?,
+                    col: cursor.col,
+                })
+            });
+            frame
+        })
     };
     let available = height.saturating_sub(chrome.lines.len());
     let conversation = target.conversation();

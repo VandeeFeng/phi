@@ -506,8 +506,15 @@ impl<A: 'static> TuiRuntime<A> {
         })
     }
 
-    /// Switch to alternate output and request its first frame.
-    pub fn enter_alternate_screen(&mut self, terminal: &mut TerminalGuard) -> anyhow::Result<()> {
+    /// Park primary output before entering alternate mode and request its first frame.
+    pub fn enter_alternate_screen(
+        &mut self,
+        terminal: &mut TerminalGuard,
+        primary: &mut TuiRenderer,
+    ) -> anyhow::Result<()> {
+        if self.paint_target.is_primary() {
+            primary.park_primary()?;
+        }
         self.switch_paint_target(PaintTarget::Alternate, || terminal.enter_alternate_screen())
     }
 
