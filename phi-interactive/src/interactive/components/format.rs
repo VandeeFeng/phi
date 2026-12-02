@@ -1,10 +1,19 @@
-use phi_tui::{BlockBody, DiffLine, DiffLineKind, DiffView, OutputSection};
+use phi_tui::{BlockBody, DiffLine, DiffLineKind, DiffView, OutputSection, ThemeColor};
 
 use phi_sdk::agent_instance::{BashCompletion, BashMode};
 use phi_sdk::tools::{ToolDiffChange, ToolDiffChangeKind, ToolDiffDetails, ToolDisplay};
 use phi_sdk::transcript::{ContentBlock, UserContentBlock};
 
+use crate::interactive::state::SubagentStatus;
+
 const CODEMODE_PREVIEW_CHARS: usize = 100;
+
+pub(in crate::interactive) const IN_PROGRESS_MARKER: (&str, ThemeColor) =
+    ("[-]", ThemeColor::Warning);
+pub(in crate::interactive) const COMPLETED_MARKER: (&str, ThemeColor) =
+    ("[x]", ThemeColor::Success);
+pub(in crate::interactive) const FAILED_MARKER: (&str, ThemeColor) = ("[!]", ThemeColor::Error);
+pub(in crate::interactive) const STOPPED_MARKER: (&str, ThemeColor) = ("[ ]", ThemeColor::Dim);
 
 pub(in crate::interactive) fn codemode_output_body(output: &str) -> BlockBody {
     let mut sections = Vec::new();
@@ -87,6 +96,17 @@ pub(in crate::interactive) fn format_default_tool_display(
 
 pub(in crate::interactive) fn format_agent_title(name: &str) -> String {
     format!("[agent] {name}")
+}
+
+pub(in crate::interactive) fn subagent_status_marker(
+    status: SubagentStatus,
+) -> (&'static str, ThemeColor) {
+    match status {
+        SubagentStatus::Running => IN_PROGRESS_MARKER,
+        SubagentStatus::Success => COMPLETED_MARKER,
+        SubagentStatus::Failed | SubagentStatus::Interrupted => FAILED_MARKER,
+        SubagentStatus::Cancelled => STOPPED_MARKER,
+    }
 }
 
 pub(super) fn format_tool_input(name: &str, input: &str) -> String {

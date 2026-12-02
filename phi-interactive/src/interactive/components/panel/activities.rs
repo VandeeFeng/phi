@@ -17,7 +17,10 @@ use phi_tui::{
 };
 
 use crate::interactive::agent::SubagentProjection;
-use crate::interactive::components::format::bash_execution_label;
+use crate::interactive::components::format::{
+    COMPLETED_MARKER, FAILED_MARKER, IN_PROGRESS_MARKER, STOPPED_MARKER, bash_execution_label,
+    format_agent_title, subagent_status_marker,
+};
 use crate::interactive::components::input::UiAction;
 use crate::interactive::overlays::ActiveOverlay;
 use crate::interactive::state::{SubagentStatus, SubagentView, UiState};
@@ -315,8 +318,8 @@ impl TaskPanel {
     fn task_row(&self, task: &TaskItemView, mode: TaskRowMode, width: u16) -> StyledLine {
         let (marker, color) = match task.status {
             TaskStatusView::Pending => ("[ ]", ThemeColor::Default),
-            TaskStatusView::InProgress => ("[-]", ThemeColor::Warning),
-            TaskStatusView::Completed => ("[x]", ThemeColor::Success),
+            TaskStatusView::InProgress => IN_PROGRESS_MARKER,
+            TaskStatusView::Completed => COMPLETED_MARKER,
         };
         let prefix = match mode {
             TaskRowMode::Selected => "> ",
@@ -1224,38 +1227,31 @@ impl ActivityPanel {
             .map(|agent| {
                 use phi_sdk::agent_manager::DelegationMode;
 
+                let (marker, color) = subagent_status_marker(agent.status);
+                let title = format_agent_title(&agent.name);
+                let mode = match agent.mode {
+                    Some(DelegationMode::Foreground) => " · foreground",
+                    Some(DelegationMode::Background) => " · background",
+                    None => "",
+                };
+                let status = match agent.status {
+                    SubagentStatus::Running => "running",
+                    SubagentStatus::Success => "completed",
+                    SubagentStatus::Failed => "failed",
+                    SubagentStatus::Cancelled => "cancelled",
+                    SubagentStatus::Interrupted => "interrupted",
+                };
                 StyledLine::segments([
-                    (format!("[agent] {}", agent.name), ThemeColor::Default),
-                    (
-                        match agent.mode {
-                            Some(DelegationMode::Foreground) => " · foreground",
-                            Some(DelegationMode::Background) => " · background",
-                            None => "",
-                        }
-                        .to_owned(),
-                        ThemeColor::Dim,
-                    ),
-                    (
-                        format!(
-                            " · {}",
-                            match agent.status {
-                                SubagentStatus::Running => "running",
-                                SubagentStatus::Success => "completed",
-                                SubagentStatus::Failed => "failed",
-                                SubagentStatus::Cancelled => "cancelled",
-                                SubagentStatus::Interrupted => "interrupted",
-                            }
-                        ),
-                        ThemeColor::Default,
-                    ),
+                    (marker.to_owned(), color),
+                    (format!(" {title}{mode} · {status}"), ThemeColor::Default),
                 ])
             })
             .chain(self.commands.iter().map(|command| {
                 let (marker, color) = match command.execution.status {
-                    BashStatus::Running => ("[-]", ThemeColor::Warning),
-                    BashStatus::Completed => ("[x]", ThemeColor::Success),
-                    BashStatus::Failed => ("[!]", ThemeColor::Error),
-                    BashStatus::Stopped => ("[ ]", ThemeColor::Dim),
+                    BashStatus::Running => IN_PROGRESS_MARKER,
+                    BashStatus::Completed => COMPLETED_MARKER,
+                    BashStatus::Failed => FAILED_MARKER,
+                    BashStatus::Stopped => STOPPED_MARKER,
                 };
                 StyledLine::segments([
                     (marker.to_owned(), color),
@@ -1915,7 +1911,7 @@ mod tests {
     }
 
     #[test]
-    fn agent_rows_show_known_delegation_modes() {
+    fn agent_rows_show_status_and_mode() {
         use phi_sdk::agent_manager::DelegationMode;
 
         for (mode, label) in [
@@ -1923,38 +1919,55 @@ mod tests {
             (Some(DelegationMode::Background), " · background"),
             (None, ""),
         ] {
-            for (outcome, status) in [
-                (crate::session::SubagentOutcome::Running, "running"),
+            for (status, text, marker, color) in [
                 (
-                    crate::session::SubagentOutcome::Finished {
-                        result: String::new(),
-                        is_error: false,
-                    },
+                    SubagentStatus::Running,
+                    "running",
+                    "[-]",
+                    ThemeColor::Warning,
+                ),
+                (
+                    SubagentStatus::Success,
                     "completed",
+                    "[x]",
+                    ThemeColor::Success,
+                ),
+                (SubagentStatus::Failed, "failed", "[!]", ThemeColor::Error),
+                (
+                    SubagentStatus::Cancelled,
+                    "cancelled",
+                    "[ ]",
+                    ThemeColor::Dim,
+                ),
+                (
+                    SubagentStatus::Interrupted,
+                    "interrupted",
+                    "[!]",
+                    ThemeColor::Error,
                 ),
             ] {
-                let link = crate::session::SubagentChildLink {
-                    child_session_id: "child".into(),
-                    child_agent_id: "child".into(),
-                    child_working_dir: "/tmp".into(),
-                    definition: Some("reviewer".into()),
+                let agent = SubagentView {
+                    id: "child".into(),
+                    name: "reviewer".into(),
                     alias: None,
-                    parent_tool_call_id: None,
-                    outcome,
-                    admission: phi_sdk::agents::SubagentAdmission::Accepted,
                     mode,
+                    status,
                 };
-                let panel = ActivityPanel::new(vec![SubagentView::from(&link)], Vec::new());
+                let panel = ActivityPanel::new(vec![agent], Vec::new());
                 let row = panel.render_lines(100, 12).remove(0);
                 assert_eq!(
                     row.text.trim_end(),
-                    format!("> [agent] reviewer{label} · {status}")
+                    format!("> {marker} [agent] reviewer{label} · {text}")
                 );
-                if mode.is_some() {
-                    assert!(row.segments.iter().any(|segment| {
-                        segment.text() == label && segment.color() == ThemeColor::Dim
-                    }));
-                }
+                assert!(
+                    row.segments
+                        .iter()
+                        .any(|segment| { segment.text() == marker && segment.color() == color })
+                );
+                assert!(row.segments.iter().any(|segment| {
+                    segment.text() == format!(" [agent] reviewer{label} · {text}")
+                        && segment.color() == ThemeColor::Default
+                }));
             }
         }
     }

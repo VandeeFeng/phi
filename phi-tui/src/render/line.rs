@@ -79,6 +79,14 @@ impl StyledSegment {
         &self.text
     }
 
+    pub(crate) fn with_text(mut self, text: &str) -> Self {
+        if self.text != text {
+            self.text.clear();
+            self.text.push_str(text);
+        }
+        self
+    }
+
     pub(crate) fn heap_capacity(&self) -> usize {
         self.text.capacity()
             + self

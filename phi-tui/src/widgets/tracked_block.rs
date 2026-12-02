@@ -1,7 +1,7 @@
 use std::ops::Deref;
 
 use crate::{
-    BlockBody, BlockExpansion, BlockRole, BlockStatus, StyledLine, TranscriptBlock,
+    BlockBody, BlockExpansion, BlockRole, BlockStatus, StyledLine, StyledSegment, TranscriptBlock,
     TranscriptBlockView,
 };
 
@@ -55,7 +55,7 @@ impl TrackedBlock {
         self.invalidate_layout();
     }
 
-    pub fn set_title_suffix(&mut self, suffix: Option<String>) {
+    pub fn set_title_suffix(&mut self, suffix: Vec<StyledSegment>) {
         self.block.title_suffix = suffix;
         self.invalidate_layout();
     }

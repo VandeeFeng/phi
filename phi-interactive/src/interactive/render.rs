@@ -1161,35 +1161,68 @@ mod tests {
     }
 
     #[test]
-    fn foreground_agent_status_stays_visible_without_expansion() {
+    fn foreground_agent_status_shares_tool_heading() {
+        use crate::interactive::state::SubagentStatus;
+        use phi_tui::ThemeColor;
+
         let mut state = UiState::default();
-        state
+        let tool = state
             .conversation
             .project_tool_call_started("agent-call", "Agent", "{}", None);
-        let summary = state
-            .conversation
-            .project_subagent_status_row(Some("agent-call"), "[agent] probe".into());
-        state.conversation.project_subagent_status(
-            summary,
-            "[agent] probe",
-            "running",
-            phi_tui::BlockStatus::Running,
+        assert_eq!(
+            state
+                .conversation
+                .subagent_status_target(Some("agent-call"), "probe"),
+            Some(tool)
         );
-        for status in ["running", "complete"] {
-            let built = history_frame(&mut state, 24);
-            assert!(
-                built
-                    .frame
-                    .lines
-                    .iter()
-                    .any(|line| line.text.contains(&format!("[agent] probe · {status}")))
-            );
-            state.conversation.toggle_all_collapsible_blocks();
-            state.conversation.project_subagent_status(
-                summary,
-                "[agent] probe",
+        for (status, label, marker, color) in [
+            (
+                SubagentStatus::Running,
+                "running",
+                "[-]",
+                ThemeColor::Warning,
+            ),
+            (
+                SubagentStatus::Success,
                 "complete",
-                phi_tui::BlockStatus::Success,
+                "[x]",
+                ThemeColor::Success,
+            ),
+            (SubagentStatus::Failed, "failed", "[!]", ThemeColor::Error),
+            (
+                SubagentStatus::Cancelled,
+                "cancelled",
+                "[ ]",
+                ThemeColor::Dim,
+            ),
+            (
+                SubagentStatus::Interrupted,
+                "interrupted",
+                "[!]",
+                ThemeColor::Error,
+            ),
+        ] {
+            state
+                .conversation
+                .project_subagent_status(tool, "probe", status);
+            let built = history_frame(&mut state, 24);
+            let heading = format!("⏺  Agent [{{}}] · {marker} probe · {label}");
+            let line = built
+                .frame
+                .lines
+                .iter()
+                .find(|line| line.text.trim_end() == heading)
+                .unwrap();
+            assert!(
+                line.segments
+                    .iter()
+                    .any(|segment| segment.text() == marker && segment.color() == color)
+            );
+            assert!(
+                line.segments
+                    .iter()
+                    .any(|segment| segment.text() == format!(" probe · {label}")
+                        && segment.color() == ThemeColor::Dim)
             );
         }
     }

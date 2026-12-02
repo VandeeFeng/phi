@@ -4,7 +4,7 @@ use std::{
 };
 
 use super::diff::DiffView;
-use crate::{NotifyMessage, StyledLine, TerminalImage};
+use crate::{NotifyMessage, StyledLine, StyledSegment, TerminalImage};
 
 mod render;
 mod viewport;
@@ -55,7 +55,7 @@ impl TranscriptGroup {
 #[derive(Debug, Clone)]
 pub struct TranscriptBlock {
     pub title: String,
-    pub title_suffix: Option<String>,
+    pub title_suffix: Vec<StyledSegment>,
     pub input: Option<String>,
     /// Byte range in `input` that has independent mouse behavior.
     pub input_region: Option<Range<usize>>,
@@ -72,7 +72,7 @@ impl TranscriptBlock {
     fn with_body(body: BlockBody) -> Self {
         Self {
             title: String::new(),
-            title_suffix: None,
+            title_suffix: Vec::new(),
             input: None,
             input_region: None,
             body,
@@ -316,7 +316,7 @@ mod tests {
 fn styled_block(text: &str) -> TranscriptBlock {
     TranscriptBlock {
         title: String::new(),
-        title_suffix: None,
+        title_suffix: Vec::new(),
         input: None,
         input_region: None,
         body: BlockBody::Styled(vec![StyledLine::new(text, crate::ThemeColor::Default)]),

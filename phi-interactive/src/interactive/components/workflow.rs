@@ -6,6 +6,7 @@ use phi_sdk::agent_manager::AgentRegistrationId;
 use phi_sdk::workflow::{WorkflowRunId, WorkflowStatus};
 use phi_tui::{StyledLine, ThemeColor};
 
+use crate::interactive::components::format::{COMPLETED_MARKER, FAILED_MARKER, IN_PROGRESS_MARKER};
 use crate::interactive::state::UiState;
 use crate::runtime::attachment::AgentAttachment;
 use crate::runtime::session::WorkflowView;
@@ -98,17 +99,16 @@ impl WorkflowStatusView {
         ];
         for view in views.iter().take(MAX_VISIBLE_RUNS) {
             let snapshot = &view.snapshot;
-            let (marker, color, label) = match snapshot.status() {
+            let ((marker, color), label) = match snapshot.status() {
                 WorkflowStatus::Running => (
-                    "[-]",
-                    ThemeColor::Warning,
+                    IN_PROGRESS_MARKER,
                     snapshot.phase().filter(|phase| !phase.trim().is_empty()),
                 ),
-                WorkflowStatus::Finishing => ("[-]", ThemeColor::Warning, Some("Finishing")),
-                WorkflowStatus::Stopping => ("[-]", ThemeColor::Warning, Some("Stopping")),
-                WorkflowStatus::Completed => ("[x]", ThemeColor::Success, Some("completed")),
-                WorkflowStatus::Failed => ("[!]", ThemeColor::Error, Some("failed")),
-                WorkflowStatus::Stopped => ("[x]", ThemeColor::Error, Some("stopped")),
+                WorkflowStatus::Finishing => (IN_PROGRESS_MARKER, Some("Finishing")),
+                WorkflowStatus::Stopping => (IN_PROGRESS_MARKER, Some("Stopping")),
+                WorkflowStatus::Completed => (COMPLETED_MARKER, Some("completed")),
+                WorkflowStatus::Failed => (FAILED_MARKER, Some("failed")),
+                WorkflowStatus::Stopped => (("[x]", ThemeColor::Error), Some("stopped")),
             };
             let mut summary = view.name.clone();
             if let Some(label) = label {

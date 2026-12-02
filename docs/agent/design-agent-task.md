@@ -381,7 +381,7 @@ Storage bounds include 4,096 Tasks and 16 MiB per list, 128 KiB per record, 1 Ki
 
 `AgentInstance::observe_tasks` returns a complete owned `TaskListView` from one canonical locked read. Its `TaskItemView` values include content, owner, status and derived dependencies without exposing mutable records or stores. Observation is bound to a live registration and never claims or executes work.
 
-The interactive adapter refreshes in the background once per second and rejects results from outgoing registrations. Read errors preserve the last successful projection and appear separately from work status.
+The interactive adapter schedules background checklist reads on registration changes, overlay opening and task subscription updates. It reads while the main conversation is selected or the Tasks overlay is open, and discards results from outgoing registrations. Read errors preserve the last successful projection and appear separately from work status.
 
 - The progress area always shows counts for the full checklist when tasks exist. It is expanded by default and shows up to five tasks, ordered in-progress → pending → completed. Collapsing hides the task rows without changing the counts.
 - Ctrl+T toggles the Tasks overlay; `/tasks` opens it. Checklist shows recorded work, descriptions and dependencies. [Activities](../design-interactive.md#keys-and-notifications) shows eligible subagents and background-managed Bash. Tab or Left/Right switches tabs.

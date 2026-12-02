@@ -590,7 +590,9 @@ fn source_bytes(block: &TranscriptBlock) -> usize {
         }
     };
     body.saturating_add(block.title.len())
-        .saturating_add(block.title_suffix.as_ref().map_or(0, String::len))
+        .saturating_add(block.title_suffix.iter().fold(0usize, |bytes, segment| {
+            bytes.saturating_add(segment.text().len())
+        }))
         .saturating_add(block.input.as_ref().map_or(0, String::len))
         .saturating_add(block.output_notice.as_ref().map_or(0, String::len))
         .saturating_add(block.footer.as_ref().map_or(0, |footer| footer.text.len()))

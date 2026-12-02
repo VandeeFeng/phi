@@ -2,10 +2,11 @@ use std::time::{Duration, Instant};
 
 use phi_sdk::agent_instance::AgentInstanceId;
 use phi_sdk::interaction::InteractionEnvelope;
-use phi_tui::{BlockStatus, NotifyKind};
+#[cfg(test)]
+use phi_tui::BlockStatus;
+use phi_tui::NotifyKind;
 
 use crate::interactive::components::conversation::{BlockId, ConversationView, ThinkingBlocks};
-use crate::interactive::components::format::format_agent_title;
 use crate::interactive::render::RenderTarget;
 #[cfg(test)]
 use crate::interactive::state::SubagentStatus;
@@ -26,11 +27,9 @@ pub(crate) struct SubagentRun {
 
 impl SubagentRun {
     fn new(state: &mut UiState, link: SubagentChildLink) -> Self {
-        let block =
-            shows_subagent_status_row(state, &link).then(|| project_status_row(state, &link));
-        let run = Self {
+        let mut run = Self {
             link,
-            block,
+            block: None,
             detail_generation: None,
             source_retry_at: None,
             detail: None,
@@ -38,13 +37,31 @@ impl SubagentRun {
             detail_pending: false,
             compact_enabled: None,
         };
-        project_status(state, &run);
+        run.restore_summary(state);
         run
     }
 
     fn restore_summary(&mut self, state: &mut UiState) {
-        self.block = self.block.map(|_| project_status_row(state, &self.link));
-        project_status(state, self);
+        self.block = status_target(state, &self.link);
+        self.project_status(state);
+    }
+
+    fn project_status(&self, state: &mut UiState) {
+        let view = SubagentView::from(&self.link);
+        if let Some(block) = self.block {
+            state
+                .conversation
+                .project_subagent_status(block, &view.name, view.status);
+        }
+        if let Some(current) = state
+            .subagent_views
+            .iter_mut()
+            .find(|current| current.id == view.id)
+        {
+            *current = view;
+        } else {
+            state.subagent_views.push(view);
+        }
     }
 
     fn apply_detail(&mut self, view: crate::runtime::SubagentView) -> anyhow::Result<bool> {
@@ -291,29 +308,24 @@ impl SubagentProjection {
             .find(|run| run.link.child_agent_id == link.child_agent_id)
         else {
             let run = SubagentRun::new(state, link);
-            if run.block.is_none() {
+            if run.link.mode == Some(phi_sdk::agent_manager::DelegationMode::Background) {
                 notify_child_status(state, &run.link);
             }
             self.runs.push(run);
             return true;
         };
-        let detached = if !shows_subagent_status_row(state, &link)
-            && let Some(block) = run.block.take()
-        {
-            state.conversation.remove_subagent_status_row(block);
-            notify_child_status(state, &link);
-            true
-        } else {
-            false
-        };
-        if run.link == link {
-            return detached;
+        let block = run.block.or_else(|| status_target(state, &link));
+        if run.link != link || run.block != block {
+            if run.is_working()
+                && run.link.outcome != link.outcome
+                && !block.is_some_and(|id| state.conversation.is_agent_tool(id))
+            {
+                notify_child_status(state, &link);
+            }
+            run.link = link;
+            run.block = block;
+            run.project_status(state);
         }
-        if !detached && run.is_working() && run.link.outcome != link.outcome {
-            notify_child_status(state, &link);
-        }
-        run.link = link;
-        project_status(state, run);
         state.conversation.projection_revision != revision
     }
 
@@ -603,34 +615,6 @@ fn refresh_detail(
     Ok(changed)
 }
 
-fn outcome_status(outcome: &SubagentOutcome) -> (BlockStatus, &'static str) {
-    match outcome {
-        SubagentOutcome::Running => (BlockStatus::Running, "running"),
-        SubagentOutcome::Finished {
-            is_error: false, ..
-        } => (BlockStatus::Success, "complete"),
-        SubagentOutcome::Cancelled => (BlockStatus::Error, "cancelled"),
-        SubagentOutcome::Interrupted => (BlockStatus::Error, "interrupted"),
-        SubagentOutcome::Finished { is_error: true, .. } => (BlockStatus::Error, "failed"),
-    }
-}
-
-fn shows_subagent_status_row(state: &UiState, link: &SubagentChildLink) -> bool {
-    link.mode != Some(phi_sdk::agent_manager::DelegationMode::Background)
-        && !foreground_wait_released(state, link)
-}
-
-fn foreground_wait_released(state: &UiState, link: &SubagentChildLink) -> bool {
-    link.outcome == SubagentOutcome::Running
-        && link.parent_tool_call_id.as_deref().is_some_and(|call_id| {
-            state.conversation.blocks.iter().any(|block| {
-                block.parent_id.is_none()
-                    && block.tool_call_id.as_deref() == Some(call_id)
-                    && block.block.status != BlockStatus::Running
-            })
-        })
-}
-
 fn notify_child_status(state: &mut UiState, link: &SubagentChildLink) {
     let (kind, status) = match &link.outcome {
         SubagentOutcome::Running => (NotifyKind::Info, "running in background"),
@@ -651,33 +635,13 @@ fn notify_child_status(state: &mut UiState, link: &SubagentChildLink) {
     );
 }
 
-fn project_status_row(state: &mut UiState, link: &SubagentChildLink) -> BlockId {
-    state.conversation.project_subagent_status_row(
-        link.parent_tool_call_id.as_deref(),
-        format_agent_title(&link.display_name()),
-    )
-}
-
-fn project_status(state: &mut UiState, run: &SubagentRun) {
-    let (block_status, suffix) = outcome_status(&run.link.outcome);
-    let view = SubagentView::from(&run.link);
-    if let Some(block) = run.block {
-        state.conversation.project_subagent_status(
-            block,
-            format_agent_title(&view.name),
-            suffix,
-            block_status,
-        );
+fn status_target(state: &mut UiState, link: &SubagentChildLink) -> Option<BlockId> {
+    if link.mode == Some(phi_sdk::agent_manager::DelegationMode::Background) {
+        return None;
     }
-    if let Some(current) = state
-        .subagent_views
-        .iter_mut()
-        .find(|current| current.id == view.id)
-    {
-        *current = view;
-    } else {
-        state.subagent_views.push(view);
-    }
+    state
+        .conversation
+        .subagent_status_target(link.parent_tool_call_id.as_deref(), &link.display_name())
 }
 
 #[cfg(test)]
@@ -685,25 +649,6 @@ mod tests {
     use super::*;
 
     use phi_sdk::transcript::{AgentMessage, ContentBlock, SharedText, TranscriptEntryKind, Usage};
-
-    #[test]
-    fn background_metadata_updates_without_parent_repaint() {
-        let parent = crate::session::new("local", "test", 1_000, &std::env::current_dir().unwrap());
-        let (mut link, _) = child_fixture(&parent);
-        link.mode = Some(phi_sdk::agent_manager::DelegationMode::Background);
-        let mut state = UiState::default();
-        let mut projection = SubagentProjection::default();
-        projection.project_summary(&mut state, link.clone());
-        let revision = state.conversation.projection_revision;
-        link.alias = Some("renamed worker".into());
-
-        assert!(!projection.project_summary(&mut state, link));
-        assert_eq!(
-            state.subagent_views[0].alias.as_deref(),
-            Some("renamed worker")
-        );
-        assert_eq!(state.conversation.projection_revision, revision);
-    }
 
     #[tokio::test]
     async fn child_reads_are_cancelled_on_root_change_and_drop() {
@@ -903,7 +848,7 @@ mod tests {
     }
 
     #[test]
-    fn released_foreground_wait_detaches_summary() {
+    fn interrupted_foreground_wait_keeps_inline_status() {
         let parent = crate::session::new("local", "test", 1_000, &std::env::current_dir().unwrap());
         let (link, _) = child_fixture(&parent);
         let mut projection = SubagentProjection::default();
@@ -912,28 +857,29 @@ mod tests {
             .conversation
             .project_tool_call_started("agent-call", "Agent", "{}", None);
         projection.project_summary(&mut state, link.clone());
-        state.conversation.toggle_all_collapsible_blocks();
-        assert_eq!(
-            state.conversation.blocks[1].block.expansion,
-            phi_tui::BlockExpansion::Fixed
-        );
+        assert_eq!(projection.runs[0].block, Some(tool));
         state.conversation.project_tool_call_finished(
             "agent-call",
             "agent tool call interrupted; subagent is still running",
             true,
             None,
         );
-        assert!(projection.project_summary(&mut state, link.clone()));
-        assert!(
-            state
-                .conversation
-                .blocks
-                .iter()
-                .all(|block| block.id == tool || block.local_notification)
-        );
-        assert_eq!(state.conversation.blocks.len(), 2);
-        assert!(!projection.project_summary(&mut state, link));
-        assert_eq!(state.conversation.blocks.len(), 2);
+        assert!(!projection.project_summary(&mut state, link.clone()));
+        assert_eq!(state.conversation.blocks.len(), 1);
+        let call = &state.conversation.blocks[0].block;
+        assert_eq!(call.status, BlockStatus::Error);
+        assert_eq!(call.title_suffix[2].text(), " probe · running");
+
+        let mut finished = link;
+        finished.outcome = SubagentOutcome::Finished {
+            result: "done".into(),
+            is_error: false,
+        };
+        assert!(projection.project_summary(&mut state, finished));
+        assert_eq!(state.conversation.blocks.len(), 1);
+        let call = &state.conversation.blocks[0].block;
+        assert_eq!(call.status, BlockStatus::Error);
+        assert_eq!(call.title_suffix[2].text(), " probe · complete");
     }
 
     #[test]
@@ -1019,6 +965,27 @@ mod tests {
         let mut rejected = SubagentProjection::default();
         assert!(rejected.project_summary(&mut state, link));
         assert_eq!(state.subagent_views[0].status, SubagentStatus::Failed);
+    }
+
+    fn append_agent_call(parent: &mut Session) {
+        parent.append_assistant_message(
+            Default::default(),
+            None,
+            vec![ContentBlock::ToolCall {
+                metadata: None,
+                invalid_arguments: None,
+                id: "agent-call".into(),
+                name: "Agent".into(),
+                args: serde_json::json!({"action": "create", "role": "probe"}),
+                provider_call_id: None,
+                provider_item_id: None,
+            }],
+            "local".into(),
+            phi_sdk::providers::ProviderApi::OpenAiCompletions,
+            "test".into(),
+            Usage::default(),
+            "tool_use".into(),
+        );
     }
 
     fn append_child_activity(child: &mut Session) {
@@ -1217,7 +1184,7 @@ mod tests {
     }
 
     #[test]
-    fn recovery_does_not_repeat_child_notifications() {
+    fn background_updates_and_recovery_preserve_notices() {
         let mut parent =
             crate::session::new("local", "test", 1_000, &std::env::current_dir().unwrap());
         let (mut link, _) = child_fixture(&parent);
@@ -1227,6 +1194,11 @@ mod tests {
         let mut state = UiState::default();
         projection.reset_for(&AgentInstanceId::new(parent.id.as_str()));
         projection.project_summary(&mut state, link.clone());
+        let revision = state.conversation.projection_revision;
+        link.alias = Some("renamed worker".into());
+        assert!(!projection.project_summary(&mut state, link.clone()));
+        assert_eq!(state.conversation.projection_revision, revision);
+        assert_eq!(state.subagent_views, [SubagentView::from(&link)]);
 
         for outcome in [
             SubagentOutcome::Running,
@@ -1273,8 +1245,10 @@ mod tests {
         let (link, mut child) = child_fixture(&parent);
         append_child_activity(&mut child);
         parent.children.push((&link).try_into().unwrap());
+        append_agent_call(&mut parent);
         let mut projection = SubagentProjection::default();
         let mut state = UiState::default();
+        state.rebuild_history(&parent);
         projection.reset_for(&AgentInstanceId::new(parent.id.as_str()));
         projection.selected = Some(link.child_agent_id.clone());
         projection.project_view(
@@ -1368,23 +1342,20 @@ mod tests {
             let (mut link, _) = child_fixture(&parent);
             link.mode = Some(mode);
             parent.children.push((&link).try_into().unwrap());
+            append_agent_call(&mut parent);
             let saved = serde_json::to_value(&parent).unwrap();
             let restored: Session = serde_json::from_value(saved).unwrap();
             let mut projection = SubagentProjection::default();
             let mut state = UiState::default();
+            state.rebuild_history(&restored);
             projection.restore_summaries(&mut state, &restored);
 
             assert_eq!(state.subagent_views[0].mode, Some(mode));
+            let blocks = &state.conversation.blocks;
+            assert_eq!(blocks.len(), 1);
             assert_eq!(
-                state.conversation.blocks.len(),
-                usize::from(mode == DelegationMode::Foreground)
-            );
-            assert!(
-                state
-                    .conversation
-                    .blocks
-                    .iter()
-                    .all(|block| block.agent_container)
+                blocks[0].block.title_suffix.is_empty(),
+                mode == DelegationMode::Background
             );
             projection.restore_summaries(&mut state, &restored);
             assert_eq!(projection.runs.len(), 1);
@@ -1392,44 +1363,47 @@ mod tests {
     }
 
     #[test]
-    fn historical_agent_restoration_precedes_resume_notice() {
+    fn restored_foreground_status_waits_for_matching_call() {
         let mut parent =
             crate::session::new("local", "test", 1_000, &std::env::current_dir().unwrap());
-        let (mut link, _) = child_fixture(&parent);
-        link.parent_tool_call_id = None;
-        parent.children.push((&link).try_into().unwrap());
+        let (link, _) = child_fixture(&parent);
+        let mut saved = link.clone();
+        saved.parent_tool_call_id = None;
+        parent.children.push((&saved).try_into().unwrap());
         let mut state = UiState::default();
         state.notify(NotifyKind::Info, "resumed session");
         let mut projection = SubagentProjection::default();
-        projection.restore_summaries(&mut state, &parent);
-        assert!(state.conversation.blocks[0].agent_container);
-        assert!(state.conversation.blocks[1].local_notification);
-        projection.restore_summaries(&mut state, &parent);
-        assert_eq!(state.conversation.blocks.len(), 2);
+        for _ in 0..2 {
+            projection.restore_summaries(&mut state, &parent);
+        }
+        assert_eq!(state.subagent_views[0].id, link.child_agent_id);
+        assert_eq!(state.conversation.blocks.len(), 1);
+        assert!(!projection.project_summary(&mut state, link.clone()));
+
+        let tool =
+            state
+                .conversation
+                .project_tool_call_started("agent-call", "Codemode", "{}", None);
+        state.notify(NotifyKind::Info, "later notice");
+        assert!(projection.project_summary(&mut state, link.clone()));
+        assert!(!projection.project_summary(&mut state, link));
+        let [notice, call, row, later_notice] = state.conversation.blocks.as_slice() else {
+            panic!("expected the status row between the call and later notice");
+        };
+        assert!(later_notice.local_notification);
+        assert!(notice.local_notification);
+        assert_eq!(call.id, tool);
+        assert!(call.block.title_suffix.is_empty());
+        assert_eq!(row.block.title, "[agent] probe");
+        assert_eq!(row.block.title_suffix[0].text(), " · running");
+        assert!(!row.block.is_collapsible());
     }
 
     #[test]
     fn canonical_reads_preserve_call_identity_and_reattach_without_consuming_history() {
         let mut parent =
             crate::session::new("local", "test", 1_000, &std::env::current_dir().unwrap());
-        parent.append_assistant_message(
-            Default::default(),
-            None,
-            vec![ContentBlock::ToolCall {
-                metadata: None,
-                invalid_arguments: None,
-                id: "agent-call".into(),
-                name: "Agent".into(),
-                args: serde_json::json!({"role": "probe"}),
-                provider_call_id: None,
-                provider_item_id: None,
-            }],
-            "local".into(),
-            phi_sdk::providers::ProviderApi::OpenAiCompletions,
-            "test".into(),
-            Usage::default(),
-            "tool_use".into(),
-        );
+        append_agent_call(&mut parent);
         let (mut link, mut child) = child_fixture(&parent);
         append_child_activity(&mut child);
         let before = serde_json::to_string(&child).unwrap();
@@ -1447,8 +1421,8 @@ mod tests {
             BlockStatus::Running
         );
         assert_eq!(
-            state.conversation.blocks[1].block.status,
-            BlockStatus::Running
+            state.conversation.blocks[0].block.title_suffix[2].text(),
+            " probe · running"
         );
         parent.append_entry(TranscriptEntryKind::Message {
             message: AgentMessage::ToolResult {
@@ -1468,18 +1442,13 @@ mod tests {
         link.alias = Some("security".into());
         assert!(first.project_summary(&mut state, link.clone()));
         assert_eq!(
-            state.conversation.blocks[1].block.title,
-            "[agent] security (probe)"
+            state.conversation.blocks[0].block.title_suffix[2].text(),
+            " security (probe) · running"
         );
         assert_eq!(state.subagent_views[0].alias.as_deref(), Some("security"));
         assert!(first.runs[0].detail.is_none());
-        assert_ne!(first.runs[0].block, Some(original_block));
-        assert_eq!(state.conversation.blocks[0].id, original_block);
-        assert_eq!(Some(state.conversation.blocks[1].id), first.runs[0].block);
-        assert_eq!(state.conversation.blocks.len(), 2);
-        assert!(
-            matches!(&state.conversation.blocks[1].block.body, phi_tui::BlockBody::Output(text) if text.is_empty())
-        );
+        assert_eq!(first.runs[0].block, Some(original_block));
+        assert_eq!(state.conversation.blocks.len(), 1);
         state.conversation.project_tool_result(
             original_block,
             r#"{"agentId":"child"}"#,
@@ -1487,12 +1456,12 @@ mod tests {
             None,
         );
         assert_eq!(
-            state.conversation.blocks[1].block.status,
-            BlockStatus::Running
+            state.conversation.blocks[0].block.status,
+            BlockStatus::Success
         );
         assert_eq!(
-            state.conversation.blocks[1].block.expansion,
-            phi_tui::BlockExpansion::Fixed
+            state.conversation.blocks[0].block.title_suffix[2].text(),
+            " security (probe) · running"
         );
         assert!(
             state.conversation.blocks[0]
@@ -1515,12 +1484,8 @@ mod tests {
         assert!(first.project_summary(&mut state, link.clone()));
         assert_eq!(first.active_subagent(), Some("child"));
         assert_eq!(
-            state.conversation.blocks[1].block.expansion,
-            phi_tui::BlockExpansion::Fixed
-        );
-        assert_eq!(
-            state.conversation.blocks[1].block.title,
-            "[agent] security (probe)"
+            state.conversation.blocks[0].block.title_suffix[2].text(),
+            " security (probe) · complete"
         );
         assert_eq!(state.subagent_views[0].status, SubagentStatus::Success);
         assert_eq!(state.editor.text(), "retained editor");
@@ -1547,14 +1512,14 @@ mod tests {
         parent.children.push((&link).try_into().unwrap());
         reattached.restore_summaries(&mut reattached_state, &parent);
         assert_eq!(reattached.runs[0].link.display_name(), "security (probe)");
-        assert_eq!(reattached_state.conversation.blocks.len(), 3);
+        assert_eq!(reattached_state.conversation.blocks.len(), 2);
         reattached.selected = Some("child".into());
         assert!(reattached.project_summary(&mut reattached_state, link));
         assert_eq!(reattached.runs.len(), 1);
         assert_eq!(reattached_state.subagent_views.len(), 1);
         assert_eq!(reattached_state.subagent_views[0].id, "child");
         assert_eq!(reattached.active_subagent(), Some("child"));
-        assert_eq!(reattached_state.conversation.blocks.len(), 3);
+        assert_eq!(reattached_state.conversation.blocks.len(), 2);
         assert_eq!(reattached_state.conversation.blocks[0].id, replayed_tool);
         assert_eq!(
             reattached_state.conversation.blocks[0]
@@ -1562,11 +1527,8 @@ mod tests {
                 .as_deref(),
             Some("agent-call")
         );
-        assert_eq!(
-            Some(reattached_state.conversation.blocks[1].id),
-            reattached.runs[0].block
-        );
-        assert_eq!(reattached_state.conversation.blocks[2].id, continuation);
+        assert_eq!(Some(replayed_tool), reattached.runs[0].block);
+        assert_eq!(reattached_state.conversation.blocks[1].id, continuation);
         assert_eq!(
             state
                 .conversation
@@ -1574,7 +1536,7 @@ mod tests {
                 .iter()
                 .filter(|block| block.agent_container || block.parent_id.is_some())
                 .count(),
-            1
+            0
         );
         assert_eq!(before, serde_json::to_string(&child).unwrap());
     }
@@ -2056,18 +2018,15 @@ mod tests {
             assert!(matches!((&restored.block.body, &tool.block.body),
                 (phi_tui::BlockBody::Output(restored), phi_tui::BlockBody::Output(live))
                     if **restored == **live));
+            let tool_id = tool.id;
             projection.settle(&attachment, &mut state).await.unwrap();
             if phase == PermissionPhase::InitialForeground {
                 assert_eq!(state.subagent_views[0].status, SubagentStatus::Running);
                 assert!(!child.instance().snapshot().pending_interactions.is_empty());
-                assert!(projection.runs[0].block.is_none());
-                assert!(
-                    state
-                        .conversation
-                        .blocks
-                        .iter()
-                        .all(|block| !block.agent_container && block.parent_id.is_none())
-                );
+                assert_eq!(projection.runs[0].block, Some(tool_id));
+                let tool = &state.conversation.blocks[state.conversation.block_positions[&tool_id]];
+                assert_eq!(tool.block.status, BlockStatus::Error);
+                assert_eq!(tool.block.title_suffix[2].text(), " probe · running");
             } else {
                 assert_eq!(state.subagent_views[0].status, SubagentStatus::Cancelled);
                 let container = projection.runs[0].block.unwrap();
@@ -2246,8 +2205,11 @@ mod tests {
         let mut state = UiState::default();
         state.editor.set_text("parent draft");
         state.conversation.blocks_expanded = Some(false);
+        let parent_block =
+            state
+                .conversation
+                .project_tool_call_started("agent-call", "Agent", "{}", None);
         manager.project_summary(&mut state, link.clone());
-        let parent_block = state.conversation.blocks[0].id;
         state.conversation.buffer_initialized = true;
         state.conversation.buffer_first_block = Some(parent_block);
         state.conversation.painted_history_revision = 12;
@@ -2296,7 +2258,7 @@ mod tests {
         };
         assert!(manager.project_view(&mut state, link.clone(), view(live.clone())));
         assert!(manager.runs[0].detail.is_none());
-        assert_eq!(state.conversation.blocks.len(), 1);
+        assert!(state.conversation.blocks.is_empty());
         assert!(!manager.project_view(&mut state, link.clone(), view(live.clone())));
         manager.selected = Some(link.child_agent_id.clone());
         assert!(manager.project_view(&mut state, link.clone(), view(live.clone())));
@@ -2323,7 +2285,7 @@ mod tests {
             started_at: None,
         });
         assert!(manager.project_view(&mut state, link.clone(), view(live)));
-        assert_eq!(state.conversation.blocks.len(), 1);
+        assert!(state.conversation.blocks.is_empty());
         append_child_activity(&mut child);
         link.outcome = SubagentOutcome::Finished {
             result: "done".into(),

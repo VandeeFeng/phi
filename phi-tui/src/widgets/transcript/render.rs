@@ -716,10 +716,9 @@ fn render_group(
         return render_output(entry, output, true, width, key_hint, row_budget);
     }
     let mut header = entry.clone();
-    header.title_suffix = Some(format!(
-        "{}{}",
-        entry.title_suffix.as_deref().unwrap_or_default(),
-        expansion_hint(false, key_hint)
+    header.title_suffix.push(StyledSegment::new(
+        expansion_hint(false, key_hint),
+        ThemeColor::Dim,
     ));
     let mut retained = TailBuffer::new(row_budget);
     retained.extend_title(render_output_header(&header, width, false));
@@ -867,12 +866,15 @@ fn render_output_header(entry: &TranscriptBlock, width: u16, expanded: bool) -> 
             .find_map(|(index, line)| line.rfind('…').map(|offset| (index, offset)))
             .expect("truncated input has an omission marker")
     });
-    let suffix = entry.title_suffix.as_deref();
-    let append_suffix = suffix.is_some_and(|suffix| {
-        title_lines.last().is_some_and(|line| {
-            display_width(line).saturating_add(display_width(suffix)) <= body_width
-        })
-    });
+    let suffix = match entry.title_suffix.as_slice() {
+        [] => std::borrow::Cow::Borrowed(""),
+        [segment] => std::borrow::Cow::Borrowed(segment.text()),
+        segments => std::borrow::Cow::Owned(segments.iter().map(StyledSegment::text).collect()),
+    };
+    let append_suffix = !suffix.is_empty()
+        && title_lines.last().is_some_and(|line| {
+            display_width(line).saturating_add(display_width(&suffix)) <= body_width
+        });
     let last_index = title_lines.len().saturating_sub(1);
     let mut lines = Vec::new();
 
@@ -915,10 +917,7 @@ fn render_output_header(entry: &TranscriptBlock, width: u16, expanded: bool) -> 
         ));
         segments.push(StyledSegment::new(&line[dim_end..], ThemeColor::Title));
         if append_suffix && index == last_index {
-            segments.push(StyledSegment::new(
-                suffix.unwrap_or_default(),
-                ThemeColor::Dim,
-            ));
+            segments.extend(entry.title_suffix.iter().cloned());
         }
         let title = StyledLine::rich_segments(segments);
         let rendered = if index == 0 {
@@ -928,12 +927,20 @@ fn render_output_header(entry: &TranscriptBlock, width: u16, expanded: bool) -> 
         };
         lines.push(rendered.fit(width));
     }
-    if let Some(suffix) = suffix.filter(|_| !append_suffix) {
+    if !append_suffix && !suffix.is_empty() {
         lines.extend(
-            wrap(suffix.trim_start(), body_width)
+            wrap_head_slices(suffix.trim_start(), body_width, usize::MAX)
+                .0
                 .into_iter()
                 .map(|line| {
-                    StyledLine::new(line, ThemeColor::Dim)
+                    let mut offset = 0;
+                    let segments = entry.title_suffix.iter().filter_map(|segment| {
+                        let end = offset + segment.text().len();
+                        let region = region_in_line(&suffix, line, &(offset..end));
+                        offset = end;
+                        region.map(|range| segment.clone().with_text(&line[range]))
+                    });
+                    StyledLine::rich_segments(segments)
                         .prepend_segment(indent.as_str(), ThemeColor::Title)
                         .fit(width)
                 }),
@@ -1091,12 +1098,47 @@ mod tests {
     }
 
     #[test]
+    fn styled_suffix_keeps_colors_when_wrapped() {
+        let mut entry = TranscriptBlock::output("Tool");
+        entry.input = Some("[long input]".into());
+        entry.title_suffix = vec![
+            StyledSegment::new(" · ", ThemeColor::Dim),
+            StyledSegment::new("[]", ThemeColor::Warning),
+            StyledSegment::new(" 工作 · running", ThemeColor::Dim),
+        ];
+
+        for width in [12, 80] {
+            let rows = render_output_header(&entry, width, true);
+            let segments = rows.iter().flat_map(|row| &row.segments);
+            assert_eq!(
+                segments
+                    .clone()
+                    .filter(|segment| segment.color() == ThemeColor::Warning)
+                    .map(StyledSegment::text)
+                    .collect::<String>(),
+                "[]"
+            );
+            assert!(segments.clone().any(
+                |segment| segment.color() == ThemeColor::Dim && segment.text().contains("工作")
+            ));
+            assert!(
+                rows.iter()
+                    .all(|row| display_width(&row.text) == usize::from(width))
+            );
+            assert_eq!(rows.len() == 1, width == 80);
+        }
+    }
+
+    #[test]
     fn split_input_preserves_layout_and_survives_result_changes() {
         let mut entry = TranscriptBlock::output("Tool");
         entry.input = Some("  first\n第二行 long input".into());
         let header = render_output_header(&entry, 16, true);
         let mut legacy = TranscriptBlock::output("Tool   first\n第二行 long input");
-        for suffix in [None, Some(" (timeout 20s)".to_string())] {
+        for suffix in [
+            Vec::new(),
+            vec![StyledSegment::new(" (timeout 20s)", ThemeColor::Dim)],
+        ] {
             let mut split = entry.clone();
             split.title_suffix = suffix.clone();
             legacy.title_suffix = suffix;
@@ -1335,7 +1377,7 @@ mod tests {
         let user = TranscriptBlock::text("user");
         let thinking = TranscriptBlock {
             title: String::new(),
-            title_suffix: None,
+            title_suffix: Vec::new(),
             input: None,
             input_region: None,
             body: BlockBody::Thinking("reasoning".into()),

@@ -6,7 +6,7 @@ use phi_sdk::tools::{
 };
 use phi_tui::{
     BlockBody, BlockExpansion, BlockRole, BlockStatus, BlockText, DiffView, ImageBlock, NotifyKind,
-    NotifyMessage, OutputPreview, StyledLine, ThemeColor, TranscriptBlock,
+    NotifyMessage, OutputPreview, StyledLine, StyledSegment, ThemeColor, TranscriptBlock,
 };
 
 use super::conversation::{
@@ -14,12 +14,20 @@ use super::conversation::{
     ToolTimer, UiBlock,
 };
 use super::format::{
-    bash_execution_label, codemode_output_body, format_default_tool_display, format_tool_input,
-    tool_diff_view, tool_path_range,
+    bash_execution_label, codemode_output_body, format_agent_title, format_default_tool_display,
+    format_tool_input, subagent_status_marker, tool_diff_view, tool_path_range,
 };
+
+use crate::interactive::state::SubagentStatus;
 
 const TOOL_BODY_INDENT: &str = "   ";
 const BYTES_PER_KILOBYTE: f64 = 1024.0;
+
+fn dim_suffix(text: Option<&str>) -> Vec<StyledSegment> {
+    text.into_iter()
+        .map(|text| StyledSegment::new(text, ThemeColor::Dim))
+        .collect()
+}
 
 fn bash_output_notice(details: &ToolOutputDetails) -> Option<String> {
     let byte_warning = |retained_lines: usize, limit: usize| {
@@ -339,7 +347,7 @@ impl ConversationView {
             role,
             TranscriptBlock {
                 title: title.into(),
-                title_suffix: None,
+                title_suffix: Vec::new(),
                 input: None,
                 input_region: None,
                 body: BlockBody::Prompt(text.into()),
@@ -379,7 +387,7 @@ impl ConversationView {
             BlockRole::Event,
             TranscriptBlock {
                 title: String::new(),
-                title_suffix: None,
+                title_suffix: Vec::new(),
                 input: None,
                 input_region: None,
                 body,
@@ -422,7 +430,7 @@ impl ConversationView {
             BlockRole::Event,
             TranscriptBlock {
                 title: String::new(),
-                title_suffix: None,
+                title_suffix: Vec::new(),
                 input: None,
                 input_region: None,
                 body: BlockBody::Thinking(text.into()),
@@ -446,7 +454,7 @@ impl ConversationView {
             BlockRole::Event,
             TranscriptBlock {
                 title: title.into(),
-                title_suffix: None,
+                title_suffix: Vec::new(),
                 input: None,
                 input_region: None,
                 body: BlockBody::Output(BlockText::from(output.into())),
@@ -460,94 +468,110 @@ impl ConversationView {
         )
     }
 
-    pub(in crate::interactive) fn project_subagent_status_row(
+    pub(in crate::interactive) fn subagent_status_target(
         &mut self,
         call_id: Option<&str>,
-        title: String,
-    ) -> BlockId {
-        let id = self.push_agent_result_block(title, "", BlockStatus::Running);
+        name: &str,
+    ) -> Option<BlockId> {
+        let call_id = call_id?;
+        let position = self.blocks.iter().position(|block| {
+            block.parent_id.is_none() && block.tool_call_id.as_deref() == Some(call_id)
+        })?;
+        let parent = self.blocks[position].id;
+        if self.is_agent_tool(parent) {
+            return Some(parent);
+        }
+        let id = self.push_agent_result_block(format_agent_title(name), "", BlockStatus::Running);
         if let Some(block) = self.touch_block(id) {
             block.agent_container = true;
             block.block.set_expansion(BlockExpansion::Fixed);
         }
-        self.place_subagent_status_row(call_id);
-        id
+        let row = self.blocks.pop().expect("status row was just appended");
+        let mut insertion = position + 1;
+        while self
+            .blocks
+            .get(insertion)
+            .is_some_and(|block| block.agent_container || block.parent_id.is_some())
+        {
+            insertion += 1;
+        }
+        self.blocks.insert(insertion, row);
+        self.reindex_blocks();
+        Some(id)
+    }
+
+    pub(in crate::interactive) fn is_agent_tool(&self, id: BlockId) -> bool {
+        self.tool_block_meta
+            .get(&id)
+            .is_some_and(|meta| meta.name.eq_ignore_ascii_case("Agent"))
     }
 
     pub(in crate::interactive) fn restore_subagent_position(&mut self, id: BlockId) {
-        let Some(notice) = self
-            .blocks
+        let Some(&position) = self.block_positions.get(&id) else {
+            return;
+        };
+        if !self.blocks[position].agent_container {
+            return;
+        }
+        if let Some(notice) = self.blocks[..position]
             .iter()
             .position(|block| block.local_notification)
-        else {
-            return;
-        };
-        let Some(position) = self.blocks.iter().position(|block| block.id == id) else {
-            return;
-        };
-        if position > notice {
+        {
             let block = self.blocks.remove(position);
             self.blocks.insert(notice, block);
             self.reindex_blocks();
         }
     }
 
-    fn place_subagent_status_row(&mut self, call_id: Option<&str>) {
-        let position = call_id.and_then(|id| {
-            self.blocks.iter().position(|block| {
-                block.tool_call_id.as_deref() == Some(id) && block.parent_id.is_none()
-            })
-        });
-        if let Some(position) = position {
-            let block = self
-                .blocks
-                .pop()
-                .expect("subagent status row was just appended");
-            let mut insertion = position + 1;
-            while self
-                .blocks
-                .get(insertion)
-                .is_some_and(|block| block.agent_container || block.parent_id.is_some())
-            {
-                insertion += 1;
-            }
-            self.blocks.insert(insertion, block);
-            self.reindex_blocks();
-        }
-    }
-
-    pub(in crate::interactive) fn remove_subagent_status_row(&mut self, id: BlockId) {
-        self.blocks.retain(|block| {
-            let retained = block.id != id;
-            if !retained && self.focused_block == Some(block.id) {
-                self.focused_block = None;
-            }
-            retained
-        });
-        self.reindex_blocks();
-        self.projection_revision = self.projection_revision.saturating_add(1);
-    }
-
     pub(in crate::interactive) fn project_subagent_status(
         &mut self,
         parent: BlockId,
-        title: impl Into<String>,
-        label: &str,
-        status: BlockStatus,
+        name: &str,
+        status: SubagentStatus,
     ) {
-        let title = title.into();
-        let suffix = format!(" · {label}");
-        if self.block(parent).is_some_and(|block| {
-            block.block.title == title
-                && block.block.status == status
-                && block.block.title_suffix.as_deref() == Some(suffix.as_str())
-        }) {
+        let Some(current) = self.block(parent) else {
+            return;
+        };
+        let (label, block_status) = match status {
+            SubagentStatus::Running => ("running", BlockStatus::Running),
+            SubagentStatus::Success => ("complete", BlockStatus::Success),
+            SubagentStatus::Failed => ("failed", BlockStatus::Error),
+            SubagentStatus::Cancelled => ("cancelled", BlockStatus::Error),
+            SubagentStatus::Interrupted => ("interrupted", BlockStatus::Error),
+        };
+        let (suffix, row_title) = if self.is_agent_tool(parent) {
+            let (marker, color) = subagent_status_marker(status);
+            let mut suffix = dim_suffix(
+                self.tool_block_meta[&parent]
+                    .display
+                    .title_suffix
+                    .as_deref(),
+            );
+            suffix.extend([
+                StyledSegment::new(" · ", ThemeColor::Dim),
+                StyledSegment::new(marker, color),
+                StyledSegment::new(format!(" {name} · {label}"), ThemeColor::Dim),
+            ]);
+            (suffix, None)
+        } else {
+            (
+                vec![StyledSegment::new(format!(" · {label}"), ThemeColor::Dim)],
+                Some(format_agent_title(name)),
+            )
+        };
+        if current.block.title_suffix == suffix
+            && row_title.as_ref().is_none_or(|title| {
+                current.block.title == *title && current.block.status == block_status
+            })
+        {
             return;
         }
         if let Some(block) = self.touch_block(parent) {
-            block.block.set_title(title.into());
-            block.block.set_title_suffix(Some(suffix));
-            block.block.set_status(status);
+            if let Some(title) = row_title {
+                block.block.set_title(title);
+                block.block.set_status(block_status);
+            }
+            block.block.set_title_suffix(suffix);
         }
     }
 
@@ -615,7 +639,7 @@ impl ConversationView {
             input,
             path_range,
         } = self.resolve_tool_header(&name, &args, display);
-        let title_suffix = display.title_suffix.clone();
+        let title_suffix = dim_suffix(display.title_suffix.as_deref());
         let is_bash = name.eq_ignore_ascii_case("bash");
         let view = ToolBlockMeta {
             name: name.clone(),
@@ -705,10 +729,18 @@ impl ConversationView {
         }) {
             return;
         }
+        let mut suffix = dim_suffix(display.title_suffix.as_deref());
+        if self.is_agent_tool(id)
+            && let Some(block) = self.block(id)
+        {
+            let base_segments =
+                usize::from(self.tool_block_meta[&id].display.title_suffix.is_some());
+            suffix.extend(block.block.title_suffix.iter().skip(base_segments).cloned());
+        }
         if let Some(block) = self.touch_block(id) {
             block.block.set_title(title);
             block.block.set_input_region(input, path_range);
-            block.block.set_title_suffix(display.title_suffix.clone());
+            block.block.set_title_suffix(suffix);
         }
         if let Some(meta) = self.tool_block_meta.get_mut(&id) {
             meta.args = args.to_owned();
@@ -769,7 +801,9 @@ impl ConversationView {
                 meta.display.title_suffix.as_deref().unwrap_or_default()
             );
             if let Some(block) = self.touch_block(block_id) {
-                block.block.set_title_suffix(Some(suffix));
+                block
+                    .block
+                    .set_title_suffix(vec![StyledSegment::new(suffix, ThemeColor::Dim)]);
             }
         }
         let status = if is_error {
@@ -1632,7 +1666,13 @@ mod tests {
             state.project_tool_result(history, &receipt, false, details);
             for id in [live, history] {
                 assert_eq!(
-                    state.block(id).unwrap().block.title_suffix.as_deref(),
+                    state
+                        .block(id)
+                        .unwrap()
+                        .block
+                        .title_suffix
+                        .first()
+                        .map(StyledSegment::text),
                     Some(expected)
                 );
             }
@@ -1669,12 +1709,30 @@ mod tests {
                 let block = &state.block(live).unwrap().block;
                 assert_eq!(block.title, title.unwrap_or("Bash"));
                 assert_eq!(block.input.as_deref(), expected_input);
-                assert_eq!(block.title_suffix.as_deref(), suffix);
+                assert_eq!(block.title_suffix.first().map(StyledSegment::text), suffix);
                 assert_eq!(block.status, status);
                 assert_eq!(block.output_preview, OutputPreview::Tail);
                 assert!(matches!(&block.body, BlockBody::Output(text) if text == expected_output));
             }
         }
+    }
+
+    #[test]
+    fn agent_header_refresh_preserves_child_status_suffix() {
+        let mut view = ConversationView::default();
+        let display = |suffix: &str| ToolDisplay {
+            title_suffix: Some(suffix.into()),
+            ..ToolDisplay::default()
+        };
+        let tool = view.project_tool_call_started("agent-call", "Agent", "{}", display(" old"));
+        view.project_subagent_status(tool, "probe", SubagentStatus::Running);
+        view.restore_tool_header(tool, "Agent", "{}", Some(&display(" new")));
+        let suffix = &view.block(tool).unwrap().block.title_suffix;
+        assert_eq!(
+            suffix.iter().map(StyledSegment::text).collect::<String>(),
+            " new · [-] probe · running"
+        );
+        assert_eq!(suffix[2].color(), ThemeColor::Warning);
     }
 
     #[test]
@@ -1731,7 +1789,12 @@ mod tests {
                 project_live_tool(&mut view, "Bash", r#"{"command":"sleep 1","timeout":20}"#);
             let read = project_live_tool(&mut view, "Read", r#"{"path":"README.md"}"#);
             assert_eq!(
-                view.block(bash).unwrap().block.title_suffix.as_deref(),
+                view.block(bash)
+                    .unwrap()
+                    .block
+                    .title_suffix
+                    .first()
+                    .map(StyledSegment::text),
                 Some(" (timeout 20s)")
             );
             assert!(view.block(bash).unwrap().block.footer.is_none());
