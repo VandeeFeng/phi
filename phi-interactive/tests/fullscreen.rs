@@ -29,19 +29,13 @@ fn transcript_viewer_opens_expanded_rows_in_visual_or_editor() {
 }
 
 #[test]
-fn transcript_viewer_is_opt_in_and_switches_modes_in_process() {
+fn runtime_mode_switch_preserves_history_and_restores_the_shell() {
     run_transcript_viewer("modes");
 }
 
 #[test]
-fn transcript_viewer_starts_in_configured_fullscreen() {
+fn configured_fullscreen_can_return_to_classic_without_persisting() {
     run_transcript_viewer("startup-fullscreen");
-}
-
-#[test]
-fn tui_mode_switch_hands_the_terminal_back_to_the_shell() {
-    run_transcript_viewer("exit-fullscreen");
-    run_transcript_viewer("exit-classic");
 }
 
 #[test]
@@ -64,7 +58,7 @@ fn run_transcript_viewer(scenario: &str) {
         "permission": {"bash": "ask", "tools": {"agent": "allow", "write": "allow"}},
         "extensions": ["!*.lua"], "hooks": {"trust": [format!("-{}", root.path().display())]}
     });
-    if matches!(scenario, "startup-fullscreen" | "exit-classic") {
+    if scenario == "startup-fullscreen" {
         settings["tuiMode"] = serde_json::json!("fullscreen");
     }
     let settings_path = config.join("settings.json");
@@ -286,42 +280,40 @@ def quit_ui():
 
 try:
     startup = wait_for(lambda data: b'\x1b[?2004h' in data and end in data)
-    if scenario == 'exit-fullscreen':
+    if scenario == 'startup-fullscreen':
+        assert screen_switch.findall(startup) == [enter_alt] and capture_drag in startup, startup
+        update(b'/tui\r', lambda rows: contains(rows, b'TUI: fullscreen'))
+        offset = len(output)
+        send(b'/tui classic\r')
+        resumed = wait_for(lambda data: leave_alt in data and end in data.split(leave_alt, 1)[1], offset)
+        assert screen_switch.findall(resumed) == [leave_alt] and release_drag in resumed, resumed
+        offset = len(output)
+        send(b'/tui\r')
+        wait_classic(b'TUI: classic', offset)
+        exited = quit_ui()
+        assert not screen_switch.search(exited) and b'\r\n' in exited, exited
+        sys.exit(0)
+    assert not screen_switch.search(startup) and capture_drag not in startup, startup
+    if scenario == 'modes':
+        offset = len(output)
+        send(b'/tui\r')
+        wait_classic(b'TUI: classic', offset)
         offset = len(output)
         send(b'\x1b[200~/tui fullscreen\x1b[201~')
         wait_classic(b'/tui fullscreen', offset)
         offset = len(output)
         send(b'\r')
-        parked = wait_view(bool, offset).split(enter_alt, 1)[0]
-        assert b'\x1b[2K' in parked and b'\x1b[3J' not in parked, parked
-        assert b'/tui fullscreen' not in csi.sub(b'', parked), parked
-        exited = quit_ui()
-        assert screen_switch.findall(exited) == [leave_alt], exited
-        assert b'\x1b[2K' not in exited.split(leave_alt, 1)[1], exited
-        sys.exit(0)
-    if scenario == 'exit-classic':
-        assert screen_switch.findall(startup) == [enter_alt], startup
-        offset = len(output)
-        send(b'/tui classic\r')
-        resumed = wait_for(lambda data: leave_alt in data and end in data.split(leave_alt, 1)[1], offset)
-        assert screen_switch.findall(resumed) == [leave_alt], resumed
-        exited = quit_ui()
-        assert not screen_switch.search(exited) and b'\r\n' in exited, exited
-        sys.exit(0)
-    if scenario == 'startup-fullscreen':
-        assert screen_switch.findall(startup) == [enter_alt] and capture_drag in startup, startup
     else:
-        assert not screen_switch.search(startup) and capture_drag not in startup, startup
-        if scenario == 'modes':
-            offset = len(output)
-            send(b'/tui\r')
-            wait_classic(b'TUI: classic', offset)
         offset = len(output)
         send(b'/tui fullscreen\r')
-        entered = wait_view(bool, offset)
-        assert screen_switch.findall(entered) == [enter_alt], entered
+    entered = wait_view(bool, offset)
+    assert screen_switch.findall(entered) == [enter_alt], entered
+    if scenario == 'modes':
+        parked = entered.split(enter_alt, 1)[0]
+        assert b'\x1b[2K' in parked and b'\x1b[3J' not in parked, parked
+        assert b'/tui fullscreen' not in csi.sub(b'', parked), parked
     prompt = b'\n'.join([b'viewer-first-prompt'] + [f'input {i}'.encode() for i in range(6)] + [b'last-hidden-row'])
-    if scenario in ('modes', 'startup-fullscreen'):
+    if scenario == 'modes':
         update(b'/tui\r', lambda rows: contains(rows, b'TUI: fullscreen'))
         offset = len(output)
         send(b'/tui classic\r')
@@ -342,7 +334,11 @@ try:
         assert screen_switch.findall(restored) == [enter_alt], restored
         update(b'/tui\r', lambda rows: contains(rows, b'TUI: fullscreen'))
         open_transcript()
-        update(b'q', lambda rows: not contains(rows, transcript_bar))
+        # A reply can paint before the turn ends; Ctrl+C would cancel it instead of quitting.
+        update(b'q', lambda rows: not contains(rows, transcript_bar) and not contains(rows, b'Cooking'))
+        exited = quit_ui()
+        assert screen_switch.findall(exited) == [leave_alt], exited
+        assert b'\x1b[2K' not in exited.split(leave_alt, 1)[1], exited
     else:
         submit(prompt)
         wait_for(lambda _: entered_provider.is_set())

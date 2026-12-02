@@ -148,7 +148,19 @@ Replacement purges all native scrollback to prevent stale or duplicate rows. Fir
 
 Long text-only replacements first flush the current viewport/editor/footer as a synchronized preview. Renderer then inserts retained history through a top two-row scrolling region, restores the borrowed rows and cursor, and returns pending/completed progress after each flushed batch. Batches are bounded by rows and encoded bytes. Compatible editor/viewport updates reuse the continuation; changed geometry or an incompatible emitted prefix restarts replacement. Images, insufficient geometry and oversized atomic output retain synchronous fallback; clipped image continuation rows stay blank until full replay.
 
+On direct Ghostty connections (without tmux), Classic replacements that would emit OSC 8 use synchronous replay without the two-row scrolling region. Ghostty 1.3.1 reproduced row corruption with OSC 8 in captured region replay; links remain enabled. Link-free replacements can still use cooperative replay with footer and status rows.
+
 TuiRuntime tracks pending painting; the application services ready terminal input before continuing another batch and yields between batches. A preview or intermediate flush does not acknowledge history: the final successful flush commits the renderer snapshot, after which the matching application paint receipt acknowledges revision/boundary and permits retirement. Output failure discards partial continuation and retains replacement intent for recovery. Unchanged completed frames must not replace again. Exact guards, batch limits and recovery behavior are in [Renderer and regressions](../../phi-tui/src/render/renderer.rs).
+
+### Bash output: tabs and stale viewport rows
+
+A long-standing Classic rendering bug left stale Task/Workflow status and session footer rows between lines of completed Bash output. Bypassing the two-row replay region did not fix it. Short and long `seq` outputs did not reproduce it. The captured Bash output did: the five visible `git diff --numstat` rows each contained two literal tabs, as in `9\t10\tphi-interactive/src/commands.rs`. Replacing only the tabs with spaces in the same capture made it render correctly, without changing its line or byte count. The original capture also rendered correctly on Ghostty after the fix.
+
+Phi counted a tab as one column when wrapping and padding tool output. On the terminal, a literal tab moves the cursor to the next tab stop; its width depends on the current column, including the tool-output indent. When the terminal advanced farther than the layout expected, trailing padding could cross the right margin and trigger an extra physical line or scroll. The differential painter still addressed rows using the original layout, so it could miss the old status/footer rows when overwriting the viewport. The issue was a mismatch in row geometry, not status/footer content entering the transcript model.
+
+[`render_output`](../../phi-tui/src/widgets/transcript/render.rs#L601) replaces each tab with four spaces **before** wrapping, choosing collapsed preview rows, or padding styled rows. This gives layout and paint the same column widths without depending on terminal tab stops. Replacing tabs only at paint time would still leave the row count and padding wrong. The change is display-only: raw tool output stays intact, and tab-free output is borrowed without copying. The regression compares rendered rows and omitted-row counts against space-expanded input at narrow and wide widths, both collapsed and expanded.
+
+This bug is separate from the Ghostty OSC 8 replay corruption. Footer and status do not require a bypass; the workaround remains only for replacements that would emit OSC 8.
 
 ### Latency evidence and limits
 

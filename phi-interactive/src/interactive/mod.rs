@@ -39,6 +39,7 @@ pub(crate) use memory::{MemoryAdministration, MemoryNotice, RewindAnnotations, T
 pub(crate) use state::PickerState as UiPickerState;
 
 use crate::commands::{CommandRegistry, TuiCommand};
+use crate::config::TuiMode;
 #[cfg(test)]
 use crate::runtime::selection::SessionSelection;
 #[cfg(test)]
@@ -79,6 +80,45 @@ fn session_terminal_title(session: &Session) -> String {
     } else {
         format!("{PHI_TITLE} - {} - {directory_name}", session.name)
     }
+}
+
+fn set_tui_mode(
+    mode: TuiMode,
+    fullscreen: &mut Option<FullscreenView>,
+    runtime: &mut phi_tui::TuiRuntime<UiAction>,
+    terminal: &mut TerminalGuard,
+    renderer: &mut TuiRenderer,
+) -> anyhow::Result<()> {
+    match mode {
+        TuiMode::Fullscreen if fullscreen.is_none() => {
+            runtime.enter_alternate_screen(terminal, renderer)?;
+            *fullscreen = Some(FullscreenView::default());
+        }
+        TuiMode::Classic if fullscreen.is_some() => {
+            runtime.leave_alternate_screen(terminal)?;
+            *fullscreen = None;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn fullscreen_modal_active(state: &UiState) -> bool {
+    state.interaction.is_some() || state.active_overlay.is_some() || state.bash_selector.is_some()
+}
+
+fn transcript_back_key(event: &RuntimeEvent) -> bool {
+    matches!(
+        event,
+        RuntimeEvent::Key(KeyInput::Esc | KeyInput::Char('q') | KeyInput::Ctrl('c'))
+    )
+}
+
+fn reset_primary_paint(state: &mut UiState, renderer: &mut TuiRenderer) {
+    // Output outside the renderer can move the primary cursor.
+    *renderer = TuiRenderer::default();
+    state.painted_conversation = None;
+    state.pending_paint = None;
 }
 
 enum InputBarrier {
@@ -258,15 +298,14 @@ async fn run(
     let mut terminal_title = session_terminal_title(session);
     let mut terminal_guard = TerminalGuard::enter()?;
     terminal_guard.set_title(&terminal_title)?;
-    let mut fullscreen = match components.startup_tui_mode {
-        crate::config::TuiMode::Classic => None,
-        crate::config::TuiMode::Fullscreen => {
-            state
-                .runtime
-                .enter_alternate_screen(&mut terminal_guard, &mut renderer)?;
-            Some(FullscreenView::default())
-        }
-    };
+    let mut fullscreen = None;
+    set_tui_mode(
+        components.startup_tui_mode,
+        &mut fullscreen,
+        &mut state.runtime,
+        &mut terminal_guard,
+        &mut renderer,
+    )?;
     let mut terminal_events = EventStream::new();
     let mut reading_scrollback = false;
     let mut clipboard = clipboard::ClipboardReader::default();
@@ -524,12 +563,7 @@ async fn run(
                 RoundInput::Terminal(event) => {
                     state.runtime.accept_event(&event);
                     if reading_scrollback {
-                        if matches!(
-                            event,
-                            RuntimeEvent::Key(
-                                KeyInput::Esc | KeyInput::Char('q') | KeyInput::Ctrl('c')
-                            )
-                        ) {
+                        if transcript_back_key(&event) {
                             state
                                 .runtime
                                 .enter_alternate_screen(&mut terminal_guard, &mut renderer)?;
@@ -547,9 +581,7 @@ async fn run(
                         }
 
                         let transcript = view.is_transcript();
-                        let chat_controls = state.interaction.is_none()
-                            && state.active_overlay.is_none()
-                            && state.bash_selector.is_none()
+                        let chat_controls = !fullscreen_modal_active(&state)
                             && (subagents.active_subagent().is_some()
                                 || matches!(
                                     state.runtime.input_context(),
@@ -596,36 +628,30 @@ async fn run(
                             break 'input;
                         } else if transcript {
                             match event {
-                                RuntimeEvent::Key(
-                                    KeyInput::Esc | KeyInput::Ctrl('o' | 'c') | KeyInput::Char('q'),
-                                ) => {
+                                _ if transcript_back_key(&event)
+                                    || matches!(event, RuntimeEvent::Key(KeyInput::Ctrl('o'))) =>
+                                {
                                     view.close_transcript();
                                     needs_render = true;
                                 }
-                                RuntimeEvent::Key(KeyInput::Char('[')) => {
+                                RuntimeEvent::Key(KeyInput::Char(key @ ('[' | 'v'))) => {
                                     let lines = render::export_transcript(
                                         view,
                                         &mut subagents,
                                         &mut state,
                                         session,
                                     )?;
-                                    state.runtime.leave_alternate_screen(&mut terminal_guard)?;
-                                    terminal_guard
-                                        .write_scrollback(&lines, &phi_tui::Theme::default())?;
-                                    reading_scrollback = true;
-                                    // The export changed the primary cursor and scrollback.
-                                    renderer = TuiRenderer::default();
-                                    state.painted_conversation = None;
-                                    state.pending_paint = None;
-                                }
-                                RuntimeEvent::Key(KeyInput::Char('v')) => {
-                                    let lines = render::export_transcript(
-                                        view,
-                                        &mut subagents,
-                                        &mut state,
-                                        session,
-                                    )?;
-                                    editor_target = Some(EditorTarget::Transcript(lines));
+                                    if key == 'v' {
+                                        editor_target = Some(EditorTarget::Transcript(lines));
+                                    } else {
+                                        state
+                                            .runtime
+                                            .leave_alternate_screen(&mut terminal_guard)?;
+                                        terminal_guard
+                                            .write_scrollback(&lines, &phi_tui::Theme::default())?;
+                                        reading_scrollback = true;
+                                        reset_primary_paint(&mut state, &mut renderer);
+                                    }
                                 }
                                 _ => {
                                     let mut target = subagents.render_target(&mut state, session);
@@ -666,9 +692,7 @@ async fn run(
                                 }
                             };
                             terminal_guard.resume()?;
-                            renderer = TuiRenderer::default();
-                            state.painted_conversation = None;
-                            state.pending_paint = None;
+                            reset_primary_paint(&mut state, &mut renderer);
                             state
                                 .runtime
                                 .enter_alternate_screen(&mut terminal_guard, &mut renderer)?;
@@ -1012,18 +1036,13 @@ async fn run(
                                         "TUI: classic"
                                     },
                                 ),
-                                TuiCommand::Fullscreen if fullscreen.is_none() => {
-                                    state.runtime.enter_alternate_screen(
-                                        &mut terminal_guard,
-                                        &mut renderer,
-                                    )?;
-                                    fullscreen = Some(FullscreenView::default());
-                                }
-                                TuiCommand::Classic if fullscreen.is_some() => {
-                                    state.runtime.leave_alternate_screen(&mut terminal_guard)?;
-                                    fullscreen = None;
-                                }
-                                _ => {}
+                                TuiCommand::Set(mode) => set_tui_mode(
+                                    mode,
+                                    &mut fullscreen,
+                                    &mut state.runtime,
+                                    &mut terminal_guard,
+                                    &mut renderer,
+                                )?,
                             }
                         }
                         if session.id != previous_session_id {

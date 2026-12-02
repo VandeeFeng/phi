@@ -39,10 +39,7 @@ pub(super) fn render_fullscreen(
     state: &mut UiState,
     session: &Session,
 ) -> anyhow::Result<()> {
-    if state.interaction.is_some()
-        || state.active_overlay.is_some()
-        || state.bash_selector.is_some()
-    {
+    if super::fullscreen_modal_active(state) {
         view.mouse(None);
     }
     let area = state.runtime.render_area()?;

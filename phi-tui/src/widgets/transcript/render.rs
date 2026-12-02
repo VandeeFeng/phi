@@ -1,4 +1,4 @@
-use std::{collections::VecDeque, ops::Range};
+use std::{borrow::Cow, collections::VecDeque, ops::Range};
 
 use crate::render::{HistoryMeasure, render_markdown_tail};
 use crate::text::{display_width, wrap, wrap_head, wrap_head_slices, wrap_tail};
@@ -620,6 +620,13 @@ fn render_output(
         );
         return retained.finish();
     }
+    // Expand tabs before wrapping and padding: terminal tab stops can make a
+    // fitted row wrap again, shifting the viewport and exposing stale rows.
+    let output = if output.contains('\t') {
+        Cow::Owned(output.replace('\t', "    "))
+    } else {
+        Cow::Borrowed(output)
+    };
     let prefix = output_prefix();
     let continuation = " ".repeat(display_width(&prefix));
     let content_width = (width as usize)
@@ -628,7 +635,7 @@ fn render_output(
     let sections = matches!(entry.body, BlockBody::OutputSections(_));
     let tail_preview = !sections && entry.output_preview == OutputPreview::Tail;
     let (rows, total_rows) = if expanded {
-        wrap_tail(output, content_width, row_budget.max(1))
+        wrap_tail(&output, content_width, row_budget.max(1))
     } else if sections {
         (
             Vec::new(),
@@ -638,9 +645,9 @@ fn render_output(
                 .count(),
         )
     } else if tail_preview {
-        wrap_tail(output, content_width, OUTPUT_COLLAPSE_ROWS)
+        wrap_tail(&output, content_width, OUTPUT_COLLAPSE_ROWS)
     } else {
-        let (rows, total) = wrap_head(output, content_width, OUTPUT_COLLAPSE_ROWS - 1);
+        let (rows, total) = wrap_head(&output, content_width, OUTPUT_COLLAPSE_ROWS - 1);
         if total > rows.len() {
             (Vec::new(), total)
         } else {
@@ -1250,6 +1257,23 @@ mod tests {
                         .contains(&format!("+{hidden} lines"))
                 );
                 assert_eq!(preview, &result_rows[expected - 5..]);
+            }
+        }
+    }
+
+    #[test]
+    fn tool_output_expands_tabs_before_wrapping() {
+        let mut entry = TranscriptBlock::output("Bash");
+        entry.output_preview = OutputPreview::Tail;
+        let output = "line\n".repeat(6) + "9\t10\tphi-interactive/src/commands.rs";
+        let expanded_tabs = output.replace('\t', "    ");
+        for width in [24, 80] {
+            for expanded in [false, true] {
+                let actual = render_output(&entry, &output, expanded, width, None, usize::MAX);
+                let expected =
+                    render_output(&entry, &expanded_tabs, expanded, width, None, usize::MAX);
+                assert_eq!(actual.lines, expected.lines);
+                assert_eq!(actual.omitted_rows, expected.omitted_rows);
             }
         }
     }

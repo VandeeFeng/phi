@@ -1,4 +1,4 @@
-use crate::config::Settings;
+use crate::config::{Settings, TuiMode};
 use anyhow::Error as CommandError;
 use phi_sdk::extension::{CommandTarget, RegisteredCommand};
 
@@ -54,8 +54,7 @@ pub(crate) enum ModelCommand {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TuiCommand {
     Query,
-    Fullscreen,
-    Classic,
+    Set(TuiMode),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -210,9 +209,9 @@ pub(crate) fn is_builtin_command(name: &str) -> bool {
 
 const MODEL_UPDATE: &str = "update";
 const TUI_USAGE: &str = "[fullscreen | classic]";
-const TUI_MODES: &[(&str, Option<&str>, TuiCommand)] = &[
-    ("fullscreen", None, TuiCommand::Fullscreen),
-    ("classic", Some("default"), TuiCommand::Classic),
+const TUI_MODES: &[(&str, Option<&str>, TuiMode)] = &[
+    ("fullscreen", None, TuiMode::Fullscreen),
+    ("classic", Some("default"), TuiMode::Classic),
 ];
 const WORKFLOW: &str = "workflow";
 const LOGIN_PROVIDERS: &[(&str, Option<&str>)] =
@@ -490,7 +489,7 @@ fn parse_tui(args: &str) -> Result<Option<BuiltinCommand>, CommandError> {
         TUI_MODES
             .iter()
             .find(|(value, alias, _)| *value == args || *alias == Some(args))
-            .map(|(_, _, command)| *command)
+            .map(|(_, _, mode)| TuiCommand::Set(*mode))
             .ok_or_else(|| CommandError::msg(format!("Usage: /tui {TUI_USAGE}")))?
     };
     Ok(Some(BuiltinCommand::Tui(command)))
@@ -739,9 +738,9 @@ mod tests {
         for (input, expected) in [
             ("/tui", TuiCommand::Query),
             ("/tui  ", TuiCommand::Query),
-            ("/tui\tfullscreen ", TuiCommand::Fullscreen),
-            ("/tui classic", TuiCommand::Classic),
-            ("/tui default", TuiCommand::Classic),
+            ("/tui\tfullscreen ", TuiCommand::Set(TuiMode::Fullscreen)),
+            ("/tui classic", TuiCommand::Set(TuiMode::Classic)),
+            ("/tui default", TuiCommand::Set(TuiMode::Classic)),
         ] {
             assert_eq!(
                 registry.resolve(input).unwrap(),

@@ -11,7 +11,7 @@ use crate::{HistorySnapshot, ImageProtocol, StyledLine, Theme, ThemeColor};
 use super::frame::{Overlay, prepare_owned_image_lines};
 use super::{
     Cursor, HistoryChange, PaintContext, RESET_SCROLL_REGION, RenderMode, RenderProgress,
-    RenderState, write_line,
+    RenderState, link_uri_safe, write_line,
 };
 
 const REPLAY_REGION_ROWS: usize = 2;
@@ -374,6 +374,15 @@ impl HistoryReplay {
                 .iter()
                 .all(|chunk| chunk.iter().all(replay_text_only))
             && lines.iter().all(replay_text_only)
+            && (previous.linked_replay_supported
+                || replay_history_rows(paint.history, paint.history_prefix_rows)
+                    .chain(lines.iter())
+                    .all(|line| {
+                        !line
+                            .segments
+                            .iter()
+                            .any(|segment| segment.link_uri().is_some_and(link_uri_safe))
+                    }))
     }
 
     pub(super) fn accepts(&self, lines: &[StyledLine], paint: PaintContext<'_>) -> bool {
@@ -1076,6 +1085,7 @@ mod terminal_tests {
         let editor_row = tail.len();
         tail.extend(["editor", "footer"].map(|text| StyledLine::new(text, ThemeColor::Default)));
         let mut renderer = TuiRenderer::default().with_image_protocol(None);
+        renderer.state.linked_replay_supported = true;
         renderer.state.previous_width = width;
         renderer.state.previous_height = height as u16;
         renderer.state.previous_painted_rows = lines(1);
@@ -1093,6 +1103,74 @@ mod terminal_tests {
                 logical_origin,
             },
         )
+    }
+
+    #[test]
+    fn ghostty_bypasses_region_only_for_linked_replay() {
+        let width = 79;
+        let chrome = ["task-status", "workflow-status", "session-footer"];
+        for (linked, rows, height) in [(true, 769, 38), (false, 96, 12)] {
+            let (mut renderer, mut frame) = replacement_fixture(rows, width, height);
+            renderer.state.linked_replay_supported = false;
+            if !linked {
+                let history = HistorySnapshot::new(vec![lines(rows).into()], Vec::new());
+                let [task, workflow, footer] =
+                    chrome.map(|text| StyledLine::new(text, ThemeColor::Default));
+                frame = crate::CodingFrame {
+                    transcript: history.tail(48),
+                    transcript_origin: history.rows() - 48,
+                    status: vec![task, workflow],
+                    footer: vec![footer],
+                    ..crate::CodingFrame::default()
+                }
+                .compose(width);
+                renderer.set_history(history);
+            }
+
+            let mut output = Vec::new();
+            assert_eq!(
+                renderer
+                    .paint_frame_step(
+                        &mut output,
+                        frame,
+                        &[],
+                        width,
+                        height,
+                        RenderMode::Cooperative,
+                    )
+                    .unwrap(),
+                if linked {
+                    RenderProgress::Complete
+                } else {
+                    RenderProgress::Pending
+                },
+                "linked: {linked}"
+            );
+            if linked {
+                let text = std::str::from_utf8(&output).unwrap();
+                assert!(!text.contains(SET_REPLAY_REGION));
+                let (_, replacement) = text.rsplit_once(PURGE_SCROLLBACK).unwrap();
+                assert!(
+                    replacement.contains("\x1b]8;;https://example.com/history\x1b\\history-0000")
+                );
+                assert_eq!(replacement.matches("history-").count(), rows);
+            } else {
+                while renderer.continue_to(&mut output).unwrap() == RenderProgress::Pending {}
+                assert!(String::from_utf8_lossy(&output).contains(SET_REPLAY_REGION));
+                let mut terminal = TestTerminal::new(width + 1, height as u16);
+                terminal.process(&output);
+                let rows = terminal.buffer();
+                let (history, viewport) = rows.split_at(rows.len() - height);
+                for marker in chrome {
+                    assert!(!history.iter().any(|row| row.contains(marker)), "{marker}");
+                    assert_eq!(
+                        viewport.iter().filter(|row| row.contains(marker)).count(),
+                        1,
+                        "{marker}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

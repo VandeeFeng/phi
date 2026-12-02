@@ -2,10 +2,20 @@ use std::process::Command;
 use std::sync::OnceLock;
 
 static HYPERLINKS_SUPPORTED: OnceLock<bool> = OnceLock::new();
+static LINKED_REPLAY_SUPPORTED: OnceLock<bool> = OnceLock::new();
 
 pub(crate) fn hyperlinks_supported() -> bool {
     *HYPERLINKS_SUPPORTED.get_or_init(|| {
         detect_hyperlinks(&TerminalEnvironment::from_process(), probe_tmux_hyperlinks)
+    })
+}
+
+pub(crate) fn linked_replay_supported() -> bool {
+    *LINKED_REPLAY_SUPPORTED.get_or_init(|| {
+        // Ghostty 1.3.1 (GTK) duplicated row fragments during region replay.
+        // Removing only OSC 8 from the captured output prevented the corruption.
+        let environment = TerminalEnvironment::from_process();
+        environment.is_tmux() || !environment.is_ghostty()
     })
 }
 
@@ -39,13 +49,21 @@ impl TerminalEnvironment {
             windows_terminal: std::env::var_os("WT_SESSION").is_some(),
         }
     }
+
+    fn is_tmux(&self) -> bool {
+        self.tmux || self.term.starts_with("tmux")
+    }
+
+    fn is_ghostty(&self) -> bool {
+        self.ghostty || self.term_program == "ghostty" || self.term.contains("ghostty")
+    }
 }
 
 fn detect_hyperlinks(environment: &TerminalEnvironment, tmux_probe: impl FnOnce() -> bool) -> bool {
     if let Some(supported) = environment.override_value {
         return supported;
     }
-    if environment.tmux || environment.term.starts_with("tmux") {
+    if environment.is_tmux() {
         return tmux_probe();
     }
     if environment.term.starts_with("screen") {
@@ -56,22 +74,14 @@ fn detect_hyperlinks(environment: &TerminalEnvironment, tmux_probe: impl FnOnce(
 
 fn known_hyperlink_terminal(environment: &TerminalEnvironment) -> bool {
     environment.kitty
-        || environment.ghostty
+        || environment.is_ghostty()
         || environment.wezterm
         || environment.warp
         || environment.iterm
         || environment.windows_terminal
-        || environment.term.contains("ghostty")
         || matches!(
             environment.term_program.as_str(),
-            "kitty"
-                | "ghostty"
-                | "wezterm"
-                | "warpterminal"
-                | "iterm.app"
-                | "alacritty"
-                | "vscode"
-                | "zed"
+            "kitty" | "wezterm" | "warpterminal" | "iterm.app" | "alacritty" | "vscode" | "zed"
         )
 }
 

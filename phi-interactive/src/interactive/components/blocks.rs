@@ -15,7 +15,7 @@ use super::conversation::{
 };
 use super::format::{
     bash_execution_label, codemode_output_body, format_default_tool_display, format_tool_input,
-    tool_diff_view, tool_input_region,
+    tool_diff_view, tool_path_range,
 };
 
 const TOOL_BODY_INDENT: &str = "   ";
@@ -64,6 +64,7 @@ struct ToolHeader {
     source: ToolDisplaySource,
     title: String,
     input: Option<String>,
+    path_range: Option<std::ops::Range<usize>>,
 }
 
 impl ConversationView {
@@ -612,8 +613,8 @@ impl ConversationView {
             source,
             title,
             input,
+            path_range,
         } = self.resolve_tool_header(&name, &args, display);
-        let input_region = tool_input_region(&name, &args, input.as_deref());
         let title_suffix = display.title_suffix.clone();
         let is_bash = name.eq_ignore_ascii_case("bash");
         let view = ToolBlockMeta {
@@ -628,7 +629,7 @@ impl ConversationView {
             block.output_preview = OutputPreview::Tail;
         }
         block.input = input;
-        block.input_region = input_region;
+        block.input_region = path_range;
         block.title_suffix = title_suffix;
         block.set_expanded(view.display.expand || name == "Edit");
         let id = self.push_block(BlockRole::Event, block);
@@ -656,34 +657,27 @@ impl ConversationView {
         args: &str,
         display: Option<ToolDisplay>,
     ) -> ToolHeader {
-        if let Some(display) = display {
-            let title = default_tool_title(name, &display, None);
-            let input = display
-                .input
-                .as_deref()
-                .map(|input| format_tool_input(name, input));
-            return ToolHeader {
-                display,
-                source: ToolDisplaySource::Live,
-                title,
-                input,
-            };
-        }
-        let display = format_default_tool_display(name, args).ok().flatten();
+        let (display, source, mcp_name) = match display {
+            Some(display) => (Some(display), ToolDisplaySource::Live, None),
+            None => (
+                format_default_tool_display(name, args).ok().flatten(),
+                ToolDisplaySource::Default,
+                self.tool_display_name_projection
+                    .get(name)
+                    .map(String::as_str),
+            ),
+        };
         let input = match &display {
             Some(display) => display.input.as_deref(),
             None => Some(args),
         }
         .map(|input| format_tool_input(name, input));
         let display = display.unwrap_or_default();
-        let mcp_display_name = self
-            .tool_display_name_projection
-            .get(name)
-            .map(String::as_str);
         ToolHeader {
-            title: default_tool_title(name, &display, mcp_display_name),
+            title: default_tool_title(name, &display, mcp_name),
+            path_range: tool_path_range(name, args, input.as_deref()),
             display,
-            source: ToolDisplaySource::Default,
+            source,
             input,
         }
     }
@@ -700,20 +694,20 @@ impl ConversationView {
             source,
             title,
             input,
+            path_range,
         } = self.resolve_tool_header(name, args, display.cloned());
-        let input_region = tool_input_region(name, args, input.as_deref());
         if self.tool_block_meta.get(&id).is_some_and(|meta| {
             meta.display == display && meta.display_source == source && meta.args == args
         }) && self.block(id).is_some_and(|block| {
             block.block.title == title
                 && block.block.input == input
-                && block.block.input_region == input_region
+                && block.block.input_region == path_range
         }) {
             return;
         }
         if let Some(block) = self.touch_block(id) {
             block.block.set_title(title);
-            block.block.set_input_region(input, input_region);
+            block.block.set_input_region(input, path_range);
             block.block.set_title_suffix(display.title_suffix.clone());
         }
         if let Some(meta) = self.tool_block_meta.get_mut(&id) {

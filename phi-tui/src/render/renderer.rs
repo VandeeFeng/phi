@@ -13,6 +13,7 @@ use crossterm::terminal::{BeginSynchronizedUpdate, Clear, ClearType, EndSynchron
 use crate::render::image::{
     delete_kitty_image, detect_image_protocol, encode_iterm2, encode_kitty, read_cell_pixels,
 };
+use crate::terminal::linked_replay_supported;
 use crate::{HistorySnapshot, ImageProtocol, StyledLine, StyledSegment, Theme, ThemeColor};
 
 mod alternate;
@@ -208,6 +209,7 @@ pub struct RenderState {
     previous_content_len: usize,
     previous_has_overlays: bool,
     clear_on_shrink: bool,
+    linked_replay_supported: bool,
 }
 
 impl Default for RenderState {
@@ -228,6 +230,7 @@ impl Default for RenderState {
             clear_on_shrink: env::var("PHI_CLEAR_ON_SHRINK").map_or(false, |value| {
                 matches!(value.as_str(), "1" | "true") || !matches!(value.as_str(), "0" | "false")
             }),
+            linked_replay_supported: linked_replay_supported(),
         }
     }
 }

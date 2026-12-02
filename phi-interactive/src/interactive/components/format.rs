@@ -159,7 +159,7 @@ fn tool_invocation_input(name: &str, value: &serde_json::Value) -> Option<String
     value.get(field)?.as_str().map(str::to_string)
 }
 
-pub(super) fn tool_input_region(
+pub(super) fn tool_path_range(
     name: &str,
     args: &str,
     input: Option<&str>,
