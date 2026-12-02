@@ -32,7 +32,7 @@ pub enum ThemeColor {
     SelectedBg,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Theme {
     colors: HashMap<ThemeColor, Color>,
 }

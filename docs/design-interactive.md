@@ -324,6 +324,14 @@ Startup Hook trust uses synchronous input before stream construction. Active int
 
 Ctrl+V requests a background clipboard read without taking ownership of terminal input. It follows Pi v1.6.0's [`InteractiveMode.handleClipboardPaste`](https://github.com/earendil-works/pi/blob/v1.6.0/packages/coding-agent/src/modes/interactive/interactive-mode.ts): prefer copied paths, then a temporary image file path, then text. Phi retains clipboard image files for the interactive run; pasting a path neither attaches an image to the prompt nor grants `Read` access.
 
+### Transcript Viewer
+
+The interactive UI starts in the mode selected by the merged `tuiMode` setting (`classic` or `fullscreen`), defaulting to classic. Fullscreen has a fixed input area and a scrollable conversation. `/tui fullscreen` and `/tui classic` change the renderer in-process; `/tui` reports the active mode. The choice does not restart the Agent or persist settings.
+
+Ctrl+O switches between chat and Transcript Viewer within the alternate screen. The viewer browses the retained display projection of the selected main or child conversation. Use `j`/`k` to scroll, `g`/`G` to jump to the start or tail, and `{`/`}` to jump between user prompts. In both views, clicking a `Write` or `Edit` block opens its file in the configured editor; clicking other collapsible blocks toggles disclosure. Chat and Transcript keep separate disclosure overrides, neither of which affects classic mode. Transcript starts with each block's default disclosure and discards its overrides when closed. Permission and MCP prompts take over from the viewer; returning to chat preserves the draft.
+
+In the viewer, `[` appends an expanded snapshot of retained content to native scrollback and pauses TUI painting until returning to fullscreen. `v` opens the expanded snapshot in a temporary file using the configured editor, temporarily releasing terminal input. Neither export mutates the conversation or reloads evicted history. The terminal library [owns row layout and screen mechanics](tui/design-tui.md#retained-display-viewports).
+
 ### Passive observation
 
 Subagent, Activities/Bash detail and Agent-mention catalog reads own cancellable async requests. Loop turns start needed reads and apply only finished results rather than awaiting unfinished queries. Root/registration replacement and owner drop abort obsolete work; applying child detail or Bash selector/output results rechecks the current target. Catalog refresh follows initial attachment and runtime-replacement/failure/lag observations, not every keystroke.

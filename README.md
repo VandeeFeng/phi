@@ -227,6 +227,7 @@ See [command hooks](phi-interactive/README.md#command-hooks) for event fields, s
 
   "defaultTools": ["Read", "Bash", "Edit", "Write"], // Fallback tools when no explicit allowlist applies.
   "hideThinkingBlock": false, // Set to true to hide TUI thinking blocks.
+  "tuiMode": "classic", // Set to "fullscreen" to start in fullscreen mode.
 
   // Optional OpenAI-specific controls; omit for other providers.
   "openaiReasoning": {

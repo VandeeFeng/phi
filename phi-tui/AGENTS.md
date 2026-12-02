@@ -42,7 +42,7 @@ Do not add Phi sessions, providers, tools, permissions, MCP, memory, SDK runtime
 - `EditorState` owns editing mechanics; callers decide submitted-history policy. `Editor` fits caller-supplied border rows without moving the text viewport or cursor; callers own their content, style and alignment.
 - TUI `Transcript` is a display model, never the SDK transcript. `TrackedBlock` owns display mutation/clocks, not domain identity/routing/retirement; follow the existing [display transcript contract](../docs/tui/design-tui.md#display-transcript).
 - Invalidate derived layout for semantic changes, not storage handoffs. Reuse existing transcript caches rather than adding parallel cache owners.
-- Keep retained-history identity separate from bounded paint-tail coordinates. Renderer alone reconciles append versus replacement; acknowledge history only after successful output.
+- Keep retained-history identity separate from bounded paint-tail coordinates. Renderer alone reconciles append versus replacement; acknowledge primary history only after successful primary output. [Alternate-screen painting](../docs/tui/design-tui.md#retained-display-viewports) must not purge primary scrollback or advance primary paint state.
 - Measure image footprints during layout from one terminal geometry snapshot per frame. Diff and paint reuse the measured footprint; neither queries geometry per image.
 - Keep `BlockBody` centralized and semantic; raw log-like content uses `BlockBody::Log`.
 - Diff widgets render `DiffView` data only; do not add old/new file comparison, patch generation, or editor-navigation logic to `phi-tui`.

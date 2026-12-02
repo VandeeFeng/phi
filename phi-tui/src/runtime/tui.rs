@@ -1,9 +1,10 @@
 use std::time::{Duration, Instant};
 
 use super::mounts::WidgetRuntime;
+use crate::render::AlternateRenderer;
 use crate::{
     FocusId, Frame, InputContext, InputOutcome, KeyBindingResolver, KeyInput, MountOptions,
-    Overlay, RenderArea, RenderProgress, Theme, TuiRenderer, Widget, WidgetHandle,
+    Overlay, RenderArea, RenderProgress, TerminalGuard, Theme, TuiRenderer, Widget, WidgetHandle,
     poll_key_input_with_timeout, render_overlay_layers,
 };
 
@@ -139,7 +140,23 @@ pub struct ComposedFrame {
     pub overlays: Vec<crate::OverlayLayer>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PaintTarget {
+    Primary,
+    PrimaryNeedsFrame,
+    Alternate,
+    Unavailable,
+}
+
+impl PaintTarget {
+    fn is_primary(self) -> bool {
+        matches!(self, Self::Primary | Self::PrimaryNeedsFrame)
+    }
+}
+
 pub struct TuiRuntime<A: 'static> {
+    paint_target: PaintTarget,
+    alternate: AlternateRenderer,
     widgets: WidgetRuntime<A>,
     bindings: KeyBindingResolver<A>,
     render: RenderScheduler,
@@ -153,6 +170,8 @@ pub struct TuiRuntime<A: 'static> {
 impl<A: 'static> Default for TuiRuntime<A> {
     fn default() -> Self {
         Self {
+            paint_target: PaintTarget::Primary,
+            alternate: AlternateRenderer::default(),
             widgets: WidgetRuntime::default(),
             bindings: KeyBindingResolver::default(),
             render: RenderScheduler::default(),
@@ -383,14 +402,15 @@ impl<A: 'static> TuiRuntime<A> {
     }
 
     pub fn render_due(&self) -> bool {
-        self.render_requested()
+        self.paint_target != PaintTarget::Unavailable
+            && self.render_requested()
             && self
                 .render_wait_duration()
                 .is_none_or(|wait| wait.is_zero())
     }
 
     pub fn render_wait_duration(&self) -> Option<Duration> {
-        if !self.render_requested() {
+        if self.paint_target == PaintTarget::Unavailable || !self.render_requested() {
             return None;
         }
         let last_frame_at = self.last_frame_at?;
@@ -486,6 +506,73 @@ impl<A: 'static> TuiRuntime<A> {
         })
     }
 
+    /// Switch to alternate output and request its first frame.
+    pub fn enter_alternate_screen(&mut self, terminal: &mut TerminalGuard) -> anyhow::Result<()> {
+        self.switch_paint_target(PaintTarget::Alternate, || terminal.enter_alternate_screen())
+    }
+
+    /// Restore primary output and request a fresh frame before replay can resume.
+    pub fn leave_alternate_screen(&mut self, terminal: &mut TerminalGuard) -> anyhow::Result<()> {
+        self.switch_paint_target(PaintTarget::Primary, || terminal.leave_alternate_screen())
+    }
+
+    fn switch_paint_target(
+        &mut self,
+        target: PaintTarget,
+        switch: impl FnOnce() -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        if self.paint_target == target || (target.is_primary() && self.paint_target.is_primary()) {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            self.paint_target != PaintTarget::Unavailable || target.is_primary(),
+            "restore the primary screen before entering the alternate screen again"
+        );
+        // A failed terminal write may already have changed screens.
+        self.paint_target = PaintTarget::Unavailable;
+        self.alternate = AlternateRenderer::default();
+        switch()?;
+        self.paint_target = if target.is_primary() {
+            PaintTarget::PrimaryNeedsFrame
+        } else {
+            target
+        };
+        self.request_immediate_render();
+        Ok(())
+    }
+
+    /// Compose a viewport frame with mounted widgets and overlays, then paint it
+    /// on the alternate screen. Frame and cursor coordinates are viewport-local.
+    pub fn render_fullscreen_frame(
+        &mut self,
+        area: RenderArea,
+        frame: Frame,
+        theme: &Theme,
+    ) -> anyhow::Result<()> {
+        self.paint_alternate_frame(|runtime| {
+            let size = runtime.terminal_size()?;
+            let area = AlternateRenderer::viewport_area(area, size);
+            let ComposedFrame { frame, overlays } = runtime.compose_owned(area, frame, theme);
+            runtime
+                .alternate
+                .render(size, area, frame, &overlays, theme)
+        })
+    }
+
+    fn paint_alternate_frame(
+        &mut self,
+        paint: impl FnOnce(&mut Self) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.paint_target == PaintTarget::Alternate,
+            "alternate screen is not active"
+        );
+        let request = self.next_render_request();
+        let result = paint(self).map(|()| RenderProgress::Complete);
+        self.finish_frame_paint(request, result)?;
+        Ok(())
+    }
+
     fn paint_owned_frame(
         &mut self,
         area: RenderArea,
@@ -493,6 +580,10 @@ impl<A: 'static> TuiRuntime<A> {
         theme: &Theme,
         paint: impl FnOnce(Frame, &[Overlay<'_>]) -> anyhow::Result<RenderProgress>,
     ) -> anyhow::Result<RenderProgress> {
+        anyhow::ensure!(
+            self.paint_target.is_primary(),
+            "primary screen is not active"
+        );
         let request = self.next_render_request();
         let ComposedFrame { frame, overlays } = self.compose_owned(area, base, theme);
         let overlays = render_overlay_layers(
@@ -511,12 +602,20 @@ impl<A: 'static> TuiRuntime<A> {
         // A replay-only flush does not create a new frame or restart its deadline.
         if result.is_ok() {
             self.last_frame_at = Some(Instant::now());
+            if self.paint_target == PaintTarget::PrimaryNeedsFrame {
+                self.paint_target = PaintTarget::Primary;
+            }
         }
-        self.finish_render_step(request, result)
+        if self.paint_target == PaintTarget::Alternate {
+            self.acknowledge_render(request, result)
+        } else {
+            self.finish_render_step(request, result)
+        }
     }
 
+    /// Whether primary history replay is pending on the active screen.
     pub fn render_pending(&self) -> bool {
-        self.pending_render.is_some()
+        self.paint_target == PaintTarget::Primary && self.pending_render.is_some()
     }
 
     /// Advance history; resize requests a fresh frame.
@@ -524,6 +623,10 @@ impl<A: 'static> TuiRuntime<A> {
         &mut self,
         renderer: &mut TuiRenderer,
     ) -> anyhow::Result<RenderProgress> {
+        anyhow::ensure!(
+            self.render_pending(),
+            "primary history replay is not active"
+        );
         let result = renderer.continue_render().map(|progress| {
             progress.unwrap_or_else(|| {
                 self.request_immediate_render();
@@ -549,20 +652,29 @@ impl<A: 'static> TuiRuntime<A> {
                 priority: RenderPriority::Normal,
             },
         };
-        match result {
-            Ok(RenderProgress::Pending) => {
-                self.pending_render = Some(request);
-                Ok(RenderProgress::Pending)
-            }
-            Ok(RenderProgress::Complete) => {
-                self.render.mark_rendered(request);
-                Ok(RenderProgress::Complete)
-            }
-            Err(error) => {
-                self.request_render_with_priority(request.priority);
-                Err(error)
-            }
+        if matches!(result, Ok(RenderProgress::Pending)) {
+            self.pending_render = Some(request);
         }
+        self.acknowledge_render(Some(request), result)
+    }
+
+    fn acknowledge_render(
+        &mut self,
+        request: Option<RenderRequest>,
+        result: anyhow::Result<RenderProgress>,
+    ) -> anyhow::Result<RenderProgress> {
+        match &result {
+            Ok(RenderProgress::Complete) => {
+                if let Some(request) = request {
+                    self.render.mark_rendered(request);
+                }
+            }
+            Ok(RenderProgress::Pending) => {}
+            Err(_) => self.request_render_with_priority(
+                request.map_or(RenderPriority::Normal, |r| r.priority),
+            ),
+        }
+        result
     }
 
     pub fn render_if_requested(
@@ -785,6 +897,116 @@ mod tests {
             runtime.finish_render_step(None, Ok(progress)).unwrap();
             assert_eq!(runtime.last_frame_at, Some(frame_time));
             assert!(runtime.render_requested());
+            assert!(runtime.render_due());
+        }
+    }
+
+    #[test]
+    fn alternate_paint_preserves_pending_primary_replay() {
+        let mut runtime = TuiRuntime::<Action>::new();
+        runtime.set_min_render_interval(Duration::from_secs(60));
+        runtime.request_interactive_render();
+        let primary = runtime.next_render_request().unwrap();
+        runtime
+            .finish_frame_paint(Some(primary), Ok(RenderProgress::Pending))
+            .unwrap();
+
+        let prior_frame = Instant::now() - Duration::from_secs(120);
+        runtime.last_frame_at = Some(prior_frame);
+        runtime
+            .render_fullscreen_frame(RenderArea::width(80), Frame::default(), &Theme::default())
+            .unwrap_err();
+        runtime
+            .switch_paint_target(PaintTarget::Alternate, || Ok(()))
+            .unwrap();
+        assert!(runtime.render_due());
+        assert!(!runtime.render_pending());
+        assert!(
+            runtime
+                .continue_render(&mut TuiRenderer::default())
+                .is_err()
+        );
+        let area = RenderArea {
+            width: 80,
+            height: Some(24),
+        };
+        runtime
+            .paint_owned_frame(area, Frame::default(), &Theme::default(), |_, _| {
+                panic!("primary painted while inactive")
+            })
+            .unwrap_err();
+        let alternate = runtime.render_revision();
+        runtime.paint_alternate_frame(|_| Ok(())).unwrap();
+        assert!(runtime.last_frame_at.is_some_and(|time| time > prior_frame));
+        assert_eq!(runtime.pending_render, Some(primary));
+        assert_eq!(runtime.render.last_rendered_revision, alternate);
+        assert!(!runtime.render_requested());
+
+        runtime.request_render_with_priority(RenderPriority::Background);
+        assert!(!runtime.render_due());
+        let frame_time = runtime.last_frame_at;
+        runtime
+            .paint_alternate_frame(|_| Err(anyhow::anyhow!("alternate output failed")))
+            .unwrap_err();
+        assert_eq!(runtime.pending_render, Some(primary));
+        assert_eq!(runtime.last_frame_at, frame_time);
+        assert_eq!(runtime.render.last_rendered_revision, alternate);
+        assert_eq!(runtime.render.priority(), RenderPriority::Background);
+        assert!(runtime.render_requested());
+        assert!(!runtime.render_due());
+
+        runtime
+            .switch_paint_target(PaintTarget::Primary, || Ok(()))
+            .unwrap();
+        assert!(runtime.render_due());
+        assert!(!runtime.render_pending());
+        assert!(
+            runtime
+                .continue_render(&mut TuiRenderer::default())
+                .is_err()
+        );
+        let closing = runtime.next_render_request().unwrap();
+        runtime
+            .finish_frame_paint(Some(closing), Ok(RenderProgress::Pending))
+            .unwrap();
+        assert!(runtime.render_pending());
+        assert_eq!(runtime.pending_render, Some(closing));
+        assert_eq!(runtime.render.last_rendered_revision, alternate);
+        let frame_time = runtime.last_frame_at;
+        runtime
+            .finish_render_step(None, Ok(RenderProgress::Complete))
+            .unwrap();
+        assert!(!runtime.render_pending());
+        assert_eq!(runtime.render.last_rendered_revision, closing.revision);
+        assert_eq!(runtime.last_frame_at, frame_time);
+    }
+
+    #[test]
+    fn failed_switch_blocks_paint_until_primary_is_restored() {
+        for from in [PaintTarget::Primary, PaintTarget::Alternate] {
+            let mut runtime = TuiRuntime::<Action>::new();
+            runtime.switch_paint_target(from, || Ok(())).unwrap();
+            runtime.request_immediate_render();
+            let to = if from.is_primary() {
+                PaintTarget::Alternate
+            } else {
+                PaintTarget::Primary
+            };
+            runtime
+                .switch_paint_target(to, || anyhow::bail!("terminal output failed"))
+                .unwrap_err();
+            assert!(!runtime.render_due());
+            runtime
+                .paint_alternate_frame(|_| panic!("screen is unknown"))
+                .unwrap_err();
+            runtime
+                .switch_paint_target(PaintTarget::Alternate, || {
+                    panic!("must restore primary first")
+                })
+                .unwrap_err();
+            runtime
+                .switch_paint_target(PaintTarget::Primary, || Ok(()))
+                .unwrap();
             assert!(runtime.render_due());
         }
     }

@@ -13,7 +13,7 @@ use phi_sdk::transcript::{ImageSource, Transcript, TranscriptEntry, UserContentB
 use phi_sdk::{PhiEvent, PhiFailure, PhiFailureKind};
 use phi_tui::{
     BlockBody, BlockRole, BlockStatus, ImageBlock, NotifyKind, NotifyMessage, TerminalImage,
-    TranscriptTail,
+    TranscriptBlockView, TranscriptTail,
 };
 
 use super::format::text_from_blocks;
@@ -413,25 +413,23 @@ impl ConversationView {
         &mut self,
         request: phi_tui::TranscriptRenderRequest,
     ) -> phi_tui::MaterializedTranscript {
-        let blocks = &self.blocks;
-        let positions = &self.block_positions;
-        self.transcript_tail.materialize(
-            blocks
-                .iter()
-                .enumerate()
-                .filter(|(_, block)| {
-                    block.parent_id.is_none_or(|parent| {
-                        positions.get(&parent).is_some_and(|position| {
-                            !blocks[*position].agent_container
-                                || blocks[*position].block.is_expanded()
-                        })
-                    })
-                })
-                .map(|(index, block)| {
-                    let starts_group = index == 0 || blocks[index - 1].group_id != block.group_id;
-                    block.block.view(block.id, block.role, starts_group)
-                }),
+        self.transcript_tail
+            .materialize_visible(display_blocks(&self.blocks), request, |id| {
+                block_visible(id, &self.blocks, &self.block_positions, |_| None)
+            })
+    }
+
+    pub(in crate::interactive) fn layout_with_expansion(
+        &self,
+        tail: &mut TranscriptTail,
+        request: phi_tui::TranscriptRenderRequest,
+        expansion: impl Fn(BlockId) -> Option<bool> + Copy,
+    ) -> bool {
+        tail.layout_with_expansion(
+            display_blocks(&self.blocks),
             request,
+            |id| block_visible(id, &self.blocks, &self.block_positions, expansion),
+            expansion,
         )
     }
 
@@ -735,6 +733,32 @@ impl ConversationView {
         self.buffer_initialized = false;
         self.projection_revision = self.projection_revision.saturating_add(1);
     }
+}
+
+fn display_blocks(blocks: &[UiBlock]) -> impl DoubleEndedIterator<Item = TranscriptBlockView<'_>> {
+    blocks.iter().enumerate().map(|(index, block)| {
+        let starts_group = index == 0 || blocks[index - 1].group_id != block.group_id;
+        block.block.view(block.id, block.role, starts_group)
+    })
+}
+
+fn block_visible(
+    id: BlockId,
+    blocks: &[UiBlock],
+    positions: &HashMap<BlockId, usize>,
+    expansion: impl Fn(BlockId) -> Option<bool>,
+) -> bool {
+    blocks[positions[&id]].parent_id.is_none_or(|parent| {
+        positions.get(&parent).is_some_and(|&position| {
+            agent_disclosure(&blocks[position], &expansion).unwrap_or(true)
+        })
+    })
+}
+
+fn agent_disclosure(block: &UiBlock, expansion: impl Fn(BlockId) -> Option<bool>) -> Option<bool> {
+    block
+        .agent_container
+        .then(|| expansion(block.id).unwrap_or_else(|| block.block.is_expanded()))
 }
 
 fn single_text_payload(content: &[ContentBlock]) -> Option<&phi_sdk::transcript::SharedText> {
@@ -1113,6 +1137,44 @@ impl ConversationView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn collapsed_boundary_does_not_restore_evicted_rows() {
+        let mut view = ConversationView::default();
+        view.push_text_block(BlockRole::Assistant, "evicted");
+        let parent = view.push_text_block(BlockRole::User, "container");
+        let child = view.push_text_block(BlockRole::Assistant, "nested");
+        view.blocks[1].agent_container = true;
+        view.blocks[2].parent_id = Some(parent);
+        let request = phi_tui::TranscriptRenderRequest {
+            width: 80,
+            row_budget: 16,
+            projection_revision: view.projection_revision,
+            theme_revision: 0,
+            expansion_key_hint: None,
+            text_expansion_row_limit: None,
+        };
+        let mut tail = TranscriptTail::default();
+        tail.materialize(
+            std::iter::once(view.blocks[2].block.view(child, BlockRole::Assistant, true)),
+            request,
+        );
+        for (revision, expanded) in [(1, false), (2, true)] {
+            view.layout_with_expansion(
+                &mut tail,
+                phi_tui::TranscriptRenderRequest {
+                    projection_revision: request.projection_revision + revision,
+                    ..request
+                },
+                |id| (id == parent).then_some(expanded),
+            );
+            let ids: Vec<_> = tail.retained_blocks().map(|(id, ..)| id).collect();
+            assert_eq!(
+                ids,
+                expanded.then_some(child).into_iter().collect::<Vec<_>>()
+            );
+        }
+    }
 
     #[test]
     fn failure_history_survives_recovery_and_new_run() {

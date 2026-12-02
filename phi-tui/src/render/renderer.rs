@@ -3,14 +3,20 @@ use std::{
     io::{self, Write},
 };
 
-use crossterm::cursor::{Hide, MoveToColumn, Show};
+use crossterm::cursor::{Hide, MoveTo, MoveToColumn, Show};
 use crossterm::queue;
-use crossterm::style::Print;
+use crossterm::style::{
+    Attribute, Print, ResetColor, SetAttribute, SetBackgroundColor, SetForegroundColor,
+};
 use crossterm::terminal::{BeginSynchronizedUpdate, Clear, ClearType, EndSynchronizedUpdate, size};
 
-use crate::render::image::{delete_kitty_image, detect_image_protocol, read_cell_pixels};
-use crate::{HistorySnapshot, ImageProtocol, StyledLine, Theme};
+use crate::render::image::{
+    delete_kitty_image, detect_image_protocol, encode_iterm2, encode_kitty, read_cell_pixels,
+};
+use crate::{HistorySnapshot, ImageProtocol, StyledLine, StyledSegment, Theme};
 
+mod alternate;
+pub(crate) use alternate::AlternateRenderer;
 mod frame;
 mod paint;
 
@@ -21,11 +27,121 @@ pub use frame::{
 use frame::{compose_owned_overlays, logical_rows_before, prepare_owned_image_lines};
 use paint::{HistoryReplay, delete_kitty_images, move_to_row, render_frame, replace_history_frame};
 
+const OSC8_OPEN_PREFIX: &str = "\x1b]8;;";
+const OSC8_CLOSE: &str = "\x1b]8;;\x1b\\";
+
+fn write_line<W: Write>(
+    stdout: &mut W,
+    line: &StyledLine,
+    theme: &Theme,
+    image_protocol: Option<ImageProtocol>,
+) -> anyhow::Result<()> {
+    queue!(
+        stdout,
+        SetAttribute(Attribute::Reset),
+        SetForegroundColor(theme.color(line.fg))
+    )?;
+    if let Some(bg) = line.bg {
+        queue!(stdout, SetBackgroundColor(theme.color(bg)))?;
+    }
+    if line.bold {
+        queue!(stdout, SetAttribute(Attribute::Bold))?;
+    }
+    if line.segments.is_empty() {
+        queue!(stdout, Print(&line.text))?;
+    } else {
+        for segment in &line.segments {
+            queue!(
+                stdout,
+                SetAttribute(Attribute::Reset),
+                SetForegroundColor(theme.color(segment.color()))
+            )?;
+            if let Some(bg) = line.bg {
+                queue!(stdout, SetBackgroundColor(theme.color(bg)))?;
+            }
+            if segment.is_bold() {
+                queue!(stdout, SetAttribute(Attribute::Bold))?;
+            }
+            if segment.is_italic() {
+                queue!(stdout, SetAttribute(Attribute::Italic))?;
+            }
+            if segment.is_underlined() {
+                queue!(stdout, SetAttribute(Attribute::Underlined))?;
+            }
+            if segment.is_strikethrough() {
+                queue!(stdout, SetAttribute(Attribute::CrossedOut))?;
+            }
+            write_segment(stdout, segment)?;
+        }
+    }
+    queue!(stdout, SetAttribute(Attribute::Reset), ResetColor)?;
+    if let (Some(image), Some(size), Some(protocol)) =
+        (&line.image, line.image_size, image_protocol)
+    {
+        let sequence = match protocol {
+            ImageProtocol::Kitty => encode_kitty(image, size),
+            ImageProtocol::Iterm2 => Some(encode_iterm2(image, size)),
+        };
+        queue!(stdout, Print(sequence.unwrap_or_else(|| image.fallback())))?;
+    }
+    Ok(())
+}
+
+fn write_segment<W: Write>(stdout: &mut W, segment: &StyledSegment) -> anyhow::Result<()> {
+    let Some(uri) = segment.link_uri().filter(|uri| link_uri_safe(uri)) else {
+        queue!(stdout, Print(segment.text()))?;
+        return Ok(());
+    };
+    write!(stdout, "{OSC8_OPEN_PREFIX}{uri}\x1b\\")?;
+    queue!(stdout, Print(segment.text()))?;
+    write!(stdout, "{OSC8_CLOSE}")?;
+    Ok(())
+}
+
+fn link_uri_safe(uri: &str) -> bool {
+    !uri.is_empty() && !uri.chars().any(char::is_control)
+}
+
 const RESET_SCROLL_REGION: &str = "\x1b[r";
 
 const MIN_WIDTH: u16 = 24;
 const MAX_RENDER_LINES: usize = 2_000;
 const OUTPUT_BUFFER_BYTES: usize = 64 * 1024;
+
+pub(crate) fn append_scrollback(lines: &[StyledLine], theme: &Theme) -> anyhow::Result<()> {
+    if lines.is_empty() {
+        return Ok(());
+    }
+    let (_, rows) = size()?;
+    let stdout = io::stdout();
+    let mut output = io::BufWriter::with_capacity(OUTPUT_BUFFER_BYTES, stdout.lock());
+    write_scrollback_to(&mut output, rows, lines, theme)
+}
+
+fn write_scrollback_to(
+    output: &mut impl Write,
+    rows: u16,
+    lines: &[StyledLine],
+    theme: &Theme,
+) -> anyhow::Result<()> {
+    // The primary cursor may be in the middle of its viewport (e.g. in an editor).
+    // Start on a new row below all existing content, with full-screen scrolling.
+    queue!(
+        output,
+        Print(RESET_SCROLL_REGION),
+        MoveTo(0, rows.saturating_sub(1)),
+        Print("\r\n")
+    )?;
+    for line in lines {
+        write_line(output, line, theme, None)?;
+        if let Some(image) = &line.image {
+            queue!(output, Print(image.fallback()))?;
+        }
+        queue!(output, Print("\r\n"))?;
+    }
+    output.flush()?;
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cursor {
@@ -608,6 +724,25 @@ fn image_line() -> StyledLine {
 mod render_state_tests {
     use super::*;
     use crate::ThemeColor;
+
+    #[test]
+    fn native_scrollback_appends_below_primary_content_without_purging() {
+        let mut terminal = vt100::Parser::new(3, 24, 32);
+        terminal.process(b"older\r\nfirst\r\neditor\r\nfooter\x1b[2;3H");
+        let lines = [
+            StyledLine::new("native", ThemeColor::Text),
+            StyledLine::new("transcript", ThemeColor::Text),
+        ];
+        let mut output = Vec::new();
+        write_scrollback_to(&mut output, 3, &lines, &Theme::default()).unwrap();
+        assert!(!String::from_utf8_lossy(&output).contains("\x1b[3J"));
+        terminal.process(&output);
+        assert_eq!(terminal.screen().contents(), "native\ntranscript");
+        terminal.screen_mut().set_scrollback(usize::MAX);
+        assert_eq!(terminal.screen().contents(), "older\nfirst\neditor");
+        terminal.screen_mut().set_scrollback(1);
+        assert_eq!(terminal.screen().contents(), "footer\nnative\ntranscript");
+    }
 
     #[test]
     fn logical_origin_accounts_for_image_rows_and_rebases_retained_lines() {

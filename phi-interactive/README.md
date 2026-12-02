@@ -54,15 +54,22 @@ There is no Dashboard, detached startup, `serve`, or cross-process `attach`. RPC
 | `/model` | Choose a model; `/model update` refreshes the model catalog. |
 | `/switch` | Choose or configure a switch (provider, model, thinking level, mode, prompt). Use `/switch NAME` or an alias for direct selection; Ctrl+↑/↓ cycles presets. |
 | `/reload` | Reload settings, prompts, context, and extensions. |
+| `/tui` | Show the current TUI mode. Use `/tui fullscreen` or `/tui classic` (`/tui default` is an alias for classic) to switch for this run. |
 | `@file`, `/skill:` | Include file context or expand a skill into the prompt. |
 | `/mcp` | Open the MCP panel. |
 | `/memory-inject [prompt]` | Rebuild and inject Memory/Tape context with an optional prompt; when Memory is enabled. |
 | `/tasks`, Ctrl+T | Open the task panel; Tab or ← / → switches between checklist and execution tabs. |
 | Ctrl+B | Background the current Agent's foreground Bash; choose an invocation when several are running. |
 | ↑ / ↓, Enter, Ctrl+D | In the execution region: select, open details/output, or stop the selected running execution. |
-| Esc | Close a panel or return from a child view. |
-| Ctrl+O | Toggle details and whole subagent traces; expanding a parent trace shows metadata and tool headers only. |
+| Esc | Close a panel or the Transcript Viewer, or return from a child view. |
+| Ctrl+O | In fullscreen, open or close the Transcript Viewer for the selected conversation. In classic mode, toggle block details and subagent traces. |
 | Ctrl+V | Paste copied file paths, a clipboard image, or plain text, in that order. The terminal’s text paste shortcut still works. |
+
+Phi starts in classic mode on the terminal's normal screen unless you set `"tuiMode": "fullscreen"` in `settings.json`. Run `/tui fullscreen` to move the chat to the alternate screen, where the mouse wheel and Page Up/Down scroll the chat. Switching modes does not restart the session or change your settings.
+
+Ctrl+O opens the Transcript Viewer in the same alternate screen at the latest retained output. Use `j`/`k` to scroll by one row, `{`/`}` to jump between prompts, or `g`/`G` to jump to the start or end (`G` also follows new output). Press Esc, `q`, or Ctrl+O to return to chat. Click a `Write` or `Edit` block in either fullscreen view to open the original file in the editor. Other collapsible blocks toggle only in the current view. The viewer starts with each block's default folding state every time it opens and leaves chat's folding state unchanged.
+
+Press `[` in the viewer to leave the alternate screen and append the expanded retained transcript to your terminal's normal scrollback. Press `q` to return to fullscreen chat. Press `v` in the viewer to open the expanded transcript in a temporary text file with `$VISUAL`, falling back to `$EDITOR` when empty or unset (`vi` on Unix, Notepad on Windows if neither is set). Quit the editor to return to the same viewer position. Neither action changes the conversation or its folding. The agent keeps running; a permission or MCP prompt closes the viewer and takes input in fullscreen chat. Your chat draft is preserved.
 
 Copied files are pasted as absolute paths. Clipboard images are saved as temporary `phi-clipboard-<uuid>.png` files and pasted as paths for the agent to open with `Read`. They stay available until Phi exits. If your terminal intercepts Ctrl+V, configure it to forward the key to Phi.
 
@@ -70,7 +77,7 @@ Copied files are pasted as absolute paths. Clipboard images are saved as tempora
 
 Bash defaults to foreground execution (`background: false`). Set `background: true` to return an execution ID and output path immediately. `completion: resume` (default) continues the task with the result; `completion: passive` retains the result for the next model request without waking the Agent. Results available at a normal provider-request boundary join the active turn; otherwise resume results are batched into a later turn. The Tasks panel shows execution state and output without extra UI notifications. Moving a foreground command to the background preserves its completion policy. Explicit user cancellation never starts recovery; resume feedback for unexpected interruptions asks the Agent to check partial effects before recovering. A foreground timeout moves the command to the background, except commands starting with `sleep`. Foreground-subagent commands stop when that run ends. Unattended background commands default to 30 minutes, with an explicit limit capped at two hours; interactive background commands have no runtime deadline. Output files are limited to 5 GB; the panel shows the latest 50 KiB. Stop and shutdown clean the original Unix process group; processes that escape it with `setsid` are not yet covered. Executions are process-local and are not restarted on resume.
 
-Opening or leaving a child view never stops it or consumes its outcome. A subagent trace appears below its `Agent` tool call and defaults to folded, showing `[agent] <name> (ctrl+o to expand)` without a line count. Expanding it shows task metadata and uniformly indented tool headers without connectors; thinking status reuses the normal style and remains within the trace after completion, without reasoning text or separate expansion controls. Complete messages, reasoning, outputs, and diffs stay in the child view. Resume keeps each trace beneath its original Agent tool call. Child permissions remain actionable from either view, and completion never switches views.
+Opening or leaving a child view never stops it or consumes its outcome. A subagent trace appears below its `Agent` tool call and defaults to folded, showing `[agent] <name>` without a line count. In classic mode, Ctrl+O expands these traces to show task metadata and uniformly indented tool headers without connectors; thinking status reuses the normal style and remains within the trace after completion, without reasoning text or separate expansion controls. Complete messages, reasoning, outputs, and diffs stay in the child view. Resume keeps each trace beneath its original Agent tool call. Child permissions remain actionable from either view, and completion never switches views.
 
 Custom prompt commands and Agent definitions are loaded from the Host's resources. `/memory-inject` uses the Host's Memory/Tape context builder. Use the [switch and settings guide](../README.md#settings) to configure presets and permissions.
 

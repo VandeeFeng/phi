@@ -310,16 +310,20 @@ pub struct TranscriptTail {
     cache: LayoutCache,
     incremental_markdown: HashMap<u64, IncrementalMarkdownLayout>,
     last_request: Option<TranscriptRenderRequest>,
-    last_materialized: MaterializedTranscript,
+    retained_history: HistorySnapshot,
+    retained_footprint: HistoryFootprint,
+    retire_before: Option<u64>,
+    paint_tail: Option<Vec<StyledLine>>,
 }
 
 #[derive(Debug, Clone)]
 struct BlockRows {
-    id: u64,
+    row_start: usize,
     key: LayoutKey,
     footprint: HistoryFootprint,
     lines: Arc<[StyledLine]>,
     image_ids: Arc<[u32]>,
+    disclosure: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -383,74 +387,162 @@ impl TranscriptTail {
         blocks: impl DoubleEndedIterator<Item = TranscriptBlockView<'a>>,
         request: TranscriptRenderRequest,
     ) -> MaterializedTranscript {
-        if self.last_request == Some(request) {
-            return self.last_materialized.clone();
+        self.materialize_visible(blocks, request, |_| true)
+    }
+
+    /// Materialize the primary paint tail while keeping hidden IDs in display order.
+    pub fn materialize_visible<'a>(
+        &mut self,
+        blocks: impl DoubleEndedIterator<Item = TranscriptBlockView<'a>>,
+        request: TranscriptRenderRequest,
+        visible: impl Fn(u64) -> bool,
+    ) -> MaterializedTranscript {
+        self.layout_with_expansion(blocks, request, visible, |_| None);
+        let lines = self
+            .paint_tail
+            .get_or_insert_with(|| self.retained_history.tail(request.row_budget.max(1)))
+            .clone();
+        MaterializedTranscript {
+            logical_origin: self.retained_history.rows().saturating_sub(lines.len()),
+            history_revision: self.history_revision,
+            first_block: self.retained_blocks.first().map(|block| block.key.id),
+            retire_before: self.retire_before,
+            lines,
+            history: self.retained_history.clone(),
+            footprint: self.retained_footprint,
         }
-        let (retained_blocks, footprint, retire_before) = self.select_history(blocks, request);
+    }
+
+    /// Share the retained layout without copying the primary paint tail or caches.
+    pub fn fork_viewport(&self) -> Self {
+        Self {
+            history_budget: self.history_budget,
+            history_revision: self.history_revision,
+            retained_blocks: self.retained_blocks.clone(),
+            last_request: self.last_request,
+            retained_history: self.retained_history.clone(),
+            retained_footprint: self.retained_footprint,
+            retire_before: self.retire_before,
+            ..Self::default()
+        }
+    }
+
+    /// Prepare retained rows without copying a paint tail. Returns whether the layout
+    /// was refreshed. Keep hidden block IDs in the input and advance the projection
+    /// revision when visibility or disclosure changes.
+    pub fn layout_with_expansion<'a>(
+        &mut self,
+        blocks: impl DoubleEndedIterator<Item = TranscriptBlockView<'a>>,
+        request: TranscriptRenderRequest,
+        visible: impl Fn(u64) -> bool,
+        expansion: impl Fn(u64) -> Option<bool>,
+    ) -> bool {
+        if self.last_request == Some(request) {
+            return false;
+        }
+        let (mut retained_blocks, footprint, retire_before) =
+            self.select_history(blocks, request, visible, expansion);
+        let history = history_snapshot(&mut retained_blocks, request.width);
         let width_changed = self
             .last_request
             .is_some_and(|old| old.width != request.width);
-        if width_changed || self.history_replaced(&retained_blocks, request.row_budget) {
+        let prefix = history.rows().saturating_sub(request.row_budget);
+        if width_changed || self.history_replaced(&retained_blocks, prefix) {
             self.history_revision = self.history_revision.saturating_add(1);
         }
         let retained_ids = retained_blocks
             .iter()
-            .map(|block| block.id)
+            .map(|block| block.key.id)
             .collect::<HashSet<_>>();
         self.incremental_markdown
             .retain(|id, _| retained_ids.contains(id));
-        let first_block = retained_blocks.first().map(|block| block.id);
-        let history = history_snapshot(&retained_blocks, request.width);
-        let lines = history.tail(request.row_budget.max(1));
         self.retained_blocks = retained_blocks;
-        let materialized = MaterializedTranscript {
-            logical_origin: history.rows().saturating_sub(lines.len()),
-            history_revision: self.history_revision,
-            first_block,
-            retire_before,
-            lines,
-            history,
-            footprint,
-        };
+        self.retained_history = history;
+        self.retained_footprint = footprint;
+        self.retire_before = retire_before;
+        self.paint_tail = None;
         self.last_request = Some(request);
-        self.last_materialized = materialized.clone();
-        materialized
+        true
+    }
+
+    /// First retained ID in source order, even if its rows are currently hidden.
+    pub fn retained_boundary(&self) -> Option<u64> {
+        self.retire_before
+    }
+
+    /// Retained display block IDs, logical row ranges, and effective disclosure states.
+    /// Ranges exclude separators and are relative to the retained layout, not the paint tail.
+    pub fn retained_blocks(
+        &self,
+    ) -> impl Iterator<Item = (u64, std::ops::Range<usize>, Option<bool>)> + '_ {
+        self.retained_blocks.iter().map(|block| {
+            let rows = block.row_start..block.row_start + block.lines.len();
+            (block.key.id, rows, block.disclosure)
+        })
+    }
+
+    /// Copy a window of logical rows, including separators, from the retained layout.
+    pub fn retained_lines(&self, start: usize, count: usize) -> Vec<StyledLine> {
+        self.retained_history
+            .row_chunks(start, count)
+            .flatten()
+            .cloned()
+            .collect()
     }
 
     fn select_history<'a>(
         &mut self,
         blocks: impl DoubleEndedIterator<Item = TranscriptBlockView<'a>>,
         request: TranscriptRenderRequest,
+        visible: impl Fn(u64) -> bool,
+        expansion: impl Fn(u64) -> Option<bool>,
     ) -> (Vec<BlockRows>, HistoryFootprint, Option<u64>) {
         let previous = self
             .retained_blocks
             .iter()
-            .map(|block| (block.id, block.clone()))
+            .map(|block| (block.key.id, block.clone()))
             .collect::<HashMap<_, _>>();
-        let first = self.retained_blocks.first().map(|block| block.id);
+        let first = self.retire_before;
         let measure = HistoryMeasure::new(request.width);
         let separator = measure.line(&block_separator(request.width));
         let mut retained = Vec::new();
         let mut footprint = HistoryFootprint::default();
         let mut overflow = false;
         let mut newest = None;
+        // Hiding the cutoff must not admit older blocks or evict the cutoff itself.
+        let mut invisible_boundary = None;
+        let mut remaining = self.history_budget.measurement_rows(request.width).max(1);
         let mut reached_first = false;
-        for block in blocks
-            .rev()
-            .take(self.history_budget.measurement_rows(request.width).max(1))
-        {
+        for block in blocks.rev() {
             if reached_first {
                 break;
             }
             reached_first = Some(block.id) == first;
+            if !visible(block.id) {
+                if reached_first {
+                    invisible_boundary = first;
+                }
+                continue;
+            }
+            if remaining == 0 {
+                break;
+            }
+            remaining -= 1;
             newest.get_or_insert(block.id);
-            let Some(block) =
-                self.retained_block(block, request, previous.get(&block.id), &measure)
-            else {
+            let Some(block) = self.retained_block(
+                block,
+                request,
+                previous.get(&block.id),
+                &measure,
+                expansion(block.id),
+            ) else {
                 overflow = true;
                 break;
             };
             if block.lines.is_empty() {
+                if reached_first {
+                    invisible_boundary = first;
+                }
                 continue;
             }
             let mut next = footprint.add(block.footprint);
@@ -473,7 +565,9 @@ impl TranscriptTail {
             }
         }
         retained.reverse();
-        let retire_before = retained.first().map(|block| block.id).or(newest);
+        let retire_before = invisible_boundary
+            .or_else(|| retained.first().map(|block| block.key.id))
+            .or(newest);
         (retained, footprint, retire_before)
     }
 
@@ -483,13 +577,17 @@ impl TranscriptTail {
         request: TranscriptRenderRequest,
         previous: Option<&BlockRows>,
         measure: &HistoryMeasure,
+        expansion: Option<bool>,
     ) -> Option<BlockRows> {
         if source_bytes(block.block) > self.history_budget.resident_bytes {
             return None;
         }
         let rows = self.history_budget.measurement_rows(request.width).max(1);
-        let expanded = self.resolve_text_expansion(block, request, rows);
+        let expanded = expansion
+            .filter(|_| block.block.is_collapsible())
+            .unwrap_or_else(|| self.resolve_text_expansion(block, request, rows));
         let key = LayoutKey::new(block, request, expanded);
+        let disclosure = block.block.is_collapsible().then_some(expanded);
         if let Some(previous) = previous.filter(|previous| previous.key == key) {
             return Some(previous.clone());
         }
@@ -500,7 +598,12 @@ impl TranscriptTail {
             } == previous.key
         }) {
             let rendered = self.layout_block(block, request, rows, key.expanded);
-            return Some(BlockRows::new(key, previous.footprint, rendered.lines));
+            return Some(BlockRows::new(
+                key,
+                previous.footprint,
+                rendered.lines,
+                disclosure,
+            ));
         }
         let mut rendered = self.layout_block(block, request, rows, true);
         if rendered.omitted_rows > 0 {
@@ -516,7 +619,7 @@ impl TranscriptTail {
         }
         footprint.resident_bytes +=
             std::mem::size_of::<BlockRows>() + 2 * std::mem::size_of::<Arc<[StyledLine]>>();
-        Some(BlockRows::new(key, footprint, rendered.lines))
+        Some(BlockRows::new(key, footprint, rendered.lines, disclosure))
     }
 
     fn resolve_text_expansion(
@@ -622,27 +725,21 @@ impl TranscriptTail {
         }
     }
 
-    fn history_replaced(&self, next: &[BlockRows], paint_rows: usize) -> bool {
+    fn history_replaced(&self, next: &[BlockRows], prefix: usize) -> bool {
         if self.retained_blocks.is_empty() {
             return false;
         }
-        if self.retained_blocks.first().map(|block| block.id) != next.first().map(|block| block.id)
+        if self.retained_blocks.first().map(|block| block.key.id)
+            != next.first().map(|block| block.key.id)
         {
             return true;
         }
         if next.len() < self.retained_blocks.len() {
             return true;
         }
-        let rows = next
-            .iter()
-            .map(|block| block.lines.len() + 1)
-            .sum::<usize>()
-            .saturating_sub(1);
-        let mut prefix = rows.saturating_sub(paint_rows);
         self.retained_blocks.iter().zip(next).any(|(old, new)| {
-            let count = prefix.min(new.lines.len());
-            prefix = prefix.saturating_sub(new.lines.len() + 1);
-            old.id != new.id
+            let count = prefix.saturating_sub(new.row_start).min(new.lines.len());
+            old.key.id != new.key.id
                 || old.key.expanded != new.key.expanded
                 || old.key != new.key && old.lines.get(..count) != new.lines.get(..count)
         })
@@ -650,7 +747,12 @@ impl TranscriptTail {
 }
 
 impl BlockRows {
-    fn new(key: LayoutKey, footprint: HistoryFootprint, lines: Vec<StyledLine>) -> Self {
+    fn new(
+        key: LayoutKey,
+        footprint: HistoryFootprint,
+        lines: Vec<StyledLine>,
+        disclosure: Option<bool>,
+    ) -> Self {
         let image_ids = lines
             .iter()
             .filter_map(|line| line.image.as_ref())
@@ -658,11 +760,12 @@ impl BlockRows {
             .collect::<Vec<_>>()
             .into();
         Self {
-            id: key.id,
+            row_start: 0,
             key,
             footprint,
             lines: lines.into(),
             image_ids,
+            disclosure,
         }
     }
 }
@@ -717,19 +820,21 @@ fn source_bytes(block: &TranscriptBlock) -> usize {
         .saturating_add(block.footer.as_ref().map_or(0, |footer| footer.text.len()))
 }
 
-fn history_snapshot(blocks: &[BlockRows], width: u16) -> HistorySnapshot {
+fn history_snapshot(blocks: &mut [BlockRows], width: u16) -> HistorySnapshot {
     let separator: Arc<[StyledLine]> = vec![block_separator(width)].into();
     let mut chunks = Vec::with_capacity(blocks.len().saturating_mul(2));
+    let mut image_ids = Vec::new();
+    let mut row = 0;
     for block in blocks {
         if !chunks.is_empty() {
             chunks.push(separator.clone());
+            row += separator.len();
         }
+        block.row_start = row;
+        row += block.lines.len();
         chunks.push(block.lines.clone());
+        image_ids.extend(block.image_ids.iter().copied());
     }
-    let image_ids = blocks
-        .iter()
-        .flat_map(|block| block.image_ids.iter().copied())
-        .collect();
     HistorySnapshot::new(chunks, image_ids)
 }
 
@@ -1968,6 +2073,55 @@ mod tests {
                 .keys()
                 .all(|key| key.layout_revision == 1)
         );
+    }
+
+    #[test]
+    fn viewport_shares_retained_rows_without_building_a_paint_tail() {
+        let mut blocks = [styled_block("first"), styled_block("second")];
+        let request = TranscriptRenderRequest {
+            width: 20,
+            row_budget: 1,
+            projection_revision: 0,
+            theme_revision: 0,
+            expansion_key_hint: None,
+            text_expansion_row_limit: None,
+        };
+        let mut primary = TranscriptTail::default();
+        let painted = primary.materialize(transcript_items(&blocks), request);
+        let mut viewer = primary.fork_viewport();
+        assert!(viewer.cache.entries.is_empty());
+        assert!(Arc::ptr_eq(
+            &primary.retained_history.chunks()[0],
+            &viewer.retained_history.chunks()[0],
+        ));
+        assert_eq!(line_texts(&painted.lines), ["second"]);
+
+        blocks[1] = styled_block("updated");
+        viewer.layout_with_expansion(
+            transcript_items(&blocks).map(|block| TranscriptBlockView {
+                layout_revision: u64::from(block.id == 1),
+                ..block
+            }),
+            TranscriptRenderRequest {
+                projection_revision: 1,
+                ..request
+            },
+            |_| true,
+            |_| None,
+        );
+        assert!(viewer.paint_tail.is_none());
+        assert_eq!(
+            line_texts(&viewer.retained_lines(0, 3)),
+            ["first", "", "updated"]
+        );
+        assert_eq!(
+            viewer
+                .retained_blocks()
+                .map(|(_, rows, _)| rows)
+                .collect::<Vec<_>>(),
+            [0..1, 2..3],
+        );
+        assert_eq!(line_texts(&primary.retained_lines(2, 1)), ["second"]);
     }
 
     #[test]

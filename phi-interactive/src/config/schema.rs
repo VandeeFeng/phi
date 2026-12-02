@@ -124,6 +124,14 @@ impl<'de> Deserialize<'de> for HookSettings {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TuiMode {
+    #[default]
+    Classic,
+    Fullscreen,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
@@ -136,6 +144,8 @@ pub struct Settings {
     pub default_thinking_level: Option<String>,
     #[serde(rename = "hideThinkingBlock")]
     pub hide_thinking_block: Option<bool>,
+    #[serde(rename = "tuiMode")]
+    pub tui_mode: Option<TuiMode>,
     #[serde(rename = "openaiReasoning", alias = "openai_reasoning")]
     pub openai_reasoning: Option<phi_sdk::config::OpenAiReasoningConfig>,
     pub max_tokens: Option<u64>,
@@ -437,6 +447,7 @@ impl Settings {
             .default_thinking_level
             .or(self.default_thinking_level);
         self.hide_thinking_block = project.hide_thinking_block.or(self.hide_thinking_block);
+        self.tui_mode = project.tui_mode.or(self.tui_mode);
         self.openai_reasoning = project.openai_reasoning.or(self.openai_reasoning);
         self.max_tokens = project.max_tokens.or(self.max_tokens);
         self.temperature = project.temperature.or(self.temperature);
@@ -926,6 +937,23 @@ mod tests {
         let legacy: SwitchConfig =
             serde_json::from_str(r#"{"name":"review","thinking_level":"high"}"#).unwrap();
         assert!(legacy.thinking_level.is_none());
+    }
+
+    #[test]
+    fn tui_mode_merges_project_over_global() {
+        use super::TuiMode;
+
+        let global: Settings = serde_json::from_str(r#"{"tuiMode":"fullscreen"}"#).unwrap();
+        let project: Settings = serde_json::from_str(r#"{"tuiMode":"classic"}"#).unwrap();
+        assert_eq!(
+            global.clone().merge_project(Settings::default()).tui_mode,
+            Some(TuiMode::Fullscreen)
+        );
+        assert_eq!(
+            global.merge_project(project).tui_mode,
+            Some(TuiMode::Classic)
+        );
+        assert!(serde_json::from_str::<Settings>(r#"{"tuiMode":"unknown"}"#).is_err());
     }
 
     #[test]

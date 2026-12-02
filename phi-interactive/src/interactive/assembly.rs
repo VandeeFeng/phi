@@ -4,7 +4,7 @@ use super::components::picker::{model, session, switch};
 use super::run;
 use crate::cli::Cli;
 use crate::commands::{BuiltinCommand, CommandInvocation, CommandRegistry};
-use crate::config::Settings;
+use crate::config::{Settings, TuiMode};
 use crate::runtime::RuntimeDeclarations;
 use crate::runtime::attachment::AgentAttachment;
 use crate::runtime::selection::SessionSelection;
@@ -41,6 +41,7 @@ impl InteractiveFeatures {
                 | BuiltinCommand::ResumePicker(_)
                 | BuiltinCommand::Switch(_)
                 | BuiltinCommand::Reload
+                | BuiltinCommand::Tui(_)
                 | BuiltinCommand::Workflow => true,
                 BuiltinCommand::Model(command) => self.models.command(command),
                 BuiltinCommand::RewindPicker => self.navigation,
@@ -163,6 +164,7 @@ pub(super) struct InteractiveComponents<'a> {
     pub(super) workflow_observation: Option<super::components::workflow::WorkflowRefresh>,
     queue_editing: bool,
     thinking_blocks: ThinkingBlocks,
+    pub(super) startup_tui_mode: TuiMode,
     history_budget: Option<phi_tui::HistoryBudget>,
 }
 
@@ -190,6 +192,7 @@ impl<'a> InteractiveComponents<'a> {
             workflow_observation: None,
             queue_editing: false,
             thinking_blocks: ThinkingBlocks::default(),
+            startup_tui_mode: TuiMode::default(),
             history_budget: None,
         }
     }
@@ -203,6 +206,7 @@ impl<'a> InteractiveComponents<'a> {
     }
 
     fn configure_display(&mut self, settings: &Settings) {
+        self.startup_tui_mode = settings.tui_mode.unwrap_or_default();
         self.thinking_blocks = settings.hide_thinking_block.unwrap_or_default().into();
         self.history_budget = settings
             .scrollback_limit
@@ -388,6 +392,7 @@ mod tests {
                 "resume",
                 "switch",
                 "model",
+                "tui",
                 "workflow",
                 "skill:review",
                 "login",
@@ -415,6 +420,7 @@ mod tests {
                 "resume",
                 "switch",
                 "model",
+                "tui",
                 "workflow",
                 "skill:review",
                 "template"

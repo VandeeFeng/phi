@@ -118,6 +118,29 @@ impl HistorySnapshot {
         self.rows
     }
 
+    pub(crate) fn row_chunks(
+        &self,
+        mut start: usize,
+        mut count: usize,
+    ) -> impl Iterator<Item = &[StyledLine]> {
+        let mut chunks = self.chunks.iter();
+        std::iter::from_fn(move || {
+            while count != 0 {
+                let chunk = chunks.next()?;
+                if start >= chunk.len() {
+                    start -= chunk.len();
+                    continue;
+                }
+                let take = count.min(chunk.len() - start);
+                let rows = &chunk[start..start + take];
+                count -= take;
+                start = 0;
+                return Some(rows);
+            }
+            None
+        })
+    }
+
     pub(crate) fn tail(&self, row_budget: usize) -> Vec<StyledLine> {
         let mut lines = self
             .chunks

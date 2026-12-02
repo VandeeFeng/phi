@@ -1,6 +1,8 @@
 use std::{str::FromStr, time::Duration};
 
-use crossterm::event::{self as term_event, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self as term_event, Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyInput {
@@ -24,6 +26,11 @@ pub enum KeyInput {
     Right,
     Home,
     End,
+    PageUp,
+    PageDown,
+    MouseScrollUp,
+    MouseScrollDown,
+    MouseClick { row: u16 },
     CtrlUp,
     CtrlDown,
     CtrlLeft,
@@ -83,6 +90,12 @@ fn normalize_event(event: Event) -> KeyInput {
             Event::Resize(_, _) => KeyInput::Resize,
             Event::FocusGained => KeyInput::FocusGained,
             Event::FocusLost => KeyInput::FocusLost,
+            Event::Mouse(mouse) if mouse.modifiers.is_empty() => match mouse.kind {
+                MouseEventKind::ScrollUp => KeyInput::MouseScrollUp,
+                MouseEventKind::ScrollDown => KeyInput::MouseScrollDown,
+                MouseEventKind::Down(MouseButton::Left) => KeyInput::MouseClick { row: mouse.row },
+                _ => KeyInput::None,
+            },
             _ => KeyInput::None,
         };
     };
@@ -121,6 +134,8 @@ fn normalize_event(event: Event) -> KeyInput {
         KeyCode::Right => KeyInput::Right,
         KeyCode::Home if key.modifiers.is_empty() => KeyInput::Home,
         KeyCode::End if key.modifiers.is_empty() => KeyInput::End,
+        KeyCode::PageUp if key.modifiers.is_empty() => KeyInput::PageUp,
+        KeyCode::PageDown if key.modifiers.is_empty() => KeyInput::PageDown,
         KeyCode::Esc => KeyInput::Esc,
         KeyCode::Tab => KeyInput::Tab,
         KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => KeyInput::ShiftEnter,
@@ -157,6 +172,8 @@ impl FromStr for KeyInput {
             "right" => Self::Right,
             "home" => Self::Home,
             "end" => Self::End,
+            "pageup" => Self::PageUp,
+            "pagedown" => Self::PageDown,
             "ctrl+up" => Self::CtrlUp,
             "ctrl+down" => Self::CtrlDown,
             "ctrl+left" => Self::CtrlLeft,
@@ -200,6 +217,45 @@ impl KeyInput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalizes_mouse_wheel_and_left_button_press() {
+        for (kind, modifiers, expected) in [
+            (
+                MouseEventKind::Down(MouseButton::Left),
+                KeyModifiers::NONE,
+                KeyInput::MouseClick { row: 4 },
+            ),
+            (
+                MouseEventKind::Up(MouseButton::Left),
+                KeyModifiers::NONE,
+                KeyInput::None,
+            ),
+            (
+                MouseEventKind::Down(MouseButton::Left),
+                KeyModifiers::SHIFT,
+                KeyInput::None,
+            ),
+            (
+                MouseEventKind::ScrollUp,
+                KeyModifiers::NONE,
+                KeyInput::MouseScrollUp,
+            ),
+            (
+                MouseEventKind::ScrollDown,
+                KeyModifiers::NONE,
+                KeyInput::MouseScrollDown,
+            ),
+        ] {
+            let event = Event::Mouse(term_event::MouseEvent {
+                kind,
+                column: 2,
+                row: 4,
+                modifiers,
+            });
+            assert_eq!(KeyInput::from(event), expected);
+        }
+    }
 
     #[test]
     fn normalizes_terminal_events_without_changing_key_policy() {

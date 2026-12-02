@@ -1,6 +1,6 @@
 [package]
 name = "phi-tui"
-version = "0.0.1"
+version = "0.0.2"
 edition = "2024"
 description = "Reusable terminal UI widgets and runtime for coding applications"
 license = "MIT"

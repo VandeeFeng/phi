@@ -265,8 +265,12 @@ fn parse_binding(
 
 fn protected_key(key: &KeyInput) -> bool {
     matches!(
-        key,
-        KeyInput::Enter | KeyInput::AltEnter | KeyInput::Esc | KeyInput::Ctrl('c')
+        *key,
+        KeyInput::Enter
+            | KeyInput::AltEnter
+            | KeyInput::Esc
+            | KeyInput::Ctrl('c')
+            | KeyInput::Ctrl('o')
     )
 }
 

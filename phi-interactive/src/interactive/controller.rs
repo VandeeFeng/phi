@@ -9,7 +9,13 @@ use super::components::panel::mcp;
 use super::components::picker::{model, session, switch};
 use super::state::{UiState, state_from_session};
 use super::{materialize_transcript_snapshot, release_transcript_snapshot};
-use crate::commands::{BuiltinCommand, CommandInvocation, ModelCommand};
+use crate::commands::{BuiltinCommand, CommandInvocation, ModelCommand, TuiCommand};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CommandOutcome {
+    Handled,
+    Tui(TuiCommand),
+}
 
 pub(super) struct InteractiveController<'a> {
     pub memory: Option<&'a super::MemoryAdministration>,
@@ -255,13 +261,17 @@ impl InteractiveController<'_> {
         self.state.notify(phi_tui::NotifyKind::Info, notice);
     }
 
-    pub async fn execute_command(&mut self, prompt: &str, command: CommandInvocation) {
+    pub(super) async fn execute_command(
+        &mut self,
+        prompt: &str,
+        command: CommandInvocation,
+    ) -> CommandOutcome {
         if !self.state.features.command(&command) {
             self.state.notify(
                 phi_tui::NotifyKind::Warning,
                 "This command is unavailable in this interface.",
             );
-            return;
+            return CommandOutcome::Handled;
         }
         let command = match command {
             CommandInvocation::Builtin { command, .. } => command,
@@ -269,7 +279,7 @@ impl InteractiveController<'_> {
                 if let Some(tasks) = self.extension_tasks {
                     tasks.run_command(name, args, self.agent_instance.clone());
                 }
-                return;
+                return CommandOutcome::Handled;
             }
         };
         if self.extension_tasks.is_some()
@@ -280,9 +290,11 @@ impl InteractiveController<'_> {
                 .agent_instance
                 .extension_after_command(prompt, true)
                 .await;
-            return;
+            return CommandOutcome::Handled;
         }
+        let mut outcome = CommandOutcome::Handled;
         match command {
+            BuiltinCommand::Tui(command) => outcome = CommandOutcome::Tui(command),
             BuiltinCommand::Model(ModelCommand::Select) => {
                 self.models
                     .open(self.agent_instance, self.state, self.session)
@@ -377,6 +389,7 @@ impl InteractiveController<'_> {
                 .extension_after_command(prompt, true)
                 .await;
         }
+        outcome
     }
 
     async fn start_new_session(&mut self) {

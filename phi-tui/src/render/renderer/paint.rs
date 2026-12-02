@@ -2,26 +2,22 @@ use std::io::Write;
 
 use crossterm::cursor::{Hide, MoveDown, MoveToColumn, MoveUp, Show};
 use crossterm::queue;
-use crossterm::style::{
-    Attribute, Print, ResetColor, SetAttribute, SetBackgroundColor, SetForegroundColor,
-};
+use crossterm::style::Print;
 use crossterm::terminal::{BeginSynchronizedUpdate, Clear, ClearType, EndSynchronizedUpdate};
 
-use crate::render::image::{delete_kitty_image, encode_iterm2, encode_kitty};
-use crate::{HistorySnapshot, ImageProtocol, StyledLine, StyledSegment, Theme, ThemeColor};
+use crate::render::image::delete_kitty_image;
+use crate::{HistorySnapshot, ImageProtocol, StyledLine, Theme, ThemeColor};
 
 use super::frame::{Overlay, prepare_owned_image_lines};
 use super::{
     Cursor, HistoryChange, PaintContext, RESET_SCROLL_REGION, RenderMode, RenderProgress,
-    RenderState,
+    RenderState, write_line,
 };
 
 const REPLAY_REGION_ROWS: usize = 2;
 const REPLAY_BATCH_BYTES: usize = 16 * 1024;
 const SET_REPLAY_REGION: &str = "\x1b[1;2r";
 const HISTORY_REPLAY_BATCH_ROWS: usize = 64;
-const OSC8_OPEN_PREFIX: &str = "\x1b]8;;";
-const OSC8_CLOSE: &str = "\x1b]8;;\x1b\\";
 
 pub(super) fn render_frame(
     stdout: &mut impl Write,
@@ -723,14 +719,12 @@ fn render_visible_preview(
 fn write_history_range(
     stdout: &mut impl Write,
     paint: PaintContext<'_>,
-    mut start: usize,
-    mut end: usize,
+    start: usize,
+    end: usize,
 ) -> anyhow::Result<usize> {
     let mut painted_rows = 0;
-    for chunk in paint.history.chunks() {
-        let count = end.min(chunk.len());
-        let from = start.min(count);
-        for batch in chunk[from..count].chunks(HISTORY_REPLAY_BATCH_ROWS) {
+    for chunk in paint.history.row_chunks(start, end.saturating_sub(start)) {
+        for batch in chunk.chunks(HISTORY_REPLAY_BATCH_ROWS) {
             let (lines, _, _) = prepare_owned_image_lines(
                 batch.to_vec(),
                 paint.width,
@@ -748,11 +742,6 @@ fn write_history_range(
             )?;
             queue!(stdout, Print("\r\n"))?;
             painted_rows += lines.len();
-        }
-        start = start.saturating_sub(chunk.len());
-        end -= count;
-        if end == 0 {
-            break;
         }
     }
     Ok(painted_rows)
@@ -895,81 +884,11 @@ pub(super) fn delete_kitty_images<W: Write>(
     Ok(())
 }
 
-fn write_line<W: Write>(
-    stdout: &mut W,
-    line: &StyledLine,
-    theme: &Theme,
-    image_protocol: Option<ImageProtocol>,
-) -> anyhow::Result<()> {
-    queue!(
-        stdout,
-        SetAttribute(Attribute::Reset),
-        SetForegroundColor(theme.color(line.fg))
-    )?;
-    if let Some(bg) = line.bg {
-        queue!(stdout, SetBackgroundColor(theme.color(bg)))?;
-    }
-    if line.bold {
-        queue!(stdout, SetAttribute(Attribute::Bold))?;
-    }
-    if line.segments.is_empty() {
-        queue!(stdout, Print(&line.text))?;
-    } else {
-        for segment in &line.segments {
-            queue!(
-                stdout,
-                SetAttribute(Attribute::Reset),
-                SetForegroundColor(theme.color(segment.color()))
-            )?;
-            if let Some(bg) = line.bg {
-                queue!(stdout, SetBackgroundColor(theme.color(bg)))?;
-            }
-            if segment.is_bold() {
-                queue!(stdout, SetAttribute(Attribute::Bold))?;
-            }
-            if segment.is_italic() {
-                queue!(stdout, SetAttribute(Attribute::Italic))?;
-            }
-            if segment.is_underlined() {
-                queue!(stdout, SetAttribute(Attribute::Underlined))?;
-            }
-            if segment.is_strikethrough() {
-                queue!(stdout, SetAttribute(Attribute::CrossedOut))?;
-            }
-            write_segment(stdout, segment)?;
-        }
-    }
-    queue!(stdout, SetAttribute(Attribute::Reset), ResetColor)?;
-    if let (Some(image), Some(size), Some(protocol)) =
-        (&line.image, line.image_size, image_protocol)
-    {
-        let sequence = match protocol {
-            ImageProtocol::Kitty => encode_kitty(image, size),
-            ImageProtocol::Iterm2 => Some(encode_iterm2(image, size)),
-        };
-        queue!(stdout, Print(sequence.unwrap_or_else(|| image.fallback())))?;
-    }
-    Ok(())
-}
-
-fn write_segment<W: Write>(stdout: &mut W, segment: &StyledSegment) -> anyhow::Result<()> {
-    let Some(uri) = segment.link_uri().filter(|uri| link_uri_safe(uri)) else {
-        queue!(stdout, Print(segment.text()))?;
-        return Ok(());
-    };
-    write!(stdout, "{OSC8_OPEN_PREFIX}{uri}\x1b\\")?;
-    queue!(stdout, Print(segment.text()))?;
-    write!(stdout, "{OSC8_CLOSE}")?;
-    Ok(())
-}
-
-fn link_uri_safe(uri: &str) -> bool {
-    !uri.is_empty() && !uri.chars().any(char::is_control)
-}
-
 #[cfg(test)]
 mod paint_tests {
+    use super::super::write_segment;
     use super::*;
+    use crate::StyledSegment;
     use std::io;
 
     #[test]
@@ -1126,6 +1045,8 @@ mod paint_tests {
 
 #[cfg(test)]
 mod terminal_tests {
+    use crate::StyledSegment;
+
     use super::super::frame::compose_owned_overlays;
     use super::super::{Frame, TuiRenderer};
     use super::*;

@@ -208,6 +208,7 @@ Switch 将服务商、模型、思考级别、模式及可选的提示词覆盖�
 
   "defaultTools": ["Read", "Bash", "Edit", "Write"], // 无适用的显式允许列表时使用的工具。
   "hideThinkingBlock": false, // 设为 true 隐藏 TUI 思考块。
+  "tuiMode": "classic", // 设为 "fullscreen" 可默认进入全屏。
 
   // 可选，仅适用于 OpenAI；其他服务商请省略。
   "openaiReasoning": {

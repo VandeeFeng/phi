@@ -52,6 +52,13 @@ pub(crate) enum ModelCommand {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TuiCommand {
+    Query,
+    Fullscreen,
+    Classic,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MemoryScope {
     Project,
     Global,
@@ -66,6 +73,7 @@ pub(crate) struct MemoryCheckOptions {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum BuiltinCommand {
     Model(ModelCommand),
+    Tui(TuiCommand),
     Login(String),
     McpAuth(String),
     Mcp,
@@ -201,6 +209,11 @@ pub(crate) fn is_builtin_command(name: &str) -> bool {
 }
 
 const MODEL_UPDATE: &str = "update";
+const TUI_USAGE: &str = "[fullscreen | classic]";
+const TUI_MODES: &[(&str, Option<&str>, TuiCommand)] = &[
+    ("fullscreen", None, TuiCommand::Fullscreen),
+    ("classic", Some("default"), TuiCommand::Classic),
+];
 const WORKFLOW: &str = "workflow";
 const LOGIN_PROVIDERS: &[(&str, Option<&str>)] =
     &[("openai-codex", Some("codex")), ("openai", Some("chatgpt"))];
@@ -268,6 +281,20 @@ const BUILTIN_COMMANDS: &[CommandSpec] = &[
             usage: "[<provider/model> | update]",
             values: |_| vec![argument(MODEL_UPDATE, None)],
             parse: parse_model,
+        },
+    ),
+    command(
+        "tui",
+        "show or change the TUI mode for this run",
+        CommandSyntax::Arguments {
+            usage: TUI_USAGE,
+            values: |_| {
+                TUI_MODES
+                    .iter()
+                    .map(|(value, alias, _)| argument(value, *alias))
+                    .collect()
+            },
+            parse: parse_tui,
         },
     ),
     command(
@@ -454,6 +481,19 @@ fn parse_model(args: &str) -> Result<Option<BuiltinCommand>, CommandError> {
         },
     };
     Ok(Some(BuiltinCommand::Model(command)))
+}
+
+fn parse_tui(args: &str) -> Result<Option<BuiltinCommand>, CommandError> {
+    let command = if args.is_empty() {
+        TuiCommand::Query
+    } else {
+        TUI_MODES
+            .iter()
+            .find(|(value, alias, _)| *value == args || *alias == Some(args))
+            .map(|(_, _, command)| *command)
+            .ok_or_else(|| CommandError::msg(format!("Usage: /tui {TUI_USAGE}")))?
+    };
+    Ok(Some(BuiltinCommand::Tui(command)))
 }
 
 fn parse_login(args: &str) -> Result<Option<BuiltinCommand>, CommandError> {
@@ -673,6 +713,49 @@ mod tests {
             "/model local/sonnet extra",
         ] {
             assert!(registry.resolve(input).is_err(), "{input}");
+        }
+    }
+
+    #[test]
+    fn tui_modes_are_typed_and_advertised() {
+        let registry = CommandRegistry::new(&[]);
+        assert!(is_builtin_command("tui"));
+        let declarations = registry.declarations(Vec::new(), &Settings::default());
+        let arguments = declarations
+            .iter()
+            .find(|command| command.name == "tui")
+            .unwrap()
+            .arguments
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            arguments
+                .values
+                .iter()
+                .map(|argument| (argument.value.as_str(), argument.alias.as_deref()))
+                .collect::<Vec<_>>(),
+            [("fullscreen", None), ("classic", Some("default"))]
+        );
+        for (input, expected) in [
+            ("/tui", TuiCommand::Query),
+            ("/tui  ", TuiCommand::Query),
+            ("/tui\tfullscreen ", TuiCommand::Fullscreen),
+            ("/tui classic", TuiCommand::Classic),
+            ("/tui default", TuiCommand::Classic),
+        ] {
+            assert_eq!(
+                registry.resolve(input).unwrap(),
+                Some(CommandInvocation::Builtin {
+                    command: BuiltinCommand::Tui(expected),
+                }),
+                "{input}"
+            );
+        }
+        for input in ["/tui unknown", "/tui fullscreen classic"] {
+            assert_eq!(
+                registry.resolve(input).unwrap_err().to_string(),
+                format!("Usage: /tui {}", arguments.usage),
+            );
         }
     }
 

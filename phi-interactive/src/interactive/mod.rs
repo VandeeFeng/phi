@@ -20,6 +20,7 @@ mod components;
 mod controller;
 mod diagnostics;
 mod extensions;
+mod fullscreen;
 mod memory;
 mod overlays;
 mod render;
@@ -37,7 +38,7 @@ pub(crate) use components::picker::{render_resume_picker, resume_search_cursor};
 pub(crate) use memory::{MemoryAdministration, MemoryNotice, RewindAnnotations, TapeReview};
 pub(crate) use state::PickerState as UiPickerState;
 
-use crate::commands::CommandRegistry;
+use crate::commands::{CommandRegistry, TuiCommand};
 #[cfg(test)]
 use crate::runtime::selection::SessionSelection;
 #[cfg(test)]
@@ -56,10 +57,11 @@ use components::permission::answer_mcp_elicitation;
 use components::permission::{answer_permission, drain_permission_requests};
 #[cfg(test)]
 use components::picker::switch::{save_switches, set_switch_alias};
-use controller::InteractiveController;
+use controller::{CommandOutcome, InteractiveController};
 use diagnostics::report_resource_diagnostics;
+use fullscreen::FullscreenView;
 use phi_tui::{KeyInput, RuntimeEvent};
-use render::{render_current_target, render_frame, render_if_due};
+use render::{render_classic, render_current_target, render_fullscreen, render_if_due};
 use state::{UiState, state_from_session};
 use terminal::{clipboard, next_terminal_event};
 
@@ -256,7 +258,15 @@ async fn run(
     let mut terminal_title = session_terminal_title(session);
     let mut terminal_guard = TerminalGuard::enter()?;
     terminal_guard.set_title(&terminal_title)?;
+    let mut fullscreen = match components.startup_tui_mode {
+        crate::config::TuiMode::Classic => None,
+        crate::config::TuiMode::Fullscreen => {
+            state.runtime.enter_alternate_screen(&mut terminal_guard)?;
+            Some(FullscreenView::default())
+        }
+    };
     let mut terminal_events = EventStream::new();
+    let mut reading_scrollback = false;
     let mut clipboard = clipboard::ClipboardReader::default();
     render_current_target(
         &mut renderer,
@@ -264,6 +274,7 @@ async fn run(
         &mut state,
         session,
         &agent_instance,
+        fullscreen.as_mut(),
     )
     .await?;
 
@@ -467,6 +478,18 @@ async fn run(
         }
         state.runtime.request_render_when(needs_render);
         needs_render = false;
+        if state.interaction.is_some() {
+            if reading_scrollback {
+                state.runtime.enter_alternate_screen(&mut terminal_guard)?;
+                reading_scrollback = false;
+            }
+            if let Some(view) = &mut fullscreen
+                && view.is_transcript()
+            {
+                view.close_transcript();
+                state.runtime.request_immediate_render();
+            }
+        }
         if prompt_opened {
             state.runtime.request_immediate_render();
         }
@@ -474,7 +497,11 @@ async fn run(
             let input = next_round_input(
                 &mut startup_turn,
                 &mut terminal_events,
-                subagents.input_timeout(&state, Instant::now()),
+                if reading_scrollback {
+                    SAVE_STATUS_INTERVAL
+                } else {
+                    subagents.input_timeout(&state, Instant::now())
+                },
                 prompt_opened.then_some(InputBarrier::NewPrompt),
             )
             .await?;
@@ -492,6 +519,145 @@ async fn run(
                 RoundInput::Terminal(RuntimeEvent::Idle) => break 'input,
                 RoundInput::Terminal(event) => {
                     state.runtime.accept_event(&event);
+                    if reading_scrollback {
+                        if matches!(
+                            event,
+                            RuntimeEvent::Key(
+                                KeyInput::Esc | KeyInput::Char('q') | KeyInput::Ctrl('c')
+                            )
+                        ) {
+                            state.runtime.enter_alternate_screen(&mut terminal_guard)?;
+                            reading_scrollback = false;
+                            if let Some(view) = &mut fullscreen {
+                                view.close_transcript();
+                            }
+                        }
+                        break 'input;
+                    }
+                    if let Some(view) = &mut fullscreen {
+                        enum EditorTarget {
+                            File(std::path::PathBuf),
+                            Transcript(Vec<phi_tui::StyledLine>),
+                        }
+
+                        let transcript = view.is_transcript();
+                        let chat_controls = state.interaction.is_none()
+                            && state.active_overlay.is_none()
+                            && state.bash_selector.is_none()
+                            && (subagents.active_subagent().is_some()
+                                || matches!(
+                                    state.runtime.input_context(),
+                                    phi_tui::InputContext::Editor | phi_tui::InputContext::Global
+                                ));
+                        let mut editor_target = None;
+                        if let RuntimeEvent::Key(KeyInput::MouseClick { row }) = event
+                            && (transcript || chat_controls)
+                        {
+                            let mut target = subagents.render_target(&mut state, session);
+                            match view.click_block(row, target.conversation()) {
+                                fullscreen::BlockClick::Ignored => break 'input,
+                                fullscreen::BlockClick::Folded => {
+                                    needs_render = true;
+                                    break 'input;
+                                }
+                                fullscreen::BlockClick::OpenFile(path) => {
+                                    let working_dir =
+                                        std::path::Path::new(&target.session().working_dir);
+                                    editor_target = Some(EditorTarget::File(
+                                        working_dir
+                                            .join(phi_sdk::workspace::expand_home_path(path)),
+                                    ));
+                                }
+                            }
+                        } else if transcript {
+                            match event {
+                                RuntimeEvent::Key(
+                                    KeyInput::Esc | KeyInput::Ctrl('o' | 'c') | KeyInput::Char('q'),
+                                ) => {
+                                    view.close_transcript();
+                                    needs_render = true;
+                                }
+                                RuntimeEvent::Key(KeyInput::Char('[')) => {
+                                    let lines = render::export_transcript(
+                                        view,
+                                        &mut subagents,
+                                        &mut state,
+                                        session,
+                                    )?;
+                                    state.runtime.leave_alternate_screen(&mut terminal_guard)?;
+                                    terminal_guard
+                                        .write_scrollback(&lines, &phi_tui::Theme::default())?;
+                                    reading_scrollback = true;
+                                    // The export changed the primary cursor and scrollback.
+                                    renderer = TuiRenderer::default();
+                                    state.painted_conversation = None;
+                                    state.pending_paint = None;
+                                }
+                                RuntimeEvent::Key(KeyInput::Char('v')) => {
+                                    let lines = render::export_transcript(
+                                        view,
+                                        &mut subagents,
+                                        &mut state,
+                                        session,
+                                    )?;
+                                    editor_target = Some(EditorTarget::Transcript(lines));
+                                }
+                                _ => {
+                                    let mut target = subagents.render_target(&mut state, session);
+                                    needs_render =
+                                        view.input(&event, target.conversation().source());
+                                }
+                            }
+                        } else if chat_controls {
+                            match event {
+                                RuntimeEvent::Key(KeyInput::Ctrl('o')) => {
+                                    view.toggle_transcript();
+                                    needs_render = true;
+                                    break 'input;
+                                }
+                                RuntimeEvent::Key(
+                                    KeyInput::PageUp
+                                    | KeyInput::PageDown
+                                    | KeyInput::MouseScrollUp
+                                    | KeyInput::MouseScrollDown,
+                                ) => {
+                                    let mut target = subagents.render_target(&mut state, session);
+                                    needs_render =
+                                        view.input(&event, target.conversation().source());
+                                    break 'input;
+                                }
+                                _ => {}
+                            }
+                        }
+                        if let Some(target) = editor_target {
+                            drop(terminal_events);
+                            state.runtime.leave_alternate_screen(&mut terminal_guard)?;
+                            terminal_guard.suspend()?;
+                            let edited = match &target {
+                                EditorTarget::File(path) => terminal::edit_file(path).await,
+                                EditorTarget::Transcript(lines) => {
+                                    terminal::edit_transcript(lines).await
+                                }
+                            };
+                            terminal_guard.resume()?;
+                            state.runtime.enter_alternate_screen(&mut terminal_guard)?;
+                            terminal_events = EventStream::new();
+                            renderer = TuiRenderer::default();
+                            state.painted_conversation = None;
+                            state.pending_paint = None;
+                            if let Err(error) = edited {
+                                if matches!(target, EditorTarget::Transcript(_)) {
+                                    view.close_transcript();
+                                }
+                                state.notify(NotifyKind::Warning, error.to_string());
+                            }
+                            needs_render = true;
+                            break 'input;
+                        }
+                        if transcript {
+                            break 'input;
+                        }
+                    }
                     if let Some(action) = handle_active_subagent_input(
                         &mut subagents,
                         &agent_instance,
@@ -805,9 +971,30 @@ async fn run(
                             break 'input;
                         }
                         let previous_session_id = session.id.clone();
-                        interactive_controller!()
+                        let outcome = interactive_controller!()
                             .execute_command(&display, command)
                             .await;
+                        if let CommandOutcome::Tui(mode) = outcome {
+                            match mode {
+                                TuiCommand::Query => state.notify(
+                                    NotifyKind::Info,
+                                    if fullscreen.is_some() {
+                                        "TUI: fullscreen"
+                                    } else {
+                                        "TUI: classic"
+                                    },
+                                ),
+                                TuiCommand::Fullscreen if fullscreen.is_none() => {
+                                    state.runtime.enter_alternate_screen(&mut terminal_guard)?;
+                                    fullscreen = Some(FullscreenView::default());
+                                }
+                                TuiCommand::Classic if fullscreen.is_some() => {
+                                    state.runtime.leave_alternate_screen(&mut terminal_guard)?;
+                                    fullscreen = None;
+                                }
+                                _ => {}
+                            }
+                        }
                         if session.id != previous_session_id {
                             state.runtime.request_immediate_render();
                         }
@@ -859,14 +1046,17 @@ async fn run(
             state.runtime.request_interactive_render();
         }
         // Every non-quitting round reaches one paint decision after observation and input.
-        render_if_due(
-            &mut renderer,
-            &mut subagents,
-            &mut state,
-            session,
-            &agent_instance,
-        )
-        .await?;
+        if !reading_scrollback {
+            render_if_due(
+                &mut renderer,
+                &mut subagents,
+                &mut state,
+                session,
+                &agent_instance,
+                fullscreen.as_mut(),
+            )
+            .await?;
+        }
         tokio::task::yield_now().await;
     }
 
@@ -896,10 +1086,20 @@ async fn run(
                             ),
                         );
                         subagents.switch_to_main();
-                        render_frame(&mut renderer, &mut subagents, &mut state, session)?;
+                        if let Some(view) = &mut fullscreen {
+                            if reading_scrollback {
+                                state.runtime.enter_alternate_screen(&mut terminal_guard)?;
+                            }
+                            view.close_transcript();
+                            render_fullscreen(view, &mut subagents, &mut state, session)?;
+                        } else {
+                            render_classic(&mut renderer, &mut subagents, &mut state, session)?;
+                        }
                     }
                     ShutdownState::ForceExit => {
-                        let _ = renderer.finish();
+                        if fullscreen.is_none() {
+                            let _ = renderer.finish();
+                        }
                         drop(terminal_events);
                         drop(terminal_guard);
                         std::process::exit(INTERRUPTED_EXIT_CODE);
@@ -927,10 +1127,21 @@ async fn run(
     if final_notices {
         subagents.switch_to_main();
     }
-    if final_notices || state.runtime.render_pending() {
-        render_frame(&mut renderer, &mut subagents, &mut state, session)?;
+    if fullscreen.is_none() {
+        if final_notices || state.runtime.render_pending() || state.runtime.render_due() {
+            render_classic(&mut renderer, &mut subagents, &mut state, session)?;
+        }
+        renderer.finish()?;
+    } else {
+        if !reading_scrollback
+            && final_notices
+            && let Some(view) = &mut fullscreen
+        {
+            view.close_transcript();
+            render_fullscreen(view, &mut subagents, &mut state, session)?;
+        }
+        state.runtime.leave_alternate_screen(&mut terminal_guard)?;
     }
-    renderer.finish()?;
     drop(terminal_events);
     terminal_guard.stop_input()?;
     Ok(())

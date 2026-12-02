@@ -104,7 +104,7 @@ Preparation/admission failure preserves active state. Persistence failure **afte
 
 Runtime output carries instance and applicable turn/tool scope. Delivery order is authoritative; timestamps do not establish global order across concurrent Agents. Each instance owns its history, and child observations are distinct from coherent Instance views.
 
-Independent persisted Session files retain creation identity and typed links across scopes. Storage layout does not determine authority or execution ownership. History review uses the instance's canonical Transcript or saved Session, not per-Task copies.
+Independent persisted Session files retain creation identity and typed links across scopes. Storage layout does not determine authority or execution ownership. Canonical history comes from an instance's Transcript or saved Session, not from per-Task copies. The [Transcript Viewer](design-interactive.md#transcript-viewer) browses only the display projection.
 
 ## Path terminology
 

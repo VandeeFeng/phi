@@ -8,6 +8,7 @@ use super::components::conversation::{ConversationSource, ConversationView};
 use super::components::footer::SessionFooter;
 use super::components::input::{UiAction, render_editor, render_menu};
 use super::components::status;
+use super::fullscreen::FullscreenView;
 use super::state::UiState;
 use crate::runtime::attachment::AgentAttachment;
 use crate::session::Session;
@@ -18,10 +19,11 @@ pub(super) async fn render_if_due(
     state: &mut UiState,
     session: &Session,
     attachment: &AgentAttachment,
+    fullscreen: Option<&mut FullscreenView>,
 ) -> anyhow::Result<()> {
     state.runtime.terminal_resized()?;
     if state.runtime.render_due() {
-        render_current_target(renderer, subagents, state, session, attachment).await
+        render_current_target(renderer, subagents, state, session, attachment, fullscreen).await
     } else if state.runtime.render_pending() {
         subagents
             .render_target(state, session)
@@ -31,26 +33,91 @@ pub(super) async fn render_if_due(
     }
 }
 
+pub(super) fn render_fullscreen(
+    view: &mut FullscreenView,
+    subagents: &mut SubagentProjection,
+    state: &mut UiState,
+    session: &Session,
+) -> anyhow::Result<()> {
+    let area = state.runtime.render_area()?;
+    let height = area.height.unwrap_or_default();
+    let theme = Theme::default();
+    let mut target = subagents.render_target(state, session);
+    let budget = target.terminal().features.history_budget;
+    let mut chrome = if view.is_transcript() {
+        phi_tui::Frame {
+            lines: vec![StyledLine::new(
+                "Transcript · j/k scroll · {/} prompt · g/G ends · [ scrollback · v editor · esc back",
+                ThemeColor::Accent,
+            ).fit(area.width)],
+            ..Default::default()
+        }
+    } else {
+        let mut frame = build_chrome(&mut target, area, &theme).compose(area.width);
+        let first = frame.lines.len().saturating_sub(height);
+        frame.lines.drain(..first);
+        frame.cursor = frame.cursor.and_then(|cursor| {
+            Some(phi_tui::Cursor {
+                row: cursor.row.checked_sub(first)?,
+                col: cursor.col,
+            })
+        });
+        frame
+    };
+    let available = height.saturating_sub(chrome.lines.len());
+    let conversation = target.conversation();
+    let request = transcript_request(conversation, area);
+    let mut lines = view.visible_lines(conversation, request, available, budget);
+    lines.resize_with(available, || StyledLine::new("", ThemeColor::Default));
+    lines.append(&mut chrome.lines);
+    chrome.lines = lines;
+    chrome.cursor = chrome.cursor.map(|cursor| phi_tui::Cursor {
+        row: cursor.row + available,
+        col: cursor.col,
+    });
+    target
+        .terminal()
+        .runtime
+        .render_fullscreen_frame(area, chrome, &theme)
+}
+
+pub(super) fn export_transcript(
+    view: &FullscreenView,
+    subagents: &mut SubagentProjection,
+    state: &mut UiState,
+    session: &Session,
+) -> anyhow::Result<Vec<StyledLine>> {
+    let area = state.runtime.render_area()?;
+    let mut target = subagents.render_target(state, session);
+    let budget = target.terminal().features.history_budget;
+    let conversation = target.conversation();
+    Ok(view.expanded_transcript(conversation, transcript_request(conversation, area), budget))
+}
+
 pub(super) async fn render_current_target(
     renderer: &mut TuiRenderer,
     subagents: &mut SubagentProjection,
     state: &mut UiState,
     session: &Session,
     attachment: &AgentAttachment,
+    fullscreen: Option<&mut FullscreenView>,
 ) -> anyhow::Result<()> {
     if state.features.extensions {
         let _ = attachment.extension_ui_rendered().await;
     }
-    paint_target(renderer, subagents, state, session, FramePaint::Cooperative)
+    match fullscreen {
+        Some(view) => render_fullscreen(view, subagents, state, session),
+        None => paint_classic(renderer, subagents, state, session, FramePaint::Cooperative),
+    }
 }
 
-pub(super) fn render_frame(
+pub(super) fn render_classic(
     renderer: &mut TuiRenderer,
     subagents: &mut SubagentProjection,
     state: &mut UiState,
     session: &Session,
 ) -> anyhow::Result<()> {
-    paint_target(renderer, subagents, state, session, FramePaint::Synchronous)
+    paint_classic(renderer, subagents, state, session, FramePaint::Synchronous)
 }
 
 #[derive(Clone, Copy)]
@@ -59,7 +126,7 @@ enum FramePaint {
     Cooperative,
 }
 
-fn paint_target(
+fn paint_classic(
     renderer: &mut TuiRenderer,
     subagents: &mut SubagentProjection,
     state: &mut UiState,
@@ -128,7 +195,6 @@ pub(super) enum RenderTarget<'a> {
 }
 
 impl RenderTarget<'_> {
-    #[cfg(test)]
     pub(super) fn session(&self) -> &Session {
         match self {
             Self::Main { session, .. } | Self::Subagent { session, .. } => session,
@@ -224,23 +290,8 @@ pub(super) fn build_ui_frame(
             .transcript_tail
             .set_history_budget(budget);
     }
-    let context = RenderContext::new(area, theme);
-    let mut built = match target {
-        RenderTarget::Main { state, session } => build_main_ui_frame(state, session, area, theme),
-        RenderTarget::Subagent {
-            conversation,
-            session,
-            compact_enabled,
-            terminal,
-        } => build_child_ui_frame(
-            conversation,
-            session,
-            *compact_enabled,
-            &context,
-            super::workspace::git_branch(terminal, session),
-            terminal.bash_selector_lines(&context).unwrap_or_default(),
-        ),
-    };
+    let chrome = build_chrome(target, area, theme);
+    let mut built = finish_ui_frame(target.conversation(), chrome, area);
     // The first paint must preserve pre-existing terminal content and scrollback.
     // Only switching an already painted conversation requires history replacement.
     let terminal = target.terminal();
@@ -253,12 +304,43 @@ pub(super) fn build_ui_frame(
     built
 }
 
+fn build_chrome(target: &mut RenderTarget<'_>, area: RenderArea, theme: &Theme) -> CodingFrame {
+    let context = RenderContext::new(area, theme);
+    match target {
+        RenderTarget::Main { state, session } => main_chrome(state, session, area, theme),
+        RenderTarget::Subagent {
+            conversation,
+            session,
+            compact_enabled,
+            terminal,
+        } => child_chrome(
+            conversation,
+            session,
+            *compact_enabled,
+            &context,
+            super::workspace::git_branch(terminal, session),
+            terminal.bash_selector_lines(&context).unwrap_or_default(),
+        ),
+    }
+}
+
+#[cfg(test)]
 fn build_main_ui_frame(
     state: &mut UiState,
     session: &Session,
     area: RenderArea,
     theme: &Theme,
 ) -> BuiltUiFrame {
+    let chrome = main_chrome(state, session, area, theme);
+    finish_ui_frame(&mut state.conversation, chrome, area)
+}
+
+fn main_chrome(
+    state: &mut UiState,
+    session: &Session,
+    area: RenderArea,
+    theme: &Theme,
+) -> CodingFrame {
     let width = area.width;
     let (editor_lines, editor_cursor) =
         render_editor(state, &session.current_switch.to_string(), width, theme);
@@ -274,30 +356,25 @@ fn build_main_ui_frame(
     }
     .render(&RenderContext::width(width, theme));
 
-    finish_ui_frame(
-        &mut state.conversation,
-        CodingFrame {
-            transcript: Vec::new(),
-            status,
-            editor: editor_lines,
-            menu,
-            footer: footer_lines,
-            editor_cursor,
-            menu_cursor,
-            transcript_origin: 0,
-        },
-        area,
-    )
+    CodingFrame {
+        status,
+        editor: editor_lines,
+        menu,
+        footer: footer_lines,
+        editor_cursor,
+        menu_cursor,
+        ..CodingFrame::default()
+    }
 }
 
-fn build_child_ui_frame(
+fn child_chrome(
     conversation: &mut ConversationView,
     session: &Session,
     compact_enabled: Option<bool>,
     context: &RenderContext<'_>,
     git_branch: Option<&str>,
     mut inline_status: Vec<StyledLine>,
-) -> BuiltUiFrame {
+) -> CodingFrame {
     let width = context.area.width;
     let footer_lines = SessionFooter {
         session,
@@ -310,20 +387,11 @@ fn build_child_ui_frame(
     .render(context);
     inline_status.extend(conversation.run_status_view().render(width));
     inline_status.push(StyledLine::new(String::new(), ThemeColor::Default).fit(width));
-    finish_ui_frame(
-        conversation,
-        CodingFrame {
-            transcript: Vec::new(),
-            status: inline_status,
-            editor: Vec::new(),
-            menu: Vec::new(),
-            footer: footer_lines,
-            editor_cursor: None,
-            menu_cursor: None,
-            transcript_origin: 0,
-        },
-        context.area,
-    )
+    CodingFrame {
+        status: inline_status,
+        footer: footer_lines,
+        ..CodingFrame::default()
+    }
 }
 
 fn finish_ui_frame(
@@ -332,18 +400,7 @@ fn finish_ui_frame(
     area: RenderArea,
 ) -> BuiltUiFrame {
     let width = area.width;
-    let row_budget = paint_tail_rows(area.height);
-    let transcript = state.materialize(TranscriptRenderRequest {
-        width,
-        row_budget,
-        projection_revision: state.projection_revision,
-        theme_revision: 0,
-        expansion_key_hint: Some("ctrl+o"),
-        text_expansion_row_limit: state
-            .blocks_expanded
-            .is_none()
-            .then(|| area.height.unwrap_or(24).saturating_div(3).max(1)),
-    });
+    let transcript = state.materialize(transcript_request(state, area));
 
     coding_frame.transcript = transcript.lines;
     coding_frame.transcript_origin = transcript.logical_origin;
@@ -358,6 +415,20 @@ fn finish_ui_frame(
         frame,
         replace_history: transcript.history_revision != state.painted_history_revision,
         history: transcript.history,
+    }
+}
+
+fn transcript_request(state: &ConversationView, area: RenderArea) -> TranscriptRenderRequest {
+    TranscriptRenderRequest {
+        width: area.width,
+        row_budget: paint_tail_rows(area.height),
+        projection_revision: state.projection_revision,
+        theme_revision: 0,
+        expansion_key_hint: Some("ctrl+o"),
+        text_expansion_row_limit: state
+            .blocks_expanded
+            .is_none()
+            .then(|| area.height.unwrap_or(24).saturating_div(3).max(1)),
     }
 }
 

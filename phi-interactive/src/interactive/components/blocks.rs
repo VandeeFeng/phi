@@ -630,6 +630,20 @@ impl ConversationView {
         id
     }
 
+    pub(in crate::interactive) fn file_tool_path(&self, id: BlockId) -> Option<String> {
+        #[derive(serde::Deserialize)]
+        struct FileArgs {
+            path: String,
+        }
+
+        let tool = self.tool_block_meta.get(&id)?;
+        if !matches!(tool.name.as_str(), "Write" | "Edit") {
+            return None;
+        }
+        let FileArgs { path } = serde_json::from_str(&tool.args).ok()?;
+        (!path.trim().is_empty()).then_some(path)
+    }
+
     fn resolve_tool_header(
         &self,
         name: &str,

@@ -34,11 +34,11 @@ Steady-state work should track changed blocks and bounded visible state. Restora
 - Keep editing/focus/overlays responsive during streaming through priority scheduling and coalescing.
 - Avoid full Transcript or accumulated-response copies per delta/frame.
 - Bound retained projection, layout caches, materialized rows, image resources and renderer differential state.
-- Preserve native main-screen scrollback as the only ordinary transcript navigation model.
+- Preserve native scrollback for the primary screen and keep the alternate-screen viewer bounded by retained display history.
 - Append normal Session growth without reconstructing the entire file.
 - Preserve deterministic presentation and canonical content even when display history is evicted.
 
-No alternate-screen transcript viewport, application scroll offset, generic virtual DOM, unbounded historical expansion or terminal-specific optimization framework is introduced. Non-TUI persistence/export can still access full canonical history.
+Neither screen materializes unbounded canonical history. Non-TUI persistence/export can still access full canonical history.
 
 ## Ownership model
 
@@ -56,7 +56,7 @@ Display ownership follows [application projection](../design-interactive.md#uist
 
 Indexed block/tool lookup avoids scanning old blocks for every delta. The application supplies semantic display views without cloning complete groups each frame; `phi-tui` does not resolve SDK identity.
 
-After successful paint acknowledges the retained boundary, application retires complete unpinned groups and rebuilds lookup indexes. Retirement must not split groups or lose live routes. Pinned routing state outside the display range does not expand Ctrl+O scope. Compaction/rebuild removes unreachable projection/cache identities.
+After successful primary paint acknowledges the retained boundary, application retires complete unpinned groups and rebuilds lookup indexes. Retirement must not split groups or lose live routes. Pinned routing state outside the display range does not expand Ctrl+O scope. Compaction/rebuild removes unreachable projection/cache identities.
 
 Implementation: [UI state](../../phi-interactive/src/interactive/state.rs), [blocks](../../phi-interactive/src/interactive/components/blocks.rs), [render composition](../../phi-interactive/src/interactive/render.rs), and [display transcript](../../phi-tui/src/widgets/transcript.rs).
 
@@ -66,17 +66,17 @@ HistoryBudget independently bounds estimated terminal footprint, resident displa
 
 The estimate includes cells/rows, styles, multi-codepoint graphemes and allocation allowances; text or ANSI length alone is insufficient. Images reserve terminal rows and charge decoded/encoded storage separately. It is conservative policy, not Ghostty allocator ABI or a guarantee against terminal bugs. [Ghostty's PageList incident](https://mitchellh.com/writing/ghostty-memory-leak-fix) motivates headroom; external calibration is separate validation.
 
-Select complete blocks newest-first using **fully expanded** footprint, conservatively covering larger collapsed disclosures too. Retained boundaries follow display order and block identity, never numeric ID ordering; reinserted notifications and nested blocks can have older IDs than preceding blocks. Ctrl+O never changes membership or refills evicted history. Growth/reflow can advance the boundary; oversized sources are guarded before layout and blocks that do not fit stay outside the review window.
+Select complete blocks newest-first using **fully expanded** footprint, conservatively covering larger collapsed disclosures too. Retained boundaries follow display order and block identity, never numeric ID ordering; reinserted notifications and nested blocks can have older IDs than preceding blocks. Disclosure can hide or reveal nested rows but cannot refill evicted history. Growth/reflow can advance the boundary; oversized sources are guarded before layout and blocks that do not fit stay outside the retained window.
 
 Batch eviction leaves headroom to amortize replacement. Retained lines are immutable shared chunks; unchanged chunks/measurements survive separate layout-cache eviction. Normal frames flatten only a bounded paint tail. Canonical history is unaffected by display eviction.
 
 Ctrl+O applies expansion intent to collapsible blocks inside the retained range. Completion/updates/new blocks preserve explicit intent; display defaults apply only before user override.
 
-## No application-owned transcript viewport
+## Primary scrollback and Transcript Viewer
 
-Phi uses the terminal's native main-screen scrollback, not alternate screen or an internal transcript-wide scroll offset. Its byte-bounded buffer defines the maximum review range; a smaller terminal scrollback can retain fewer rows.
+The primary screen uses native scrollback. Phi replaces its retained range without knowing which native scrollback row the user is viewing. A smaller terminal scrollback can retain fewer rows than the application's display budget. Replacement removes evicted rows from native scrollback.
 
-Phi replaces its retained range without knowing which native scrollback row the user is viewing. Evicted history is removed through explicit replacement, not left indefinitely in terminal memory. Historical search/export must not smuggle a second normal transcript viewport into this model.
+The [Transcript Viewer](../design-interactive.md#transcript-viewer) maintains a separate bounded viewport over the live display projection. It starts from the primary retained layout, shares immutable row chunks, and lays out viewer-local disclosure changes independently. It copies only the displayed row slice for alternate-screen painting. Viewer paints do not advance primary retention or write to primary scrollback.
 
 ## Bounded transcript materialization
 
@@ -84,11 +84,11 @@ The three history ranges have different purposes and limits:
 
 | Range | Purpose | Limit |
 | --- | --- | --- |
-| Canonical Transcript | Execution/history truth, persistence and review | Not capped by UI retention |
-| Retained display history | Native-scrollback review range, shared replay chunks and Ctrl+O scope | Byte-budgeted expanded footprint |
+| Canonical Transcript | Execution/history truth and persistence | Not capped by UI retention |
+| Retained display history | Primary scrollback and viewer layout, shared replay chunks and disclosure scope | Byte-budgeted expanded footprint |
 | Paint tail | Flattened rows used for ordinary frame painting | Per-render row work budget; not history capacity |
 
-Render intent carries width, row budget, revisions and expansion policy. Output carries tail lines, shared history and footprint/boundary facts. Screen-height overscan cannot define the retained review range.
+Render intent carries width, row budget, revisions and expansion policy. Output carries tail lines, shared history and footprint/boundary facts. Screen-height overscan cannot define the retained display range.
 
 Changed blocks are measured under source/row guards; unchanged blocks reuse reservations/chunks. Only the tail is flattened into the frame. Defensive Renderer row limits do not discard the retained shared prefix on resize/recovery.
 
