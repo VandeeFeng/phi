@@ -13,6 +13,11 @@ fn transcript_viewer_resets_mouse_folding_without_changing_chat() {
 }
 
 #[test]
+fn transcript_shortcut_respects_newly_focused_menu() {
+    run_transcript_viewer("remapped-toggle");
+}
+
+#[test]
 fn fullscreen_click_opens_file_with_or_without_osc8() {
     run_transcript_viewer("file");
     run_transcript_viewer("file-no-osc");
@@ -78,6 +83,16 @@ fn run_transcript_viewer(scenario: &str) {
     let settings_path = config.join("settings.json");
     let settings = settings.to_string();
     fs::write(&settings_path, &settings).unwrap();
+    if scenario == "remapped-toggle" {
+        fs::write(
+            config.join("keybindings.json"),
+            r#"{"bindings":[
+                {"context":"global","bindings":{"ctrl+k":"app:toggleBlocks","ctrl+o":null}},
+                {"context":"slash_menu","bindings":{"ctrl+k":null}}
+            ]}"#,
+        )
+        .unwrap();
+    }
     if matches!(scenario, "child" | "child-activity") {
         let agents = root.path().join(".phi/agents");
         fs::create_dir_all(&agents).unwrap();
@@ -367,6 +382,13 @@ try:
         send(b'/tui fullscreen\r')
     entered = wait_view(bool, offset)
     assert screen_switch.findall(entered) == [enter_alt], entered
+    if scenario == 'remapped-toggle':
+        remapped = b'\x0b'
+        update(b'/' + remapped + b'tui\r', lambda rows: contains(rows, b'TUI: fullscreen'))
+        update(b'viewer-draft' + ctrl_o + b'x', lambda rows: contains(rows, b'viewer-draftx'))
+        update(remapped, lambda rows: contains(rows, transcript_bar))
+        close_transcript(remapped, b'viewer-draftx')
+        sys.exit(0)
     if scenario == 'modes':
         parked = entered.split(enter_alt, 1)[0]
         assert b'\x1b[2K' in parked and b'\x1b[3J' not in parked, parked

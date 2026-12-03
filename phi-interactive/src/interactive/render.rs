@@ -832,6 +832,7 @@ mod tests {
                 &Default::default(),
                 Vec::new(),
                 Default::default(),
+                Default::default(),
             );
             assert_eq!(state.conversation.toggle_all_collapsible_blocks(), !hide);
             state.conversation.restore_live_content(Some(
@@ -1240,27 +1241,18 @@ mod tests {
             .push_text_block(phi_tui::BlockRole::User, prompt.as_str());
 
         let collapsed = history_frame(&mut state, 24);
+        let lines: Vec<_> = collapsed
+            .frame
+            .lines
+            .iter()
+            .map(|line| line.text.trim_end())
+            .collect();
         assert!(
-            collapsed
-                .frame
-                .lines
-                .iter()
-                .any(|line| line.text.contains("└╴ +6 lines"))
+            lines.iter().any(|line| line.contains("└╴ +4 lines")),
+            "{lines:?}"
         );
-        assert!(
-            collapsed
-                .frame
-                .lines
-                .iter()
-                .any(|line| line.text.contains("prompt line 2"))
-        );
-        assert!(
-            !collapsed
-                .frame
-                .lines
-                .iter()
-                .any(|line| line.text.contains("prompt line 3"))
-        );
+        assert!(lines.iter().any(|line| line.contains("prompt line 4")));
+        assert!(!lines.iter().any(|line| line.contains("prompt line 5")));
 
         let expanded = history_frame(&mut state, 30);
         assert!(

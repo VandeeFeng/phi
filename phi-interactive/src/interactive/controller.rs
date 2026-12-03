@@ -204,6 +204,12 @@ impl InteractiveController<'_> {
                 return;
             }
         };
+        match super::keybindings::UserKeymap::load() {
+            Ok(keymap) => self.state.keymap = keymap,
+            Err(error) => self
+                .state
+                .notify(phi_tui::NotifyKind::Warning, format!("{error:#}")),
+        }
         install_runtime_update(
             self.capabilities,
             self.state,
@@ -591,12 +597,14 @@ impl InteractiveController<'_> {
         if let Err(error) = &tool_names {
             warnings.push(format!("failed to load MCP tool titles: {error}"));
         }
+        let keymap = std::mem::take(&mut self.state.keymap);
         *self.state = state_from_session(
             self.state.features,
             self.session,
             self.capabilities,
             commands,
             tool_names.unwrap_or_default(),
+            keymap,
         );
         release_transcript_snapshot(self.session);
         self.models
@@ -816,6 +824,7 @@ mod tests {
             &crate::session::new("local", "test", 128_000, &std::env::current_dir().unwrap()),
             &capabilities,
             Vec::new(),
+            Default::default(),
             Default::default(),
         );
         assert_eq!(state.active_thinking_level.as_deref(), Some("old"));

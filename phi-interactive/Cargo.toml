@@ -43,6 +43,7 @@ url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 
 [dev-dependencies]
+regex = "1"
 tokio-tungstenite = "0.29"
 ed25519-dalek = "2"
 proptest = { version = "1", default-features = false, features = ["std"] }

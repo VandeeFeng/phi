@@ -49,9 +49,19 @@ fn render_queued_submissions(state: &UiState, width: u16) -> Vec<StyledLine> {
             StyledLine::new(format!("[{label} queued] {display}"), ThemeColor::Muted).fit(width),
         );
     }
-    if state.features.queue_editing {
+    if state.features.queue_editing
+        && let Some(label) = super::super::keybindings::shortcut_hint(
+            state.runtime.key_bindings(),
+            phi_tui::InputContext::Editor,
+            super::input::UiAction::EditQueuedMessages,
+        )
+    {
         lines.push(
-            StyledLine::new("↳ Alt+Up to edit all queued messages", ThemeColor::Dim).fit(width),
+            StyledLine::new(
+                format!("↳ {label} to edit all queued messages"),
+                ThemeColor::Dim,
+            )
+            .fit(width),
         );
     }
     lines

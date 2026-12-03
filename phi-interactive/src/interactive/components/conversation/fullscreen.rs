@@ -510,7 +510,7 @@ mod tests {
         conversation.push_text_block(BlockRole::Assistant, "fixed output");
         let prompt = conversation.push_text_block(
             BlockRole::User,
-            "prompt header\nline two\nline three\nline four\nexpanded marker",
+            "prompt header\nline two\nline three\nline four\nline five\nexpanded marker",
         );
         let mut view = FullscreenView::default();
         let original = frame(&mut view, &conversation, 12);
@@ -746,7 +746,8 @@ mod tests {
         );
         assert!(conversation.toggle_all_collapsible_blocks());
         let mut view = FullscreenView::default();
-        let height = 6;
+        // Leave a row above the five-row preview and its footer to verify pinning.
+        let height = 7;
         let before = frame(&mut view, &conversation, height);
         let row = before
             .iter()

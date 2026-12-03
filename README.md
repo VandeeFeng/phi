@@ -378,6 +378,37 @@ In RPC, missing settings files keep their parent directory read-only until creat
 
 Resource arrays accept paths/globs, `!pattern` exclusions, and exact `+path`/`-path` overrides, in that precedence order. Relative paths use `~/.phi` or project `.phi`; project auto-discovered prompts remain under `./prompts`.
 
+## Keyboard shortcuts
+
+Use `~/.phi/keybindings.json` (or `$PHI_CONFIG_DIR/keybindings.json`) to override one key at a time in a named context. Other keys keep their existing bindings. Use `null` to disable a key in that context, including a global fallback. Restart or run `/reload` to apply changes.
+
+```json
+{
+  "bindings": [
+    { "context": "editor", "bindings": { "ctrl+k": "chat:submit", "enter": null } },
+    { "context": "global", "bindings": { "ctrl+o": null, "ctrl+s": "app:toggleBlocks" } }
+  ]
+}
+```
+
+| Context | Configurable actions (default keys) |
+| --- | --- |
+| `editor`, `slash_menu` | `chat:submit` (Enter), `chat:followUp` (Alt+Enter) |
+| `editor`, `slash_menu`, `file_mentions` | `chat:newline` (Shift+Enter or Ctrl+J), `queue:edit` (Alt+Up) |
+| `global` | `app:toggleTasks` (Ctrl+T), `app:toggleBlocks` (Ctrl+O; toggles the viewer in fullscreen) |
+
+Use an available `ctrl+letter` combination or a configurable default key in that context. `Ctrl+C`, `Esc`, text input and confirmation controls are not configurable. Multi-step shortcuts are not supported.
+
+For editor validation and completion, export the Schema from your installed Phi:
+
+```sh
+config_dir="${PHI_CONFIG_DIR:-$HOME/.phi}"
+mkdir -p "$config_dir"
+phi config --keybindings-schema > "$config_dir/keybindings.schema.json"
+```
+
+Then add `"$schema": "./keybindings.schema.json"` at the top level of `keybindings.json`. Regenerate it after upgrading Phi.
+
 ## Files under `~/.phi/`
 
 Phi creates files as needed; directories for user-installed resources and optional features may be absent. For example:
@@ -385,6 +416,7 @@ Phi creates files as needed; directories for user-installed resources and option
 ```text
 ~/.phi/                          # Global config directory (override with PHI_CONFIG_DIR)
 ├── settings.json                # Global settings
+├── keybindings.json             # Optional interactive shortcut overrides
 ├── mcp.json                     # MCP server configuration
 ├── mcp-cache.json               # Cached public MCP metadata
 ├── models-store.json            # Discovered model catalog cache

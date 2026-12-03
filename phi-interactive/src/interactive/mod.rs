@@ -20,6 +20,7 @@ mod components;
 mod controller;
 mod diagnostics;
 mod extensions;
+mod keybindings;
 mod memory;
 mod overlays;
 mod render;
@@ -35,6 +36,7 @@ pub(crate) use components::picker::session::{
     short_time,
 };
 pub(crate) use components::picker::{render_resume_picker, resume_search_cursor};
+pub(super) use keybindings::keybindings_schema;
 pub(crate) use memory::{MemoryAdministration, MemoryNotice, RewindAnnotations, TapeReview};
 pub(crate) use state::PickerState as UiPickerState;
 
@@ -246,6 +248,10 @@ async fn run(
     let mut capabilities = startup_recovery.declarations.capabilities;
     report_resource_diagnostics(&capabilities).await?;
     let commands = startup_recovery.declarations.commands;
+    let (keymap, warning) = match keybindings::UserKeymap::load() {
+        Ok(keymap) => (keymap, None),
+        Err(error) => (Default::default(), Some(format!("{error:#}"))),
+    };
     *session = startup_recovery.session;
     let mut state = state_from_session(
         features,
@@ -253,7 +259,11 @@ async fn run(
         &capabilities,
         commands,
         tool_display_names,
+        keymap,
     );
+    if let Some(warning) = warning {
+        state.notify(NotifyKind::Warning, warning);
+    }
     state
         .conversation
         .restore_live_run(&startup_recovery.snapshot.instance);
@@ -624,7 +634,9 @@ async fn run(
                         } else if transcript {
                             match event {
                                 _ if transcript_back_key(&event)
-                                    || matches!(event, RuntimeEvent::Key(KeyInput::Ctrl('o'))) =>
+                                    || matches!(&event, RuntimeEvent::Key(key)
+                                        if state.runtime.key_bindings().resolve(phi_tui::InputContext::Global, key)
+                                            == Some(UiAction::ToggleAllBlocksExpanded)) =>
                                 {
                                     view.close_transcript();
                                     needs_render = true;
@@ -673,11 +685,6 @@ async fn run(
                             }
                         } else if chat_controls {
                             match event {
-                                RuntimeEvent::Key(KeyInput::Ctrl('o')) => {
-                                    view.toggle_transcript();
-                                    needs_render = true;
-                                    break 'input;
-                                }
                                 RuntimeEvent::Key(
                                     KeyInput::PageUp
                                     | KeyInput::PageDown
@@ -707,12 +714,21 @@ async fn run(
                     {
                         match action {
                             ActiveSubagentAction::Quit => break 'interactive,
-                            ActiveSubagentAction::Render => needs_render = true,
-                            ActiveSubagentAction::None => {}
+                            ActiveSubagentAction::Render => {
+                                needs_render = true;
+                                break 'input;
+                            }
+                            ActiveSubagentAction::None => break 'input,
+                            ActiveSubagentAction::ToggleBlocks => UiAction::ToggleAllBlocksExpanded,
                         }
-                        break 'input;
+                    } else {
+                        handle_terminal_event(
+                            &mut state,
+                            &mut last_ctrl_c,
+                            supported_agents,
+                            event,
+                        )?
                     }
-                    handle_terminal_event(&mut state, &mut last_ctrl_c, supported_agents, event)?
                 }
             };
             if !features.action(&action) {
@@ -726,7 +742,7 @@ async fn run(
                 break 'input;
             }
             match action {
-                UiAction::None | UiAction::SurfaceKey { .. } => {}
+                UiAction::None | UiAction::SurfaceKey { .. } | UiAction::Prompt(_) => {}
                 UiAction::Resize => needs_render = true,
                 UiAction::PasteClipboard => {
                     if let Err(error) = clipboard.start_read() {
@@ -815,7 +831,15 @@ async fn run(
                     needs_render = true;
                 }
                 UiAction::ToggleAllBlocksExpanded => {
-                    needs_render |= state.conversation.toggle_all_collapsible_blocks();
+                    if let Some(view) = &mut fullscreen {
+                        view.toggle_transcript();
+                        needs_render = true;
+                    } else {
+                        needs_render |= subagents
+                            .render_target(&mut state, session)
+                            .conversation()
+                            .toggle_all_collapsible_blocks();
+                    }
                 }
                 UiAction::BackgroundRunningBash(completion) => {
                     activities::open_current_bash(
@@ -1249,9 +1273,17 @@ pub(crate) async fn verify_subagent_view(
         target.session().creator_id().unwrap().as_str(),
         parent.id.as_str()
     );
-    handle_subagent_key(Some(KeyInput::Ctrl('o')), &mut manager, main)
+    assert!(matches!(
+        handle_active_subagent_input(
+            &mut manager,
+            main,
+            &mut state,
+            &RuntimeEvent::Key(KeyInput::Ctrl('o')),
+        )
         .await
-        .unwrap();
+        .unwrap(),
+        Some(ActiveSubagentAction::ToggleBlocks)
+    ));
     verify_subagent_permission(
         main,
         &mut manager,
@@ -1427,6 +1459,7 @@ pub(crate) async fn verify_gateway_commands(mut attachment: AgentAttachment) -> 
         &session,
         &capabilities,
         declarations.commands,
+        Default::default(),
         Default::default(),
     );
     release_transcript_snapshot(&mut session);

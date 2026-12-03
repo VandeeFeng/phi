@@ -5565,6 +5565,7 @@ dependencies = [
  "phi-sdk",
  "phi-tui",
  "proptest",
+ "regex",
  "same-file",
  "serde",
  "serde_json",

@@ -9,6 +9,7 @@ use phi_tui::{
     text::{display_width, pad, truncate},
 };
 
+use super::super::keybindings::{FILE_MENTIONS, PromptAction, SLASH_MENU, UserKeymap};
 use super::super::state::{PickerKind, UiState};
 use super::completion::{fuzzy_match, matching_arguments, matching_commands, preferred_highlight};
 use super::mentions::{complete_mention, file_mention_context};
@@ -221,71 +222,7 @@ impl InputSurfaceHandle {
 }
 
 pub(crate) fn key_bindings() -> KeyBindingResolver<UiAction> {
-    let bindings = KeyBindingResolver::new()
-        .bind(
-            InputContext::Editor,
-            KeyInput::AltUp,
-            UiAction::EditQueuedMessages,
-        )
-        .bind(
-            InputContext::custom("slash_menu"),
-            KeyInput::AltUp,
-            UiAction::EditQueuedMessages,
-        )
-        .bind(
-            InputContext::custom("file_mentions"),
-            KeyInput::AltUp,
-            UiAction::EditQueuedMessages,
-        )
-        .bind(
-            InputContext::Global,
-            KeyInput::Ctrl('t'),
-            UiAction::ToggleTasks,
-        )
-        .bind(
-            InputContext::Global,
-            KeyInput::Ctrl('o'),
-            UiAction::ToggleAllBlocksExpanded,
-        )
-        .bind(
-            InputContext::Global,
-            KeyInput::CtrlUp,
-            UiAction::CycleSwitch(-1),
-        )
-        .bind(
-            InputContext::Global,
-            KeyInput::CtrlDown,
-            UiAction::CycleSwitch(1),
-        )
-        .bind(
-            InputContext::Global,
-            KeyInput::CtrlLeft,
-            UiAction::AdjustThinkingLevel(-1),
-        )
-        .bind(
-            InputContext::Global,
-            KeyInput::CtrlRight,
-            UiAction::AdjustThinkingLevel(1),
-        )
-        .bind(
-            InputContext::Global,
-            KeyInput::Ctrl('y'),
-            UiAction::PermissionAllowOnce,
-        )
-        .bind(
-            InputContext::Global,
-            KeyInput::Ctrl('d'),
-            UiAction::PermissionDeny,
-        );
-    super::panel::activities::BASH_HANDOFF_KEYS
-        .into_iter()
-        .fold(bindings, |bindings, (key, completion)| {
-            bindings.bind(
-                InputContext::Global,
-                key,
-                UiAction::BackgroundRunningBash(completion),
-            )
-        })
+    UserKeymap::default().compile().0
 }
 
 pub(crate) fn mount_input_surface(runtime: &mut TuiRuntime<UiAction>) -> InputSurfaceHandle {
@@ -301,6 +238,7 @@ pub(crate) fn mount_input_surface(runtime: &mut TuiRuntime<UiAction>) -> InputSu
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum UiAction {
     None,
+    Prompt(PromptAction),
     SurfaceKey {
         surface: InputSurfaceKind,
         key: KeyInput,
@@ -377,6 +315,22 @@ pub(crate) fn handle_terminal_event(
         InputOutcome::Action(UiAction::SurfaceKey { surface, key }) => {
             route_surface_key(state, surface, key, last_ctrl_c, agents)
         }
+        InputOutcome::Action(UiAction::Prompt(action)) => match state.runtime.input_context() {
+            InputContext::Editor => {
+                route_editor_input(state, PromptInput::Action(action), agents).map(outcome_action)
+            }
+            SLASH_MENU => {
+                route_slash_input(state, PromptInput::Action(action), agents).map(outcome_action)
+            }
+            FILE_MENTIONS if action == PromptAction::Newline => {
+                if state.file_mentions.is_path_menu() {
+                    state.file_mentions.close();
+                }
+                insert_newline(state, agents);
+                Ok(UiAction::None)
+            }
+            _ => Ok(UiAction::None),
+        },
         InputOutcome::Action(action) => Ok(action),
         InputOutcome::Consumed | InputOutcome::Ignored => Ok(UiAction::None),
     }
@@ -415,8 +369,8 @@ fn sync_input_surface(state: &mut UiState) {
 pub(crate) fn surface_context(state: &UiState, surface: InputSurfaceKind) -> InputContext {
     match surface {
         InputSurfaceKind::Editor => InputContext::Editor,
-        InputSurfaceKind::SlashMenu => InputContext::custom("slash_menu"),
-        InputSurfaceKind::FileMentions => InputContext::custom("file_mentions"),
+        InputSurfaceKind::SlashMenu => SLASH_MENU,
+        InputSurfaceKind::FileMentions => FILE_MENTIONS,
         InputSurfaceKind::Picker => state
             .picker
             .as_ref()
@@ -446,8 +400,8 @@ fn picker_context(kind: &PickerKind) -> InputContext {
 pub(crate) fn parse_input_context(context: &str) -> Option<InputContext> {
     Some(match context {
         "editor" => InputContext::Editor,
-        "slash_menu" => InputContext::custom("slash_menu"),
-        "file_mentions" => InputContext::custom("file_mentions"),
+        "slash_menu" => SLASH_MENU,
+        "file_mentions" => FILE_MENTIONS,
         "picker.generic" => InputContext::custom("picker.generic"),
         "picker.login" => InputContext::custom("picker.login"),
         "picker.model" => InputContext::custom("picker.model"),
@@ -497,7 +451,7 @@ fn route_surface_key(
             {
                 return Ok(action);
             }
-            route_slash_menu(state, key, agents).map(outcome_action)
+            route_slash_input(state, PromptInput::Key(key), agents).map(outcome_action)
         }
         InputSurfaceKind::Editor => {
             if key == KeyInput::Esc && state.file_mentions.awaiting_paths() {
@@ -515,7 +469,7 @@ fn route_surface_key(
             {
                 return Ok(action);
             }
-            route_editor(state, key, agents).map(outcome_action)
+            route_editor_input(state, PromptInput::Key(key), agents).map(outcome_action)
         }
         InputSurfaceKind::Subagent => Ok(UiAction::None),
     }
@@ -541,23 +495,36 @@ fn route_file_mentions(
     Ok(InputOutcome::Ignored)
 }
 
-fn route_slash_menu(
+#[derive(PartialEq, Eq)]
+enum PromptInput {
+    Action(PromptAction),
+    Key(KeyInput),
+}
+
+fn route_slash_input(
     state: &mut UiState,
-    key: KeyInput,
+    input: PromptInput,
     agents: &AgentCatalog,
 ) -> anyhow::Result<InputOutcome<UiAction>> {
     if !slash_menu_open(state) {
         return Ok(InputOutcome::Ignored);
     }
+    let key = match input {
+        PromptInput::Action(action @ (PromptAction::Submit | PromptAction::FollowUp)) => {
+            let dispatch = dispatch_for_action(state, action);
+            apply_slash_command(state);
+            return submit(state, agents, dispatch).map(InputOutcome::Action);
+        }
+        PromptInput::Action(PromptAction::Newline) => {
+            insert_newline(state, agents);
+            return Ok(InputOutcome::Action(UiAction::None));
+        }
+        PromptInput::Key(key) => key,
+    };
     match key {
         KeyInput::Up => state.slash_menu.move_up(completion_count(state)),
         KeyInput::Down => state.slash_menu.move_down(completion_count(state)),
         KeyInput::Tab => apply_slash_command(state),
-        KeyInput::Enter | KeyInput::AltEnter => {
-            let dispatch = dispatch_for_key(state, &key);
-            apply_slash_command(state);
-            return submit(state, agents, dispatch).map(InputOutcome::Action);
-        }
         KeyInput::Esc | KeyInput::Ctrl('c') => state.slash_menu.close(),
         _ => handle_text_key(state, key, agents),
     }
@@ -565,22 +532,22 @@ fn route_slash_menu(
     Ok(InputOutcome::Action(UiAction::None))
 }
 
-fn route_editor(
+fn route_editor_input(
     state: &mut UiState,
-    key: KeyInput,
+    input: PromptInput,
     agents: &AgentCatalog,
 ) -> anyhow::Result<InputOutcome<UiAction>> {
     if let Some(hint) = input_hint(state) {
-        match key {
-            KeyInput::Tab if !hint.values.is_empty() && hint.query.is_empty() => {
+        match input {
+            PromptInput::Key(KeyInput::Tab) if !hint.values.is_empty() && hint.query.is_empty() => {
                 state
                     .argument_hint
                     .cycle(state.editor.text(), hint.values.len());
                 return Ok(InputOutcome::Consumed);
             }
-            KeyInput::Tab | KeyInput::Enter
+            PromptInput::Key(KeyInput::Tab) | PromptInput::Action(PromptAction::Submit)
                 if !hint.values.is_empty()
-                    && (key == KeyInput::Tab
+                    && (input == PromptInput::Key(KeyInput::Tab)
                         || state.argument_hint.selection(state.editor.text()).is_some()
                         || !hint.query.is_empty()) =>
             {
@@ -603,7 +570,7 @@ fn route_editor(
                 update_completion_menus(state, agents);
                 return Ok(InputOutcome::Consumed);
             }
-            KeyInput::Esc => {
+            PromptInput::Key(KeyInput::Esc) => {
                 state.argument_hint.dismiss(state.editor.text());
                 state.file_mentions.close();
                 return Ok(InputOutcome::Consumed);
@@ -614,19 +581,21 @@ fn route_editor(
     if state.file_mentions.has_mode_hint(state.editor.text()) {
         state.file_mentions.close();
     }
-    if key.inserts_editor_newline() {
-        state.editor.insert("\n");
-        update_completion_menus(state, agents);
-        return Ok(InputOutcome::Action(UiAction::None));
-    }
-    if matches!(key, KeyInput::Enter | KeyInput::AltEnter) {
-        if key == KeyInput::Enter && state.editor.pop_if('\\') {
+    let key = match input {
+        PromptInput::Action(PromptAction::Newline) => {
+            insert_newline(state, agents);
+            return Ok(InputOutcome::Action(UiAction::None));
+        }
+        PromptInput::Action(PromptAction::Submit) if state.editor.pop_if('\\') => {
             state.editor.insert("\n");
             return Ok(InputOutcome::Action(UiAction::None));
         }
-        let dispatch = dispatch_for_key(state, &key);
-        return submit(state, agents, dispatch).map(InputOutcome::Action);
-    }
+        PromptInput::Action(action) => {
+            let dispatch = dispatch_for_action(state, action);
+            return submit(state, agents, dispatch).map(InputOutcome::Action);
+        }
+        PromptInput::Key(key) => key,
+    };
     match key {
         KeyInput::Tab => {
             if state.file_mentions.open_paths(&state.editor) == 1 {
@@ -695,10 +664,6 @@ fn handle_ctrl_c(state: &mut UiState, last_ctrl_c: &mut Option<Instant>) -> UiAc
 
 fn handle_text_key(state: &mut UiState, key: KeyInput, agents: &AgentCatalog) {
     match key {
-        key if key.inserts_editor_newline() => {
-            state.editor.insert("\n");
-            update_completion_menus(state, agents);
-        }
         KeyInput::Up => state.editor.move_cursor_up(),
         KeyInput::Down => state.editor.move_cursor_down(),
         _ => {
@@ -1067,8 +1032,13 @@ pub(crate) struct SlashRange<'a> {
     pub prefix: &'a str,
 }
 
-fn dispatch_for_key(state: &UiState, key: &KeyInput) -> phi_sdk::turn::SubmissionDispatch {
-    if state.conversation.run_active_projection() && *key == KeyInput::AltEnter {
+fn insert_newline(state: &mut UiState, agents: &AgentCatalog) {
+    state.editor.insert("\n");
+    update_completion_menus(state, agents);
+}
+
+fn dispatch_for_action(state: &UiState, action: PromptAction) -> phi_sdk::turn::SubmissionDispatch {
+    if state.conversation.run_active_projection() && action == PromptAction::FollowUp {
         phi_sdk::turn::SubmissionDispatch::FollowUp
     } else {
         phi_sdk::turn::SubmissionDispatch::Steer
@@ -1372,6 +1342,85 @@ mod tests {
     use crate::interactive::components::permission::{ConfirmState, InteractionPrompt};
     use crate::interactive::state::PickerState;
 
+    fn resolved_input(state: &UiState, context: InputContext, key: KeyInput) -> PromptInput {
+        match state.runtime.key_bindings().resolve(context, &key) {
+            Some(UiAction::Prompt(action)) => PromptInput::Action(action),
+            _ => PromptInput::Key(key),
+        }
+    }
+
+    fn route_editor(
+        state: &mut UiState,
+        key: KeyInput,
+        agents: &AgentCatalog,
+    ) -> anyhow::Result<InputOutcome<UiAction>> {
+        let input = resolved_input(state, InputContext::Editor, key);
+        route_editor_input(state, input, agents)
+    }
+
+    fn route_slash_menu(
+        state: &mut UiState,
+        key: KeyInput,
+        agents: &AgentCatalog,
+    ) -> anyhow::Result<InputOutcome<UiAction>> {
+        let input = resolved_input(state, SLASH_MENU, key);
+        route_slash_input(state, input, agents)
+    }
+
+    #[test]
+    fn editor_remap_dispatches_typed_actions_without_stealing_text() {
+        let keymap: UserKeymap = serde_json::from_str(
+            r#"{
+            "bindings":[{"context":"editor","bindings":{
+                "enter":null, "ctrl+k":"chat:submit", "ctrl+n":"chat:newline",
+                "ctrl+f":"chat:followUp"
+            }}]
+        }"#,
+        )
+        .unwrap();
+        let (bindings, diagnostics) = keymap.compile();
+        assert!(diagnostics.is_empty());
+        let mut state = UiState::default();
+        state.runtime.set_key_bindings(bindings);
+        state.editor.set_text("draft");
+        let press = |state: &mut UiState, key| {
+            handle_terminal_event(
+                state,
+                &mut None,
+                &AgentCatalog::default(),
+                RuntimeEvent::Key(key),
+            )
+            .unwrap()
+        };
+        assert_eq!(press(&mut state, KeyInput::Enter), UiAction::None);
+        assert_eq!(press(&mut state, KeyInput::Ctrl('n')), UiAction::None);
+        assert_eq!(press(&mut state, KeyInput::Char('x')), UiAction::None);
+        assert_eq!(state.editor.text(), "draft\nx");
+
+        use phi_sdk::turn::SubmissionDispatch::{FollowUp, Steer};
+        for (active, key, expected) in [
+            (false, 'k', Steer),
+            (false, 'f', Steer),
+            (true, 'k', Steer),
+            (true, 'f', FollowUp),
+        ] {
+            if active {
+                state.conversation.project_main_run_started();
+            }
+            state.editor.set_text("draft\nx");
+            let UiAction::Submit {
+                query_prompt,
+                editor_submission: Some((_, dispatch)),
+                ..
+            } = press(&mut state, KeyInput::Ctrl(key))
+            else {
+                panic!("Ctrl+{key} did not submit");
+            };
+            assert_eq!(query_prompt.user_prompt, "draft\nx");
+            assert_eq!(dispatch, expected, "active={active}, Ctrl+{key}");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn tab_completes_global_paths() {
@@ -1620,12 +1669,11 @@ mod tests {
                 state.slash_commands = commands.clone();
                 state.editor.set_text(format!("/{name}{separator}"));
                 update_completion_menus(&mut state, &agents);
-                let action = route_surface_key(
+                let action = handle_terminal_event(
                     &mut state,
-                    InputSurfaceKind::Editor,
-                    KeyInput::Enter,
                     &mut None,
                     &agents,
+                    RuntimeEvent::Key(KeyInput::Enter),
                 )
                 .unwrap();
                 let UiAction::Submit { display, .. } = action else {
@@ -2077,7 +2125,13 @@ mod tests {
         state.editor.clear();
         handle_text_key(&mut state, KeyInput::Char('/'), &agents);
         assert!(state.slash_menu.open);
-        handle_text_key(&mut state, KeyInput::ShiftEnter, &agents);
+        handle_terminal_event(
+            &mut state,
+            &mut None,
+            &agents,
+            RuntimeEvent::Key(KeyInput::ShiftEnter),
+        )
+        .unwrap();
         assert_eq!(state.editor.text(), "/\n");
     }
 

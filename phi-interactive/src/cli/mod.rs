@@ -361,6 +361,12 @@ pub enum Command {
     Config {
         #[arg(long, help = "Start with project resource overrides")]
         local: bool,
+        #[arg(
+            long,
+            conflicts_with = "local",
+            help = "Print the keybindings JSON Schema"
+        )]
+        keybindings_schema: bool,
     },
     /// List recent saved Sessions in the current working directory.
     List,

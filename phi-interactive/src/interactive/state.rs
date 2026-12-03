@@ -114,6 +114,7 @@ pub(crate) struct QueuedSubmissionView {
 // ToolRegistry owns capabilities. UiState only owns render projection and
 // transient interaction state such as input, focus, menus, overlays, and live views.
 pub(crate) struct UiState {
+    pub(super) keymap: super::keybindings::UserKeymap,
     pub(super) features: super::assembly::InteractiveFeatures,
     pub(crate) runtime: TuiRuntime<UiAction>,
     pub(crate) input_surface: InputSurfaceHandle,
@@ -152,7 +153,8 @@ pub(crate) struct UiState {
 
 impl UiState {
     pub(super) fn install_capabilities(&mut self, capabilities: &AgentCapabilities) {
-        let bindings = super::extensions::compile(&capabilities.extension_keybindings);
+        let bindings =
+            super::extensions::compile(&self.keymap, &capabilities.extension_keybindings);
         self.runtime
             .set_key_bindings(self.features.bindings(bindings.resolver));
         if !bindings.diagnostics.is_empty() {
@@ -279,6 +281,7 @@ impl Default for UiState {
         );
         Self {
             features: super::assembly::InteractiveFeatures::default(),
+            keymap: Default::default(),
             runtime,
             input_surface,
             active_overlay: None,
@@ -322,10 +325,12 @@ pub(crate) fn state_from_session(
     capabilities: &AgentCapabilities,
     commands: Vec<SlashCommand>,
     tool_display_names: HashMap<String, String>,
+    keymap: super::keybindings::UserKeymap,
 ) -> UiState {
     let mut state = UiState {
         features,
         slash_commands: commands,
+        keymap,
         file_mentions: MentionState::for_directory(std::path::Path::new(
             session.working_dir.as_str(),
         )),

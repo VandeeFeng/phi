@@ -87,6 +87,7 @@ impl InteractiveFeatures {
             UiAction::OpenMemoryAnchor(_) => self.navigation && self.memory,
             UiAction::None
             | UiAction::SurfaceKey { .. }
+            | UiAction::Prompt(_)
             | UiAction::Resize
             | UiAction::PasteClipboard
             | UiAction::Submit { .. }

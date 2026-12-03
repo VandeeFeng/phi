@@ -88,7 +88,7 @@ enum LocalMode {
 impl<'a> From<&'a cli::Cli> for Request<'a> {
     fn from(cli: &'a cli::Cli) -> Self {
         match &cli.command {
-            Some(cli::Command::Config { local }) => Self::Config { local: *local },
+            Some(cli::Command::Config { local, .. }) => Self::Config { local: *local },
             Some(cli::Command::List) => Self::List,
             Some(cli::Command::Gateway {
                 action: Some(action),
@@ -111,8 +111,21 @@ impl<'a> From<&'a cli::Cli> for Request<'a> {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
-    let startup_dir = std::env::current_dir()?;
     let cli = cli::parse()?;
+    if matches!(
+        cli.command,
+        Some(cli::Command::Config {
+            keybindings_schema: true,
+            ..
+        })
+    ) {
+        use std::io::Write;
+        let mut out = std::io::stdout().lock();
+        serde_json::to_writer_pretty(&mut out, &interactive::keybindings_schema())?;
+        writeln!(out)?;
+        return Ok(());
+    }
+    let startup_dir = std::env::current_dir()?;
     if let Some(warning) = cli.thinking_warning() {
         eprintln!("{warning}");
     }

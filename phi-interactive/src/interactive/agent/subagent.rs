@@ -74,12 +74,6 @@ impl SubagentRun {
         Ok(changed)
     }
 
-    pub(crate) fn toggle_all_collapsible_blocks(&mut self) -> bool {
-        self.detail
-            .as_mut()
-            .is_some_and(|(_, state)| state.toggle_all_collapsible_blocks())
-    }
-
     pub(crate) fn is_working(&self) -> bool {
         self.link.outcome == SubagentOutcome::Running
     }
@@ -649,6 +643,7 @@ fn status_target(state: &mut UiState, link: &SubagentChildLink) -> Option<BlockI
 pub(in crate::interactive) enum ActiveSubagentAction {
     None,
     Render,
+    ToggleBlocks,
     Quit,
 }
 
@@ -683,15 +678,22 @@ pub(in crate::interactive) async fn handle_active_subagent_input(
         RuntimeEvent::Resize => return Ok(Some(ActiveSubagentAction::Render)),
         RuntimeEvent::Idle | RuntimeEvent::TerminalFocus(_) => None,
     };
-    if let Some(completion) = key.as_ref().and_then(activities::bash_handoff_key) {
-        activities::open_current_bash(agent_instance, owner, completion, state).await;
-        return Ok(Some(ActiveSubagentAction::Render));
-    }
-    match key {
-        Some(KeyInput::Ctrl('t')) => {
+    let action = key.as_ref().and_then(|key| {
+        state
+            .runtime
+            .key_bindings()
+            .resolve(phi_tui::InputContext::Global, key)
+    });
+    match action {
+        Some(UiAction::BackgroundRunningBash(completion)) => {
+            activities::open_current_bash(agent_instance, owner, completion, state).await;
+            Ok(Some(ActiveSubagentAction::Render))
+        }
+        Some(UiAction::ToggleTasks) => {
             activities::toggle_tasks(state);
             Ok(Some(ActiveSubagentAction::Render))
         }
+        Some(UiAction::ToggleAllBlocksExpanded) => Ok(Some(ActiveSubagentAction::ToggleBlocks)),
         _ => handle_subagent_key(key, subagents, agent_instance).await,
     }
 }
@@ -717,16 +719,6 @@ pub(in crate::interactive) async fn handle_subagent_key(
             } else {
                 Ok(Some(ActiveSubagentAction::Quit))
             }
-        }
-        Some(KeyInput::Ctrl('o')) => {
-            if let Some(run) = subagents.active_mut() {
-                return Ok(Some(if run.toggle_all_collapsible_blocks() {
-                    ActiveSubagentAction::Render
-                } else {
-                    ActiveSubagentAction::None
-                }));
-            }
-            Ok(Some(ActiveSubagentAction::None))
         }
         Some(_) | None => Ok(Some(ActiveSubagentAction::None)),
     }

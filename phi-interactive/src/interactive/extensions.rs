@@ -5,7 +5,8 @@ use phi_sdk::extension::{ExtensionKeybindingId, RegisteredKeybinding};
 use phi_tui::{InputContext, KeyBindingResolver, KeyInput};
 
 use super::{
-    components::input::{UiAction, key_bindings, parse_input_context},
+    components::input::{UiAction, parse_input_context},
+    keybindings::UserKeymap,
     state::{PickerKind, UiState},
 };
 
@@ -14,9 +15,11 @@ pub(crate) struct CompiledExtensionBindings {
     pub(crate) diagnostics: Vec<String>,
 }
 
-pub(crate) fn compile(bindings: &[RegisteredKeybinding]) -> CompiledExtensionBindings {
-    let mut resolver = key_bindings();
-    let mut diagnostics = Vec::new();
+pub(super) fn compile(
+    keymap: &UserKeymap,
+    bindings: &[RegisteredKeybinding],
+) -> CompiledExtensionBindings {
+    let (mut resolver, mut diagnostics) = keymap.compile();
     for binding in bindings {
         let Some((context, key)) = parse_binding(binding, &mut diagnostics) else {
             continue;
@@ -477,7 +480,7 @@ mod tests {
             (PickerKind::Rewind, "picker.rewind"),
             (PickerKind::Login, "picker.login"),
         ] {
-            let compiled = compile(&[binding(1, name, "ctrl+e")]);
+            let compiled = compile(&UserKeymap::default(), &[binding(1, name, "ctrl+e")]);
             let mut state = UiState::default();
             state.runtime.set_key_bindings(compiled.resolver);
             state.open_picker(
@@ -504,7 +507,10 @@ mod tests {
 
     #[test]
     fn rejects_unknown_input_context() {
-        let compiled = compile(&[binding(1, "picker.unknown", "ctrl+e")]);
+        let compiled = compile(
+            &UserKeymap::default(),
+            &[binding(1, "picker.unknown", "ctrl+e")],
+        );
         assert_eq!(
             compiled.diagnostics,
             ["unsupported extension keybinding context: picker.unknown"]
@@ -512,18 +518,27 @@ mod tests {
     }
 
     #[test]
-    fn rejects_native_and_protected_key_conflicts() {
-        let compiled = compile(&[
-            binding(1, "picker.rewind", "ctrl+o"),
-            binding(2, "picker.rewind", "enter"),
-        ]);
-
-        assert_eq!(compiled.diagnostics.len(), 2);
-        assert!(
-            compiled
-                .resolver
-                .resolve(InputContext::custom("picker.rewind"), &KeyInput::Enter)
-                .is_none()
-        );
+    fn extension_bindings_cannot_replace_native_slots() {
+        let keymap = serde_json::from_str(
+            r#"{"bindings":[{"context":"global","bindings":{"ctrl+k":null}}]}"#,
+        )
+        .unwrap();
+        let cases = [
+            ("ctrl+t", KeyInput::Ctrl('t'), Some(UiAction::ToggleTasks)),
+            ("enter", KeyInput::Enter, None),
+            ("ctrl+k", KeyInput::Ctrl('k'), Some(UiAction::None)),
+        ];
+        let name = "picker.rewind";
+        let bindings = cases.each_ref().map(|(key, _, _)| binding(1, name, key));
+        let compiled = compile(&keymap, &bindings);
+        for (name_key, key, expected) in cases {
+            assert!(compiled.diagnostics.contains(&format!(
+                "extension keybinding conflict: {name_key} in {name}"
+            )));
+            assert_eq!(
+                compiled.resolver.resolve(InputContext::custom(name), &key),
+                expected
+            );
+        }
     }
 }

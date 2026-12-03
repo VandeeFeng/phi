@@ -328,7 +328,7 @@ Ctrl+V requests a background clipboard read without taking ownership of terminal
 
 The interactive UI starts in the mode selected by the merged `tuiMode` setting (`classic` or `fullscreen`), defaulting to classic. Fullscreen has a fixed input area and a scrollable conversation. `/tui fullscreen` and `/tui classic` change the renderer in-process; `/tui` reports the active mode. The choice does not restart the Agent or persist settings.
 
-In fullscreen, chat and Transcript Viewer share a retained layout for the selected main or child conversation, with separate scroll positions and disclosure overrides. Use the wheel in either view and Page Up/Down in chat. Ctrl+O opens the viewer at the tail with no viewer-specific overrides. In the viewer, `j`/`k` scroll, `g`/`G` jump to the start or tail, and `{`/`}` jump between user prompts, [aligning each target at the top](tui/design-tui.md#clamped-and-exact-anchors) even when it is already visible on the last screen. From the tail, `{` jumps to the latest prompt. Ctrl+O, Esc, `q`, or Ctrl+C closes the viewer and discards its overrides; chat keeps its own position, overrides and draft. Permission and MCP prompts also close the viewer. Fullscreen overrides do not change classic disclosure.
+In fullscreen, chat and Transcript Viewer share a retained layout for the selected main or child conversation, with separate scroll positions and disclosure overrides. Use the wheel in either view and Page Up/Down in chat. `app:toggleBlocks` (Ctrl+O by default) opens the viewer at the tail with no viewer-specific overrides. In the viewer, `j`/`k` scroll, `g`/`G` jump to the start or tail, and `{`/`}` jump between user prompts, [aligning each target at the top](tui/design-tui.md#clamped-and-exact-anchors) even when it is already visible on the last screen. From the tail, `{` jumps to the latest prompt. The toggle action's global binding, Esc, `q`, or Ctrl+C closes the viewer and discards its overrides; chat keeps its own position, overrides and draft. Permission and MCP prompts also close the viewer. Fullscreen overrides do not change classic disclosure.
 
 In the viewer, `[` leaves the alternate screen, appends expanded retained content to native scrollback, and pauses TUI painting. Esc, `q`, or Ctrl+C returns to fullscreen chat; a permission or MCP prompt can also bring the TUI back. `v` opens the expanded snapshot in a temporary file using the configured editor, temporarily releasing terminal input. Both exports ignore local folds and selection, respect the retained-history cutoff, and neither edits the conversation nor reloads evicted history. The terminal library [owns row layout and screen mechanics](tui/design-tui.md#retained-display-viewports).
 
@@ -376,6 +376,30 @@ Coherent recovery after event loss/failure preserves editor/overlay state, expan
 
 See [UI state](../phi-interactive/src/interactive/state.rs), [block projection](../phi-interactive/src/interactive/components/conversation/blocks.rs), and [attachment recovery](../phi-interactive/src/runtime/attachment.rs).
 
+## Keybinding design
+
+Phi's keybinding design is inspired by [Claude Code's keyboard shortcut design](https://code.claude.com/docs/en/keybindings): shortcuts use **context + key → action**, and `null` explicitly unbinds a key in that context. Phi defines its own action catalog, defaults, and reserved-key policy.
+
+The application owns shortcut policy; `phi-tui` owns [terminal input normalization and focus routing](tui/design-tui.md#input-routing). The SDK does not interpret keymaps.
+
+[The application keymap](../phi-interactive/src/interactive/keybindings.rs) separates three responsibilities:
+
+| Layer | Responsibility |
+| --- | --- |
+| Action catalog (`ACTIONS`) | Gives each shortcut action one stable ID, a typed `UiAction`, and the contexts in which it can be bound. The same ID can be used in more than one context. |
+| Default bindings (`DEFAULT_BINDINGS`) | Map context and normalized `KeyInput` to typed actions. Default keys are not part of the action's identity. |
+| Configuration policy | Checks separately whether a key can be overridden in that context and whether the target action is open to user configuration. Registering an action does not expose it, and exposing it does not release any reserved key. |
+
+`phi config --keybindings-schema` exports JSON Schema to stdout from the same Rust action catalog, defaults, and editable-key policy used by the terminal client. The schema is an optional editor aid; terminal startup and `/reload` do not read or generate it.
+
+The terminal client reads `keybindings.json` from the global Phi configuration directory (`~/.phi` or `$PHI_CONFIG_DIR`). It is client-local, not project or Session configuration. It loads at startup and is reread on a successful `/reload` of resources; Session switches retain the loaded map. A missing file means defaults. An unreadable or malformed file warns and leaves defaults at startup or the previous map on reload. Invalid individual bindings are reported and skipped without discarding valid ones.
+
+User overrides are keyed by `(context, key)`. They replace only that slot; assigning a new key to an action does not remove its other bindings. An omitted slot does not override anything. `null` is an explicit no-op: it still passes key validation and, if accepted, stops lookup instead of falling through to a global binding. Key names are normalized before duplicate detection within a context. Multi-step sequences are not supported. See [configuration and currently exposed actions](../README.md#keyboard-shortcuts).
+
+Defaults and valid overrides are compiled before generation-scoped extension bindings. Extension shortcuts cannot take protected keys or replace an existing resolver match, including a `null` override. Assembly filters out unsupported actions before installing the effective resolver. The focused widget handles input first; an ignored key can reach context lookup, then global fallback. Capturing widgets consume unhandled input rather than leaking it to the background. Global bindings are fallbacks, not hooks that bypass focus. Local text editing and fixed widget controls need not go through the action catalog.
+
+A resolved shortcut dispatches the typed action rather than simulating its default key. The prompt surface still owns decisions such as accepting argument completion before submitting. Where a shortcut is shown dynamically, such as the queued-message edit hint, the hint reflects the effective binding rather than a hardcoded default.
+
 ## Input and prompt flow
 
 ```text
@@ -386,11 +410,11 @@ Editor/command routing -> original TurnPrompt submission
 
 The standalone TUI consumes the optional CLI startup turn once, ahead of terminal input. It routes the turn through the interactive submission path without an editor history entry or editor dispatch. Only editor submissions interpret a leading `!` as a Shell command. Print submits the prepared CLI turn through its Session binding.
 
-Enter requests Steer while active; Alt+Enter requests ordinary Follow-up. Idle requests start immediately through SDK dispatch. Queue ownership, safe points and drain policy remain SDK-owned. Commit/discard events correlate queue projection by submission ID, even for identical text; cancellation restores original expanded editor content rather than transformed execution text.
+While a run is active, `chat:submit` requests Steer and `chat:followUp` requests ordinary Follow-up (Enter and Alt+Enter by [default](#keybinding-design)). Idle requests start immediately through SDK dispatch. Queue ownership, safe points and drain policy remain SDK-owned. Commit/discard events correlate queue projection by submission ID, even for identical text; cancellation restores original expanded editor content rather than transformed execution text.
 
-When queue editing is enabled, Alt+Up in the editor, slash menu or file mentions requests withdrawal of all locally projected queued submissions through the attachment. Only SDK-confirmed withdrawn originals are prepended to the current draft, Steers before Follow-ups and FIFO within each group, separated by blank lines. Multiline originals and whitespace-only drafts are preserved. A successful nonempty withdrawal closes the slash/file-mention menus without stopping the run or rebuilding conversation history; an empty result or failed request leaves queue originals and draft intact. Later `Withdrawn` discard events only retire queue projection, never restore the text again. Unconfirmed inputs are not restored automatically.
+When queue editing is enabled, `queue:edit` (Alt+Up by default) in the editor, slash menu or file mentions requests withdrawal of all locally projected queued submissions through the attachment. Only SDK-confirmed withdrawn originals are prepended to the current draft, Steers before Follow-ups and FIFO within each group, separated by blank lines. Multiline originals and whitespace-only drafts are preserved. A successful nonempty withdrawal closes the slash/file-mention menus without stopping the run or rebuilding conversation history; an empty result or failed request leaves queue originals and draft intact. Later `Withdrawn` discard events only retire queue projection, never restore the text again. Unconfirmed inputs are not restored automatically.
 
-Queued status rows use the same dispatch order and collapse display whitespace without modifying stored originals. The edit hint appears only for a nonempty queue with editing enabled. Current embedded assembly enables queue editing; Gateway assembly omits its binding, action and hint. See [SDK withdrawal semantics](design-harnes.md#turn-and-agent-loop-model).
+Queued status rows use the same dispatch order and collapse display whitespace without modifying stored originals. The edit hint appears only for a nonempty queue with editing enabled and an effective editor binding. Current embedded assembly enables queue editing; Gateway assembly omits its binding, action and hint. See [SDK withdrawal semantics](design-harnes.md#turn-and-agent-loop-model).
 
 Modes submit original input. The SDK runs `UserPromptSubmit` before admission. Recognized Prompt/Skill input passes the `UserPromptExpansion` hook boundary, then expands through the application expander installed with [generation-scoped committed resources](agent/design-agent-runtime.md#prompt-resources). Expansion contributes content and `TurnToolPolicy` together; SDK merges and validates policy before admission/commit. Activation follows the [SDK outer-turn scope](design-harnes.md#turn-and-agent-loop-model), not expansion or a grant-save operation. Permission answers refresh confirmed durable grants from the attachment and show separate [save warnings](agent/design-agent-runtime.md#application-session-and-persistence), without a second grant call.
 
@@ -428,7 +452,7 @@ Only original user-authored input—including directed master input—can produc
 
 ## Retained history and Ctrl+O
 
-Main and opened-child views each use a byte-budgeted history window measured against both expanded and collapsed footprints, not terminal height. Child status in the parent view does not read or retain child history. In classic, Ctrl+O toggles collapsible blocks in the selected conversation's retained range; in fullscreen it toggles [Transcript Viewer](#transcript-viewer). Fullscreen clicks change disclosure only in the active viewport. Folding preserves canonical content and does not refill evicted history.
+Main and opened-child views each use a byte-budgeted history window measured against both expanded and collapsed footprints, not terminal height. Child status in the parent view does not read or retain child history. In classic, `app:toggleBlocks` (Ctrl+O by default) toggles collapsible blocks in the selected conversation's retained range; in fullscreen it toggles [Transcript Viewer](#transcript-viewer). Fullscreen clicks change disclosure only in the active viewport. Folding preserves canonical content and does not refill evicted history.
 
 In classic, buffer or expansion changes can require renderer-owned replacement. The application keeps one selected render target through preparation, paint and acknowledgment; a view-source switch requests replacement independently of numeric history revisions. Prepared frames reject another view's paint/ack path. Only successful primary paint acknowledges the selected source and retained boundary or permits retirement of unpinned groups. Fullscreen painting does neither.
 
@@ -479,6 +503,8 @@ Activities and Checklist open child details through a separate background read. 
 Authorized descendant observation keeps permission requests actionable even when details are closed. Viewing, closing or returning never starts, cancels, checkpoints or consumes outcomes.
 
 ### Keys and notifications
+
+Configurable shortcuts below are shown with their [default keys](#keybinding-design).
 
 | Context/key | Action |
 | --- | --- |
