@@ -15,6 +15,11 @@ use crossterm::terminal::{
 
 use crate::{StyledLine, Theme};
 
+const KEYBOARD_FLAGS: KeyboardEnhancementFlags =
+    KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+        .union(KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS)
+        .union(KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES);
+
 pub struct TerminalGuard {
     input: InputModes,
     alternate: AlternateScreen,
@@ -25,12 +30,31 @@ pub struct TerminalGuard {
 #[derive(Default)]
 struct InputModes {
     active: bool,
-    keyboard_pushed: bool,
+    keyboard: KeyboardFlags,
 }
 
 #[derive(Default)]
 struct AlternateScreen {
     active: bool,
+    keyboard: KeyboardFlags,
+}
+
+// Tracks our successful write, not terminal acknowledgment.
+#[derive(Default)]
+struct KeyboardFlags(bool);
+
+impl KeyboardFlags {
+    fn push(&mut self, output: &mut impl io::Write) {
+        self.0 = execute!(output, PushKeyboardEnhancementFlags(KEYBOARD_FLAGS)).is_ok();
+    }
+
+    fn pop(&mut self, output: &mut impl io::Write) -> io::Result<()> {
+        if self.0 {
+            execute!(output, PopKeyboardEnhancementFlags)?;
+            self.0 = false;
+        }
+        Ok(())
+    }
 }
 
 impl TerminalGuard {
@@ -112,8 +136,13 @@ impl TerminalGuard {
         Ok(())
     }
 
-    /// Restores input reporting while keeping raw mode active until final cleanup.
+    /// Restores primary input reporting while keeping raw mode active until final cleanup.
+    /// Leave the alternate screen before calling.
     pub fn stop_input(&mut self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.alternate.active,
+            "leave the alternate screen before stopping input"
+        );
         self.input.stop(&mut io::stdout())?;
         Ok(())
     }
@@ -141,7 +170,10 @@ impl AlternateScreen {
             return Ok(());
         }
         self.active = true;
-        execute!(output, EnterAlternateScreen, EnableMouseCapture, Hide)
+        execute!(output, EnterAlternateScreen)?;
+        // Kitty keyboard flags are stacked separately on each screen.
+        self.keyboard.push(output);
+        execute!(output, EnableMouseCapture, Hide)
     }
 
     fn leave(&mut self, output: &mut impl io::Write) -> io::Result<()> {
@@ -149,20 +181,18 @@ impl AlternateScreen {
             return Ok(());
         }
         let mouse = execute!(output, EndSynchronizedUpdate, DisableMouseCapture);
-        let screen = execute!(output, LeaveAlternateScreen);
-        mouse.and(screen)?;
+        let keyboard = self.keyboard.pop(output);
+        execute!(output, LeaveAlternateScreen)?;
         self.active = false;
-        Ok(())
+        self.keyboard = KeyboardFlags::default();
+        mouse.and(keyboard)
     }
 }
 
 impl InputModes {
     fn enable(&mut self, output: &mut impl io::Write) -> io::Result<()> {
-        let flags = KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
-            | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS
-            | KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES;
         self.active = true;
-        self.keyboard_pushed = execute!(output, PushKeyboardEnhancementFlags(flags)).is_ok();
+        self.keyboard.push(output);
         execute!(
             output,
             EnableBracketedPaste,
@@ -182,10 +212,7 @@ impl InputModes {
             DisableBracketedPaste,
             Print("\x1b[>4;0m")
         )?;
-        if self.keyboard_pushed {
-            execute!(output, PopKeyboardEnhancementFlags)?;
-            self.keyboard_pushed = false;
-        }
+        self.keyboard.pop(output)?;
         self.active = false;
         Ok(())
     }
@@ -196,7 +223,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn alternate_screen_balances_mouse_reporting_and_restores_after_partial_entry() {
+    fn alternate_screen_balances_input_modes() {
         let mut screen = AlternateScreen::default();
         let mut output = Vec::new();
         screen.enter(&mut output).unwrap();
@@ -204,16 +231,50 @@ mod tests {
         screen.leave(&mut output).unwrap();
         screen.leave(&mut output).unwrap();
         let encoded = String::from_utf8(output).unwrap();
-        assert_eq!(encoded.matches("\x1b[?1049h").count(), 1);
-        assert_eq!(encoded.matches("\x1b[?1049l").count(), 1);
-        assert!(encoded.find("\x1b[?1006h").unwrap() < encoded.find("\x1b[?1006l").unwrap());
-        assert!(encoded.find("\x1b[?1006l").unwrap() < encoded.find("\x1b[?1049l").unwrap());
+        let expected = ["[?1049h", "[>13u", "[?1006h", "[?1006l", "[<1u", "[?1049l"];
+        let modes: Vec<_> = encoded
+            .split('\x1b')
+            .filter(|part| expected.contains(part))
+            .collect();
+        assert_eq!(modes, expected);
 
         let mut limited = io::Cursor::new([0_u8; b"\x1b[?1049h".len()]);
         assert!(screen.enter(&mut limited).is_err());
         let mut cleanup = Vec::new();
         screen.leave(&mut cleanup).unwrap();
         assert!(cleanup.ends_with(b"\x1b[?1049l"));
+        assert!(!cleanup.windows(5).any(|bytes| bytes == b"\x1b[<1u"));
+    }
+
+    #[test]
+    fn alternate_screen_leaves_even_if_keyboard_pop_fails() {
+        struct FailPop(Vec<u8>);
+
+        impl io::Write for FailPop {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.write(bytes)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                if self.0.ends_with(b"\x1b[<1u") {
+                    Err(io::Error::other("keyboard pop failed"))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        let mut screen = AlternateScreen::default();
+        screen.enter(&mut Vec::new()).unwrap();
+        let mut output = FailPop(Vec::new());
+        assert_eq!(
+            screen.leave(&mut output).unwrap_err().to_string(),
+            "keyboard pop failed"
+        );
+        assert!(output.0.ends_with(b"\x1b[?1049l"));
+        let restored = output.0.len();
+        screen.leave(&mut output).unwrap();
+        assert_eq!(output.0.len(), restored);
     }
 
     #[test]
@@ -232,28 +293,23 @@ mod tests {
     }
 
     #[test]
-    fn partial_startup_keeps_enough_state_to_restore_keyboard_modes() {
-        let mut modes = InputModes::default();
-        let mut limited_output = io::Cursor::new([0_u8; b"\x1b[>13u".len()]);
-        assert!(modes.enable(&mut limited_output).is_err());
-        assert!(modes.active);
-        assert!(modes.keyboard_pushed);
-        let mut cleanup = Vec::new();
-        modes.stop(&mut cleanup).unwrap();
-        assert!(String::from_utf8(cleanup).unwrap().contains("\x1b[<1u"));
-        assert!(!modes.active);
-    }
-
-    #[test]
-    fn failed_keyboard_push_does_not_pop_the_callers_modes() {
-        let mut modes = InputModes {
-            active: true,
-            keyboard_pushed: false,
-        };
-        let mut output = Vec::new();
-        modes.stop(&mut output).unwrap();
-        let encoded = String::from_utf8(output).unwrap();
-        assert!(!encoded.contains("\x1b[<"));
-        assert!(encoded.contains("\x1b[>4;0m"));
+    fn partial_startup_is_restored() {
+        const PUSH: &[u8] = b"\x1b[>13u";
+        for capacity in [0, PUSH.len()] {
+            let mut modes = InputModes::default();
+            let mut limited = io::Cursor::new(vec![0; capacity].into_boxed_slice());
+            assert!(modes.enable(&mut limited).is_err());
+            let mut cleanup = Vec::new();
+            modes.stop(&mut cleanup).unwrap();
+            let encoded = String::from_utf8(cleanup).unwrap();
+            assert!(encoded.contains("\x1b[>4;0m"));
+            let pops: Vec<_> = encoded
+                .split('\x1b')
+                .filter(|part| part.starts_with("[<"))
+                .collect();
+            let expected: &[_] = if capacity == 0 { &[] } else { &["[<1u"] };
+            assert_eq!(pops, expected, "output capacity: {capacity}");
+            assert!(!modes.active);
+        }
     }
 }

@@ -138,9 +138,21 @@ The history window is byte-budgeted independently of paint-tail height, accounti
 
 TerminalGuard owns alternate-screen and mouse reporting setup and restoration. Before entering the alternate screen, TuiRuntime asks the primary renderer to erase its visible transient rows and park the cursor at column one after the transcript without purging scrollback. The primary renderer records the erased rows so the first frame back can redraw them before resuming replay. TuiRuntime composes fullscreen frames with mounted widgets and overlays independently of the primary renderer. AlternateRenderer diffs rows and tracks the cursor in fixed viewport coordinates. It uses text placeholders for images, discards its cache across screen switches, and does not touch primary scrollback. Native transcript output explicitly leaves alternate mode and appends without clearing scrollback; an external editor also suspends terminal input reporting and raw mode. See [Transcript Viewer](../design-interactive.md#transcript-viewer) for the caller's policy.
 
+#### Clamped and exact anchors
+
+Both anchors identify a display block and a row offset, not an absolute transcript row, so they can resolve again after reflow or disclosure changes. Clamped mode keeps ordinary scrolling from moving the viewport past the top of the last full page. Exact mode puts the target row at the top even if it is already visible or leaves blank rows below it. For example, when two user messages fit on the last screen, the viewer can still put the second message at the top instead of leaving the view unchanged.
+
+`jump_to_row` uses the current viewport top as its search origin, or the end of retained content when following the tail. The caller chooses the target; the viewport does not know what a user prompt is. After an exact jump into a partial last page, row scrolling stays usable there, bounded by the last retained row. See [Transcript Viewer](../design-interactive.md#transcript-viewer) for the prompt navigation bindings.
+
 ## Terminal lifecycle
 
 `TerminalGuard` owns terminal mode setup/cleanup through RAII, including partial startup failure. Keyboard protocol changes are balanced and limited to consumed events. Applications choose when to stop input reporting; shutdown may retain input and raw mode for explicit escalation. The interactive application's wait/warn/force-exit policy belongs to its [event loop](../design-interactive.md#interactive-event-loop). Final cleanup discards pending TUI input before restoring raw mode. Platform/protocol details belong to [terminal guard](../../phi-tui/src/terminal/guard.rs).
+
+### Keyboard protocol across screen switches
+
+Ghostty maintains separate Kitty keyboard protocol stacks for the primary and alternate screens. `TerminalGuard` pushes the flags on the primary screen during input setup, then pushes them again **after** entering the alternate screen and pops them **before** leaving it. The primary stack stays intact across switches. Only pop a stack after a successful push on that screen. Leave the alternate screen before stopping primary input reporting.
+
+Without the alternate-screen push, Ghostty can fall back to legacy `modifyOtherKeys` sequences for `Shift+g`, `Shift+[` and `Shift+]` that Crossterm does not decode. To verify the fix, start in classic mode with at least two prompts, run `/tui fullscreen`, then open the Transcript Viewer with `Ctrl+O`. Check that `{` jumps back, `}` jumps forward, and `G` returns to the tail after a jump. Replaying already-correct Kitty key sequences alone does not verify that the terminal was put in the right mode after switching screens.
 
 Crossterm events normalize into the small `KeyInput` vocabulary before runtime or widget routing. `KeyInput::from(Event)` shares the synchronous helpers' normalization. It filters keyboard releases, preserves unmodified left press, release, and drag with cell coordinates, and maps modified left drag or release to `MouseCancel` if reported by the terminal. `TranscriptViewport` recognizes gestures; the caller applies [fullscreen mouse policy](../design-interactive.md#fullscreen-mouse-interaction). `TuiRuntime::accept_event` accepts externally sourced `RuntimeEvent`s: resize requests Immediate painting, focus updates runtime state, and keys remain undispatched until application routing.
 

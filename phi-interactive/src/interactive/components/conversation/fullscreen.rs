@@ -181,35 +181,38 @@ impl FullscreenView {
         let transcript = self.is_transcript();
         let viewport = &mut self.transcript.as_mut().unwrap_or(&mut self.chat).viewport;
         let top = viewport.top(&self.layout);
-        let next = match (transcript, key) {
-            (_, KeyInput::MouseScrollUp) => Some(top.saturating_sub(WHEEL_ROWS)),
-            (_, KeyInput::MouseScrollDown) => Some(top.saturating_add(WHEEL_ROWS)),
-            (false, KeyInput::PageUp) => Some(top.saturating_sub(viewport.height().max(1))),
-            (false, KeyInput::PageDown) => Some(top.saturating_add(viewport.height().max(1))),
-            (true, KeyInput::Char('k')) => Some(top.saturating_sub(1)),
-            (true, KeyInput::Char('j')) => Some(top.saturating_add(1)),
+        let row = match (transcript, key) {
+            (_, KeyInput::MouseScrollUp) => top.saturating_sub(WHEEL_ROWS),
+            (_, KeyInput::MouseScrollDown) => top.saturating_add(WHEEL_ROWS),
+            (false, KeyInput::PageUp) => top.saturating_sub(viewport.height().max(1)),
+            (false, KeyInput::PageDown) => top.saturating_add(viewport.height().max(1)),
+            (true, KeyInput::Char('k')) => top.saturating_sub(1),
+            (true, KeyInput::Char('j')) => top.saturating_add(1),
             (true, KeyInput::Char('g')) => {
                 viewport.scroll_to_start();
-                None
+                return true;
             }
             (true, KeyInput::Char('G')) => {
                 viewport.follow_tail();
-                None
+                return true;
             }
-            (true, KeyInput::Char('{')) => self
-                .prompt_rows
-                .partition_point(|&row| row < top)
-                .checked_sub(1)
-                .map(|index| self.prompt_rows[index]),
-            (true, KeyInput::Char('}')) => self
-                .prompt_rows
-                .get(self.prompt_rows.partition_point(|&row| row <= top))
-                .copied(),
+            (true, KeyInput::Char(brace @ ('{' | '}'))) => {
+                let previous = *brace == '{';
+                viewport.jump_to_row(&self.layout, |origin| {
+                    let index = if previous {
+                        self.prompt_rows
+                            .partition_point(|&row| row < origin)
+                            .checked_sub(1)?
+                    } else {
+                        self.prompt_rows.partition_point(|&row| row <= origin)
+                    };
+                    self.prompt_rows.get(index).copied()
+                });
+                return true;
+            }
             _ => return false,
         };
-        if let Some(row) = next {
-            viewport.scroll_to(&self.layout, row);
-        }
+        viewport.scroll_to(&self.layout, row);
         true
     }
 
@@ -448,6 +451,41 @@ mod tests {
                 .text
                 .contains("streamed tail")
         );
+    }
+
+    #[test]
+    fn prompt_jumps_work_when_all_prompts_fit_on_the_last_screen() {
+        let mut conversation = ConversationView::default();
+        for prompt in ["first prompt", "second prompt", "third prompt"] {
+            conversation.push_text_block(BlockRole::User, prompt);
+            conversation.push_text_block(BlockRole::Assistant, "reply");
+        }
+        let mut view = FullscreenView::default();
+        view.toggle_transcript();
+        let tail = frame(&mut view, &conversation, 24);
+        assert!(tail[0].text.contains("first prompt"));
+
+        for (input, row, prompt) in [
+            ('{', 0, "third prompt"),
+            ('{', 0, "second prompt"),
+            ('{', 0, "first prompt"),
+            ('}', 0, "second prompt"),
+            ('}', 0, "third prompt"),
+            ('k', 1, "third prompt"),
+            ('j', 0, "third prompt"),
+            ('k', 1, "third prompt"),
+            ('}', 0, "third prompt"),
+        ] {
+            assert!(key(&mut view, &conversation, KeyInput::Char(input)));
+            let rows = frame(&mut view, &conversation, 24);
+            assert!(
+                rows[row].text.contains(prompt),
+                "{input}: row {row} should contain {prompt}"
+            );
+        }
+
+        assert!(key(&mut view, &conversation, KeyInput::Char('G')));
+        assert_eq!(frame(&mut view, &conversation, 24), tail);
     }
 
     #[test]

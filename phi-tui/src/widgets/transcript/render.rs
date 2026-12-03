@@ -441,15 +441,6 @@ fn render_text(
     retained.finish()
 }
 
-fn text_label_width(role: BlockRole) -> usize {
-    let prefix = block_prefix(role);
-    if prefix.is_empty() {
-        0
-    } else {
-        display_width(prefix).saturating_add(1)
-    }
-}
-
 fn render_collapsible_text(
     role: BlockRole,
     text: &str,
@@ -469,27 +460,17 @@ fn render_collapsible_text(
         rendered.title_rows = usize::from(rendered.omitted_rows == 0 && !rendered.lines.is_empty());
         return rendered;
     }
-    render_collapsed_text(role, text, width, expansion_key_hint, row_budget)
-}
 
-fn render_collapsed_text(
-    role: BlockRole,
-    text: &str,
-    width: u16,
-    expansion_key_hint: Option<&str>,
-    row_budget: usize,
-) -> BlockRender {
-    const PREVIEW_ROWS: usize = 3;
-    let body_width = (width as usize)
-        .saturating_sub(text_label_width(role))
-        .max(8);
-    let (rows, total_rows) = wrap_head(text, body_width, PREVIEW_ROWS);
-    let preview_rows = rows.len();
+    const TEXT_PREVIEW_ROWS: usize = 5;
     let label = match block_prefix(role) {
         "" => String::new(),
         prefix => format!("{prefix} "),
     };
-    let indent = " ".repeat(display_width(&label));
+    let label_width = display_width(&label);
+    let body_width = (width as usize).saturating_sub(label_width).max(8);
+    let (rows, total_rows) = wrap_head(text, body_width, TEXT_PREVIEW_ROWS);
+    let hidden_rows = total_rows.saturating_sub(rows.len());
+    let indent = " ".repeat(label_width);
     let mut rendered = BlockRender {
         title_rows: usize::from(!rows.is_empty()),
         lines: rows
@@ -502,32 +483,15 @@ fn render_collapsed_text(
             .collect(),
         ..BlockRender::default()
     };
-    let omitted_rows = total_rows.saturating_sub(preview_rows);
-    if omitted_rows > 0 {
-        rendered.lines.push(collapsed_text_footer(
-            role,
-            omitted_rows,
-            width,
-            expansion_key_hint,
-        ));
+    if hidden_rows > 0 {
+        let unit = if hidden_rows == 1 { "line" } else { "lines" };
+        let hint = expansion_hint(false, expansion_key_hint);
+        let footer = format!("{indent}└╴ +{hidden_rows} {unit}{hint}");
+        rendered
+            .lines
+            .push(StyledLine::new(footer, ThemeColor::Dim).fit(width));
     }
     retain_render_tail(rendered, row_budget)
-}
-
-fn collapsed_text_footer(
-    role: BlockRole,
-    omitted_rows: usize,
-    width: u16,
-    expansion_key_hint: Option<&str>,
-) -> StyledLine {
-    let indent = " ".repeat(text_label_width(role));
-    let hint = expansion_hint(false, expansion_key_hint);
-    let text = match omitted_rows {
-        0 => format!("{indent}└╴{hint}"),
-        1 => format!("{indent}└╴ +1 line{hint}"),
-        count => format!("{indent}└╴ +{count} lines{hint}"),
-    };
-    StyledLine::new(text, ThemeColor::Dim).fit(width)
 }
 
 fn render_image_block(
@@ -1013,27 +977,40 @@ mod tests {
     }
 
     #[test]
-    fn collapsed_user_text_uses_render_width() {
-        let row = "x".repeat(38);
-        let text = [&row, &row, &row, &row].map(String::as_str).join(" ");
-        let mut block = TranscriptBlock::collapsible_text(text.as_str());
-        assert!(block.set_expanded(false));
+    fn user_text_previews_five_rows() {
+        let rows = ['a', 'b', 'c', 'd', 'e', 'f'].map(|ch| ch.to_string().repeat(38));
+        let mut block = TranscriptBlock::collapsible_text(rows.join(" "));
+        let render = |block: &TranscriptBlock| {
+            render_block(
+                TranscriptBlockView {
+                    role: BlockRole::User,
+                    ..transcript_item(1, block)
+                },
+                40,
+                Some("ctrl+o"),
+                usize::MAX,
+            )
+        };
 
-        let rendered = render_block(
-            TranscriptBlockView {
-                role: BlockRole::User,
-                ..transcript_item(1, &block)
-            },
-            40,
-            Some("ctrl+o"),
-            usize::MAX,
+        assert!(block.set_expanded(false));
+        let collapsed = render(&block);
+        let expected = rows[..5]
+            .iter()
+            .enumerate()
+            .map(|(index, row)| format!("{}{row}", if index == 0 { "> " } else { "  " }))
+            .collect::<Vec<_>>();
+        assert_eq!(line_texts(&collapsed.lines[..5]), expected);
+        assert_eq!(collapsed.lines.len(), 6);
+        assert_eq!(
+            collapsed.lines[5].text.trim_end(),
+            "  └╴ +1 line (ctrl+o to expand)"
         );
 
-        assert_eq!(rendered.lines.len(), 4);
-        assert_eq!(rendered.lines[0].text.trim_end(), format!("> {row}"));
-        assert_eq!(rendered.lines[2].text.trim_end(), format!("  {row}"));
-        assert!(rendered.lines[3].text.contains("└╴ +1 line"));
-        assert!(rendered.lines[3].text.contains("ctrl+o to expand"));
+        assert!(block.set_expanded(true));
+        let expanded = render(&block);
+        assert_eq!(line_texts(&expanded.lines[..5]), expected);
+        assert_eq!(expanded.lines.len(), 6);
+        assert_eq!(expanded.lines[5].text.trim_end(), format!("  {}", rows[5]));
     }
 
     #[test]

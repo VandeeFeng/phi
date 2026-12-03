@@ -897,7 +897,6 @@ pub(super) fn delete_kitty_images<W: Write>(
 mod paint_tests {
     use super::super::write_segment;
     use super::*;
-    use crate::StyledSegment;
     use std::io;
 
     #[test]

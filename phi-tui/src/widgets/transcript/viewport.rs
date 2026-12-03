@@ -22,7 +22,13 @@ enum ScrollPosition {
     #[default]
     FollowTail,
     Start,
-    Pinned(u64, AnchorRow),
+    Anchored(u64, AnchorRow, AnchorMode),
+}
+
+#[derive(Clone, Copy)]
+enum AnchorMode {
+    Clamped,
+    Exact,
 }
 
 /// Display-block metadata at a text hit in the viewport.
@@ -55,15 +61,20 @@ impl TranscriptViewport {
         match self.position {
             ScrollPosition::FollowTail => last_top,
             ScrollPosition::Start => 0,
-            ScrollPosition::Pinned(id, row) => layout
-                .retained_block_rows(id)
-                .map_or(0, |rows| match row {
-                    AnchorRow::WithinBlock(offset) => {
-                        rows.start + offset.min(rows.len().saturating_sub(1))
-                    }
-                    AnchorRow::AfterBlock => rows.end,
-                })
-                .min(last_top),
+            ScrollPosition::Anchored(id, offset, mode) => {
+                let top = layout
+                    .retained_block_rows(id)
+                    .map_or(0, |rows| match offset {
+                        AnchorRow::WithinBlock(offset) => {
+                            rows.start + offset.min(rows.len().saturating_sub(1))
+                        }
+                        AnchorRow::AfterBlock => rows.end,
+                    });
+                match mode {
+                    AnchorMode::Clamped => top.min(last_top),
+                    AnchorMode::Exact => top,
+                }
+            }
         }
     }
 
@@ -79,15 +90,44 @@ impl TranscriptViewport {
 
     pub fn scroll_to(&mut self, layout: &TranscriptTail, row: usize) {
         let last_top = self.last_top(layout);
-        let row = row.min(last_top);
-        if row == self.top(layout) {
+        let top = self.top(layout);
+        let limit = if top > last_top {
+            layout.retained_row_count().saturating_sub(1)
+        } else {
+            last_top
+        };
+        let row = row.min(limit);
+        if row == top {
             // Preserve anchors temporarily clamped by a taller viewport.
             return;
         }
-        if row == last_top {
+        if row == last_top && top < last_top {
             self.follow_tail();
         } else {
-            self.position = Self::pin(layout, row);
+            let mode = if row > last_top {
+                AnchorMode::Exact
+            } else {
+                AnchorMode::Clamped
+            };
+            self.position = Self::anchor_at(layout, row, mode);
+            self.clear_selection();
+        }
+    }
+
+    /// Jump relative to the current top, or to the end when following the tail.
+    /// The target becomes the top row even when it starts a partial last page.
+    pub fn jump_to_row(
+        &mut self,
+        layout: &TranscriptTail,
+        target: impl FnOnce(usize) -> Option<usize>,
+    ) {
+        let end = layout.retained_row_count();
+        let origin = match self.position {
+            ScrollPosition::FollowTail => end,
+            _ => self.top(layout),
+        };
+        if let Some(row) = target(origin).filter(|&row| row < end) {
+            self.position = Self::anchor_at(layout, row, AnchorMode::Exact);
             self.clear_selection();
         }
     }
@@ -95,7 +135,7 @@ impl TranscriptViewport {
     /// Stop following new rows, preserving the current top before a disclosure change.
     pub fn pin_top(&mut self, layout: &TranscriptTail) {
         if matches!(self.position, ScrollPosition::FollowTail) {
-            self.position = Self::pin(layout, self.top(layout));
+            self.position = Self::anchor_at(layout, self.top(layout), AnchorMode::Clamped);
         }
     }
 
@@ -200,7 +240,7 @@ impl TranscriptViewport {
             .saturating_sub(self.height.max(1))
     }
 
-    fn pin(layout: &TranscriptTail, row: usize) -> ScrollPosition {
+    fn anchor_at(layout: &TranscriptTail, row: usize, mode: AnchorMode) -> ScrollPosition {
         let Some((id, rows, ..)) = layout.retained_block_before(row) else {
             return ScrollPosition::Start;
         };
@@ -209,7 +249,7 @@ impl TranscriptViewport {
         } else {
             AnchorRow::AfterBlock
         };
-        ScrollPosition::Pinned(id, offset)
+        ScrollPosition::Anchored(id, offset, mode)
     }
 
     fn logical_row(&self, layout: &TranscriptTail, row: u16) -> Option<usize> {
