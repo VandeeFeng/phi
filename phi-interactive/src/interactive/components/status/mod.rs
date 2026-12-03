@@ -3,8 +3,11 @@ use phi_tui::{
     text::{display_width, truncate},
 };
 
-use super::input::render_queued_submissions;
 use crate::interactive::state::UiState;
+
+mod workflow;
+
+pub(in crate::interactive) use workflow::{WorkflowRefresh, WorkflowStatusView};
 
 const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
@@ -22,6 +25,35 @@ pub(in crate::interactive) fn render(
     }
     lines.extend(render_queued_submissions(state, width));
     lines.push(StyledLine::new(String::new(), ThemeColor::Default).fit(width));
+    lines
+}
+
+fn render_queued_submissions(state: &UiState, width: u16) -> Vec<StyledLine> {
+    use phi_sdk::turn::SubmissionDispatch;
+
+    if state.queued_submissions.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = vec![StyledLine::new(String::new(), ThemeColor::Default).fit(width)];
+    for input in state.queued_in_dispatch_order() {
+        let label = match input.dispatch {
+            SubmissionDispatch::Steer => "steer",
+            SubmissionDispatch::FollowUp => "follow-up",
+        };
+        let display = input
+            .display
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        lines.push(
+            StyledLine::new(format!("[{label} queued] {display}"), ThemeColor::Muted).fit(width),
+        );
+    }
+    if state.features.queue_editing {
+        lines.push(
+            StyledLine::new("↳ Alt+Up to edit all queued messages", ThemeColor::Dim).fit(width),
+        );
+    }
     lines
 }
 

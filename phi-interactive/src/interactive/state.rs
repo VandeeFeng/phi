@@ -10,9 +10,11 @@ use super::components::conversation::{self, ConversationSource, ConversationView
 use super::components::format::text_from_user_blocks;
 use super::components::input::{InputSurfaceHandle, UiAction, key_bindings, mount_input_surface};
 use super::components::mentions::MentionState;
-use super::components::panel::activities::{ActivitySelection, BashSelector, BashView, TaskPanel};
+use super::components::panel::activities::{
+    BashSelector, BashView, TaskProgress, TasksOverlayResume,
+};
 use super::components::permission::InteractionWidget;
-use super::components::workflow::WorkflowStatusView;
+use super::components::status::WorkflowStatusView;
 use super::overlays::ActiveOverlay;
 use crate::commands::SlashCommand;
 use crate::runtime::attachment::AgentCapabilities;
@@ -122,7 +124,7 @@ pub(crate) struct UiState {
     pub(super) pending_paint: Option<super::render::PaintReceipt>,
     pub(crate) editor: EditorState,
     pub(crate) mcp_status: Option<String>,
-    pub(super) tasks: TaskPanel,
+    pub(super) tasks: TaskProgress,
     pub(super) agent_recovery_pending: bool,
     pub(super) recovered_declarations: Option<crate::runtime::RuntimeDeclarations>,
     pub(crate) slash_commands: Vec<SlashCommand>,
@@ -145,7 +147,7 @@ pub(crate) struct UiState {
     pub(super) activity_agents: Vec<SubagentView>,
     pub(super) bash_views: Vec<BashView>,
     pub(super) workflows: WorkflowStatusView,
-    pub(super) activity_selection: Option<ActivitySelection>,
+    pub(super) tasks_resume: Option<TasksOverlayResume>,
 }
 
 impl UiState {
@@ -286,7 +288,7 @@ impl Default for UiState {
             pending_paint: None,
             editor: EditorState::default(),
             mcp_status: None,
-            tasks: TaskPanel::default(),
+            tasks: TaskProgress::default(),
             agent_recovery_pending: false,
             recovered_declarations: None,
             slash_commands: Vec::new(),
@@ -309,7 +311,7 @@ impl Default for UiState {
             activity_agents: Vec::new(),
             bash_views: Vec::new(),
             workflows: WorkflowStatusView::default(),
-            activity_selection: None,
+            tasks_resume: None,
         }
     }
 }

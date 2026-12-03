@@ -1,7 +1,6 @@
 mod cli;
 mod commands;
 mod config;
-mod file_lock;
 mod interactive;
 mod logging;
 mod resources;

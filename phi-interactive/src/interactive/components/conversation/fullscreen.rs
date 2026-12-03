@@ -7,13 +7,13 @@ use phi_tui::{
     TranscriptRenderRequest, TranscriptTail, TranscriptViewport, TuiRuntime,
 };
 
-use super::components::conversation::{BlockId, ConversationSource, ConversationView};
-use super::components::input::UiAction;
+use super::{BlockId, ConversationSource, ConversationView};
+use crate::interactive::components::input::UiAction;
 
 const WHEEL_ROWS: usize = 3;
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum BlockClick {
+pub(in crate::interactive) enum BlockClick {
     Ignored,
     Folded,
     OpenFile(String),
@@ -26,7 +26,7 @@ struct ViewState {
 }
 
 #[derive(Default)]
-pub(super) struct FullscreenView {
+pub(in crate::interactive) struct FullscreenView {
     chat: ViewState,
     transcript: Option<ViewState>,
     source: Option<ConversationSource>,
@@ -38,11 +38,11 @@ pub(super) struct FullscreenView {
 }
 
 impl FullscreenView {
-    pub(super) fn is_transcript(&self) -> bool {
+    pub(in crate::interactive) fn is_transcript(&self) -> bool {
         self.transcript.is_some()
     }
 
-    pub(super) fn toggle_transcript(&mut self) {
+    pub(in crate::interactive) fn toggle_transcript(&mut self) {
         if self.is_transcript() {
             self.close_transcript();
         } else {
@@ -52,19 +52,22 @@ impl FullscreenView {
         }
     }
 
-    pub(super) fn close_transcript(&mut self) {
+    pub(in crate::interactive) fn close_transcript(&mut self) {
         if self.transcript.take().is_some() {
             self.fold_revision = self.fold_revision.wrapping_add(1);
         }
     }
 
-    pub(super) fn request_viewport_render(&mut self, runtime: &mut TuiRuntime<UiAction>) {
+    pub(in crate::interactive) fn request_viewport_render(
+        &mut self,
+        runtime: &mut TuiRuntime<UiAction>,
+    ) {
         let viewport_only = !runtime.render_requested();
         runtime.request_interactive_render();
         self.viewport_revision = viewport_only.then(|| runtime.render_revision());
     }
 
-    pub(super) fn chat_chrome(
+    pub(in crate::interactive) fn chat_chrome(
         &mut self,
         source: &ConversationSource,
         area: RenderArea,
@@ -86,7 +89,7 @@ impl FullscreenView {
     }
 
     /// Render at most `height` transcript rows. The caller owns all surrounding chrome.
-    pub(super) fn visible_lines(
+    pub(in crate::interactive) fn visible_lines(
         &mut self,
         conversation: &ConversationView,
         mut request: TranscriptRenderRequest,
@@ -138,7 +141,7 @@ impl FullscreenView {
     }
 
     /// Return expanded display rows, without changing the primary layout or disclosure.
-    pub(super) fn expanded_transcript(
+    pub(in crate::interactive) fn expanded_transcript(
         &self,
         conversation: &ConversationView,
         mut request: TranscriptRenderRequest,
@@ -164,7 +167,11 @@ impl FullscreenView {
     }
 
     /// Consume navigation keys for the current mode, including at scroll boundaries.
-    pub(super) fn input(&mut self, event: &RuntimeEvent, source: &ConversationSource) -> bool {
+    pub(in crate::interactive) fn input(
+        &mut self,
+        event: &RuntimeEvent,
+        source: &ConversationSource,
+    ) -> bool {
         if self.source.as_ref() != Some(source) {
             return false;
         }
@@ -206,7 +213,10 @@ impl FullscreenView {
         true
     }
 
-    pub(super) fn mouse(&mut self, event: Option<&RuntimeEvent>) -> (Option<(u16, u16)>, bool) {
+    pub(in crate::interactive) fn mouse(
+        &mut self,
+        event: Option<&RuntimeEvent>,
+    ) -> (Option<(u16, u16)>, bool) {
         self.transcript
             .as_mut()
             .unwrap_or(&mut self.chat)
@@ -214,7 +224,7 @@ impl FullscreenView {
             .mouse(&self.layout, event)
     }
 
-    pub(super) fn click_block(
+    pub(in crate::interactive) fn click_block(
         &mut self,
         row: u16,
         column: u16,

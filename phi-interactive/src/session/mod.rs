@@ -3,6 +3,7 @@
 //! Saved data remains independently readable without preparing an Agent runtime.
 
 pub(crate) mod discovery;
+mod file_lock;
 mod journal;
 mod model;
 pub mod storage;

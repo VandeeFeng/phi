@@ -268,7 +268,7 @@ Both current assemblies enable Session/runtime selection, reload and Prompt/Skil
 
 Controller installs the [coherent accepted result](agent/design-agent-runtime.md#candidate-first-runtime-replacement) synchronously through a one-shot declaration handoff, not a second resource store. Recovery uses the same projection path; failure preserves the existing view and remains pending. Declaration installation preserves editor/overlay state; persistence warnings do not undo acceptance.
 
-Persistent or saved Session associations hold shared storage leases. Independent processes can resume the same disk history; short journal locks serialize reads and branch-preserving appends. Deletion requires exclusive ownership of the Session journal and its ordinary subagent sidechain tree before removing any journal. Teammate journals are independent. Stale-lock cleanup removes only locks proven unheld. Acquisition validates descriptor/path identity, obsolete openers retry, and the final lease release obtains exclusive ownership before removing its lock path. Process death releases OS ownership; residual files are recoverable without manual deletion. Exact file-lock rules and DTO fields belong to [file ownership](../phi-interactive/src/file_lock.rs), [storage](../phi-interactive/src/session/storage.rs) and [RPC messages](../phi-interactive/src/rpc/messages.rs).
+Persistent or saved Session associations hold shared storage leases. Independent processes can resume the same disk history; short journal locks serialize reads and branch-preserving appends. Deletion requires exclusive ownership of the Session journal and its ordinary subagent sidechain tree before removing any journal. Teammate journals are independent. Stale-lock cleanup removes only locks proven unheld. Acquisition validates descriptor/path identity, obsolete openers retry, and the final lease release obtains exclusive ownership before removing its lock path. Process death releases OS ownership; residual files are recoverable without manual deletion. Exact file-lock rules and DTO fields belong to [file ownership](../phi-interactive/src/session/file_lock.rs), [storage](../phi-interactive/src/session/storage.rs) and [RPC messages](../phi-interactive/src/rpc/messages.rs).
 
 ### Resource configuration
 
@@ -357,7 +357,7 @@ These boundaries do not make all operations nonblocking: explicit user workflows
 
 History restoration reconstructs [subagent metadata and status](#main-view-child-projection-only) from parent links and admission history without reading child history. Opening a detail view reads canonical child history through the scoped attachment.
 
-Implementation: [UI loop](../phi-interactive/src/interactive/mod.rs), [main projection](../phi-interactive/src/interactive/agent/agent.rs), and [child projection](../phi-interactive/src/interactive/agent/subagent.rs).
+Implementation: [UI loop](../phi-interactive/src/interactive/mod.rs), [main projection](../phi-interactive/src/interactive/agent/events.rs), and [child projection](../phi-interactive/src/interactive/agent/subagent.rs).
 
 ## UiState projection
 
@@ -373,7 +373,7 @@ Run cancellation is incremental: SDK completion events finalize existing content
 
 Coherent recovery after event loss/failure preserves editor/overlay state, expansion intent and retained local notification blocks while replacing execution/history projection. Local notices are not persisted in the Transcript; Session/branch replacement still starts a fresh notification projection. Restoring subagent status is silent. Same-Agent history recovery restores its display while preserving observed links and outcomes, selected detail and descendant attachments; historical links seed missing subagents without overwriting live observations. A parent Agent ID change clears subagent state and selection. A registration change under the same ID cancels pending observation reads and rebuilds subscriptions without clearing status or selected detail. Live observation transitions, not display reconstruction, produce status notifications. Covered deltas are not replayed; later events remain queued. Existing queued chrome retains original editor/paste text for still-pending IDs, while committed/discarded IDs disappear. New attachments do not invent unknown queue payloads.
 
-See [UI state](../phi-interactive/src/interactive/state.rs), [block projection](../phi-interactive/src/interactive/components/blocks.rs), and [attachment recovery](../phi-interactive/src/runtime/attachment.rs).
+See [UI state](../phi-interactive/src/interactive/state.rs), [block projection](../phi-interactive/src/interactive/components/conversation/blocks.rs), and [attachment recovery](../phi-interactive/src/runtime/attachment.rs).
 
 ## Input and prompt flow
 
@@ -431,7 +431,7 @@ Main and opened-child views each use a byte-budgeted history window measured aga
 
 In classic, buffer or expansion changes can require renderer-owned replacement. The application keeps one selected render target through preparation, paint and acknowledgment; a view-source switch requests replacement independently of numeric history revisions. Prepared frames reject another view's paint/ack path. Only successful primary paint acknowledges the selected source and retained boundary or permits retirement of unpinned groups. Fullscreen painting does neither.
 
-See [retention and replacement](tui/design-tui-performance.md), [block rendering](../phi-tui/src/widgets/transcript/render.rs), and [UI projection](../phi-interactive/src/interactive/components/blocks.rs).
+See [retention and replacement](tui/design-tui-performance.md), [block rendering](../phi-tui/src/widgets/transcript/render.rs), and [UI projection](../phi-interactive/src/interactive/components/conversation/blocks.rs).
 
 ## Event projection and persistence
 
@@ -481,7 +481,9 @@ Authorized descendant observation keeps permission requests actionable even when
 
 | Context/key | Action |
 | --- | --- |
-| Ctrl+T / `/tasks` | Toggle / open the Tasks overlay |
+| Main Ctrl+T | Toggle Checklist progress expansion in the status area |
+| Child Ctrl+T | Toggle the main conversation’s Checklist expansion; the child view does not display progress |
+| `/tasks` | Open the Tasks overlay |
 | Tasks Tab / Left / Right | Switch Checklist / Activities |
 | Activities Up/Down, Enter | Select activity; enter child view or open Bash output |
 | Activities Ctrl+D | Cancel selected child's initial invocation, interrupt its later active turn, or stop selected running Bash |
@@ -489,7 +491,7 @@ Authorized descendant observation keeps permission requests actionable even when
 | Bash selector Up/Down, Enter | Select and background one command |
 | Bash selector Escape / Ctrl+C | Dismiss without backgrounding; preserve the editor draft and child view |
 | Bash output Ctrl+b/B | Background the selected foreground Bash with passive/resume respectively |
-| Overlay Escape / Ctrl+T / Ctrl+C | Dismiss, not cancel |
+| Tasks overlay Escape / Ctrl+T / Ctrl+C | Dismiss, not cancel |
 | Child Escape | Return to main, not stop |
 | Main cancellation | Abort main turn; accepted children continue |
 | Child invocation cancellation | Cancel initial execution, retaining the accepted instance with automatic activation suspended |
@@ -505,7 +507,7 @@ The Tasks overlay separates Checklist (recorded work and progress) from Activiti
 
 Commands shows only background-managed Bash from the attached instance and explicitly foreground-delegated children, including terminal executions still retained by the SDK. Background management begins through explicit background startup, Ctrl+b/B handoff or automatic foreground-timeout handoff. A background child's internal Bash does not appear in its parent's Commands. Bash rows use the shared running, completion, failure and stop markers. Activities does not display Bash duration. If displayed, duration must cover spawn through process completion, including time on both sides of a handoff.
 
-`activities.rs` owns Checklist and Activities projection; the SDK retains execution authority. `TaskRefresh` observes changes to the attached instance and child snapshots and reads Activities asynchronously. Opening `/tasks` renders the latest completed projection. If the handoff update is still pending, an open panel incorporates it automatically when observation completes. Rendering does not synchronize panel state. `overlays.rs` owns active-panel dispatch, mounting and dismissal; business modules own panel state, input and layout.
+`activities.rs` owns Checklist and Activities projection; the SDK retains execution authority. `TaskRefresh` observes changes to the attached instance and child snapshots and reads Activities asynchronously. Opening `/tasks` renders the latest available projection. If a handoff update is pending, Activities incorporates it when observation completes. The status area and Checklist read the same application-owned task snapshot; the floating Checklist has read-only access and holds no version of its own. Refresh updates the snapshot once, without forwarding it to the overlay. Status expansion is independent of Checklist selection and scrolling. `overlays.rs` owns active-panel dispatch, mounting and dismissal; business modules own panel state, input and layout.
 
 Opening and refreshing Bash details use the same scoped read through `AgentAttachment`. The detail shows the SDK-retained output tail and a file path only when the SDK reports a spill. See [Bash output capture](design-sdk.md#bash-output-capture).
 
@@ -567,7 +569,7 @@ MCP UI owns drafts, dirty baselines, expansion, forms and notifications; subscri
 
 Application uses `TuiRuntime<UiAction>` with explicit CodingFrame composition. `interactive/components/input.rs` selects surface/Picker contexts and resolves context names; `interactive/extensions.rs` uses that contract to compile extension bindings. Reusable widget/terminal mechanics follow the [TUI runtime contract](tui/design-tui.md#terminal-ui-runtime); business workflows remain application-owned.
 
-`components/status.rs` composes Checklist progress, Workflow status, interaction prompts and queued inputs into the CodingFrame status block. Historical notifications remain in the conversation projection. The main view supplies custom editor borders: run status (including retry and context recovery) on the top left and the Switch name inset on the bottom right. Read-only child views have no editor and show the same run status inline.
+[`components/status/mod.rs`](../phi-interactive/src/interactive/components/status/mod.rs) composes Checklist progress, Workflow status, interaction prompts and queued inputs into the CodingFrame status block. Historical notifications remain in the conversation projection. The main view supplies custom editor borders: run status (including retry and context recovery) on the top left and the Switch name inset on the bottom right. Read-only child views have no editor and show the same run status inline.
 
 Permission and MCP prompts compose reusable Choice/editor/menu mechanics in one input-only Widget, rendered in CodingFrame status chrome using RenderContext geometry. Visible overlays take input priority; Confirm bindings precede local keys, while other global shortcuts are consumed. The application retains the pending request envelope and replies through its owning attachment/request ID; schema conversion, allowlist policy and browser effects stay outside the reusable library.
 

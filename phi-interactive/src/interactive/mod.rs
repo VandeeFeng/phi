@@ -20,7 +20,6 @@ mod components;
 mod controller;
 mod diagnostics;
 mod extensions;
-mod fullscreen;
 mod memory;
 mod overlays;
 mod render;
@@ -28,6 +27,7 @@ mod state;
 mod terminal;
 mod workspace;
 
+use components::conversation::fullscreen::{self, FullscreenView};
 use components::panel::{activities, mcp};
 pub(crate) use components::permission::confirm_hook_workspace;
 pub(crate) use components::picker::session::{
@@ -60,7 +60,6 @@ use components::permission::{answer_permission, drain_permission_requests};
 use components::picker::switch::{save_switches, set_switch_alias};
 use controller::{CommandOutcome, InteractiveController};
 use diagnostics::report_resource_diagnostics;
-use fullscreen::FullscreenView;
 use phi_tui::{KeyInput, RuntimeEvent};
 use render::{render_classic, render_current_target, render_fullscreen, render_if_due};
 use state::{UiState, state_from_session};
@@ -2856,10 +2855,6 @@ mod tests {
                 }
             );
         }
-        ui.state.activity_selection = Some(activities::ActivitySelection::Bash {
-            owner: owner.clone(),
-            id: id.clone(),
-        });
         overlays::open_tasks(&mut ui.state);
         let overlays::ActiveOverlay::Tasks(panel) = ui
             .state

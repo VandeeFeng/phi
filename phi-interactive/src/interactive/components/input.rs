@@ -1182,35 +1182,6 @@ fn apply_completion(state: &mut UiState, key: &KeyInput, agents: &AgentCatalog) 
     }
 }
 
-pub(super) fn render_queued_submissions(state: &UiState, width: u16) -> Vec<StyledLine> {
-    use phi_sdk::turn::SubmissionDispatch;
-
-    if state.queued_submissions.is_empty() {
-        return Vec::new();
-    }
-    let mut lines = vec![StyledLine::new(String::new(), ThemeColor::Default).fit(width)];
-    for input in state.queued_in_dispatch_order() {
-        let label = match input.dispatch {
-            SubmissionDispatch::Steer => "steer",
-            SubmissionDispatch::FollowUp => "follow-up",
-        };
-        let display = input
-            .display
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        lines.push(
-            StyledLine::new(format!("[{label} queued] {display}"), ThemeColor::Muted).fit(width),
-        );
-    }
-    if state.features.queue_editing {
-        lines.push(
-            StyledLine::new("↳ Alt+Up to edit all queued messages", ThemeColor::Dim).fit(width),
-        );
-    }
-    lines
-}
-
 pub(in crate::interactive) fn render_editor(
     state: &mut UiState,
     switch: &str,

@@ -45,12 +45,8 @@ pub(crate) fn close_active(state: &mut UiState) {
     let Some(handle) = state.active_overlay.take() else {
         return;
     };
-    match state.runtime.remove_widget(handle) {
-        Some(ActiveOverlay::Tasks(panel)) => {
-            state.activity_selection = panel.activities.selection();
-            state.tasks = panel.checklist;
-        }
-        _ => {}
+    if let Some(ActiveOverlay::Tasks(panel)) = state.runtime.remove_widget(handle) {
+        state.tasks_resume = Some(panel.into_resume());
     }
 }
 
@@ -60,10 +56,8 @@ pub(super) fn open_bash_output(state: &mut UiState, panel: activities::BashDetai
 
 pub(super) fn open_tasks(state: &mut UiState) {
     close_active(state);
-    open_overlay(
-        state,
-        ActiveOverlay::Tasks(activities::TasksOverlay::new(state)),
-    );
+    let panel = activities::TasksOverlay::new(state);
+    open_overlay(state, ActiveOverlay::Tasks(panel));
 }
 
 pub(crate) fn open_mcp(state: &mut UiState, panel: McpPanelState) {

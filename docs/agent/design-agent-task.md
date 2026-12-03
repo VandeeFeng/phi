@@ -384,7 +384,7 @@ Storage bounds include 4,096 Tasks and 16 MiB per list, 128 KiB per record, 1 Ki
 The interactive adapter schedules background checklist reads on registration changes, overlay opening and task subscription updates. It reads while the main conversation is selected or the Tasks overlay is open, and discards results from outgoing registrations. Read errors preserve the last successful projection and appear separately from work status.
 
 - The progress area always shows counts for the full checklist when tasks exist. It is expanded by default and shows up to five tasks, ordered in-progress → pending → completed. Collapsing hides the task rows without changing the counts.
-- Ctrl+T toggles the Tasks overlay; `/tasks` opens it. Checklist shows recorded work, descriptions and dependencies. [Activities](../design-interactive.md#keys-and-notifications) shows eligible subagents and background-managed Bash. Tab or Left/Right switches tabs.
+- Ctrl+T toggles Checklist progress expansion in the conversation view and dismisses the Tasks overlay when it has focus. `/tasks` opens it. Checklist shows recorded work, descriptions and dependencies. [Activities](../design-interactive.md#keys-and-notifications) shows eligible subagents and background-managed Bash. Tab or Left/Right switches tabs.
 - Status markers are `[ ]`, `[-]` and `[x]`; marker color distinguishes pending, in-progress and completed work.
 - Enter opens the assigned Agent's existing Session UI only through authorized live/history access. Missing owners or denied access produce a notice, not navigation or execution.
 

@@ -1,5 +1,8 @@
 //! Application-owned display projection; no terminal mounts, editor or execution authority.
 
+mod blocks;
+pub(in crate::interactive) mod fullscreen;
+
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hasher};
 use std::io::Write;

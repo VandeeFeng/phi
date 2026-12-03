@@ -161,7 +161,7 @@ pub(super) struct InteractiveComponents<'a> {
     pub(super) extensions: Option<super::extensions::ExtensionTaskQueue>,
     pub(super) shell: Option<super::commands::ShellCommands>,
     pub(super) agent_mentions: Option<super::components::mentions::AgentMentions>,
-    pub(super) workflow_observation: Option<super::components::workflow::WorkflowRefresh>,
+    pub(super) workflow_observation: Option<super::components::status::WorkflowRefresh>,
     queue_editing: bool,
     thinking_blocks: ThinkingBlocks,
     pub(super) startup_tui_mode: TuiMode,
@@ -279,7 +279,7 @@ pub async fn run_interactive(
     components.extensions = Some(super::extensions::ExtensionTaskQueue::default());
     components.shell = Some(super::commands::ShellCommands::default());
     components.agent_mentions = Some(super::components::mentions::AgentMentions::default());
-    components.workflow_observation = Some(super::components::workflow::WorkflowRefresh::default());
+    components.workflow_observation = Some(super::components::status::WorkflowRefresh::default());
     run(
         components,
         Some(sessions),

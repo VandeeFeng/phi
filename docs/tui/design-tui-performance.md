@@ -58,7 +58,7 @@ Indexed block/tool lookup avoids scanning old blocks for every delta. The applic
 
 After successful primary paint acknowledges the retained boundary, application retires complete unpinned groups and rebuilds lookup indexes. Retirement must not split groups or lose live routes. Pinned routing state outside the display range does not extend fullscreen browsing or classic disclosure. Compaction/rebuild removes unreachable projection/cache identities.
 
-Implementation: [UI state](../../phi-interactive/src/interactive/state.rs), [blocks](../../phi-interactive/src/interactive/components/blocks.rs), [render composition](../../phi-interactive/src/interactive/render.rs), and [display transcript](../../phi-tui/src/widgets/transcript.rs).
+Implementation: [UI state](../../phi-interactive/src/interactive/state.rs), [blocks](../../phi-interactive/src/interactive/components/conversation/blocks.rs), [render composition](../../phi-interactive/src/interactive/render.rs), and [display transcript](../../phi-tui/src/widgets/transcript.rs).
 
 ## Default transcript model: bounded history buffer
 

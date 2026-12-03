@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use phi_sdk::transcript::{SwitchSnapshotRecord, Transcript};
 
+use super::file_lock::FileLock;
 use super::{ChildSessionLink, PermissionAllowEntry, SavedBoundary, Session, TranscriptEntry};
 
 const SESSION_VERSION: u32 = 1;
@@ -29,7 +30,7 @@ fn journal_cursors() -> &'static Mutex<HashMap<PathBuf, JournalCursor>> {
 }
 
 pub(super) fn load_session_file(path: &Path) -> anyhow::Result<Session> {
-    let _lock = crate::file_lock::FileLock::acquire(&path.with_extension("journal-lock"))?;
+    let _lock = FileLock::acquire(&path.with_extension("journal-lock"))?;
     session_from_jsonl(BufReader::new(std::fs::File::open(path)?))
 }
 
@@ -37,7 +38,7 @@ pub(super) fn remove_empty_checkpoint(path: &Path) -> anyhow::Result<Option<Save
     if !path.exists() {
         return Ok(None);
     }
-    let _lock = crate::file_lock::FileLock::acquire(&path.with_extension("journal-lock"))?;
+    let _lock = FileLock::acquire(&path.with_extension("journal-lock"))?;
     if !path.exists() {
         return Ok(None);
     }
@@ -54,7 +55,7 @@ pub(super) fn append_or_checkpoint_session(
     session: &Session,
     transcript: &Transcript,
 ) -> anyhow::Result<SavedBoundary> {
-    let _lock = crate::file_lock::FileLock::acquire(&path.with_extension("journal-lock"))?;
+    let _lock = FileLock::acquire(&path.with_extension("journal-lock"))?;
     let mut cursors = journal_cursors()
         .lock()
         .map_err(|_| anyhow::anyhow!("session journal cursor lock poisoned"))?;
@@ -643,9 +644,7 @@ mod tests {
             let directory = PathBuf::from(directory);
             let path = directory.join("session.jsonl");
             let writer = std::env::var(CHILD_INDEX).unwrap();
-            let _lease =
-                crate::file_lock::FileLock::try_acquire_shared(&path.with_extension("lock"))
-                    .unwrap();
+            let _lease = FileLock::try_acquire_shared(&path.with_extension("lock")).unwrap();
             let mut session = load_session_file(&path).unwrap();
             std::fs::write(directory.join(format!("ready-{writer}")), "").unwrap();
             while !directory.join("start").exists() {
@@ -695,7 +694,7 @@ mod tests {
         })
         .await
         .unwrap();
-        assert!(crate::file_lock::FileLock::try_acquire(&path.with_extension("lock")).is_err());
+        assert!(FileLock::try_acquire(&path.with_extension("lock")).is_err());
         std::fs::write(directory.join("start"), "").unwrap();
         for child in children {
             assert!(
@@ -731,7 +730,7 @@ mod tests {
             saved.effective_context().unwrap().entries.len(),
             MESSAGES + 1
         );
-        drop(crate::file_lock::FileLock::try_acquire(&path.with_extension("lock")).unwrap());
+        drop(FileLock::try_acquire(&path.with_extension("lock")).unwrap());
         std::fs::remove_dir_all(directory).unwrap();
     }
 

@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use futures_util::FutureExt;
 use phi_sdk::CancellationReason;
@@ -117,26 +116,39 @@ enum TaskRegion {
 
 #[derive(Clone)]
 pub(in crate::interactive) struct TasksOverlay {
-    pub(in crate::interactive) checklist: TaskPanel,
-    pub(in crate::interactive) activities: ActivityPanel,
+    checklist: TaskPanel,
+    activities: ActivityPanel,
     region: TaskRegion,
     opening_agent: bool,
 }
 
 impl TasksOverlay {
-    pub(in crate::interactive) fn new(state: &UiState) -> Self {
+    pub(in crate::interactive) fn new(state: &mut UiState) -> Self {
+        let resume = state.tasks_resume.take().unwrap_or_default();
         let mut activities =
             ActivityPanel::new(state.activity_agents.clone(), state.bash_views.clone());
-        activities.restore_selection(state.activity_selection.as_ref());
+        activities.restore_selection(resume.activity.as_ref());
+        let tasks = state.tasks.source.reader();
+        let region = if tasks.read().items().is_empty() {
+            TaskRegion::Activities
+        } else {
+            TaskRegion::Checklist
+        };
         Self {
-            checklist: state.tasks.clone(),
-            activities,
-            region: if state.tasks.items().is_empty() {
-                TaskRegion::Activities
-            } else {
-                TaskRegion::Checklist
+            checklist: TaskPanel {
+                tasks,
+                selection: resume.checklist,
             },
+            activities,
+            region,
             opening_agent: false,
+        }
+    }
+
+    pub(in crate::interactive) fn into_resume(self) -> TasksOverlayResume {
+        TasksOverlayResume {
+            checklist: self.checklist.selection,
+            activity: self.activities.selection(),
         }
     }
 
@@ -144,8 +156,10 @@ impl TasksOverlay {
         match self.region {
             TaskRegion::Checklist => AgentOpenSelection::Checklist(
                 self.checklist
+                    .tasks
+                    .read()
                     .items()
-                    .get(self.checklist.selected)
+                    .get(self.checklist.selection.selected)
                     .map(|task| (task.id.clone(), task.owner.clone())),
             ),
             TaskRegion::Activities => AgentOpenSelection::Activity(self.activities.selection()),
@@ -222,79 +236,184 @@ impl TasksOverlay {
     }
 }
 
-#[derive(Clone)]
-pub(in crate::interactive) struct TaskPanel {
-    view: Option<Arc<TaskListView>>,
+#[derive(Default)]
+struct TaskSnapshot {
+    view: Option<TaskListView>,
     owners: HashMap<String, String>,
-    selected: usize,
-    detail_offset: usize,
     loaded: bool,
     error: Option<String>,
+}
+
+#[derive(Default)]
+pub(in crate::interactive) struct TasksOverlayResume {
+    checklist: ChecklistSelection,
+    activity: Option<ActivitySelection>,
+}
+
+#[derive(Clone, Default)]
+struct ChecklistSelection {
+    selected: usize,
+    detail_offset: usize,
     notice: Option<String>,
+}
+
+impl ChecklistSelection {
+    fn reconcile(&mut self, previous: &[TaskItemView], items: &[TaskItemView]) {
+        self.selected = previous
+            .get(self.selected)
+            .and_then(|selected| items.iter().position(|task| task.id == selected.id))
+            .unwrap_or_else(|| self.selected.min(items.len().saturating_sub(1)));
+    }
+}
+
+mod task_source {
+    use std::cell::{Ref, RefCell, RefMut};
+    use std::rc::Rc;
+
+    use super::TaskSnapshot;
+
+    #[derive(Default)]
+    pub(super) struct TaskSource(Rc<RefCell<TaskSnapshot>>);
+
+    impl TaskSource {
+        pub(super) fn reader(&self) -> TaskReader {
+            TaskReader(Rc::clone(&self.0))
+        }
+
+        pub(super) fn read(&self) -> Ref<'_, TaskSnapshot> {
+            self.0.borrow()
+        }
+
+        pub(super) fn write(&mut self) -> RefMut<'_, TaskSnapshot> {
+            self.0.borrow_mut()
+        }
+    }
+
+    #[derive(Clone)]
+    pub(super) struct TaskReader(Rc<RefCell<TaskSnapshot>>);
+
+    impl TaskReader {
+        pub(super) fn read(&self) -> Ref<'_, TaskSnapshot> {
+            self.0.borrow()
+        }
+    }
+}
+
+use task_source::{TaskReader, TaskSource};
+
+#[derive(Clone)]
+struct TaskPanel {
+    tasks: TaskReader,
+    selection: ChecklistSelection,
+}
+
+pub(in crate::interactive) struct TaskProgress {
+    source: TaskSource,
     pub(in crate::interactive) expanded: bool,
 }
 
-impl Default for TaskPanel {
+impl Default for TaskProgress {
     fn default() -> Self {
         Self {
-            view: None,
-            owners: HashMap::new(),
-            selected: 0,
-            detail_offset: 0,
-            loaded: false,
-            error: None,
-            notice: None,
+            source: TaskSource::default(),
             expanded: true,
         }
     }
 }
 
-impl TaskPanel {
+enum TaskChange {
+    Unchanged,
+    Metadata,
+    Owners,
+    List(Option<TaskListView>),
+}
+
+impl TaskSnapshot {
+    fn refresh(
+        &mut self,
+        read: Option<anyhow::Result<Option<TaskListView>>>,
+        agents: &[SubagentView],
+    ) -> TaskChange {
+        let mut change = TaskChange::Unchanged;
+        match read {
+            Some(Ok(view)) => {
+                if self.error.take().is_some() || !self.loaded {
+                    change = TaskChange::Metadata;
+                }
+                self.loaded = true;
+                if self.view != view {
+                    change = TaskChange::List(std::mem::replace(&mut self.view, view));
+                }
+            }
+            Some(Err(error)) => {
+                let error = format!("Tasks not refreshed: {error}");
+                if self.error.as_ref() != Some(&error) {
+                    self.error = Some(error);
+                    change = TaskChange::Metadata;
+                }
+            }
+            None => {}
+        }
+        if self.owners.len() != agents.len()
+            || agents.iter().any(|agent| {
+                self.owners.get(&agent.id) != Some(agent.alias.as_ref().unwrap_or(&agent.id))
+            })
+        {
+            self.owners = agents
+                .iter()
+                .map(|agent| {
+                    (
+                        agent.id.clone(),
+                        agent.alias.clone().unwrap_or_else(|| agent.id.clone()),
+                    )
+                })
+                .collect();
+            if matches!(change, TaskChange::Unchanged) {
+                change = TaskChange::Owners;
+            }
+        }
+        change
+    }
+
     fn items(&self) -> &[TaskItemView] {
         self.view.as_ref().map_or(&[], |view| view.tasks.as_slice())
     }
+}
 
-    fn replace(&mut self, view: Option<TaskListView>) -> bool {
-        if self.loaded && self.error.is_none() && self.view.as_deref() == view.as_ref() {
-            return false;
-        }
-        let selected = self.items().get(self.selected).map(|task| task.id.clone());
-        self.view = view.map(Arc::new);
-        self.selected = selected
-            .and_then(|id| self.items().iter().position(|task| task.id == id))
-            .unwrap_or_else(|| self.selected.min(self.items().len().saturating_sub(1)));
-        self.loaded = true;
-        self.error = None;
-        true
-    }
-
-    pub(in crate::interactive) fn handle_key(&mut self, key: KeyInput) -> UiAction {
+impl TaskPanel {
+    fn handle_key(&mut self, key: KeyInput) -> UiAction {
         match key {
-            KeyInput::Up => {
-                self.selected = self.selected.saturating_sub(1);
-                self.detail_offset = 0;
-                self.notice = None;
+            KeyInput::Up | KeyInput::Down => {
+                let selected = self.selection.selected;
+                self.selection.selected = if key == KeyInput::Up {
+                    selected.saturating_sub(1)
+                } else {
+                    (selected + 1).min(self.tasks.read().items().len().saturating_sub(1))
+                };
+                self.selection.detail_offset = 0;
+                self.selection.notice = None;
             }
-            KeyInput::Down => {
-                self.selected = (self.selected + 1).min(self.items().len().saturating_sub(1));
-                self.detail_offset = 0;
-                self.notice = None;
+            KeyInput::CtrlUp => {
+                self.selection.detail_offset = self.selection.detail_offset.saturating_sub(1);
             }
-            KeyInput::CtrlUp => self.detail_offset = self.detail_offset.saturating_sub(1),
-            KeyInput::CtrlDown => self.detail_offset = self.detail_offset.saturating_add(1),
+            KeyInput::CtrlDown => {
+                self.selection.detail_offset = self.selection.detail_offset.saturating_add(1);
+            }
             KeyInput::Enter => {
-                if let Some(task) = self.items().get(self.selected) {
+                if let Some(task) = self.tasks.read().items().get(self.selection.selected) {
                     if let Some(owner) = &task.owner {
                         return UiAction::OpenTaskOwner(owner.as_str().to_owned());
                     }
-                    self.notice = Some("This task has no assigned agent.".into());
+                    self.selection.notice = Some("This task has no assigned agent.".into());
                 }
             }
             _ => {}
         }
         UiAction::None
     }
+}
 
+impl TaskSnapshot {
     fn summary(&self) -> String {
         let tasks = self.items();
         let completed = tasks
@@ -366,14 +485,18 @@ impl TaskPanel {
             line
         }
     }
+}
 
+impl TaskProgress {
     pub(in crate::interactive) fn progress_lines(&self, width: u16) -> Vec<StyledLine> {
+        let snapshot = self.source.read();
+        let items = snapshot.items();
         let mut lines = Vec::new();
-        if !self.items().is_empty() {
+        if !items.is_empty() {
             lines.push(StyledLine::new("", ThemeColor::Default).fit(width));
             lines.push(
                 StyledLine::new(
-                    format!("{} · /tasks · ctrl+t", self.summary()),
+                    format!("{} · /tasks · ctrl+t", snapshot.summary()),
                     ThemeColor::Dim,
                 )
                 .fit(width),
@@ -385,14 +508,10 @@ impl TaskPanel {
                     TaskStatusView::Completed,
                 ]
                 .into_iter()
-                .flat_map(|status| {
-                    self.items()
-                        .iter()
-                        .filter(move |task| task.status == status)
-                })
+                .flat_map(|status| items.iter().filter(move |task| task.status == status))
                 .take(MAX_PROGRESS_ROWS)
                 {
-                    lines.push(self.task_row(task, TaskRowMode::Progress, width));
+                    lines.push(snapshot.task_row(task, TaskRowMode::Progress, width));
                     if !task.unresolved.is_empty() {
                         lines.push(
                             StyledLine::new(
@@ -405,54 +524,55 @@ impl TaskPanel {
                 }
             }
         }
-        if let Some(error) = &self.error {
+        if let Some(error) = &snapshot.error {
             lines.push(StyledLine::new(single_line(error), ThemeColor::Error).fit(width));
         }
         lines
     }
+}
 
-    pub(in crate::interactive) fn render_lines(
-        &self,
-        width: u16,
-        height: usize,
-    ) -> Vec<StyledLine> {
+impl TaskPanel {
+    fn render_lines(&self, width: u16, height: usize) -> Vec<StyledLine> {
         let height = height.min(PANEL_MAX_HEIGHT);
         if width == 0 || height == 0 {
             return Vec::new();
         }
         let inner = width;
         let mut rows = Vec::new();
-        if !self.items().is_empty() {
-            rows.push(StyledLine::new(self.summary(), ThemeColor::Title));
+        let snapshot = self.tasks.read();
+        let items = snapshot.items();
+        if !items.is_empty() {
+            rows.push(StyledLine::new(snapshot.summary(), ThemeColor::Title));
         }
-        if !self.loaded && self.error.is_none() {
+        if !snapshot.loaded && snapshot.error.is_none() {
             rows.push(StyledLine::new("Loading tasks…", ThemeColor::Dim));
         }
-        for error in [self.error.as_ref(), self.notice.as_ref()]
+        for error in [snapshot.error.as_ref(), self.selection.notice.as_ref()]
             .into_iter()
             .flatten()
         {
             rows.push(StyledLine::new(single_line(error), ThemeColor::Error));
         }
-        if !self.items().is_empty() {
+        if !items.is_empty() {
             rows.push(StyledLine::new("", ThemeColor::Default));
         }
         let budget = height.saturating_sub(rows.len() + 1);
-        let list_rows = budget.div_ceil(2).min(self.items().len());
-        let start = self.selected.saturating_sub(list_rows.saturating_sub(1));
-        for (index, task) in self.items().iter().enumerate().skip(start).take(list_rows) {
-            let mode = if index == self.selected {
+        let list_rows = budget.div_ceil(2).min(items.len());
+        let selected = self.selection.selected;
+        let start = selected.saturating_sub(list_rows.saturating_sub(1));
+        for (index, task) in items.iter().enumerate().skip(start).take(list_rows) {
+            let mode = if index == selected {
                 TaskRowMode::Selected
             } else {
                 TaskRowMode::Listed
             };
-            rows.push(self.task_row(task, mode, inner));
+            rows.push(snapshot.task_row(task, mode, inner));
         }
         if list_rows > 0 {
             rows.push(StyledLine::new("", ThemeColor::Default));
         }
         let detail_rows = height.saturating_sub(rows.len());
-        if let Some(task) = self.items().get(self.selected) {
+        if let Some(task) = items.get(selected) {
             let detail = format!(
                 "Status: {} · Owner: {}\nPrerequisites: {}\nBlocked by: {} · Blocks: {}\n{}",
                 match task.status {
@@ -468,6 +588,7 @@ impl TaskPanel {
             );
             let detail = text::wrap(&detail, usize::from(inner));
             let start = self
+                .selection
                 .detail_offset
                 .min(detail.len().saturating_sub(detail_rows.max(1)));
             rows.extend(
@@ -656,9 +777,13 @@ impl AgentDetailOpener {
                     Err(error) => format!("Cannot open the responsible agent: {error}"),
                     Ok(_) => "The responsible agent's session is unavailable.".into(),
                 };
-                retain_tasks(state);
-                state.tasks.notice = Some(message);
-                sync_tasks(state);
+                if let Some(handle) = state.active_overlay {
+                    state.runtime.update_widget(handle, |overlay| {
+                        if let ActiveOverlay::Tasks(panel) = overlay {
+                            panel.checklist.selection.notice = Some(message);
+                        }
+                    });
+                }
             }
         }
     }
@@ -724,10 +849,10 @@ impl TaskRefresh {
             self.children.clear();
             state.close_bash_selector();
             close_tasks(state);
-            state.tasks = TaskPanel::default();
+            state.tasks = TaskProgress::default();
             state.bash_views.clear();
             state.activity_agents.clear();
-            state.activity_selection = None;
+            state.tasks_resume = None;
             changed = true;
         }
         let initial = self.changes.is_none();
@@ -833,45 +958,19 @@ impl TaskRefresh {
                 changed = true;
             }
         }
-        if self.pending.as_ref().is_some_and(|task| task.is_finished()) {
-            let result = match self.pending.take().unwrap().await {
+        let read = if self.pending.as_ref().is_some_and(|task| task.is_finished()) {
+            Some(match self.pending.take().unwrap().await {
                 Ok((subscription, result)) => {
                     self.task_changes = subscription;
                     result
                 }
                 Err(error) => Err(anyhow::Error::new(error)),
-            };
-            retain_tasks(state);
-            let updated = match result {
-                Ok(view) => state.tasks.replace(view),
-                Err(error) => {
-                    let error = format!("Tasks not refreshed: {error}");
-                    let updated = state.tasks.error.as_ref() != Some(&error);
-                    state.tasks.error = Some(error);
-                    updated
-                }
-            };
-            if updated {
-                sync_tasks(state);
-            }
-            changed |= updated && (visibility == TaskVisibility::Visible || tasks_open(state));
-        }
-        let owners = state
-            .activity_agents
-            .iter()
-            .map(|agent| {
-                (
-                    agent.id.clone(),
-                    agent.alias.clone().unwrap_or_else(|| agent.id.clone()),
-                )
             })
-            .collect();
-        if state.tasks.owners != owners {
-            retain_tasks(state);
-            state.tasks.owners = owners;
-            sync_tasks(state);
-            changed |= tasks_open(state);
-        }
+        } else {
+            None
+        };
+        let updated = refresh_task_snapshot(state, read);
+        changed |= updated && (visibility == TaskVisibility::Visible || tasks_open(state));
         let panel_open = tasks_open(state);
         if panel_open && !self.panel_open {
             self.read_requested = true;
@@ -940,28 +1039,51 @@ pub(in crate::interactive) fn toggle_tasks(state: &mut UiState) {
     state.tasks.expanded = !state.tasks.expanded;
 }
 
-pub(in crate::interactive) fn retain_tasks(state: &mut UiState) {
-    if let Some(ActiveOverlay::Tasks(panel)) = state
-        .active_overlay
-        .and_then(|handle| state.runtime.widget(handle))
-    {
-        let checklist = panel.checklist.clone();
-        state.tasks = checklist;
-    }
-}
-
-pub(in crate::interactive) fn sync_tasks(state: &mut UiState) {
-    let Some(handle) = state.active_overlay else {
-        return;
+fn refresh_task_snapshot(
+    state: &mut UiState,
+    read: Option<anyhow::Result<Option<TaskListView>>>,
+) -> bool {
+    let change = state
+        .tasks
+        .source
+        .write()
+        .refresh(read, &state.activity_agents);
+    let previous = match change {
+        TaskChange::Unchanged => return false,
+        TaskChange::Metadata => return true,
+        TaskChange::Owners => {
+            let checklist_open = matches!(
+                state.active_overlay.and_then(|handle| state.runtime.widget(handle)),
+                Some(ActiveOverlay::Tasks(panel)) if panel.region == TaskRegion::Checklist
+            );
+            return (state.tasks.expanded || checklist_open)
+                && state
+                    .tasks
+                    .source
+                    .read()
+                    .items()
+                    .iter()
+                    .any(|task| task.owner.is_some());
+        }
+        TaskChange::List(previous) => previous,
     };
-    if matches!(state.runtime.widget(handle), Some(ActiveOverlay::Tasks(_))) {
-        let checklist = state.tasks.clone();
+    let previous = previous
+        .as_ref()
+        .map_or(&[][..], |view| view.tasks.as_slice());
+    let snapshot = state.tasks.source.read();
+    let items = snapshot.items();
+    if let Some(handle) = state.active_overlay
+        && matches!(state.runtime.widget(handle), Some(ActiveOverlay::Tasks(_)))
+    {
         state.runtime.update_widget(handle, |overlay| {
             if let ActiveOverlay::Tasks(panel) = overlay {
-                panel.checklist = checklist;
+                panel.checklist.selection.reconcile(previous, items);
             }
         });
+    } else if let Some(resume) = &mut state.tasks_resume {
+        resume.checklist.reconcile(previous, items);
     }
+    true
 }
 
 pub(in crate::interactive) fn close_tasks(state: &mut UiState) {
@@ -1106,13 +1228,13 @@ impl UiState {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-pub(in crate::interactive) enum ActivitySelection {
+enum ActivitySelection {
     Agent(String),
     Bash { owner: String, id: String },
 }
 
 #[derive(Clone, PartialEq, Eq)]
-pub(in crate::interactive) struct ActivityPanel {
+struct ActivityPanel {
     agents: Vec<SubagentView>,
     commands: Vec<BashView>,
     selected: usize,
@@ -1140,7 +1262,7 @@ impl ActivityPanel {
         }
     }
 
-    pub(in crate::interactive) fn selection(&self) -> Option<ActivitySelection> {
+    fn selection(&self) -> Option<ActivitySelection> {
         self.selection_at(self.selected)
     }
 
@@ -2429,20 +2551,64 @@ mod tests {
         }
     }
 
+    fn checklist_owner() -> SubagentView {
+        SubagentView {
+            id: "captured-instance".into(),
+            name: "reviewer".into(),
+            alias: Some("security".into()),
+            mode: None,
+            status: SubagentStatus::Running,
+        }
+    }
+
+    #[test]
+    fn owner_refresh_only_repaints_visible_task_rows() {
+        let mut state = UiState::default();
+        state.activity_agents.push(checklist_owner());
+        assert!(!refresh_task_snapshot(&mut state, None));
+
+        refresh_task_snapshot(&mut state, Some(Ok(Some(list()))));
+        toggle_tasks(&mut state);
+        state.activity_agents[0].alias = Some("collapsed-owner".into());
+        assert!(!refresh_task_snapshot(&mut state, None));
+        toggle_tasks(&mut state);
+        assert!(
+            state
+                .tasks
+                .progress_lines(100)
+                .iter()
+                .any(|line| line.text.contains("collapsed-owner"))
+        );
+
+        state.activity_agents[0].alias = Some("expanded-owner".into());
+        assert!(refresh_task_snapshot(&mut state, None));
+
+        toggle_tasks(&mut state);
+        crate::interactive::overlays::open_tasks(&mut state);
+        state.activity_agents[0].alias = Some("checklist-owner".into());
+        assert!(refresh_task_snapshot(&mut state, None));
+        state.runtime.dispatch_key(KeyInput::Tab);
+        state.activity_agents[0].alias = Some("activities-owner".into());
+        assert!(!refresh_task_snapshot(&mut state, None));
+    }
+
     #[test]
     fn markers_selection_and_geometry_are_independent() {
-        let mut panel = TaskPanel::default();
-        panel.replace(Some(list()));
-        panel
-            .owners
-            .insert("captured-instance".into(), "security".into());
+        let mut state = UiState::default();
+        state.activity_agents.push(checklist_owner());
+        refresh_task_snapshot(&mut state, Some(Ok(Some(list()))));
+        let mut panel = TaskPanel {
+            tasks: state.tasks.source.reader(),
+            selection: ChecklistSelection::default(),
+        };
         for (index, marker, color) in [
             (0, "[ ]", ThemeColor::Default),
             (1, "[-]", ThemeColor::Warning),
             (2, "[x]", ThemeColor::Success),
         ] {
-            panel.selected = index;
-            let row = panel.task_row(&panel.items()[index], TaskRowMode::Selected, 80);
+            panel.selection.selected = index;
+            let snapshot = panel.tasks.read();
+            let row = snapshot.task_row(&snapshot.items()[index], TaskRowMode::Selected, 80);
             assert!(row.text.starts_with(&format!("> {marker} ")));
             let expected_suffix = if index == 0 {
                 "安全   —"
@@ -2468,14 +2634,14 @@ mod tests {
                     ))
             );
         }
-        panel.selected = 1;
+        panel.selection.selected = 1;
         assert!(
             panel
                 .render_lines(80, 24)
                 .iter()
                 .any(|line| line.bg == Some(ThemeColor::SelectedBg) && line.text.contains("> [-]"))
         );
-        let progress = panel.progress_lines(100);
+        let progress = state.tasks.progress_lines(100);
         assert!(
             progress
                 .iter()
@@ -2515,8 +2681,8 @@ mod tests {
             task.status = TaskStatusView::Completed;
             task.unresolved.clear();
         }
-        panel.replace(Some(view));
-        let lines = panel.progress_lines(100);
+        refresh_task_snapshot(&mut state, Some(Ok(Some(view))));
+        let lines = state.tasks.progress_lines(100);
         assert!(lines[1].text.contains("3/3 completed"));
         assert_eq!(lines.len(), 2 + 3);
         for (index, line) in lines[2..].iter().enumerate() {
@@ -2536,7 +2702,7 @@ mod tests {
         for task in &mut view.tasks {
             task.unresolved.clear();
         }
-        state.tasks.replace(Some(view));
+        refresh_task_snapshot(&mut state, Some(Ok(Some(view))));
 
         let lines = state.tasks.progress_lines(100);
         assert!(lines[1].text.contains("2/6 completed · 2 in progress"));
@@ -2555,8 +2721,8 @@ mod tests {
     #[test]
     fn tabs_render_only_the_selected_panel() {
         let mut state = UiState::default();
-        state.tasks.replace(Some(list()));
-        let mut overlay = TasksOverlay::new(&state);
+        refresh_task_snapshot(&mut state, Some(Ok(Some(list()))));
+        let mut overlay = TasksOverlay::new(&mut state);
         let lines = overlay.render_lines(80, 24);
         assert!(lines[1].text.contains("[checklist]"));
         assert!(lines.iter().any(|line| line.text.contains("in progress")));
@@ -2662,7 +2828,7 @@ mod tests {
     #[test]
     fn managed_commands_preserve_selection_and_hints() {
         let mut state = UiState::default();
-        state.tasks.replace(Some(list()));
+        refresh_task_snapshot(&mut state, Some(Ok(Some(list()))));
         state.bash_views = ["first", "second"]
             .into_iter()
             .map(|id| command(id, BashMode::Background))
@@ -2671,9 +2837,9 @@ mod tests {
             owner: "master".into(),
             id: "second".into(),
         };
-        state.activity_selection = Some(selection.clone());
         crate::interactive::overlays::open_tasks(&mut state);
         state.runtime.dispatch_key(KeyInput::Tab);
+        state.runtime.dispatch_key(KeyInput::Down);
         let handle = state.active_overlay.unwrap();
         let theme = Theme::default();
         let context = RenderContext::width(120, &theme);
@@ -2731,8 +2897,8 @@ mod tests {
     #[test]
     fn both_tabs_handle_dismissal() {
         let mut state = UiState::default();
-        state.tasks.replace(Some(list()));
-        let mut overlay = TasksOverlay::new(&state);
+        refresh_task_snapshot(&mut state, Some(Ok(Some(list()))));
+        let mut overlay = TasksOverlay::new(&mut state);
         for _ in 0..2 {
             for key in [KeyInput::Esc, KeyInput::Ctrl('c'), KeyInput::Ctrl('t')] {
                 assert_eq!(overlay.handle_key(key), UiAction::CloseActiveOverlay);
@@ -2745,7 +2911,7 @@ mod tests {
     fn mounted_panel_geometry_respects_terminal_size() {
         for tasks in [None, Some(list())] {
             let mut state = UiState::default();
-            state.tasks.replace(tasks);
+            refresh_task_snapshot(&mut state, Some(Ok(tasks)));
             crate::interactive::overlays::open_tasks(&mut state);
             for _ in 0..2 {
                 for width in [40, 80, 160, 240] {
@@ -2779,7 +2945,7 @@ mod tests {
     fn overlay_refresh_and_navigation_preserve_identity_and_draft() {
         let mut state = UiState::default();
         state.editor.replace_text("retained editor draft");
-        state.tasks.replace(Some(list()));
+        refresh_task_snapshot(&mut state, Some(Ok(Some(list()))));
         crate::interactive::overlays::open_tasks(&mut state);
         assert!(matches!(
             state.runtime.dispatch_key(KeyInput::Enter),
@@ -2801,22 +2967,78 @@ mod tests {
             matches!(state.runtime.dispatch_key(KeyInput::Enter), InputOutcome::Action(UiAction::OpenTaskOwner(id)) if id == "captured-instance")
         );
         assert!(matches!(
-            state.runtime.dispatch_key(KeyInput::Ctrl('d')),
+            state.runtime.dispatch_key(KeyInput::CtrlDown),
             InputOutcome::Action(UiAction::None)
         ));
-        super::retain_tasks(&mut state);
+        toggle_tasks(&mut state);
         let mut updated = list();
         updated.tasks.remove(0);
-        assert!(state.tasks.replace(Some(updated.clone())));
-        assert_eq!(state.tasks.items()[state.tasks.selected].id, "2");
-        state.tasks.notice = Some("History access denied".into());
-        super::sync_tasks(&mut state);
+        state.activity_agents.push(checklist_owner());
+        assert!(refresh_task_snapshot(
+            &mut state,
+            Some(Ok(Some(updated.clone())))
+        ));
+        let lines = state
+            .runtime
+            .widget(handle)
+            .unwrap()
+            .render(&RenderContext::width(100, &theme));
+        assert!(lines.iter().any(|line| line.text.contains("1/2 completed")));
+        assert!(lines.iter().any(|line| line.text.contains("security")));
+        state.activity_agents[0].alias = Some("review-team".into());
+        assert!(refresh_task_snapshot(&mut state, None));
+        let theme_context = RenderContext::width(100, &theme);
+        assert!(
+            state
+                .runtime
+                .widget(handle)
+                .unwrap()
+                .render(&theme_context)
+                .iter()
+                .any(|line| line.text.contains("review-team"))
+        );
+        toggle_tasks(&mut state);
+        assert!(
+            state
+                .tasks
+                .progress_lines(100)
+                .iter()
+                .any(|line| line.text.contains("review-team"))
+        );
+        toggle_tasks(&mut state);
+        AgentDetailOpener::report_failure(
+            AgentOpenSource::Checklist,
+            Err(anyhow::anyhow!("History access denied")),
+            &mut state,
+        );
         crate::interactive::overlays::close_active(&mut state);
+        updated.tasks.reverse();
+        assert!(refresh_task_snapshot(
+            &mut state,
+            Some(Ok(Some(updated.clone())))
+        ));
         crate::interactive::overlays::open_tasks(&mut state);
-        super::retain_tasks(&mut state);
-        assert_eq!(state.tasks.items()[state.tasks.selected].id, "2");
-        assert_eq!(state.tasks.notice.as_deref(), Some("History access denied"));
+        assert_eq!(state.tasks.progress_lines(100).len(), 2);
+        let ActiveOverlay::Tasks(panel) =
+            state.runtime.widget(state.active_overlay.unwrap()).unwrap()
+        else {
+            panic!("expected tasks overlay");
+        };
+        let checklist = &panel.checklist;
+        assert_eq!(
+            checklist.tasks.read().items()[checklist.selection.selected].id,
+            "2"
+        );
+        assert_eq!(checklist.selection.detail_offset, 1);
+        assert!(
+            checklist
+                .selection
+                .notice
+                .as_deref()
+                .unwrap()
+                .contains("History access denied")
+        );
         assert_eq!(state.editor.text(), "retained editor draft");
-        assert!(!state.tasks.replace(Some(updated)));
+        assert!(!refresh_task_snapshot(&mut state, Some(Ok(Some(updated)))));
     }
 }

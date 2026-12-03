@@ -9,13 +9,13 @@ use phi_tui::{
     NotifyMessage, OutputPreview, StyledLine, StyledSegment, ThemeColor, TranscriptBlock,
 };
 
-use super::conversation::{
-    BlockId, ConversationView, LiveRunView, TOOL_TIMER_INTERVAL, ToolBlockMeta, ToolDisplaySource,
-    ToolTimer, UiBlock,
-};
-use super::format::{
+use super::super::format::{
     bash_execution_label, codemode_output_body, format_agent_title, format_default_tool_display,
     format_tool_input, subagent_status_marker, tool_diff_view, tool_path_range,
+};
+use super::{
+    BlockId, ConversationView, LiveRunView, TOOL_TIMER_INTERVAL, ToolBlockMeta, ToolDisplaySource,
+    ToolTimer, UiBlock,
 };
 
 use crate::interactive::state::SubagentStatus;
@@ -832,8 +832,7 @@ impl ConversationView {
         {
             let start = self.blocks.len();
             for source in &details.images {
-                let id = self
-                    .push_image_block(BlockRole::Event, super::conversation::image_block(source));
+                let id = self.push_image_block(BlockRole::Event, super::image_block(source));
                 self.set_block_group(id, block_id);
             }
             let images = self.blocks.split_off(start);
@@ -1210,8 +1209,10 @@ impl ConversationView {
 
 #[cfg(test)]
 mod tests {
-    use super::super::format::{format_default_tool_display, format_tool_display};
     use super::*;
+    use crate::interactive::components::format::{
+        format_default_tool_display, format_tool_display,
+    };
 
     #[test]
     fn codemode_source_is_verbatim_in_tool_headers() {

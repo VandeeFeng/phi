@@ -4,11 +4,11 @@ use phi_tui::{
 };
 
 use super::agent::SubagentProjection;
+use super::components::conversation::fullscreen::FullscreenView;
 use super::components::conversation::{ConversationSource, ConversationView};
 use super::components::footer::SessionFooter;
 use super::components::input::{UiAction, render_editor, render_menu};
 use super::components::status;
-use super::fullscreen::FullscreenView;
 use super::state::UiState;
 use crate::runtime::attachment::AgentAttachment;
 use crate::session::Session;

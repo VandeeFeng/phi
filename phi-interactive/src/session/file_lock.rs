@@ -177,7 +177,7 @@ mod tests {
         let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "file_lock::tests::obsolete_process_opener_cannot_claim_or_remove_current_lock",
+                "session::file_lock::tests::obsolete_process_opener_cannot_claim_or_remove_current_lock",
                 "--nocapture",
             ])
             .env(CHILD_PATH, &path)

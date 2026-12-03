@@ -3,10 +3,9 @@ use std::path::{Path, PathBuf};
 use phi_sdk::transcript::Transcript;
 use phi_sdk::workspace::session_scope_dir;
 
+use super::file_lock::FileLock;
 use super::workflow::{WorkflowRecord, WorkflowState};
-use super::{AgentMessage, SavedBoundary, Session, TranscriptEntryKind};
-use crate::file_lock::FileLock;
-use crate::session::{discovery, journal};
+use super::{AgentMessage, SavedBoundary, Session, TranscriptEntryKind, discovery, journal};
 
 pub fn session_path(session: &Session) -> PathBuf {
     let directory = session.sidechain.as_ref().map_or_else(

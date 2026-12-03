@@ -276,13 +276,8 @@ mod tests {
             .unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
-                super::super::agent::drain_agent_events(
-                    &client,
-                    &mut events,
-                    &mut state,
-                    &mut session,
-                )
-                .await;
+                super::super::drain_agent_events(&client, &mut events, &mut state, &mut session)
+                    .await;
                 if state.conversation.run_active_projection() {
                     break;
                 }
@@ -307,8 +302,7 @@ mod tests {
             )
             .await;
         }
-        super::super::agent::drain_agent_events(&client, &mut events, &mut state, &mut session)
-            .await;
+        super::super::drain_agent_events(&client, &mut events, &mut state, &mut session).await;
         let before = binding.instance().view().await.unwrap();
         assert!(before.snapshot.active_turn_id.is_some());
         let blocks = state
@@ -335,8 +329,7 @@ mod tests {
             "original steer\nbody\n\noriginal follow-up\nbody\n\ncurrent draft"
         );
         edit_queued_messages(&mut state, &client).await;
-        super::super::agent::drain_agent_events(&client, &mut events, &mut state, &mut session)
-            .await;
+        super::super::drain_agent_events(&client, &mut events, &mut state, &mut session).await;
         assert!(state.conversation.run_active_projection());
         assert_eq!(
             state

@@ -31,7 +31,7 @@ Architecture: [application](../docs/design-interactive.md), [runtime boundaries]
 - `src/interactive/agent/` — main recovery/submission/queue projection and passive child observations/details.
 - `src/interactive/controller.rs` / `commands.rs` — typed command execution, local handlers and accepted transactional transitions.
 - `src/interactive/components/completion.rs` — presentation-only completion ranking and fuzzy matching shared by slash input, argument hints and mentions.
-- Under `src/interactive/`: `state.rs`, `components/conversation.rs`, `components/blocks.rs`, and `render.rs` own interaction state, display projection, indexed mutations and frame composition, respectively.
+- Under `src/interactive/`: `state.rs`, `components/conversation/mod.rs`, `components/conversation/blocks.rs`, and `render.rs` own interaction state, display projection, indexed mutations and frame composition, respectively.
 - `src/interactive/components/panel/activities.rs` — Tasks overlay with Checklist (recorded work) and Activities (subagents/Bash); projection, refresh and panel state synchronization, not execution ownership.
 - `src/interactive/memory.rs` — process-local Memory administration shared by commands, Rewind and Review; `runtime/session/binding.rs` coordinates generation-scoped hook notices and submission.
 - `src/interactive/components/panel/memory.rs` — Memory Review panel state, input and rendering.
