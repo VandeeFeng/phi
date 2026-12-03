@@ -1,7 +1,8 @@
+use super::registry::PROMPT_SEPARATOR;
 use super::{
-    ExtensionEffect, ExtensionKeybindingId, ExtensionOutcome, ExtensionProcessOutput,
-    ExtensionProcessRequest, ExtensionRuntimeServices, ExtensionToolSpec, LuaSource,
-    RegisteredCommand, RegisteredKeybinding,
+    CommandArgumentInput, ExtensionEffect, ExtensionKeybindingId, ExtensionOutcome,
+    ExtensionProcessOutput, ExtensionProcessRequest, ExtensionRuntimeServices, ExtensionToolSpec,
+    LuaSource, RegisteredCommand, RegisteredKeybinding,
 };
 use crate::core::lifecycle::{
     HookAction, LifecycleEvent, LifecycleEventKind, PermissionDecision, PostToolBatchResult,
@@ -49,9 +50,51 @@ struct LuaHandler {
 }
 
 struct LuaCommand {
+    source: String,
     description: Option<String>,
     arguments: Option<super::CommandArguments>,
-    registration: LuaHandler,
+    handler: Option<LuaHandler>,
+    prompt: Option<LuaHandler>,
+    actions: HashMap<String, LuaHandler>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CommandExposure {
+    #[serde(default)]
+    values: Vec<String>,
+    tail: Option<PromptTail>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum PromptTail {
+    Prompt,
+}
+
+impl LuaCommand {
+    fn resolve<'a>(&'a self, args: &'a str) -> Option<(&'a LuaHandler, &'a str)> {
+        let input = args.trim_start();
+        if input.is_empty()
+            && let Some(handler) = self.handler.as_ref().or(self.prompt.as_ref())
+        {
+            return Some((handler, ""));
+        }
+        let prompt = self.prompt.as_ref().or(self.handler.as_ref());
+        match self.arguments.as_ref()?.classify(args) {
+            CommandArgumentInput::PromptAfterSeparator("") => None,
+            CommandArgumentInput::Prompt(text)
+            | CommandArgumentInput::PromptAfterSeparator(text) => {
+                prompt.map(|handler| (handler, text))
+            }
+            CommandArgumentInput::Action { value, tail } => self
+                .actions
+                .get(value)
+                .map(|handler| (handler, tail))
+                .or_else(|| self.handler.as_ref().map(|handler| (handler, input))),
+            _ => None,
+        }
+    }
 }
 
 struct LuaTool {
@@ -306,7 +349,7 @@ impl LuaRuntime {
             .map(|(name, command)| RegisteredCommand {
                 name: name.clone(),
                 description: command.description.clone(),
-                source: command.registration.extension.clone(),
+                source: command.source.clone(),
                 target: super::CommandTarget::Handler,
                 arguments: command.arguments.clone(),
             })
@@ -443,15 +486,17 @@ impl LuaRuntime {
         let Some(command) = self.commands.get(name) else {
             return Ok(None);
         };
-        if command.arguments.is_none() && !args.trim().is_empty() {
-            return Err(mlua::Error::runtime(format!(
-                "command `{name}` does not accept arguments"
-            )));
-        }
-        let handler: Function = self.lua.registry_value(&command.registration.handler)?;
+        let (registration, args) = command.resolve(args).ok_or_else(|| {
+            let message = match &command.arguments {
+                None => format!("command `{name}` does not accept arguments"),
+                Some(arguments) => format!("Usage: /{name} {}", arguments.usage),
+            };
+            mlua::Error::runtime(message)
+        })?;
+        let handler: Function = self.lua.registry_value(&registration.handler)?;
         let notifications = Arc::new(Mutex::new(Vec::new()));
         let (ctx, capability_lease) = self.create_handler_context(
-            &command.registration,
+            registration,
             "Command",
             ProcessInvocation::Command,
             notifications.clone(),
@@ -558,22 +603,9 @@ impl LuaRuntime {
         let registered: Table = self.lua.globals().get("__phi_commands")?;
         for pair in registered.pairs::<String, Table>() {
             let (name, spec) = pair?;
-            let description = spec.get::<String>("description").ok();
-            self.commands.insert(
-                name,
-                LuaCommand {
-                    description,
-                    arguments: match spec.get::<Value>("arguments")? {
-                        Value::Nil | Value::Boolean(true) => Some(Default::default()),
-                        Value::Boolean(false) => None,
-                        value => Some(
-                            serde_json::from_value(lua_to_json(value)?)
-                                .map_err(mlua::Error::external)?,
-                        ),
-                    },
-                    registration: collect_handler(&self.lua, spec)?,
-                },
-            );
+            let command = collect_command(&self.lua, &spec)
+                .map_err(|error| mlua::Error::runtime(format!("command `{name}`: {error}")))?;
+            self.commands.insert(name, command);
         }
         Ok(())
     }
@@ -936,7 +968,110 @@ fn validate_tool_schema(schema: serde_json::Value) -> mlua::Result<serde_json::V
     Ok(schema)
 }
 
+fn collect_command(lua: &Lua, spec: &Table) -> mlua::Result<LuaCommand> {
+    let collect = |handler| collect_callback(lua, spec, handler);
+    let handler = spec
+        .get::<Option<Function>>("handler")?
+        .map(collect)
+        .transpose()?;
+    let prompt = spec
+        .get::<Option<Function>>("prompt")?
+        .map(collect)
+        .transpose()?;
+    let mut actions = HashMap::new();
+    if let Some(table) = spec.get::<Option<Table>>("actions")? {
+        for pair in table.pairs::<String, Function>() {
+            let (name, handler) = pair?;
+            if !valid_action(&name) {
+                return Err(mlua::Error::runtime(format!(
+                    "invalid action name: {name:?}"
+                )));
+            }
+            actions.insert(name, collect(handler)?);
+        }
+    }
+    if handler.is_none() && prompt.is_none() && actions.is_empty() {
+        return Err(mlua::Error::runtime(
+            "expected a handler, prompt, or actions",
+        ));
+    }
+
+    let exposure = spec.get::<Value>("arguments")?;
+    let (values, accepts_prompt) = match exposure {
+        Value::Nil => {
+            let mut values: Vec<_> = actions.keys().cloned().collect();
+            values.sort();
+            (values, prompt.is_some())
+        }
+        Value::Boolean(false) => (Vec::new(), false),
+        Value::String(value) if value.as_bytes() == b"prompt" => (Vec::new(), true),
+        Value::Table(table) => {
+            let values = table.raw_get::<Value>("values")?;
+            let mut exposure = lua_to_json(Value::Table(table))?;
+            // Lua has no distinct empty array; only `values` expects one here.
+            if matches!(values, Value::Table(values) if values.is_empty()) {
+                exposure["values"] = serde_json::Value::Array(Vec::new());
+            }
+            let exposure: CommandExposure =
+                serde_json::from_value(exposure).map_err(mlua::Error::external)?;
+            (exposure.values, exposure.tail.is_some())
+        }
+        _ => {
+            return Err(mlua::Error::runtime(
+                "expected arguments = false, \"prompt\", or { values = ... }",
+            ));
+        }
+    };
+    let mut seen = HashSet::new();
+    for value in &values {
+        if !valid_action(value) || !seen.insert(value) {
+            return Err(mlua::Error::runtime(format!(
+                "invalid or duplicate argument: {value:?}"
+            )));
+        }
+        if !actions.contains_key(value) && (!actions.is_empty() || handler.is_none()) {
+            return Err(mlua::Error::runtime(format!(
+                "no matching action for argument {value:?}"
+            )));
+        }
+    }
+    if (accepts_prompt || values.is_empty()) && prompt.is_none() && handler.is_none() {
+        return Err(mlua::Error::runtime("expected a prompt or default handler"));
+    }
+
+    let arguments = if values.is_empty() {
+        accepts_prompt.then(|| super::CommandArguments::new("[prompt]", &[]))
+    } else {
+        let mut usage = format!("<{}>", values.join("|"));
+        if accepts_prompt {
+            usage.push_str(&format!(" [prompt] | {PROMPT_SEPARATOR} <prompt>"));
+        }
+        let values: Vec<_> = values.iter().map(String::as_str).collect();
+        let mut arguments = super::CommandArguments::new(&usage, &values);
+        arguments.prompt_tail = accepts_prompt;
+        Some(arguments)
+    };
+    Ok(LuaCommand {
+        source: spec.get("__phi_extension")?,
+        description: spec.get::<String>("description").ok(),
+        arguments,
+        handler,
+        prompt,
+        actions,
+    })
+}
+
+fn valid_action(value: &str) -> bool {
+    !value.is_empty()
+        && value != PROMPT_SEPARATOR
+        && !value.contains(|c: char| c.is_whitespace() || c.is_control())
+}
+
 fn collect_handler(lua: &Lua, spec: Table) -> mlua::Result<LuaHandler> {
+    collect_callback(lua, &spec, spec.get::<Function>("handler")?)
+}
+
+fn collect_callback(lua: &Lua, spec: &Table, handler: Function) -> mlua::Result<LuaHandler> {
     let process_programs = spec
         .get::<Option<Table>>("__phi_process")?
         .map(|programs| {
@@ -950,7 +1085,7 @@ fn collect_handler(lua: &Lua, spec: Table) -> mlua::Result<LuaHandler> {
         extension: spec.get("__phi_extension")?,
         source: PathBuf::from(spec.get::<String>("__phi_source")?),
         process_programs,
-        handler: lua.create_registry_value(spec.get::<Function>("handler")?)?,
+        handler: lua.create_registry_value(handler)?,
     })
 }
 
@@ -1466,9 +1601,7 @@ fn install_api(lua: &Lua) -> mlua::Result<()> {
     let commands = lua.create_table()?;
     lua.globals().set("__phi_commands", commands.clone())?;
     let register_command = lua.create_function(move |lua, (name, spec): (String, Table)| {
-        let handler: Function = spec.get("handler")?;
         attach_registration(&lua, &spec, "Command")?;
-        spec.set("handler", handler)?;
         commands.set(name, spec)
     })?;
     lua.globals().set("register_command", register_command)?;
@@ -1873,7 +2006,7 @@ register_command("settled", {
         let runtime = runtime_from_source(
             r#"
 register_command("review", {
-  handler = function(args, ctx)
+  prompt = function(args, ctx)
     for _, prompt in ipairs({ "   ", 123, { prompt = "review" } }) do
       assert(not pcall(ctx.agent.send_user_message, prompt))
     end
@@ -1979,6 +2112,46 @@ register_command("reuse", { handler = function() send("late message") end })
         assert!(submissions[0].0.contains("Review the current code changes"));
         assert!(submissions[0].0.contains("focus on permissions"));
         assert_eq!(processes.lock().unwrap()[0].context, "Command");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn worktree_example_dispatches_list_and_create() -> mlua::Result<()> {
+        let (services, requests) = fake_process_services("ok");
+        let runtime = runtime_from_source(
+            include_str!("../../../examples/extensions/worktree.lua"),
+            services,
+        )?;
+        let (_, idle) = tokio::sync::watch::channel(true);
+        for (name, input) in [
+            ("worktree", ""),
+            ("worktree", "new topic"),
+            ("worktree-new", "topic"),
+        ] {
+            runtime.run_command(name, input, idle.clone(), None).await?;
+        }
+        for (name, input) in [("worktree", "new"), ("worktree-new", "")] {
+            let outcome = runtime.run_command(name, input, idle.clone(), None).await?;
+            assert!(
+                matches!(outcome, Some(super::super::ExtensionCommandOutcome::Completed(Some(message)))
+                if message.contains("<branch-name>"))
+            );
+        }
+        assert!(
+            runtime
+                .run_command("worktree", "other topic", idle, None)
+                .await
+                .is_err()
+        );
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(requests.iter().all(|request| request.program == "git"));
+        assert_eq!(requests[0].args, ["worktree", "list"]);
+        assert_eq!(
+            requests[1].args,
+            ["worktree", "add", "-b", "topic", "../topic"]
+        );
+        assert_eq!(requests[2].args, requests[1].args);
         Ok(())
     }
 
@@ -2709,61 +2882,106 @@ register_keybinding("ctrl+e", {
     async fn command_arguments_drive_declarations_and_admission() -> mlua::Result<()> {
         let runtime = runtime_from_source(
             r#"
-register_command("inspect", {
-  arguments = { usage = "<mode>", values = {{ value = "fast", alias = "f" }, { value = "full" }} },
-  handler = function(args, ctx) ctx.ui.notify(args) end,
+local function run_a(prompt, ctx) ctx.ui.notify("A:" .. prompt) end
+local function run_b(prompt, ctx) ctx.ui.notify("B:" .. prompt) end
+local function ask(prompt, ctx) ctx.ui.notify("prompt:" .. prompt) end
+local actions = { B = run_b, A = run_a }
+register_command("auto", { actions = actions, prompt = ask })
+register_command("public", {
+  actions = actions, prompt = ask,
+  arguments = { values = { "A" }, tail = "prompt" },
 })
-register_command("status", { arguments = false, handler = function(_, ctx) ctx.ui.notify("called") end })
-register_command("freeform", { handler = function(args, ctx) ctx.ui.notify(args) end })
+register_command("status", { arguments = false, actions = actions, prompt = ask })
+register_command("summary", { handler = function(_, ctx) ctx.ui.notify("called") end })
+register_command("freeform", { arguments = "prompt", handler = ask })
+register_command("enum", { arguments = { values = { "A" } }, handler = ask })
+for name, arguments in pairs({
+  omitted_values = {},
+  empty_values = { values = {} },
+  tail_only = { tail = "prompt" },
+}) do
+  register_command(name, { actions = actions, prompt = ask, arguments = arguments })
+end
 "#,
             ExtensionRuntimeServices::new(),
         )?;
         let commands: Vec<super::super::RegisteredCommand> =
             serde_json::from_value(serde_json::to_value(runtime.commands()).unwrap()).unwrap();
-        let arguments = commands
-            .iter()
-            .find(|command| command.name == "inspect")
-            .unwrap()
-            .arguments
-            .as_ref()
-            .unwrap();
-        assert_eq!(arguments.usage, "<mode>");
-        assert_eq!(arguments.values[0].value, "fast");
-        assert_eq!(arguments.values[0].alias.as_deref(), Some("f"));
-        assert!(
-            commands
-                .iter()
-                .find(|command| command.name == "status")
-                .unwrap()
-                .arguments
-                .is_none()
-        );
-        assert_eq!(
-            commands
-                .iter()
-                .find(|command| command.name == "freeform")
-                .unwrap()
-                .arguments,
-            Some(Default::default())
-        );
+        for (name, expected) in [
+            ("auto", Some((vec!["A", "B"], true))),
+            ("public", Some((vec!["A"], true))),
+            ("enum", Some((vec!["A"], false))),
+            ("freeform", Some((vec![], false))),
+            ("tail_only", Some((vec![], false))),
+            ("status", None),
+            ("summary", None),
+            ("omitted_values", None),
+            ("empty_values", None),
+        ] {
+            let command = commands.iter().find(|item| item.name == name).unwrap();
+            let actual = command.arguments.as_ref().map(|args| {
+                let values = args.values.iter().map(|arg| arg.value.as_str()).collect();
+                (values, args.prompt_tail)
+            });
+            assert_eq!(actual, expected, "{name}");
+        }
         let (_, idle) = tokio::sync::watch::channel(true);
-        let error = runtime
-            .run_command("status", "extra", idle.clone(), None)
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("does not accept arguments"));
-        assert!(matches!(
-            runtime.run_command("status", "", idle.clone(), None).await?,
-            Some(super::super::ExtensionCommandOutcome::Completed(Some(message))) if message == "called"
-        ));
-        for name in ["inspect", "freeform"] {
-            assert!(matches!(
-                runtime.run_command(name, "unlisted argument", idle.clone(), None).await?,
-                Some(super::super::ExtensionCommandOutcome::Completed(Some(message)))
-                    if message == "unlisted argument"
-            ));
+        for (name, input, expected) in [
+            ("auto", "B", "B:"),
+            ("public", "A", "A:"),
+            ("public", "A  some words", "A:some words"),
+            ("public", "-- B", "prompt:B"),
+            ("freeform", "some words", "prompt:some words"),
+            ("tail_only", "A some words", "prompt:A some words"),
+            ("omitted_values", "", "prompt:"),
+            ("empty_values", "", "prompt:"),
+            ("enum", "A", "prompt:A"),
+            ("summary", "", "called"),
+        ] {
+            assert!(
+                matches!(
+                    runtime.run_command(name, input, idle.clone(), None).await?,
+                    Some(super::super::ExtensionCommandOutcome::Completed(Some(message))) if message == expected
+                ),
+                "{name} {input}"
+            );
+        }
+        for (name, input) in [
+            ("public", "B"),
+            ("public", "B details"),
+            ("public", "--"),
+            ("enum", "A extra"),
+            ("status", "A"),
+            ("summary", "extra"),
+            ("omitted_values", "A"),
+            ("empty_values", "A"),
+        ] {
+            assert!(
+                runtime
+                    .run_command(name, input, idle.clone(), None)
+                    .await
+                    .is_err(),
+                "{name} {input}"
+            );
         }
         Ok(())
+    }
+
+    #[test]
+    fn command_rejects_undefined_public_actions() {
+        let result = runtime_from_source(
+            r#"
+register_command("example", {
+  actions = { A = function() end },
+  arguments = { values = { "B" } },
+})
+"#,
+            ExtensionRuntimeServices::new(),
+        );
+        let error = result
+            .err()
+            .expect("undefined action must fail registration");
+        assert!(error.to_string().contains("no matching action"), "{error}");
     }
 
     #[tokio::test]

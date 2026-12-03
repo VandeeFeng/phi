@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use phi_sdk::agent_instance::BashCompletion;
+use phi_sdk::{agent_instance::BashCompletion, extension::CommandArgumentInput};
 
 use phi_tui::{
     Cursor, Editor, EditorHistoryEntry, InputContext, InputOutcome, KeyBindingResolver, KeyInput,
@@ -72,20 +72,34 @@ fn argument_hint<'a>(input: &'a str, commands: &'a [SlashCommand]) -> Option<Arg
     }
     let command = commands.iter().find(|command| command.name == name)?;
     let specification = command.arguments.as_ref()?;
-    let query = arguments.trim_start();
+    let prompt_hint = |usage: &'a str| ArgumentHint {
+        start: input.len(),
+        query: "",
+        usage,
+        values: Vec::new(),
+    };
+    let query = match specification.classify(arguments) {
+        CommandArgumentInput::ActionPrefix(query) => query,
+        CommandArgumentInput::Prompt(text) if text.trim().is_empty() => {
+            return Some(prompt_hint(&specification.usage));
+        }
+        CommandArgumentInput::Action { tail: "", .. } if specification.prompt_tail => {
+            return Some(prompt_hint("[prompt]"));
+        }
+        CommandArgumentInput::PromptAfterSeparator("") => return Some(prompt_hint("<prompt>")),
+        _ => return None,
+    };
     let start = input.len() - query.len();
-    if query.contains(char::is_whitespace) {
-        return None;
-    }
-    if !query.is_empty()
-        && specification
-            .values
-            .iter()
-            .any(|argument| argument.value == query)
+    let mut values: Vec<_> = matching_arguments(&specification.values, query)
+        .into_iter()
+        .map(|argument| argument.value.as_str())
+        .collect();
+    if let Some(separator) = specification
+        .prompt_separator()
+        .filter(|s| s.starts_with(query))
     {
-        return None;
+        values.push(separator);
     }
-    let values = matching_arguments(&specification.values, query);
     if !query.is_empty() && values.is_empty() {
         return None;
     }
@@ -93,10 +107,7 @@ fn argument_hint<'a>(input: &'a str, commands: &'a [SlashCommand]) -> Option<Arg
         start,
         query,
         usage: &specification.usage,
-        values: values
-            .into_iter()
-            .map(|argument| argument.value.as_str())
-            .collect(),
+        values,
     })
 }
 
@@ -1513,6 +1524,32 @@ mod tests {
         );
     }
 
+    fn example_command() -> SlashCommand {
+        let mut command = SlashCommand::extension("example", "test command");
+        let mut arguments = CommandArguments::new("<Alpha> [prompt] | -- <prompt>", &["Alpha"]);
+        arguments.prompt_tail = true;
+        command.arguments = Some(arguments);
+        command
+    }
+
+    #[test]
+    fn extension_hints_use_public_actions_and_prompt_tail() {
+        let commands = [example_command()];
+        let hint = argument_hint("/example ", &commands).unwrap();
+        assert_eq!(hint.values, ["Alpha", "--"]);
+        let hint = argument_hint("/example Al", &commands).unwrap();
+        assert_eq!(hint.values, ["Alpha"]);
+        for (input, usage) in [
+            ("/example Alpha ", "[prompt]"),
+            ("/example -- ", "<prompt>"),
+        ] {
+            assert_eq!(argument_hint(input, &commands).unwrap().usage, usage);
+        }
+        for input in ["/example B", "/example Alpha details", "/example -- B"] {
+            assert!(argument_hint(input, &commands).is_none(), "{input}");
+        }
+    }
+
     #[test]
     fn slash_argument_hints_preview_and_confirm_canonical_values() {
         let agents = AgentCatalog::default();
@@ -1524,8 +1561,10 @@ mod tests {
             }]),
             ..Default::default()
         };
-        let commands = CommandRegistry::new(&[]).declarations(Vec::new(), &settings);
+        let mut commands = CommandRegistry::new(&[]).declarations(Vec::new(), &settings);
+        commands.push(example_command());
         for (input, confirmed, preview) in [
+            ("/example Al", "/example Alpha ", "/example Alpha"),
             ("/switch p", "/switch plan ", "/switch plan"),
             ("/switch dev", "/switch coding ", "/switch dev [coding]"),
             (

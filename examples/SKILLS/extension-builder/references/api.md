@@ -48,14 +48,28 @@ Hooks run in load/registration order. Return `nil` for no change. Common control
 ```lua
 register_command("hello", {
   description = "say hello",
-  handler = function(args, ctx)
+  prompt = function(args, ctx)
     if not ctx.require_idle("say hello") then return end
     ctx.ui.notify("hello " .. args)
   end,
 })
 ```
 
-The slash command is `/<name>`. `description` is optional. The handler receives the unparsed argument string and:
+The slash command is `/<name>`. `description` is optional. Phi derives its public arguments from `actions` (a map of names to callbacks) and `prompt` (a free-form prompt callback). A plain `handler` is used for empty input; it does not expose arguments automatically.
+
+```lua
+register_command("example", {
+  actions = { A = run_a, B = run_b },
+  prompt = run_prompt,
+  arguments = { values = { "A" }, tail = "prompt" },
+})
+```
+
+Without `arguments`, this exposes both actions and prompt input. With the override shown, `/example A` and `/example A some words` call `run_a` with the remaining prompt (or an empty string); `/example -- some words` calls `run_prompt`. `/example B` is rejected before invocation. Omit `tail` for enum-only input, use `arguments = "prompt"` for prompt-only input, or `arguments = false` to expose no arguments. A single `handler` can also use an explicit declaration: it receives the validated enum plus tail, or just the prompt for prompt-only input and after `--`.
+
+In an explicit `arguments` table, omitting `values` or setting `values = {}` exposes no actions. The command accepts only a prompt if `tail = "prompt"` is set, and no arguments otherwise. Automatic inference applies only when `arguments` itself is omitted.
+
+Callbacks receive `(args, ctx)` and can use:
 
 - `ctx.ui.notify(text)` — report command output/status.
 - `ctx.require_idle(operation)` — return false and reject when the agent is busy.

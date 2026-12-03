@@ -517,7 +517,7 @@ async fn extension_commands_submit_and_wait_through_direct_attachment() {
         &extension,
         r#"
 register_command("send", {
-  handler = function(args, ctx)
+  prompt = function(args, ctx)
     local options
     if args == "queued" then options = { deliver_as = "follow_up" } end
     local receipt = ctx.agent.send_user_message(args, options)
@@ -531,7 +531,7 @@ register_command("send", {
   end,
 })
 register_command("wait", {
-  handler = function(args, ctx)
+  prompt = function(args, ctx)
     ctx.wait_for_idle()
     ctx.agent.send_user_message(args)
   end,

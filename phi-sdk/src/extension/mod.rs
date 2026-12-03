@@ -16,7 +16,9 @@ pub use process::{
     LocalExtensionProcessRunner,
 };
 use registry::ExtensionRegistry;
-pub use registry::{CommandArgument, CommandArguments, CommandTarget, RegisteredCommand};
+pub use registry::{
+    CommandArgument, CommandArgumentInput, CommandArguments, CommandTarget, RegisteredCommand,
+};
 use std::path::PathBuf;
 use std::sync::Arc;
 

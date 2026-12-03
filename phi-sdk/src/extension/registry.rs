@@ -17,12 +17,8 @@ pub struct RegisteredCommand {
     pub source: String,
     #[serde(default)]
     pub target: CommandTarget,
-    #[serde(default = "default_arguments")]
+    #[serde(default)]
     pub arguments: Option<CommandArguments>,
-}
-
-fn default_arguments() -> Option<CommandArguments> {
-    Some(CommandArguments::default())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -30,7 +26,21 @@ pub struct CommandArguments {
     pub usage: String,
     #[serde(default)]
     pub values: Vec<CommandArgument>,
+    #[serde(default)]
+    pub prompt_tail: bool,
 }
+
+/// Syntax classification shared by command execution and input adapters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandArgumentInput<'a> {
+    Prompt(&'a str),
+    Action { value: &'a str, tail: &'a str },
+    PromptAfterSeparator(&'a str),
+    ActionPrefix(&'a str),
+    Invalid,
+}
+
+pub(super) const PROMPT_SEPARATOR: &str = "--";
 
 impl Default for CommandArguments {
     fn default() -> Self {
@@ -49,7 +59,34 @@ impl CommandArguments {
                     alias: None,
                 })
                 .collect(),
+            prompt_tail: false,
         }
+    }
+
+    pub fn prompt_separator(&self) -> Option<&'static str> {
+        (self.prompt_tail && !self.values.is_empty()).then_some(PROMPT_SEPARATOR)
+    }
+
+    pub fn classify<'a>(&self, args: &'a str) -> CommandArgumentInput<'a> {
+        use CommandArgumentInput::*;
+
+        if self.values.is_empty() {
+            return Prompt(args);
+        }
+        let input = args.trim_start();
+        let (value, tail) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
+        let tail = tail.trim_start();
+        if self.prompt_separator() == Some(value) {
+            return PromptAfterSeparator(tail);
+        }
+        if self.values.iter().any(|argument| argument.value == value) {
+            if self.prompt_tail || tail.is_empty() {
+                return Action { value, tail };
+            }
+        } else if value == input {
+            return ActionPrefix(value);
+        }
+        Invalid
     }
 }
 

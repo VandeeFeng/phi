@@ -27,13 +27,24 @@ local function run_git(ctx, args)
   ctx.ui.notify(output)
 end
 
+local new_usage = "usage: /worktree new <branch-name> or /worktree-new <branch-name>"
+
+local function create_worktree(args, ctx)
+  local branch = trim(args)
+  if branch == "" then
+    ctx.ui.notify(new_usage)
+    return
+  end
+  run_git(ctx, { "worktree", "add", "-b", branch, "../" .. branch })
+end
+
 register_command("worktree", {
   description = "show git worktree status or run `worktree new <branch>`",
+  arguments = { values = { "new" }, tail = "prompt" },
+  actions = { new = create_worktree },
   handler = function(args, ctx)
-    args = trim(args)
-    local branch = args:match("^new%s+(.+)$")
-    if branch ~= nil then
-      run_git(ctx, { "worktree", "add", "-b", branch, "../" .. branch })
+    if args ~= "" then
+      ctx.ui.notify(new_usage)
       return
     end
     run_git(ctx, { "worktree", "list" })
@@ -42,12 +53,5 @@ register_command("worktree", {
 
 register_command("worktree-new", {
   description = "create a git worktree branch",
-  handler = function(args, ctx)
-    local branch = trim(args)
-    if branch == "" then
-      ctx.ui.notify("usage: /worktree-new <branch-name>")
-      return
-    end
-    run_git(ctx, { "worktree", "add", "-b", branch, "../" .. branch })
-  end,
+  prompt = create_worktree,
 })

@@ -269,7 +269,7 @@ end
 
 register_command("review", {
   description = "Review uncommitted changes, a branch, commit, PR, or folder",
-  handler = function(args, ctx)
+  prompt = function(args, ctx)
     if not ctx.require_idle("start review") then return end
     ctx.agent.send_user_message(review(ctx, args))
   end,

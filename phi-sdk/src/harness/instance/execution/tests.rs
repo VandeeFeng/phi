@@ -1096,7 +1096,7 @@ on("SessionStart", function(_event, ctx)
   ctx.process.run("printf", { "seed" })
   starts = starts + 1
 end)
-register_command("probe", { handler = function(args, ctx)
+register_command("probe", { prompt = function(args, ctx)
   ctx.process.run("printf", { args })
 end })
 register_tool("starts", { description = "starts", handler = function() return starts end })

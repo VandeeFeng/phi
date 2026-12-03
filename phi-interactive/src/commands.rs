@@ -381,6 +381,7 @@ impl CommandSpec {
             command.arguments = Some(CommandArguments {
                 usage: usage.into(),
                 values: values(settings),
+                prompt_tail: false,
             });
         }
         command

@@ -51,7 +51,7 @@ end)
 
 register_command("example", {
   description = "show example status",
-  handler = function(args, ctx)
+  prompt = function(args, ctx)
     if not ctx.require_idle("show example status") then return end
     ctx.ui.notify(args ~= "" and args or state.started_for or "ready")
   end,

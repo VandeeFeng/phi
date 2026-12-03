@@ -82,7 +82,17 @@ end
 
 environment.register_command = function(name, spec)
   expect(name, "string", "command name")
-  expect_handler(spec)
+  expect(spec, "table", "registration")
+  if spec.handler ~= nil then expect(spec.handler, "function", "handler") end
+  if spec.prompt ~= nil then expect(spec.prompt, "function", "prompt") end
+  if spec.actions ~= nil then
+    expect(spec.actions, "table", "actions")
+    for action, callback in pairs(spec.actions) do
+      expect(action, "string", "action name")
+      expect(callback, "function", "action callback")
+    end
+  end
+  assert(spec.handler or spec.prompt or next(spec.actions or {}), "expected a handler, prompt, or actions")
   if spec.description ~= nil then
     expect(spec.description, "string", "command description")
   end

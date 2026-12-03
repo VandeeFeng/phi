@@ -3,7 +3,7 @@
 
 register_command("hello", {
   description = "example Lua slash command",
-  handler = function(args, ctx)
+  prompt = function(args, ctx)
     local name = args ~= "" and args or "from Lua"
     ctx.ui.notify("hello " .. name)
   end,

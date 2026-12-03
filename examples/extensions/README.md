@@ -103,7 +103,7 @@ Slash commands execute immediately, including while the main agent is streaming.
 
 ```lua
 register_command("safe-update", {
-  handler = function(args, ctx)
+  prompt = function(args, ctx)
     if not ctx.require_idle("apply the update") then return end
     ctx.ui.notify("applying " .. args)
   end,
@@ -119,7 +119,7 @@ Command handlers receive an invocation-scoped Agent capability. It submits a com
 ```lua
 register_command("review", {
   description = "Review code changes",
-  handler = function(args, ctx)
+  prompt = function(args, ctx)
     if not ctx.require_idle("start review") then return end
     ctx.agent.send_user_message("Review changes against " .. args)
   end,
