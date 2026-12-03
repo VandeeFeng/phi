@@ -1,6 +1,7 @@
 use crate::config::{Settings, TuiMode};
 use anyhow::Error as CommandError;
 use phi_sdk::extension::{CommandTarget, RegisteredCommand};
+use std::fmt;
 
 pub(crate) use phi_sdk::extension::{CommandArgument, CommandArguments};
 
@@ -74,10 +75,10 @@ pub(crate) enum BuiltinCommand {
     Model(ModelCommand),
     Tui(TuiCommand),
     Login(String),
-    McpAuth(String),
+    McpAuth(Result<String, CommandUsage>),
     Mcp,
     Tasks,
-    Workflow,
+    Workflow(CommandUsage),
     Switch(String),
     NewSession,
     Reload,
@@ -86,6 +87,22 @@ pub(crate) enum BuiltinCommand {
     MemoryCheck(MemoryCheckOptions),
     MemoryRefresh,
     MemoryReview(usize),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct CommandUsage {
+    pub(crate) name: &'static str,
+    arguments: String,
+}
+
+impl fmt::Display for CommandUsage {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "/{}", self.name)?;
+        if !self.arguments.is_empty() {
+            write!(formatter, " {}", self.arguments)?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -207,13 +224,14 @@ pub(crate) fn is_builtin_command(name: &str) -> bool {
         || phi_sdk::extension::builtin_command_names().contains(&name)
 }
 
+pub(crate) const MODEL_COMMAND_NAME: &str = "model";
+pub(crate) const MCP_AUTH_COMMAND_NAME: &str = "mcp-auth";
+
 const MODEL_UPDATE: &str = "update";
-const TUI_USAGE: &str = "[fullscreen | classic]";
 const TUI_MODES: &[(&str, Option<&str>, TuiMode)] = &[
     ("fullscreen", None, TuiMode::Fullscreen),
     ("classic", Some("default"), TuiMode::Classic),
 ];
-const WORKFLOW: &str = "workflow";
 const LOGIN_PROVIDERS: &[(&str, Option<&str>)] =
     &[("openai-codex", Some("codex")), ("openai", Some("chatgpt"))];
 
@@ -227,10 +245,35 @@ struct CommandSpec {
 enum CommandSyntax {
     NoArguments(fn() -> BuiltinCommand),
     Arguments {
-        usage: &'static str,
+        usage: ArgumentUsage,
         values: fn(&Settings) -> Vec<CommandArgument>,
-        parse: fn(&str) -> Result<Option<BuiltinCommand>, CommandError>,
+        parse: fn(&CommandSpec, &str) -> Result<Option<BuiltinCommand>, CommandError>,
     },
+}
+
+enum ArgumentUsage {
+    Text(&'static str),
+    OptionalChoices(Option<&'static str>),
+}
+
+impl ArgumentUsage {
+    fn render(&self, values: &[CommandArgument]) -> String {
+        match self {
+            Self::Text(text) => (*text).into(),
+            Self::OptionalChoices(placeholder) => {
+                let choices = placeholder
+                    .iter()
+                    .copied()
+                    .chain(values.iter().map(|value| value.value.as_str()))
+                    .collect::<Vec<_>>();
+                if choices.is_empty() {
+                    String::new()
+                } else {
+                    format!("[{}]", choices.join(" | "))
+                }
+            }
+        }
+    }
 }
 
 enum CommandEnabled {
@@ -249,18 +292,18 @@ const BUILTIN_COMMANDS: &[CommandSpec] = &[
         "switch",
         "choose the active switch",
         CommandSyntax::Arguments {
-            usage: "<name|alias>",
+            usage: ArgumentUsage::Text("<name|alias>"),
             values: switch_arguments,
-            parse: |args| Ok(Some(BuiltinCommand::Switch(args.into()))),
+            parse: |_, args| Ok(Some(BuiltinCommand::Switch(args.into()))),
         },
     ),
     command(
         "resume",
         "resume or delete a saved session",
         CommandSyntax::Arguments {
-            usage: "<session query>",
+            usage: ArgumentUsage::Text("<session query>"),
             values: no_values,
-            parse: |args| Ok(Some(BuiltinCommand::ResumePicker(args.into()))),
+            parse: |_, args| Ok(Some(BuiltinCommand::ResumePicker(args.into()))),
         },
     ),
     command(
@@ -274,25 +317,20 @@ const BUILTIN_COMMANDS: &[CommandSpec] = &[
         CommandSyntax::NoArguments(|| BuiltinCommand::Reload),
     ),
     command(
-        "model",
+        MODEL_COMMAND_NAME,
         "choose or update the active model",
         CommandSyntax::Arguments {
-            usage: "[<provider/model> | update]",
+            usage: ArgumentUsage::OptionalChoices(Some("<provider/model>")),
             values: |_| vec![argument(MODEL_UPDATE, None)],
-            parse: parse_model,
+            parse: |_, args| parse_model(args),
         },
     ),
     command(
         "tui",
         "show or change the TUI mode for this run",
         CommandSyntax::Arguments {
-            usage: TUI_USAGE,
-            values: |_| {
-                TUI_MODES
-                    .iter()
-                    .map(|(value, alias, _)| argument(value, *alias))
-                    .collect()
-            },
+            usage: ArgumentUsage::OptionalChoices(None),
+            values: |_| tui_arguments(),
             parse: parse_tui,
         },
     ),
@@ -300,14 +338,14 @@ const BUILTIN_COMMANDS: &[CommandSpec] = &[
         "login",
         "authenticate a subscription provider",
         CommandSyntax::Arguments {
-            usage: "<provider>",
+            usage: ArgumentUsage::Text("<provider>"),
             values: |_| {
                 LOGIN_PROVIDERS
                     .iter()
                     .map(|(value, alias)| argument(value, *alias))
                     .collect()
             },
-            parse: parse_login,
+            parse: |_, args| parse_login(args),
         },
     ),
     CommandSpec {
@@ -323,31 +361,41 @@ const BUILTIN_COMMANDS: &[CommandSpec] = &[
         "open the work checklist",
         CommandSyntax::NoArguments(|| BuiltinCommand::Tasks),
     ),
-    CommandSpec {
-        enabled: CommandEnabled::Workflow,
-        ..command(
-            WORKFLOW,
-            "request Workflow for a complex, parallel or multistage task",
-            CommandSyntax::Arguments {
-                usage: "<task>",
-                values: no_values,
-                parse: |args| Ok(args.is_empty().then_some(BuiltinCommand::Workflow)),
-            },
-        )
-    },
+    WORKFLOW_COMMAND,
     CommandSpec {
         enabled: CommandEnabled::Mcp,
         ..command(
-            "mcp-auth",
+            MCP_AUTH_COMMAND_NAME,
             "show OAuth token setup instructions for an MCP server",
             CommandSyntax::Arguments {
-                usage: "<server-name>",
+                usage: ArgumentUsage::Text("<server-name>"),
                 values: mcp_servers,
-                parse: |args| Ok(Some(BuiltinCommand::McpAuth(args.into()))),
+                parse: |spec, args| {
+                    let server = spec.require_argument(args).map(String::from);
+                    Ok(Some(BuiltinCommand::McpAuth(server)))
+                },
             },
         )
     },
 ];
+
+const WORKFLOW_COMMAND: CommandSpec = CommandSpec {
+    enabled: CommandEnabled::Workflow,
+    ..command(
+        "workflow",
+        "request Workflow for a complex, parallel or multistage task",
+        CommandSyntax::Arguments {
+            usage: ArgumentUsage::Text("<task>"),
+            values: no_values,
+            parse: |spec, args| {
+                Ok(spec
+                    .require_argument(args)
+                    .err()
+                    .map(BuiltinCommand::Workflow))
+            },
+        },
+    )
+};
 
 const fn command(
     name: &'static str,
@@ -367,20 +415,40 @@ impl CommandSpec {
         match self.syntax {
             CommandSyntax::NoArguments(build) => {
                 if !args.is_empty() {
-                    return Err(CommandError::msg(format!("Usage: /{}", self.name)));
+                    return Err(CommandError::msg(format!("Usage: {}", self.usage(&[]))));
                 }
                 Ok(Some(build()))
             }
-            CommandSyntax::Arguments { parse, .. } => parse(args),
+            CommandSyntax::Arguments { parse, .. } => parse(self, args),
+        }
+    }
+
+    fn usage(&self, values: &[CommandArgument]) -> CommandUsage {
+        let arguments = match &self.syntax {
+            CommandSyntax::NoArguments(_) => String::new(),
+            CommandSyntax::Arguments { usage, .. } => usage.render(values),
+        };
+        CommandUsage {
+            name: self.name,
+            arguments,
+        }
+    }
+
+    fn require_argument<'a>(&self, args: &'a str) -> Result<&'a str, CommandUsage> {
+        if args.is_empty() {
+            Err(self.usage(&[]))
+        } else {
+            Ok(args)
         }
     }
 
     fn declaration(&self, settings: &Settings) -> SlashCommand {
         let mut command = SlashCommand::builtin(self.name, self.description);
-        if let CommandSyntax::Arguments { usage, values, .. } = self.syntax {
+        if let CommandSyntax::Arguments { values, .. } = self.syntax {
+            let values = values(settings);
             command.arguments = Some(CommandArguments {
-                usage: usage.into(),
-                values: values(settings),
+                usage: self.usage(&values).arguments,
+                values,
                 prompt_tail: false,
             });
         }
@@ -407,23 +475,20 @@ fn retain_builtin(
         .find(|spec| spec.name == command.name)?;
     let supported = spec.parse("").ok().flatten().is_some_and(supports);
     if supported && let Some(arguments) = &mut command.arguments {
-        let had_values = !arguments.values.is_empty();
         arguments.values.retain(|argument| {
             spec.parse(&argument.value)
                 .ok()
                 .flatten()
                 .is_none_or(supports)
         });
-        if had_values && arguments.values.is_empty() {
-            command.arguments = None;
-        }
+        arguments.usage = spec.usage(&arguments.values).arguments;
     }
     Some(supported)
 }
 
-pub(crate) fn workflow_prompt(input: &str) -> Option<&str> {
+pub(crate) fn workflow_prompt(input: &str) -> Option<Result<&str, CommandUsage>> {
     let (name, args) = slash_command_parts(input)?;
-    (name == WORKFLOW).then_some(args.trim())
+    (name == WORKFLOW_COMMAND.name).then(|| WORKFLOW_COMMAND.require_argument(args.trim()))
 }
 
 fn memory_command(action: &str, args: &str) -> Option<BuiltinCommand> {
@@ -483,7 +548,7 @@ fn parse_model(args: &str) -> Result<Option<BuiltinCommand>, CommandError> {
     Ok(Some(BuiltinCommand::Model(command)))
 }
 
-fn parse_tui(args: &str) -> Result<Option<BuiltinCommand>, CommandError> {
+fn parse_tui(spec: &CommandSpec, args: &str) -> Result<Option<BuiltinCommand>, CommandError> {
     let command = if args.is_empty() {
         TuiCommand::Query
     } else {
@@ -491,9 +556,16 @@ fn parse_tui(args: &str) -> Result<Option<BuiltinCommand>, CommandError> {
             .iter()
             .find(|(value, alias, _)| *value == args || *alias == Some(args))
             .map(|(_, _, mode)| TuiCommand::Set(*mode))
-            .ok_or_else(|| CommandError::msg(format!("Usage: /tui {TUI_USAGE}")))?
+            .ok_or_else(|| CommandError::msg(format!("Usage: {}", spec.usage(&tui_arguments()))))?
     };
     Ok(Some(BuiltinCommand::Tui(command)))
+}
+
+fn tui_arguments() -> Vec<CommandArgument> {
+    TUI_MODES
+        .iter()
+        .map(|(value, alias, _)| argument(value, *alias))
+        .collect()
 }
 
 fn parse_login(args: &str) -> Result<Option<BuiltinCommand>, CommandError> {
@@ -664,14 +736,29 @@ mod tests {
                 configured == Some(true)
             );
         }
-        assert_eq!(workflow_prompt("/workflow"), Some(""));
+        let usage = workflow_prompt("/workflow").unwrap().unwrap_err();
+        let mut settings = Settings::default();
+        settings.agent.workflow = Some(true);
+        let declarations = CommandRegistry::new(&[]).declarations(Vec::new(), &settings);
+        let declaration = declarations
+            .iter()
+            .find(|command| command.name == "workflow")
+            .unwrap();
+        assert_eq!(
+            usage.to_string(),
+            format!(
+                "/{} {}",
+                declaration.name,
+                declaration.arguments.as_ref().unwrap().usage
+            )
+        );
         assert_eq!(
             workflow_prompt("/workflow\tinspect code\n"),
-            Some("inspect code")
+            Some(Ok("inspect code"))
         );
         assert_eq!(workflow_prompt("/workflow-extra inspect"), None);
         assert_eq!(workflow_prompt("inspect code"), None);
-        let extensions = [WORKFLOW, "skill:review"].map(|name| RegisteredCommand {
+        let extensions = [WORKFLOW_COMMAND.name, "skill:review"].map(|name| RegisteredCommand {
             name: name.into(),
             description: None,
             source: "test.lua".into(),
@@ -682,7 +769,7 @@ mod tests {
         assert_eq!(
             registry.resolve("/workflow").unwrap(),
             Some(CommandInvocation::Builtin {
-                command: BuiltinCommand::Workflow,
+                command: BuiltinCommand::Workflow(usage),
             })
         );
         for input in [

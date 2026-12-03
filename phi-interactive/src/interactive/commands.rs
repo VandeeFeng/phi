@@ -96,15 +96,15 @@ fn blank_if_empty(output: String) -> String {
 }
 
 pub(super) fn handle_mcp_auth_command(
-    server_name: &str,
+    server: Result<String, crate::commands::CommandUsage>,
     diagnostics: &McpAuthDiagnostics,
     state: &mut UiState,
 ) {
-    if server_name.is_empty() {
-        state.notify(NotifyKind::Error, "Usage: /mcp-auth <server-name>");
-        return;
-    }
-    state.notify(NotifyKind::Error, diagnostics.diagnostic(server_name));
+    let message = match server {
+        Ok(name) => diagnostics.diagnostic(&name),
+        Err(usage) => format!("Usage: {usage}"),
+    };
+    state.notify(NotifyKind::Error, message);
 }
 
 fn project_memory_notice(state: &mut UiState, notice: MemoryNotice) {
@@ -411,6 +411,39 @@ mod tests {
         ] {
             assert_eq!(shell.run(command).await.unwrap(), expected);
         }
+    }
+
+    #[test]
+    fn mcp_auth_notice_uses_declared_usage() {
+        use crate::commands::{BuiltinCommand, CommandInvocation, CommandRegistry};
+
+        let registry = CommandRegistry::new(&[]);
+        let declarations = registry.declarations(Vec::new(), &Default::default());
+        let declaration = declarations
+            .iter()
+            .find(|command| command.name == "mcp-auth")
+            .unwrap();
+        let Some(CommandInvocation::Builtin {
+            command: BuiltinCommand::McpAuth(server),
+        }) = registry.resolve("/mcp-auth").unwrap()
+        else {
+            panic!("expected MCP auth diagnostic");
+        };
+        assert!(server.is_err());
+        let mut state = super::UiState::default();
+        let diagnostics = super::McpAuthDiagnostics::new(&Default::default());
+
+        super::handle_mcp_auth_command(server, &diagnostics, &mut state);
+
+        let expected = format!(
+            "Usage: /{} {}",
+            declaration.name,
+            declaration.arguments.as_ref().unwrap().usage
+        );
+        assert!(matches!(
+            &state.conversation.blocks.last().unwrap().block.body,
+            phi_tui::BlockBody::Notify(notice) if notice.message == expected
+        ));
     }
 
     #[tokio::test]

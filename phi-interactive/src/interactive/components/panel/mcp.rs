@@ -14,6 +14,7 @@ use serde_json::{Map, Value};
 use tokio::sync::broadcast::error::TryRecvError;
 use tokio::task::JoinHandle;
 
+use crate::commands::MCP_AUTH_COMMAND_NAME;
 use crate::interactive::components::input::UiAction;
 use crate::interactive::{overlays, state::UiState};
 use crate::runtime::McpReconnectResult;
@@ -266,7 +267,7 @@ fn toggle_expand_or_tool(panel: &mut McpPanelState, item: Option<VisibleItem>) {
         update_dirty(panel);
     } else if panel.servers[server_index].status == "needs-auth" {
         panel.auth_notice = Some(format!(
-            "OAuth required — run /mcp-auth {} after closing this panel",
+            "OAuth required — run /{MCP_AUTH_COMMAND_NAME} {} after closing this panel",
             panel.servers[server_index].name
         ));
     } else {

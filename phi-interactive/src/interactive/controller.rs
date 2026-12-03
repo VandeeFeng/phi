@@ -307,16 +307,16 @@ impl InteractiveController<'_> {
                 self.select_model(selection).await;
             }
             BuiltinCommand::Tasks => super::overlays::open_tasks(self.state),
-            BuiltinCommand::Workflow => {
+            BuiltinCommand::Workflow(usage) => {
                 if self
                     .state
                     .slash_commands
                     .iter()
-                    .any(|command| command.name == "workflow")
+                    .any(|command| command.name == usage.name)
                 {
                     self.state.notify(
                         phi_tui::NotifyKind::Info,
-                        "Use /workflow <task> to start a workflow",
+                        format!("Use {usage} to start a workflow"),
                     );
                 } else {
                     self.state.notify(
@@ -348,7 +348,7 @@ impl InteractiveController<'_> {
             }
             BuiltinCommand::McpAuth(command) => {
                 if let Some(auth) = self.mcp_auth {
-                    commands::handle_mcp_auth_command(&command, auth, self.state);
+                    commands::handle_mcp_auth_command(command, auth, self.state);
                 }
             }
             BuiltinCommand::Mcp => self.open_mcp_picker().await,

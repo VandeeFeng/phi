@@ -42,7 +42,7 @@ impl InteractiveFeatures {
                 | BuiltinCommand::Switch(_)
                 | BuiltinCommand::Reload
                 | BuiltinCommand::Tui(_)
-                | BuiltinCommand::Workflow => true,
+                | BuiltinCommand::Workflow(_) => true,
                 BuiltinCommand::Model(command) => self.models.command(command),
                 BuiltinCommand::RewindPicker => self.navigation,
                 BuiltinCommand::Tasks => self.activities,
@@ -668,17 +668,24 @@ mod tests {
                 capabilities: Default::default(),
                 commands: CommandRegistry::new(&[]).declarations(Vec::new(), &Default::default()),
             });
-            for (name, accepts_arguments) in [
-                ("model", catalog_updates),
-                ("resume", true),
-                ("switch", true),
-            ] {
+            for name in ["model", "resume", "switch"] {
                 let command = declarations
                     .commands
                     .iter()
                     .find(|command| command.name == name)
                     .unwrap();
-                assert_eq!(command.arguments.is_some(), accepts_arguments, "{name}");
+                let arguments = command.arguments.as_ref().expect(name);
+                if name == "model" {
+                    assert_eq!(arguments.values.len(), usize::from(catalog_updates));
+                    assert_eq!(
+                        arguments.usage,
+                        if catalog_updates {
+                            "[<provider/model> | update]"
+                        } else {
+                            "[<provider/model>]"
+                        }
+                    );
+                }
             }
             assert_eq!(
                 features.action(&UiAction::Pick("switch:configure".into())),

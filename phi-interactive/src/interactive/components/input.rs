@@ -14,7 +14,7 @@ use super::completion::{fuzzy_match, matching_arguments, matching_commands, pref
 use super::mentions::{complete_mention, file_mention_context};
 use super::picker::model;
 use super::picker::session::{ResumePickerAction, handle_resume_picker_input};
-use crate::commands::{SlashCommand, SlashCommandSource};
+use crate::commands::{MODEL_COMMAND_NAME, SlashCommand, SlashCommandSource};
 use crate::runtime::attachment::AgentCatalog;
 
 #[derive(Debug, Clone, Default)]
@@ -67,9 +67,6 @@ fn argument_hint<'a>(input: &'a str, commands: &'a [SlashCommand]) -> Option<Arg
         return None;
     }
     let (name, arguments) = crate::commands::slash_command_parts(input)?;
-    if name == "model" {
-        return None;
-    }
     let command = commands.iter().find(|command| command.name == name)?;
     let specification = command.arguments.as_ref()?;
     let prompt_hint = |usage: &'a str| ArgumentHint {
@@ -78,6 +75,12 @@ fn argument_hint<'a>(input: &'a str, commands: &'a [SlashCommand]) -> Option<Arg
         usage,
         values: Vec::new(),
     };
+    if name == MODEL_COMMAND_NAME {
+        return arguments
+            .trim()
+            .is_empty()
+            .then(|| prompt_hint(&specification.usage));
+    }
     let query = match specification.classify(arguments) {
         CommandArgumentInput::ActionPrefix(query) => query,
         CommandArgumentInput::Prompt(text) if text.trim().is_empty() => {
@@ -971,14 +974,6 @@ fn input_hint(state: &UiState) -> Option<ArgumentHint<'_>> {
     if state.editor.cursor() != input.len() || state.argument_hint.is_dismissed(input) {
         return None;
     }
-    if let Some(usage) = model::completion_usage(state) {
-        return Some(ArgumentHint {
-            start: input.len(),
-            query: "",
-            usage,
-            values: Vec::new(),
-        });
-    }
     if state.file_mentions.has_mode_hint(input) {
         Some(ArgumentHint {
             start: input.len(),
@@ -1038,16 +1033,20 @@ fn clamp_slash_selection(state: &mut UiState) {
 }
 
 pub(crate) fn slash_matches(state: &UiState) -> Vec<&SlashCommand> {
-    if !state.slash_menu.open
-        || model::completion_query(state).is_some()
-        || argument_hint(state.editor.text(), &state.slash_commands).is_some()
-    {
+    if !state.slash_menu.open || model::completion_query(state).is_some() {
         return Vec::new();
     }
 
-    let Some(range) = slash_range(state.editor.text()) else {
+    let input = state.editor.text();
+    let Some(range) = slash_range(input) else {
         return Vec::new();
     };
+    // Keep Tab on bare /model available to enter model search.
+    if !(range.start == 0 && range.prefix == MODEL_COMMAND_NAME)
+        && argument_hint(input, &state.slash_commands).is_some()
+    {
+        return Vec::new();
+    }
 
     matching_commands(&state.slash_commands, range.prefix)
 }
@@ -1728,6 +1727,33 @@ mod tests {
             assert_eq!(state.editor.text(), "/model update");
             assert!(!slash_menu_open(&state));
         }
+    }
+
+    #[test]
+    fn model_completion_reserves_only_available_actions() {
+        use crate::commands::{BuiltinCommand, CommandInvocation, ModelCommand};
+
+        let registry = CommandRegistry::new(&[]);
+        let mut state = UiState::default();
+        state.slash_commands = registry.declarations(Vec::new(), &Default::default());
+        state.model_arguments = vec![CommandArgument {
+            value: "test/update-model".into(),
+            alias: None,
+        }];
+        state.editor.set_text("/model update");
+        assert!(model::completion_items(&state).is_empty());
+
+        registry.retain_supported(&mut state.slash_commands, |invocation| {
+            !matches!(
+                invocation,
+                CommandInvocation::Builtin {
+                    command: BuiltinCommand::Model(ModelCommand::Update),
+                }
+            )
+        });
+        let items = model::completion_items(&state);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].value, "test/update-model");
     }
 
     #[test]

@@ -1,4 +1,5 @@
 use super::super::completion::matching_arguments;
+use crate::commands::MODEL_COMMAND_NAME;
 use crate::config::SwitchSettings;
 use crate::interactive::state::{MenuKind, ModelCatalogNotice, PickerKind, PickerState, UiState};
 use crate::session::Session;
@@ -16,46 +17,31 @@ pub(in crate::interactive::components) fn completion_query(state: &UiState) -> O
         return None;
     }
     let (name, arguments) = crate::commands::slash_command_parts(input)?;
-    (name == "model" && input["/model".len()..].starts_with(char::is_whitespace))
-        .then_some(arguments.trim_start())
-}
-
-pub(in crate::interactive::components) fn completion_usage(state: &UiState) -> Option<&str> {
-    if state.editor.text() != "/model" && completion_query(state) != Some("") {
-        return None;
-    }
-    state
-        .slash_commands
-        .iter()
-        .find(|command| command.name == "model")?
-        .arguments
-        .as_ref()
-        .map(|arguments| arguments.usage.as_str())
+    (name == MODEL_COMMAND_NAME && input.len() > name.len() + 1).then_some(arguments.trim_start())
 }
 
 pub(in crate::interactive::components) fn completion_items(state: &UiState) -> Vec<SelectItem> {
     let Some(query) = completion_query(state) else {
         return Vec::new();
     };
+    let declared = state
+        .slash_commands
+        .iter()
+        .find(|command| command.name == MODEL_COMMAND_NAME)
+        .and_then(|command| command.arguments.as_ref())
+        .map_or(&[][..], |arguments| arguments.values.as_slice());
     if query.is_empty()
         || query.contains(char::is_whitespace)
         || state
             .model_arguments
             .iter()
+            .chain(declared)
             .any(|argument| argument.value == query)
-        || query == "update"
     {
         return Vec::new();
     }
     let mut matches = matching_arguments(&state.model_arguments, query);
-    if let Some(arguments) = state
-        .slash_commands
-        .iter()
-        .find(|command| command.name == "model")
-        .and_then(|command| command.arguments.as_ref())
-    {
-        matches.extend(matching_arguments(&arguments.values, query));
-    }
+    matches.extend(matching_arguments(declared, query));
     matches
         .into_iter()
         .map(|argument| match argument.value.split_once('/') {

@@ -2746,7 +2746,7 @@ impl AgentSession {
             .iter()
             .any(|tool| tool == WORKFLOW_TOOL_NAME);
         if let Some(task) = task {
-            anyhow::ensure!(!task.is_empty(), "Usage: /workflow <task>");
+            let task = task.map_err(|usage| anyhow::anyhow!("Usage: {usage}"))?;
             anyhow::ensure!(
                 runtime
                     .source_settings()
