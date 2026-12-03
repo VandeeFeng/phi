@@ -5,8 +5,9 @@ use phi_sdk::tools::{
     ToolResultDetails,
 };
 use phi_tui::{
-    BlockBody, BlockExpansion, BlockRole, BlockStatus, BlockText, DiffView, ImageBlock, NotifyKind,
-    NotifyMessage, OutputPreview, StyledLine, StyledSegment, ThemeColor, TranscriptBlock,
+    BlockBody, BlockExpansion, BlockRole, BlockStatus, BlockText, DiffView, ImageBlock, InputLink,
+    NotifyKind, NotifyMessage, OutputPreview, StyledLine, StyledSegment, ThemeColor,
+    TranscriptBlock,
 };
 
 use super::super::format::{
@@ -72,7 +73,7 @@ struct ToolHeader {
     source: ToolDisplaySource,
     title: String,
     input: Option<String>,
-    path_range: Option<std::ops::Range<usize>>,
+    input_link: Option<InputLink>,
 }
 
 impl ConversationView {
@@ -349,7 +350,7 @@ impl ConversationView {
                 title: title.into(),
                 title_suffix: Vec::new(),
                 input: None,
-                input_region: None,
+                input_link: None,
                 body: BlockBody::Prompt(text.into()),
                 output_notice: None,
                 footer: None,
@@ -389,7 +390,7 @@ impl ConversationView {
                 title: String::new(),
                 title_suffix: Vec::new(),
                 input: None,
-                input_region: None,
+                input_link: None,
                 body,
                 output_notice: None,
                 footer: None,
@@ -432,7 +433,7 @@ impl ConversationView {
                 title: String::new(),
                 title_suffix: Vec::new(),
                 input: None,
-                input_region: None,
+                input_link: None,
                 body: BlockBody::Thinking(text.into()),
                 output_notice: None,
                 footer: None,
@@ -456,7 +457,7 @@ impl ConversationView {
                 title: title.into(),
                 title_suffix: Vec::new(),
                 input: None,
-                input_region: None,
+                input_link: None,
                 body: BlockBody::Output(BlockText::from(output.into())),
                 output_notice: None,
                 footer: None,
@@ -637,7 +638,7 @@ impl ConversationView {
             source,
             title,
             input,
-            path_range,
+            input_link,
         } = self.resolve_tool_header(&name, &args, display);
         let title_suffix = dim_suffix(display.title_suffix.as_deref());
         let is_bash = name.eq_ignore_ascii_case("bash");
@@ -653,26 +654,12 @@ impl ConversationView {
             block.output_preview = OutputPreview::Tail;
         }
         block.input = input;
-        block.input_region = path_range;
+        block.input_link = input_link;
         block.title_suffix = title_suffix;
         block.set_expanded(view.display.expand || name == "Edit");
         let id = self.push_block(BlockRole::Event, block);
         self.tool_block_meta.insert(id, view);
         id
-    }
-
-    pub(in crate::interactive) fn file_tool_path(&self, id: BlockId) -> Option<String> {
-        #[derive(serde::Deserialize)]
-        struct FileArgs {
-            path: String,
-        }
-
-        let tool = self.tool_block_meta.get(&id)?;
-        if !matches!(tool.name.as_str(), "Write" | "Edit") {
-            return None;
-        }
-        let FileArgs { path } = serde_json::from_str(&tool.args).ok()?;
-        (!path.trim().is_empty()).then_some(path)
     }
 
     fn resolve_tool_header(
@@ -697,9 +684,20 @@ impl ConversationView {
         }
         .map(|input| format_tool_input(name, input));
         let display = display.unwrap_or_default();
+        let input_link = tool_path_range(name, args, input.as_deref()).and_then(|(range, path)| {
+            let path = self
+                .working_dir
+                .join(phi_sdk::workspace::expand_home_path(path));
+            let uri = url::Url::from_file_path(std::path::absolute(path).ok()?).ok()?;
+            // Do not activate network shares as local files.
+            uri.host_str().is_none().then(|| InputLink {
+                range,
+                uri: uri.to_string(),
+            })
+        });
         ToolHeader {
             title: default_tool_title(name, &display, mcp_name),
-            path_range: tool_path_range(name, args, input.as_deref()),
+            input_link,
             display,
             source,
             input,
@@ -718,14 +716,14 @@ impl ConversationView {
             source,
             title,
             input,
-            path_range,
+            input_link,
         } = self.resolve_tool_header(name, args, display.cloned());
         if self.tool_block_meta.get(&id).is_some_and(|meta| {
             meta.display == display && meta.display_source == source && meta.args == args
         }) && self.block(id).is_some_and(|block| {
             block.block.title == title
                 && block.block.input == input
-                && block.block.input_region == path_range
+                && block.block.input_link == input_link
         }) {
             return;
         }
@@ -739,7 +737,7 @@ impl ConversationView {
         }
         if let Some(block) = self.touch_block(id) {
             block.block.set_title(title);
-            block.block.set_input_region(input, path_range);
+            block.block.set_linked_input(input, input_link);
             block.block.set_title_suffix(suffix);
         }
         if let Some(meta) = self.tool_block_meta.get_mut(&id) {
@@ -1919,6 +1917,7 @@ mod tests {
             ),
             ("Glob", r#"{"pattern": "**/*.rs"}"#, None),
             ("Grep", r#"{"pattern": "src", "path": "\u0020"}"#, None),
+            ("Grep", r#"{"pattern": "src", "path": "src\u0000"}"#, None),
         ] {
             let mut view = ConversationView::default();
             let id = view.project_tool_block(name, args);
@@ -1927,7 +1926,8 @@ mod tests {
             assert_eq!(block.title, name);
             let input = block.input.as_deref().unwrap();
             assert_eq!(input, format!("[{args}]"));
-            assert_eq!(block.input_region.clone().map(|range| &input[range]), path);
+            let link = block.input_link.as_ref();
+            assert_eq!(link.map(|link| &input[link.range.clone()]), path);
         }
     }
 

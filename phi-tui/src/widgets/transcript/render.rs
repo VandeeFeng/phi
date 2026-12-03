@@ -820,10 +820,11 @@ fn render_output_header(entry: &TranscriptBlock, width: u16, expanded: bool) -> 
         None => entry.title.clone(),
     };
     let input_start = entry.title.len() + 1;
-    let mut region = entry.input_region.as_ref().and_then(|range| {
-        entry.input.as_ref()?.get(range.clone())?;
-        Some(input_start + range.start..input_start + range.end)
+    let mut region = entry.input_link.as_ref().and_then(|link| {
+        entry.input.as_ref()?.get(link.range.clone())?;
+        Some(input_start + link.range.start..input_start + link.range.end)
     });
+    let link_uri = entry.input_link.as_ref().map(|link| &link.uri);
     let max_rows = if !expanded && entry.is_collapsible() && entry.input.is_some() {
         INPUT_PREVIEW_ROWS
     } else {
@@ -897,20 +898,21 @@ fn render_output_header(entry: &TranscriptBlock, width: u16, expanded: bool) -> 
                 line.len()
             };
         let mut segments = Vec::new();
+        let mut title_start = 0;
         if let Some(hit) = region
             .as_ref()
             .and_then(|span| region_in_line(source, line, span))
         {
             segments.push(StyledSegment::new(&line[..hit.start], ThemeColor::Title));
-            segments
-                .push(StyledSegment::new(&line[hit.clone()], ThemeColor::Title).mark_hit_region());
-            segments.push(StyledSegment::new(
-                &line[hit.end..dim_offset],
-                ThemeColor::Title,
-            ));
-        } else {
-            segments.push(StyledSegment::new(&line[..dim_offset], ThemeColor::Title));
+            title_start = hit.end;
+            segments.push(
+                StyledSegment::new(&line[hit], ThemeColor::Title).with_link_uri(link_uri.cloned()),
+            );
         }
+        segments.push(StyledSegment::new(
+            &line[title_start..dim_offset],
+            ThemeColor::Title,
+        ));
         segments.push(StyledSegment::new(
             &line[dim_offset..dim_end],
             ThemeColor::Dim,
@@ -1066,11 +1068,14 @@ mod tests {
     }
 
     #[test]
-    fn input_hit_region_survives_wrapping_and_preview() {
+    fn input_link_survives_wrapping_and_preview() {
         let path = "中文/".repeat(28);
         let mut entry = TranscriptBlock::output("Read");
         entry.input = Some(format!("[{path}:209-239]"));
-        entry.input_region = Some(1..1 + path.len());
+        entry.input_link = Some(crate::InputLink {
+            range: 1..1 + path.len(),
+            uri: "file:///example".into(),
+        });
         for expanded in [false, true] {
             for width in [12, 20, 40, 80] {
                 let rows = render_output_header(&entry, width, expanded);
@@ -1082,15 +1087,15 @@ mod tests {
                         let ch_width = display_width(ch.encode_utf8(&mut [0; 4]));
                         for cell in column..column + ch_width {
                             if matches!(ch, '中' | '文' | '/') {
-                                assert!(line.hits_input_region(cell));
+                                assert_eq!(line.link_at_column(cell), Some("file:///example"));
                                 continued |= row > 0;
                             } else if !ch.is_whitespace() {
-                                assert!(!line.hits_input_region(cell), "{text:?} at {cell}");
+                                assert_eq!(line.link_at_column(cell), None, "{text:?} at {cell}");
                             }
                         }
                         column += ch_width;
                     }
-                    assert!(!line.hits_input_region(column));
+                    assert_eq!(line.link_at_column(column), None);
                 }
                 assert!(continued);
             }
@@ -1379,7 +1384,7 @@ mod tests {
             title: String::new(),
             title_suffix: Vec::new(),
             input: None,
-            input_region: None,
+            input_link: None,
             body: BlockBody::Thinking("reasoning".into()),
             output_notice: None,
             footer: None,

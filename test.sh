@@ -82,7 +82,8 @@ wait_jobs() {
   for index in "${!pids[@]}"; do
     if wait "${pids[$index]}"; then
       printf 'PASS %s\n' "${names[$index]}"
-      grep -E 'test result:|Finished' "$logs/${names[$index]}.log" || true
+      grep -E 'test result:|Finished|^warning(\[[^]]+\])?:|^[[:space:]]+--> ' \
+        "$logs/${names[$index]}.log" || true
     else
       printf 'FAIL %s (%s)\n' "${names[$index]}" "$logs/${names[$index]}.log" >&2
       tail -n 40 "$logs/${names[$index]}.log" >&2

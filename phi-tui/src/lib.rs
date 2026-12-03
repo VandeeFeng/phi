@@ -30,7 +30,7 @@ pub use widgets::menu::{
 };
 pub use widgets::notification::{Notification, NotifyKind, NotifyMessage};
 pub use widgets::transcript::{
-    BlockBody, BlockExpansion, BlockRole, BlockStatus, BlockText, ImageBlock,
+    BlockBody, BlockExpansion, BlockRole, BlockStatus, BlockText, ImageBlock, InputLink,
     MaterializedTranscript, OutputPreview, OutputSection, Transcript, TranscriptBlock,
     TranscriptBlockView, TranscriptGroup, TranscriptHit, TranscriptRenderRequest, TranscriptTail,
     TranscriptViewport,

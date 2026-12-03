@@ -574,11 +574,6 @@ async fn run(
                         break 'input;
                     }
                     if let Some(view) = &mut fullscreen {
-                        enum EditorTarget {
-                            File(std::path::PathBuf),
-                            Transcript(Vec<phi_tui::StyledLine>),
-                        }
-
                         let transcript = view.is_transcript();
                         let chat_controls = !fullscreen_modal_active(&state)
                             && (subagents.active_subagent().is_some()
@@ -586,7 +581,6 @@ async fn run(
                                     state.runtime.input_context(),
                                     phi_tui::InputContext::Editor | phi_tui::InputContext::Global
                                 ));
-                        let mut editor_target = None;
                         let (click, highlight_changed) =
                             view.mouse((transcript || chat_controls).then_some(&event));
                         if highlight_changed
@@ -606,13 +600,15 @@ async fn run(
                                     needs_render = true;
                                     break 'input;
                                 }
-                                fullscreen::BlockClick::OpenFile(path) => {
-                                    let working_dir =
-                                        std::path::Path::new(&target.session().working_dir);
-                                    editor_target = Some(EditorTarget::File(
-                                        working_dir
-                                            .join(phi_sdk::workspace::expand_home_path(path)),
-                                    ));
+                                fullscreen::BlockClick::OpenFile(uri) => {
+                                    if let Err(error) = open::that_detached(uri) {
+                                        state.notify(
+                                            NotifyKind::Warning,
+                                            format!("Failed to open file link: {error}"),
+                                        );
+                                        needs_render = true;
+                                    }
+                                    break 'input;
                                 }
                             }
                         } else if matches!(
@@ -641,7 +637,24 @@ async fn run(
                                         session,
                                     )?;
                                     if key == 'v' {
-                                        editor_target = Some(EditorTarget::Transcript(lines));
+                                        drop(terminal_events);
+                                        state
+                                            .runtime
+                                            .leave_alternate_screen(&mut terminal_guard)?;
+                                        terminal_guard.suspend()?;
+                                        let edited = terminal::edit_transcript(&lines).await;
+                                        terminal_guard.resume()?;
+                                        reset_primary_paint(&mut state, &mut renderer);
+                                        state.runtime.enter_alternate_screen(
+                                            &mut terminal_guard,
+                                            &mut renderer,
+                                        )?;
+                                        terminal_events = EventStream::new();
+                                        if let Err(error) = edited {
+                                            view.close_transcript();
+                                            state.notify(NotifyKind::Warning, error.to_string());
+                                        }
+                                        needs_render = true;
                                     } else {
                                         state
                                             .runtime
@@ -679,31 +692,6 @@ async fn run(
                                 }
                                 _ => {}
                             }
-                        }
-                        if let Some(target) = editor_target {
-                            drop(terminal_events);
-                            state.runtime.leave_alternate_screen(&mut terminal_guard)?;
-                            terminal_guard.suspend()?;
-                            let edited = match &target {
-                                EditorTarget::File(path) => terminal::edit_file(path).await,
-                                EditorTarget::Transcript(lines) => {
-                                    terminal::edit_transcript(lines).await
-                                }
-                            };
-                            terminal_guard.resume()?;
-                            reset_primary_paint(&mut state, &mut renderer);
-                            state
-                                .runtime
-                                .enter_alternate_screen(&mut terminal_guard, &mut renderer)?;
-                            terminal_events = EventStream::new();
-                            if let Err(error) = edited {
-                                if matches!(target, EditorTarget::Transcript(_)) {
-                                    view.close_transcript();
-                                }
-                                state.notify(NotifyKind::Warning, error.to_string());
-                            }
-                            needs_render = true;
-                            break 'input;
                         }
                         if transcript {
                             break 'input;

@@ -27,10 +27,10 @@ enum ScrollPosition {
 
 /// Display-block metadata at a text hit in the viewport.
 #[derive(Debug, PartialEq, Eq)]
-pub struct TranscriptHit {
+pub struct TranscriptHit<'a> {
     pub block_id: u64,
     pub expanded: Option<bool>,
-    pub in_title_input: bool,
+    pub input_link: Option<&'a str>,
 }
 
 /// Interaction with a window of retained display rows, independent of conversation policy.
@@ -128,12 +128,12 @@ impl TranscriptViewport {
         lines
     }
 
-    pub fn hit_block(
+    pub fn hit_block<'a>(
         &self,
-        layout: &TranscriptTail,
+        layout: &'a TranscriptTail,
         row: u16,
         column: u16,
-    ) -> Option<TranscriptHit> {
+    ) -> Option<TranscriptHit<'a>> {
         let row = self.logical_row(layout, row)?;
         let (block_id, rows, expanded, title_rows) = layout.retained_block_before(row)?;
         if !rows.contains(&row) {
@@ -143,8 +143,11 @@ impl TranscriptViewport {
         Some(TranscriptHit {
             block_id,
             expanded,
-            in_title_input: row - rows.start < title_rows
-                && line.hits_input_region(usize::from(column)),
+            input_link: if row - rows.start < title_rows {
+                line.link_at_column(usize::from(column))
+            } else {
+                None
+            },
         })
     }
 

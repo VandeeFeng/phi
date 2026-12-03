@@ -179,41 +179,33 @@ fn tool_invocation_input(name: &str, value: &serde_json::Value) -> Option<String
     value.get(field)?.as_str().map(str::to_string)
 }
 
-// Mark the exact path to support a shared UI action for path clicks later.
-// A simpler option is to make the entire bracketed `[...]` tool input clickable.
 pub(super) fn tool_path_range(
     name: &str,
     args: &str,
     input: Option<&str>,
-) -> Option<std::ops::Range<usize>> {
-    if !matches!(name, "Read" | "read" | "Write" | "Edit" | "Grep" | "Glob") {
-        return None;
-    }
+) -> Option<(std::ops::Range<usize>, String)> {
     let input = input?.strip_prefix('[')?.strip_suffix(']')?;
-    if matches!(name, "Grep" | "Glob") {
-        return if input == args {
-            json_path_range(input)
-        } else {
-            None
-        };
-    }
-    let args: serde_json::Value = serde_json::from_str(args).ok()?;
-    let path = args.get("path")?.as_str()?;
-    if path.trim().is_empty() {
-        return None;
-    }
-    for path in [phi_tui::compact_path(path), path.to_owned()] {
-        let path = phi_tui::abbreviate_home_paths(&path);
-        if input == path
-            || matches!(name, "Read" | "read") && input == format_read_input(&path, &args)
-        {
-            return Some(1..1 + path.len());
+    let (range, path) = match name {
+        "Grep" | "Glob" if input == args => json_path_range(input)?,
+        "Read" | "read" | "Write" | "Edit" => {
+            let args: serde_json::Value = serde_json::from_str(args).ok()?;
+            let raw_path = args.get("path")?.as_str()?;
+            let label = [phi_tui::compact_path(raw_path).as_str(), raw_path]
+                .into_iter()
+                .map(phi_tui::abbreviate_home_paths)
+                .find(|path| {
+                    input == path
+                        || matches!(name, "Read" | "read")
+                            && input == format_read_input(path, &args)
+                })?;
+            (1..1 + label.len(), raw_path.to_owned())
         }
-    }
-    None
+        _ => return None,
+    };
+    (!path.trim().is_empty() && !path.chars().any(char::is_control)).then_some((range, path))
 }
 
-fn json_path_range(input: &str) -> Option<std::ops::Range<usize>> {
+fn json_path_range(input: &str) -> Option<(std::ops::Range<usize>, String)> {
     #[derive(serde::Deserialize)]
     struct PathArgs<'input> {
         #[serde(borrow)]
@@ -224,13 +216,10 @@ fn json_path_range(input: &str) -> Option<std::ops::Range<usize>> {
         .ok()?
         .path?
         .get();
-    if serde_json::from_str::<String>(raw).ok()?.trim().is_empty() {
-        return None;
-    }
-    let path = raw.strip_prefix('"')?.strip_suffix('"')?;
+    let label = raw.strip_prefix('"')?.strip_suffix('"')?;
     // The borrowed slice preserves the JSON spelling, including escapes.
-    let start = path.as_ptr().addr() - input.as_ptr().addr() + 1;
-    Some(start..start + path.len())
+    let start = label.as_ptr().addr() - input.as_ptr().addr() + 1;
+    Some((start..start + label.len(), serde_json::from_str(raw).ok()?))
 }
 
 fn tool_path(value: &serde_json::Value) -> Option<String> {

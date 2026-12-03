@@ -17,7 +17,6 @@ pub struct StyledSegment {
     reversed: bool,
     // URI preserves non-web targets such as mailto: and file:.
     link_uri: Option<String>,
-    hit_region: bool,
 }
 
 impl StyledSegment {
@@ -32,7 +31,6 @@ impl StyledSegment {
             strikethrough: false,
             reversed: false,
             link_uri: None,
-            hit_region: false,
         }
     }
 
@@ -120,11 +118,6 @@ impl StyledSegment {
         self.strikethrough
     }
 
-    pub(crate) fn mark_hit_region(mut self) -> Self {
-        self.hit_region = true;
-        self
-    }
-
     pub(crate) fn with_link_uri(mut self, link_uri: Option<String>) -> Self {
         self.link_uri = link_uri;
         self
@@ -195,17 +188,17 @@ impl StyledLine {
         }
     }
 
-    /// Whether the display cell belongs to a marked input region.
-    pub fn hits_input_region(&self, column: usize) -> bool {
+    /// Link destination at a terminal display column, if any.
+    pub(crate) fn link_at_column(&self, column: usize) -> Option<&str> {
         let mut start = 0;
         for segment in &self.segments {
             let end = start + display_width(segment.text());
             if (start..end).contains(&column) {
-                return segment.hit_region;
+                return segment.link_uri();
             }
             start = end;
         }
-        false
+        None
     }
 
     pub fn bold(mut self) -> Self {
@@ -350,8 +343,7 @@ mod tests {
             StyledSegment::new("a中e\u{301}", ThemeColor::Accent)
                 .with_bold(true)
                 .with_background(Some(ThemeColor::MdCodeBlock))
-                .with_link_uri(Some(uri.into()))
-                .mark_hit_region(),
+                .with_link_uri(Some(uri.into())),
             StyledSegment::new("!   ", ThemeColor::Dim),
         ]);
         line.reverse_columns(2..10);
@@ -372,7 +364,7 @@ mod tests {
         assert_eq!(line.segments[1].background(), Some(ThemeColor::MdCodeBlock));
         assert_eq!(line.segments[1].link_uri(), Some(uri));
         assert!(line.segments[1].is_bold());
-        assert!(line.hits_input_region(2));
+        assert_eq!(line.link_at_column(2), Some(uri));
     }
 
     #[test]

@@ -13,8 +13,9 @@ fn transcript_viewer_resets_mouse_folding_without_changing_chat() {
 }
 
 #[test]
-fn transcript_viewer_click_opens_the_original_file() {
+fn fullscreen_click_opens_file_with_or_without_osc8() {
     run_transcript_viewer("file");
+    run_transcript_viewer("file-no-osc");
 }
 
 #[test]
@@ -109,6 +110,9 @@ fn run_transcript_viewer(scenario: &str) {
 const TERMINAL_VIEWER: &str = r#"
 import fcntl, http.server, json, os, pathlib, pty, re, select, shlex, signal, struct, sys, termios, threading, time
 scenario = sys.argv[2]
+file_osc8 = scenario != 'file-no-osc'
+if not file_osc8:
+    scenario = 'file'
 entered_provider = threading.Event()
 release_provider = threading.Event()
 entered_child = threading.Event()
@@ -175,7 +179,7 @@ apis = {'openai': 'openai-responses', 'anthropic': 'anthropic-messages', 'google
 models = {'providers': {name: {'api': api, 'baseUrl': f'http://127.0.0.1:{server.server_port}/v1',
                                'models': {model: {'contextWindow': 128000} for model in ('test', 'child')}} for name, api in apis.items()}}
 (pathlib.Path(os.environ['PHI_CONFIG_DIR']) / 'models.json').write_text(json.dumps(models))
-if scenario in ('visual', 'editor', 'file'):
+if scenario in ('visual', 'editor'):
     # A path with a space and a command argument exercise shell-style editor settings.
     editor = pathlib.Path('editor fixture.py').resolve()
     editor.write_text("""import pathlib, sys, termios
@@ -189,6 +193,16 @@ print('viewer-editor-ran', flush=True)
     command = shlex.join([sys.executable, str(editor), '--fixture'])
     os.environ['VISUAL'] = command if scenario == 'visual' else ''
     os.environ['EDITOR'] = 'false' if scenario == 'visual' else command
+elif scenario == 'file':
+    opener_dir = pathlib.Path('openers').resolve()
+    opener_dir.mkdir()
+    for name in ('xdg-open', 'open'):
+        opener = opener_dir / name
+        opener.write_text('#!/bin/sh\nprintf "%s\n" "$1" > opened-uri.tmp\nmv opened-uri.tmp opened-uri.txt\n')
+        opener.chmod(0o755)
+    os.environ['PATH'] = str(opener_dir) + os.pathsep + os.environ['PATH']
+    os.environ['PHI_HYPERLINKS'] = '1' if file_osc8 else '0'
+    os.environ['VISUAL'] = os.environ['EDITOR'] = 'false'
 
 pid, terminal = pty.fork()
 if pid == 0:
@@ -206,6 +220,7 @@ capture_drag, release_drag = b'\x1b[?1002h', b'\x1b[?1002l'
 transcript_bar = b'j/k scroll'
 ctrl_o = b'\x0f'
 csi = re.compile(rb'\x1b\[[0-?]*[ -/]*[@-~]')
+osc8 = re.compile(rb'\x1b\]8;;[^\x1b]*\x1b\\')
 row_start = re.compile(rb'\x1b\[(\d+);(\d+)H')
 screen_switch = re.compile(rb'\x1b\[\?1049[hl]')
 
@@ -245,7 +260,7 @@ def viewport_rows():
             rows.clear()
         parts = row_start.split(paint)
         for row, col, body in zip(parts[1::3], parts[2::3], parts[3::3]):
-            text = csi.sub(b'', body).rstrip()
+            text = csi.sub(b'', osc8.sub(b'', body)).rstrip()
             if col == b'1' and (text or b'\x1b[2K' in body or b'\x1b[0m' in body):
                 rows[int(row)] = text
     return rows
@@ -442,19 +457,22 @@ try:
             release_provider.set()
             wait_view(lambda rows: contains(rows, b'viewer-parent-output'), offset)
             chat = update(b'viewer-draft', lambda rows: contains(rows, b'viewer-draft'))
+            uri = pathlib.Path('viewer file.txt').resolve().as_uri()
+            link = b'\x1b]8;;' + uri.encode() + b'\x1b\\viewer file.txt\x1b]8;;\x1b\\'
+            opened = pathlib.Path('opened-uri.txt')
             for view in ('chat', 'transcript'):
+                paint_start = len(output) if view == 'transcript' else 0
                 before = chat if view == 'chat' else open_transcript()
+                assert (link in output[paint_start:]) == file_osc8
                 row = next(row for row, line in before.items() if b'viewer file.txt' in line)
                 column = len(before[row].decode().split('viewer file.txt')[0]) + 1
                 offset = len(output)
                 send(b'\x1b[<0;%d;%dM\x1b[<0;%d;%dm' % (column, row, column, row))
-                chrome = b'viewer-draft' if view == 'chat' else transcript_bar
-                edited = wait_for(lambda data: enter_alt in data and end in data.split(enter_alt, 1)[1]
-                                  and viewport_rows().get(row) == before[row]
-                                  and contains(viewport_rows(), chrome), offset)
-                assert screen_switch.findall(edited) == [leave_alt, enter_alt], edited
-                assert pathlib.Path('editor-path.txt').read_text() == str(pathlib.Path('viewer file.txt').resolve())
-                assert pathlib.Path('editor-capture.txt').read_bytes() == b'original file content'
+                wait_for(lambda _: opened.exists(), offset)
+                assert opened.read_text().strip() == uri
+                opened.unlink()
+                assert viewport_rows().get(row) == before[row]
+                assert not screen_switch.search(output[offset:])
             close_transcript(b'q')
         elif scenario == 'mouse':
             offset = len(output)

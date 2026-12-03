@@ -1,8 +1,8 @@
 use std::ops::Deref;
 
 use crate::{
-    BlockBody, BlockExpansion, BlockRole, BlockStatus, StyledLine, StyledSegment, TranscriptBlock,
-    TranscriptBlockView,
+    BlockBody, BlockExpansion, BlockRole, BlockStatus, InputLink, StyledLine, StyledSegment,
+    TranscriptBlock, TranscriptBlockView,
 };
 
 /// A display block whose mutations maintain layout and source invalidation.
@@ -61,16 +61,12 @@ impl TrackedBlock {
     }
 
     pub fn set_input(&mut self, input: Option<String>) {
-        self.set_input_region(input, None);
+        self.set_linked_input(input, None);
     }
 
-    pub fn set_input_region(
-        &mut self,
-        input: Option<String>,
-        region: Option<std::ops::Range<usize>>,
-    ) {
+    pub fn set_linked_input(&mut self, input: Option<String>, link: Option<InputLink>) {
         self.block.input = input;
-        self.block.input_region = region;
+        self.block.input_link = link;
         self.invalidate_layout();
     }
 

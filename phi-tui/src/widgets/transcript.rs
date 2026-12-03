@@ -52,13 +52,19 @@ impl TranscriptGroup {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputLink {
+    /// Byte range of the link label in the tool input.
+    pub range: Range<usize>,
+    pub uri: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct TranscriptBlock {
     pub title: String,
     pub title_suffix: Vec<StyledSegment>,
     pub input: Option<String>,
-    /// Byte range in `input` that has independent mouse behavior.
-    pub input_region: Option<Range<usize>>,
+    pub input_link: Option<InputLink>,
     pub body: BlockBody,
     pub output_notice: Option<String>,
     pub footer: Option<StyledLine>,
@@ -74,7 +80,7 @@ impl TranscriptBlock {
             title: String::new(),
             title_suffix: Vec::new(),
             input: None,
-            input_region: None,
+            input_link: None,
             body,
             output_notice: None,
             footer: None,
@@ -318,7 +324,7 @@ fn styled_block(text: &str) -> TranscriptBlock {
         title: String::new(),
         title_suffix: Vec::new(),
         input: None,
-        input_region: None,
+        input_link: None,
         body: BlockBody::Styled(vec![StyledLine::new(text, crate::ThemeColor::Default)]),
         output_notice: None,
         footer: None,

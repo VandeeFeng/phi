@@ -237,10 +237,8 @@ impl FullscreenView {
         let Some(hit) = view.viewport.hit_block(&self.layout, row, column) else {
             return BlockClick::Ignored;
         };
-        if hit.in_title_input {
-            return conversation
-                .file_tool_path(hit.block_id)
-                .map_or(BlockClick::Ignored, BlockClick::OpenFile);
+        if let Some(uri) = hit.input_link {
+            return BlockClick::OpenFile(uri.to_owned());
         }
         let Some(expanded) = hit.expanded else {
             return BlockClick::Ignored;
@@ -615,108 +613,89 @@ mod tests {
     }
 
     #[test]
-    fn file_tool_click_opens_path_and_folds_elsewhere() {
-        let mut conversation = ConversationView::default();
-        for (tool, path) in [("Write", "new file.txt"), ("Edit", "existing.txt")] {
-            let id = conversation
-                .project_tool_block(tool, serde_json::json!({ "path": path }).to_string());
-            conversation.project_tool_result(id, &format!("result for {path}"), false, None);
-        }
-        let mut view = FullscreenView::default();
-        for _ in 0..2 {
-            let before = frame(&mut view, &conversation, 20);
-            for path in ["new file.txt", "existing.txt"] {
+    fn only_tool_title_paths_open_links() {
+        let read_path = "中文 files/renderer.rs:9-10";
+        let cases: [(_, _, &[_], &[_]); 5] = [
+            (
+                "Write",
+                "new file.txt",
+                &["new file.txt"],
+                &["Write", "result for"],
+            ),
+            (
+                "Edit",
+                "existing.txt",
+                &["existing.txt"],
+                &["Edit", "result for"],
+            ),
+            (
+                "Read",
+                read_path,
+                &["中文", " files", ":9-10"],
+                &["Read", ":209-239"],
+            ),
+            ("Grep", "中文", &["中文"], &["中文"]),
+            ("Glob", "中文", &["中文"], &["中文"]),
+        ];
+        let working_dir = std::env::current_dir().unwrap().join("tool workspace");
+        for (name, path, link_labels, fold_labels) in cases {
+            let mut conversation = ConversationView {
+                working_dir: working_dir.clone(),
+                ..ConversationView::default()
+            };
+            let args = match name {
+                "Read" => serde_json::json!({"path": path, "offset": 209, "limit": 31}).to_string(),
+                "Grep" | "Glob" => {
+                    // Keep the duplicate pattern text before the link label.
+                    let label = serde_json::Value::from(path);
+                    format!(r#"{{"pattern":{label},"path":{label}}}"#)
+                }
+                _ => serde_json::json!({"path": path}).to_string(),
+            };
+            let id = conversation.project_tool_block(name, args);
+            let output = format!("result for {path}");
+            conversation.project_tool_result(id, &output, false, None);
+            let expected = BlockClick::OpenFile(
+                url::Url::from_file_path(working_dir.join(path))
+                    .unwrap()
+                    .to_string(),
+            );
+            let mut view = FullscreenView::default();
+            for _ in 0..2 {
+                let before = frame(&mut view, &conversation, 20);
                 let row = before
                     .iter()
-                    .position(|line| line.text.contains(path))
+                    .position(|line| line.text.contains(name))
                     .unwrap();
-                let line = &before[row].text;
-                let col = |text: &str| {
-                    phi_tui::text::display_width(&line[..line.find(text).unwrap()]) as u16
-                };
-                assert_eq!(
-                    view.click_block(row as u16, 4, &conversation),
-                    BlockClick::Folded
-                );
-                assert_eq!(
-                    view.click_block(row as u16, col(path), &conversation),
-                    BlockClick::OpenFile(path.to_owned())
-                );
+                let title = &before[row].text;
+                for &label in link_labels {
+                    let offset = title.rfind(label).unwrap();
+                    let column = phi_tui::text::display_width(&title[..offset]) as u16;
+                    assert_eq!(
+                        view.click_block(row as u16, column, &conversation),
+                        expected,
+                        "{name}: {label}"
+                    );
+                }
+                assert_eq!(frame(&mut view, &conversation, 20), before);
+                for &label in fold_labels {
+                    let lines = frame(&mut view, &conversation, 20);
+                    let (row, line, offset) = lines
+                        .iter()
+                        .enumerate()
+                        .find_map(|(row, line)| {
+                            line.text.find(label).map(|offset| (row, line, offset))
+                        })
+                        .unwrap();
+                    let column = phi_tui::text::display_width(&line.text[..offset]) as u16;
+                    assert_eq!(
+                        view.click_block(row as u16, column, &conversation),
+                        BlockClick::Folded,
+                        "{name}: {label}"
+                    );
+                }
+                view.toggle_transcript();
             }
-            let after = frame(&mut view, &conversation, 20);
-            for path in ["new file.txt", "existing.txt"] {
-                let row = after
-                    .iter()
-                    .position(|line| line.text.contains(&format!("result for {path}")))
-                    .unwrap();
-                assert_eq!(
-                    view.click_block(row as u16, 5, &conversation),
-                    BlockClick::Folded
-                );
-            }
-            view.toggle_transcript();
-        }
-    }
-
-    #[test]
-    fn read_path_does_not_fold_but_title_and_range_do() {
-        let mut conversation = ConversationView::default();
-        let path = "中文 files/renderer.rs:9-10";
-        let id = conversation.project_tool_block(
-            "Read",
-            serde_json::json!({"path": path, "offset": 209, "limit": 31}).to_string(),
-        );
-        conversation.project_tool_result(id, "result\n".repeat(10).as_str(), false, None);
-        let mut view = FullscreenView::default();
-        for fold_target in ["Read", ":209-239"] {
-            let lines = frame(&mut view, &conversation, 20);
-            let (row, line) = lines
-                .iter()
-                .enumerate()
-                .find(|(_, line)| line.text.contains(path))
-                .unwrap();
-            let col = |text: &str| {
-                phi_tui::text::display_width(&line.text[..line.text.find(text).unwrap()]) as u16
-            };
-            for part in ["中文", " files", ":9-10"] {
-                assert_eq!(
-                    view.click_block(row as u16, col(part), &conversation),
-                    BlockClick::Ignored
-                );
-            }
-            assert_eq!(
-                view.click_block(row as u16, col(fold_target), &conversation),
-                BlockClick::Folded
-            );
-            view.toggle_transcript();
-        }
-    }
-
-    #[test]
-    fn search_path_does_not_fold_but_pattern_does() {
-        for name in ["Grep", "Glob"] {
-            let mut conversation = ConversationView::default();
-            let id = conversation.project_tool_block(name, r#"{"pattern":"中文","path":"中文"}"#);
-            conversation.project_tool_result(id, "result\n".repeat(10).as_str(), false, None);
-            let mut view = FullscreenView::default();
-            view.toggle_transcript();
-            let lines = frame(&mut view, &conversation, 20);
-            let (row, line) = lines
-                .iter()
-                .enumerate()
-                .find(|(_, line)| line.text.contains(name))
-                .unwrap();
-            let column = |offset| phi_tui::text::display_width(&line.text[..offset]) as u16;
-            let path = column(line.text.rfind("中文").unwrap());
-            let pattern = column(line.text.find("中文").unwrap());
-            assert_eq!(
-                view.click_block(row as u16, path, &conversation),
-                BlockClick::Ignored
-            );
-            assert_eq!(
-                view.click_block(row as u16, pattern, &conversation),
-                BlockClick::Folded
-            );
         }
     }
 

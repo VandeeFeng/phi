@@ -202,6 +202,7 @@ pub(super) enum RenderTarget<'a> {
 }
 
 impl RenderTarget<'_> {
+    #[cfg(test)]
     pub(super) fn session(&self) -> &Session {
         match self {
             Self::Main { session, .. } | Self::Subagent { session, .. } => session,

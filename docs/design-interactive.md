@@ -339,11 +339,12 @@ Fullscreen captures the mouse; classic leaves selection to the terminal. Fullscr
 | Target | Left click |
 | --- | --- |
 | Title text outside a file path, or output text | Toggle disclosure if the block is collapsible, including `Write` and `Edit`. |
-| Recognized file path in a `Write` or `Edit` title | Open the original file in the configured editor; resolve relative paths against the displayed Session's working directory. |
-| Recognized path in a `Read`, `Grep`, or `Glob` title | No action. In `Read [file.rs:209-239]`, the range `:209-239` is outside the path and can toggle disclosure. |
+| Recognized path in a `Read`, `Write`, `Edit`, `Grep`, or `Glob` title | Open the same `file://` URL with the system handler, without folding. In `Read [file.rs:209-239]`, the range `:209-239` is outside the link and can toggle disclosure. |
 | Padding or block separator | No action. |
 
-A click requires a left press and release in the same terminal cell without an intervening drag. A drag never folds a block or opens an editor, even if it returns to the press cell. Permission and MCP prompts retain input precedence.
+Only recognized local paths in tool titles become file links; paths printed in tool results are not automatically linked. Relative paths resolve against the displayed Session's working directory. When OSC 8 is enabled, the terminal can open the link using its own gesture. If fullscreen receives the click instead, the application opens the same URL without suspending terminal input, even if OSC 8 is disabled. This does not use the editor configured for `v`.
+
+An application click requires an unmodified left press and release in the same terminal cell without an intervening drag. A drag never folds a block or opens a link, even if it returns to the press cell. Permission and MCP prompts retain input precedence.
 
 Dragging from visible text, including a file path, highlights the selected graphemes across visible rows using ANSI reverse video, not the terminal's native selection colors. Releasing preserves a nonempty selection without copying it. A new press, scroll movement, jump to either end, layout refresh, resize, focus loss, or switch between chat and the viewer clears it. Selection does not change disclosure or conversation content. For native selection and copying, use the terminal's mouse override (often Shift+drag).
 
@@ -441,7 +442,7 @@ Public scoped events route started/finished tools by call ID, not latest block. 
 
 Interactive derives default titles and input summaries from tool names and arguments, using the same rules for live calls, history and child views. Unknown tools use the original invocation. A resolved live `ToolDisplay` from the start event or snapshot replaces the default without filling omitted input or suffix fields. The original tool name identifies a call with no supplied title. Historical display does not need an Agent runtime or execute extension callbacks. The Transcript stores invocation and result facts, not display rules.
 
-Interactive wraps nonempty input in square brackets and preserves its delimiters. `phi-tui` handles layout and styling. Read headers show the requested range; results carry the actual range. Display result prefixes appear on success.
+Interactive wraps nonempty input in square brackets and preserves its delimiters. `phi-tui` handles layout and styling. Read headers show the requested range; results carry the actual range. Grep and Glob display the original argument JSON and link only the value of a valid top-level `path`. Display result prefixes appear on success.
 
 Bash invocation summaries show the requested timeout. A successful background handoff receipt identifies the effective mode in live and replayed views. Collapsed Bash results show up to five final wrapped rows. Interactive uses the SDK to omit the trailing truncation notice from successful display copies. The full result text, including the exit status and any truncation notice, supplies the preview for nonzero exits. A separate warning below the preview shows the retained line count, the byte limit for byte truncation, and the full-output path when available. The tool result notice reports partial-line sizes.
 

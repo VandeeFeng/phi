@@ -14,7 +14,7 @@ use crate::render::image::{
     delete_kitty_image, detect_image_protocol, encode_iterm2, encode_kitty, read_cell_pixels,
 };
 use crate::terminal::linked_replay_supported;
-use crate::{HistorySnapshot, ImageProtocol, StyledLine, StyledSegment, Theme, ThemeColor};
+use crate::{HistorySnapshot, ImageProtocol, StyledLine, Theme, ThemeColor};
 
 mod alternate;
 pub(crate) use alternate::AlternateRenderer;
@@ -75,7 +75,10 @@ fn write_line<W: Write>(
             if segment.is_reversed() {
                 queue!(stdout, SetAttribute(Attribute::Reverse))?;
             }
-            write_segment(stdout, segment)?;
+            let uri = segment
+                .link_uri()
+                .filter(|_| crate::terminal::hyperlinks_supported());
+            write_segment(stdout, segment.text(), uri)?;
         }
     }
     queue!(stdout, SetAttribute(Attribute::Reset), ResetColor)?;
@@ -91,14 +94,15 @@ fn write_line<W: Write>(
     Ok(())
 }
 
-fn write_segment<W: Write>(stdout: &mut W, segment: &StyledSegment) -> anyhow::Result<()> {
-    let Some(uri) = segment.link_uri().filter(|uri| link_uri_safe(uri)) else {
-        queue!(stdout, Print(segment.text()))?;
-        return Ok(());
-    };
-    write!(stdout, "{OSC8_OPEN_PREFIX}{uri}\x1b\\")?;
-    queue!(stdout, Print(segment.text()))?;
-    write!(stdout, "{OSC8_CLOSE}")?;
+fn write_segment<W: Write>(stdout: &mut W, text: &str, uri: Option<&str>) -> anyhow::Result<()> {
+    let uri = uri.filter(|uri| link_uri_safe(uri));
+    if let Some(uri) = uri {
+        write!(stdout, "{OSC8_OPEN_PREFIX}{uri}\x1b\\")?;
+    }
+    queue!(stdout, Print(text))?;
+    if uri.is_some() {
+        write!(stdout, "{OSC8_CLOSE}")?;
+    }
     Ok(())
 }
 

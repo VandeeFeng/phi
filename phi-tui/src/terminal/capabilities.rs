@@ -15,7 +15,7 @@ pub(crate) fn linked_replay_supported() -> bool {
         // Ghostty 1.3.1 (GTK) duplicated row fragments during region replay.
         // Removing only OSC 8 from the captured output prevented the corruption.
         let environment = TerminalEnvironment::from_process();
-        environment.is_tmux() || !environment.is_ghostty()
+        environment.is_tmux() || !environment.is_ghostty() || !hyperlinks_supported()
     })
 }
 

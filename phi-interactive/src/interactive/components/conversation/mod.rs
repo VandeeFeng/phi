@@ -165,6 +165,7 @@ impl Eq for ConversationSource {}
 
 pub(in crate::interactive) struct ConversationView {
     source: ConversationSource,
+    working_dir: std::path::PathBuf,
     thinking: ThinkingBlocks,
     pub(in crate::interactive) blocks: Vec<UiBlock>,
     pub(in crate::interactive) retired_history_blocks: usize,
@@ -196,6 +197,7 @@ impl Default for ConversationView {
     fn default() -> Self {
         Self {
             source: ConversationSource(std::sync::Arc::new(())),
+            working_dir: std::path::PathBuf::new(),
             thinking: ThinkingBlocks::default(),
             blocks: Vec::new(),
             retired_history_blocks: 0,
@@ -710,6 +712,7 @@ impl ConversationView {
     }
 
     pub(in crate::interactive) fn project_history(&mut self, session: &Session) {
+        self.working_dir = std::path::PathBuf::from(session.working_dir.as_str());
         let mut calls = HashMap::new();
         for entry in session.current_branch() {
             match &entry.kind {

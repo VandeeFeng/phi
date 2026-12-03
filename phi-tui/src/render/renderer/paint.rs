@@ -902,12 +902,13 @@ mod paint_tests {
 
     #[test]
     fn linked_segment_uses_complete_osc8_destination() {
-        let segment = StyledSegment::new("wrapped label", ThemeColor::Default)
-            .with_underline(true)
-            .with_link_uri(Some("https://example.com/full/destination".to_string()));
         let mut output = Vec::new();
-
-        write_segment(&mut output, &segment).unwrap();
+        write_segment(
+            &mut output,
+            "wrapped label",
+            Some("https://example.com/full/destination"),
+        )
+        .unwrap();
 
         assert_eq!(
             String::from_utf8(output).unwrap(),
