@@ -693,6 +693,34 @@ mod tests {
     }
 
     #[test]
+    fn search_path_does_not_fold_but_pattern_does() {
+        for name in ["Grep", "Glob"] {
+            let mut conversation = ConversationView::default();
+            let id = conversation.project_tool_block(name, r#"{"pattern":"中文","path":"中文"}"#);
+            conversation.project_tool_result(id, "result\n".repeat(10).as_str(), false, None);
+            let mut view = FullscreenView::default();
+            view.toggle_transcript();
+            let lines = frame(&mut view, &conversation, 20);
+            let (row, line) = lines
+                .iter()
+                .enumerate()
+                .find(|(_, line)| line.text.contains(name))
+                .unwrap();
+            let column = |offset| phi_tui::text::display_width(&line.text[..offset]) as u16;
+            let path = column(line.text.rfind("中文").unwrap());
+            let pattern = column(line.text.find("中文").unwrap());
+            assert_eq!(
+                view.click_block(row as u16, path, &conversation),
+                BlockClick::Ignored
+            );
+            assert_eq!(
+                view.click_block(row as u16, pattern, &conversation),
+                BlockClick::Folded
+            );
+        }
+    }
+
+    #[test]
     fn click_pins_tail_viewport_across_expansion_and_new_output() {
         let mut conversation = conversation_with_output();
         let prompt = conversation.push_text_block(

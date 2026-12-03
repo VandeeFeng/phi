@@ -1904,6 +1904,33 @@ mod tests {
             BlockBody::Output(text) if text == "child result"));
     }
 
+    #[test]
+    fn search_headers_preserve_raw_json() {
+        for (name, args, path) in [
+            (
+                "Grep",
+                r#"{"pattern": "SettingsManager|Config", "path": "src\u002frender"}"#,
+                Some(r"src\u002frender"),
+            ),
+            (
+                "Glob",
+                r#"{"pattern": "**/*.rs", "path": "phi-interactive/src", "limit": 20}"#,
+                Some("phi-interactive/src"),
+            ),
+            ("Glob", r#"{"pattern": "**/*.rs"}"#, None),
+            ("Grep", r#"{"pattern": "src", "path": "\u0020"}"#, None),
+        ] {
+            let mut view = ConversationView::default();
+            let id = view.project_tool_block(name, args);
+            let block = &view.block(id).unwrap().block;
+
+            assert_eq!(block.title, name);
+            let input = block.input.as_deref().unwrap();
+            assert_eq!(input, format!("[{args}]"));
+            assert_eq!(block.input_region.clone().map(|range| &input[range]), path);
+        }
+    }
+
     fn live_run_state() -> ConversationView {
         let mut state = ConversationView::default();
         state.start_live_run();

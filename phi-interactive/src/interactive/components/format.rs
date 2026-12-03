@@ -83,7 +83,7 @@ pub(in crate::interactive) fn format_default_tool_display(
     args: &str,
 ) -> anyhow::Result<Option<ToolDisplay>> {
     Ok(match name {
-        "Bash" | "bash" | "Read" | "read" | "Codemode" | "Write" | "Edit" | "Grep" | "Glob" => {
+        "Bash" | "bash" | "Read" | "read" | "Codemode" | "Write" | "Edit" => {
             Some(format_tool_display(name, args))
         }
         _ => {
@@ -114,7 +114,7 @@ pub(super) fn format_tool_input(name: &str, input: &str) -> String {
         return String::new();
     }
     let wrapped = format!("[{input}]");
-    if name == "Codemode" {
+    if matches!(name, "Codemode" | "Grep" | "Glob") {
         wrapped
     } else {
         phi_tui::abbreviate_home_paths(&wrapped)
@@ -179,6 +179,8 @@ fn tool_invocation_input(name: &str, value: &serde_json::Value) -> Option<String
     value.get(field)?.as_str().map(str::to_string)
 }
 
+// Mark the exact path to support a shared UI action for path clicks later.
+// A simpler option is to make the entire bracketed `[...]` tool input clickable.
 pub(super) fn tool_path_range(
     name: &str,
     args: &str,
@@ -188,6 +190,13 @@ pub(super) fn tool_path_range(
         return None;
     }
     let input = input?.strip_prefix('[')?.strip_suffix(']')?;
+    if matches!(name, "Grep" | "Glob") {
+        return if input == args {
+            json_path_range(input)
+        } else {
+            None
+        };
+    }
     let args: serde_json::Value = serde_json::from_str(args).ok()?;
     let path = args.get("path")?.as_str()?;
     if path.trim().is_empty() {
@@ -202,6 +211,26 @@ pub(super) fn tool_path_range(
         }
     }
     None
+}
+
+fn json_path_range(input: &str) -> Option<std::ops::Range<usize>> {
+    #[derive(serde::Deserialize)]
+    struct PathArgs<'input> {
+        #[serde(borrow)]
+        path: Option<&'input serde_json::value::RawValue>,
+    }
+
+    let raw = serde_json::from_str::<PathArgs<'_>>(input)
+        .ok()?
+        .path?
+        .get();
+    if serde_json::from_str::<String>(raw).ok()?.trim().is_empty() {
+        return None;
+    }
+    let path = raw.strip_prefix('"')?.strip_suffix('"')?;
+    // The borrowed slice preserves the JSON spelling, including escapes.
+    let start = path.as_ptr().addr() - input.as_ptr().addr() + 1;
+    Some(start..start + path.len())
 }
 
 fn tool_path(value: &serde_json::Value) -> Option<String> {
