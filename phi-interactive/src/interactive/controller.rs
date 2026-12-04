@@ -7,7 +7,9 @@ use super::commands;
 use super::components::format::text_from_user_blocks;
 use super::components::panel::mcp;
 use super::components::picker::{model, session, switch};
-use super::state::{UiState, state_from_session};
+use super::state::UiState;
+#[cfg(test)]
+use super::state::state_from_session;
 use super::{materialize_transcript_snapshot, release_transcript_snapshot};
 use crate::commands::{BuiltinCommand, CommandInvocation, ModelCommand, TuiCommand};
 
@@ -597,14 +599,11 @@ impl InteractiveController<'_> {
         if let Err(error) = &tool_names {
             warnings.push(format!("failed to load MCP tool titles: {error}"));
         }
-        let keymap = std::mem::take(&mut self.state.keymap);
-        *self.state = state_from_session(
-            self.state.features,
+        self.state.restore_session(
             self.session,
             self.capabilities,
             commands,
             tool_names.unwrap_or_default(),
-            keymap,
         );
         release_transcript_snapshot(self.session);
         self.models

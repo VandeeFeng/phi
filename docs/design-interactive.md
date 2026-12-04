@@ -328,7 +328,9 @@ Ctrl+V requests a background clipboard read without taking ownership of terminal
 
 ### Transcript Viewer
 
-The interactive UI starts in the mode selected by the merged `tuiMode` setting (`classic` or `fullscreen`), defaulting to classic. Fullscreen has a fixed input area and a scrollable conversation. `/tui fullscreen` and `/tui classic` change the renderer in-process; `/tui` reports the active mode. The choice does not restart the Agent or persist settings.
+The merged `tuiMode` setting selects the startup mode (`classic` by default). Fullscreen has a fixed input area and a scrollable conversation. `/tui fullscreen` and `/tui classic` switch modes in-process; `/tui` reports the active mode. Switching does not restart the Agent or persist settings.
+
+The event loop owns the active view mode; the shared `TuiRuntime` tracks the current terminal paint target. Both modes use the same runtime. A temporary return to the primary screen for native scrollback or an external editor does not change the active mode. `/new`, `/resume`, and `/rewind` rebuild the session projection and discard session-owned widgets while retaining the terminal runtime and input surface.
 
 In fullscreen, chat and Transcript Viewer share a retained layout for the selected main or child conversation, with separate scroll positions and disclosure overrides. Use the wheel in either view and Page Up/Down in chat. `app:toggleBlocks` (Ctrl+O by default) opens the viewer at the tail with no viewer-specific overrides. In the viewer, `j`/`k` scroll, `g`/`G` jump to the start or tail, and `{`/`}` jump between user prompts, [aligning each target at the top](tui/design-tui.md#clamped-and-exact-anchors) even when it is already visible on the last screen. From the tail, `{` jumps to the latest prompt. The toggle action's global binding, Esc, `q`, or Ctrl+C closes the viewer and discards its overrides; chat keeps its own position, overrides and draft. Permission and MCP prompts also close the viewer. Fullscreen overrides do not change classic disclosure.
 

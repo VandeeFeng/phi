@@ -35,7 +35,7 @@ fn transcript_viewer_opens_expanded_rows_in_visual_or_editor() {
 }
 
 #[test]
-fn runtime_mode_switch_preserves_history_and_restores_the_shell() {
+fn runtime_mode_switch_and_session_navigation_keep_terminal_in_sync() {
     run_transcript_viewer("modes");
 }
 
@@ -226,7 +226,8 @@ if pid == 0:
     fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack('HHHH', height, 100, 0, 0))
     tools = {'permission': ['--tools', 'Bash'], 'child': ['--tools', 'Agent'],
              'child-activity': ['--tools', 'Agent'], 'file': ['--tools', 'Write']}.get(scenario, ['--no-tools'])
-    os.execv(sys.argv[1], [sys.argv[1], '--local', '--no-session', '--no-context-files', *tools])
+    persistence = [] if scenario == 'modes' else ['--no-session']
+    os.execv(sys.argv[1], [sys.argv[1], '--local', '--no-context-files', *persistence, *tools])
 threading.Thread(target=server.serve_forever, daemon=True).start()
 output = b''
 begin, end = b'\x1b[?2026h', b'\x1b[?2026l'
@@ -415,8 +416,15 @@ try:
         assert screen_switch.findall(restored) == [enter_alt], restored
         update(b'/tui\r', lambda rows: contains(rows, b'TUI: fullscreen'))
         open_transcript()
-        # A reply can paint before the turn ends; Ctrl+C would cancel it instead of quitting.
+        # A reply can paint before the turn ends; /rewind requires an idle Agent.
         update(b'q', lambda rows: not contains(rows, transcript_bar) and not contains(rows, b'Cooking'))
+        update(b'/rewind\r', lambda rows: contains(rows, b'rewind conversation'))
+        update(b'\r', lambda rows: contains(rows, b'Navigated to selected point'))
+        update(b'/new\r', lambda rows: contains(rows, b'new session started')
+               and not contains(rows, b'viewer-first-prompt'))
+        update(b'/resume\r', lambda rows: contains(rows, b'enter resume'))
+        update(b'\r', lambda rows: contains(rows, b'resumed session') and contains(rows, b'viewer-first-reply'))
+        update(b'/tui\r', lambda rows: contains(rows, b'TUI: fullscreen'))
         exited = quit_ui()
         assert screen_switch.findall(exited) == [leave_alt], exited
         assert b'\x1b[2K' not in exited.split(leave_alt, 1)[1], exited

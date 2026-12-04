@@ -271,14 +271,21 @@ impl UiState {
 
 impl Default for UiState {
     fn default() -> Self {
+        let mut state = Self::new();
+        state.runtime.set_key_bindings(key_bindings());
+        state.focus_editor();
+        state
+    }
+}
+
+impl UiState {
+    fn new() -> Self {
         let mut runtime = TuiRuntime::default();
-        runtime.set_key_bindings(key_bindings());
         let input_surface = mount_input_surface(&mut runtime);
-        input_surface.activate(
-            &mut runtime,
-            super::components::input::InputSurfaceKind::Editor,
-            phi_tui::InputContext::Editor,
-        );
+        Self::with_runtime(runtime, input_surface)
+    }
+
+    fn with_runtime(runtime: TuiRuntime<UiAction>, input_surface: InputSurfaceHandle) -> Self {
         Self {
             features: super::assembly::InteractiveFeatures::default(),
             keymap: Default::default(),
@@ -317,6 +324,62 @@ impl Default for UiState {
             tasks_resume: None,
         }
     }
+
+    pub(super) fn restore_session(
+        &mut self,
+        session: &Session,
+        capabilities: &AgentCapabilities,
+        commands: Vec<SlashCommand>,
+        tool_display_names: HashMap<String, String>,
+    ) {
+        // The terminal outlives the session. Only unmount session-owned widgets.
+        let mut runtime = std::mem::take(&mut self.runtime);
+        if let Some(handle) = self.active_overlay {
+            runtime.remove_widget(handle);
+        }
+        if let Some(handle) = self.interaction {
+            runtime.remove_widget(handle);
+        }
+        if let Some(handle) = self.bash_selector {
+            runtime.remove_widget(handle);
+        }
+        *self = Self {
+            features: self.features,
+            keymap: std::mem::take(&mut self.keymap),
+            ..Self::with_runtime(runtime, self.input_surface)
+        };
+        self.install_session(session, capabilities, commands, tool_display_names);
+        self.runtime.request_immediate_render();
+    }
+
+    fn install_session(
+        &mut self,
+        session: &Session,
+        capabilities: &AgentCapabilities,
+        commands: Vec<SlashCommand>,
+        tool_display_names: HashMap<String, String>,
+    ) {
+        self.slash_commands = commands;
+        self.file_mentions =
+            MentionState::for_directory(std::path::Path::new(session.working_dir.as_str()));
+        self.conversation = ConversationView::with_resources(
+            session,
+            tool_display_names,
+            self.features.thinking_blocks,
+        );
+        self.install_capabilities(capabilities);
+        self.focus_editor();
+        self.restore_history_interaction(session);
+        self.conversation.project_history(session);
+    }
+
+    fn focus_editor(&mut self) {
+        self.input_surface.activate(
+            &mut self.runtime,
+            super::components::input::InputSurfaceKind::Editor,
+            phi_tui::InputContext::Editor,
+        );
+    }
 }
 
 pub(crate) fn state_from_session(
@@ -329,26 +392,10 @@ pub(crate) fn state_from_session(
 ) -> UiState {
     let mut state = UiState {
         features,
-        slash_commands: commands,
         keymap,
-        file_mentions: MentionState::for_directory(std::path::Path::new(
-            session.working_dir.as_str(),
-        )),
-        conversation: ConversationView::with_resources(
-            session,
-            tool_display_names,
-            features.thinking_blocks,
-        ),
-        ..UiState::default()
+        ..UiState::new()
     };
-    state.install_capabilities(capabilities);
-    state.input_surface.activate(
-        &mut state.runtime,
-        super::components::input::InputSurfaceKind::Editor,
-        phi_tui::InputContext::Editor,
-    );
-    state.restore_history_interaction(session);
-    state.conversation.project_history(session);
+    state.install_session(session, capabilities, commands, tool_display_names);
     state
 }
 
