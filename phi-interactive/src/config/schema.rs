@@ -166,6 +166,8 @@ pub struct Settings {
     /// Global TUI history budget in terminal bytes.
     #[serde(rename = "scrollback-limit")]
     pub scrollback_limit: Option<std::num::NonZeroUsize>,
+    #[serde(skip)]
+    pub(crate) activity_cache_limit: Option<usize>,
     pub max_provider_retry_delay_ms: Option<u64>,
     pub max_provider_http_retries: Option<u32>,
     #[serde(deserialize_with = "deserialize_memory")]

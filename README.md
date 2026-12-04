@@ -183,7 +183,7 @@ Enable Memory with `"memory": {"enabled": true}` and optionally configure `memor
 - `/memory-inject [prompt]` injects context on demand, even when automatic injection is disabled or already consumed. With Tape enabled, the prompt guides selection and is submitted with the context.
 - `/memory-inject` without an argument builds context without a prompt query or a fabricated task.
 
-Explicit injection appends a reminder to use `memory_search` and `tape_read` for further lookup. It uses current Memory/Tape data, not a cached payload. RPC submissions use the process Host's Memory settings and Session directory. See the [Memory/Tape design](phi-sdk/src/extension/memory/docs/tape-design.md) for configuration and selection details.
+Explicit injection appends a reminder to use `memory_search` and `tape_read` for further lookup. Each request rebuilds the payload from current Memory/Tape data; Smart selection may reuse valid historical activity records. RPC submissions use the process Host's Memory settings and Session directory. See the [Memory/Tape design](docs/memory/tape-design.md) for configuration and selection details.
 
 ### Hooks
 
@@ -339,6 +339,7 @@ See [command hooks](phi-interactive/README.md#command-hooks) for event fields, s
     "tape": {
       "enabled": false, // Also requires Memory enabled.
       "onlyGit": true, // Skip Tape outside Git repositories.
+      "activityCacheMaxEntries": 5000, // Global only, applied at startup; 0 disables caching.
       "excludeDirs": [], // Absolute directories in which Tape is disabled.
       "context": {
         "strategy": "smart", // "smart" or "recent-only".
@@ -442,4 +443,4 @@ Session file locks are temporary OS-backed ownership markers. Normal release, er
 - Architecture: [Overview](docs/design.md) · [SDK](docs/design-sdk.md) · [Interactive application](docs/design-interactive.md)
 - Agents: [AgentInstance, AgentManager, and application runtime](docs/agent/design-agent-runtime.md) · [Parallel Agents](docs/agent/design-parallel-agent.md) · [Git worktrees](docs/agent/design-worktree.md)
 - TUI: [Design](docs/tui/design-tui.md) · [Performance](docs/tui/design-tui-performance.md)
-- Memory and Tape: [Tape](phi-sdk/src/extension/memory/docs/tape-design.md) · [Unified memory graph](phi-sdk/src/extension/memory/docs/unified-memory-graph-design.md)
+- Memory and Tape: [Tape](docs/memory/tape-design.md) · [Unified memory graph](docs/memory/unified-memory-graph-design.md)

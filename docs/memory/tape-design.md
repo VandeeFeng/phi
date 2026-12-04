@@ -70,15 +70,15 @@ Memory directory. Session identity records provenance, not transaction scope.
 The shared query engine loads persisted graph topology, ranks lexical and
 explicit seeds, and performs bounded relation-filtered traversal with a hub
 cutoff. Prompt scores, current recency boosts, traversal distances, and selected
-subgraphs remain query-time data; stable anchor, memory, and smart-mode
-relations are materialized during graph reconciliation.
+subgraphs remain query-time data. Graph reconciliation materializes stable
+anchor and memory relations.
 
 ### Graph responsibilities
 
 - `memory_search(mode="tape", query=..., includeRelations=true)` discovers ranked anchors and a bounded relation subgraph. Use `tape_read` afterwards to read
   transcript evidence.
-- Smart memory selection queries persisted MemoryGraph relations and reads tape
-  entries only to derive focus ranges for already selected files.
+- Smart memory selection combines persisted graph relations with transient file
+  activity from the live Transcript and saved Sessions.
 - Anchor deletion changes canonical storage; MemoryGraph reconciles from sources.
 
 ## Core Components
@@ -88,8 +88,8 @@ relations are materialized during graph reconciliation.
 Reads entries directly from persisted Phi transcript files:
 
 ```rust
-get_session_file_paths(cwd) -> Result<Vec<PathBuf>>
-get_session_file_path(cwd, session_id) -> Result<Option<PathBuf>>
+project_session_file_paths(working_dir) -> Result<Vec<PathBuf>>
+find_session_file(working_dir, session_id) -> Result<Option<PathBuf>>
 parse_session_file(path) -> Result<Option<ParsedSessionFile>>
 ```
 
@@ -245,7 +245,7 @@ tape_read({
   lastAnchor?: boolean,              // Read after last anchor
   betweenAnchors?: { start, end },   // Between two anchors
   betweenDates?: { start, end },     // ISO date range
-  scan?: string,                     // Text scan over formatted entry JSON
+  scan?: string,                     // Case-insensitive scan over serialized Transcript entries before output formatting
   types?: ("message" | "custom" | "compaction")[],
   entryScope?: "session" | "project", // Default: project
   anchorScope?: "session" | "project", // Default: session
@@ -254,9 +254,16 @@ tape_read({
 })
 ```
 
+Project scope reads saved Sessions whose working directories resolve under the
+project/worktree root. Smart saved-Session sampling shares this discovery step.
+Files outside the root or removed during discovery are skipped. Unreadable or
+missing headers and unresolved working directories are skipped with a diagnostic
+warning (file path and reason). Use `--log-file <path>` to capture warnings in Phi.
+Malformed transcript records in discovered Sessions fail the evidence read.
+
 **Common patterns:**
 ```typescript
-// Everything since last anchor
+// Entries since the last anchor
 tape_read({ lastAnchor: true })
 
 // Context since task started
@@ -370,16 +377,16 @@ Dispatch / canonical commit
   - start or continue the agent run
 ```
 
-`MemoryHooks` uses generation-scoped lifecycle readiness, not an AgentSession precompute cache. SessionStart is blocking by default; `background_startup()` starts owned work whose completion is awaited by prompt preparation or explicit readiness. SessionEnd does not await startup readiness; end hooks run within their own timeout and the shared SessionEnd budget. Startup and optional submission synchronization are independent [Git action lists](../../../../../docs/design-sdk.md#memory-and-tape); injection Once limits neither. Eligible prompt preparation selects from the current source-validated Graph and activity evidence, without a retained startup candidate list.
+`MemoryHooks` uses generation-scoped lifecycle readiness, not an AgentSession precompute cache. SessionStart is blocking by default; `background_startup()` starts owned work whose completion is awaited by prompt preparation or explicit readiness. SessionEnd does not await startup readiness; end hooks run within their own timeout and the shared SessionEnd budget. Startup and optional submission synchronization are independent [Git action lists](../design-sdk.md#memory-and-tape); injection Once limits neither. Eligible prompt preparation selects from the current source-validated Graph and activity evidence, without a retained startup candidate list.
 
 Subagents skip automatic Memory/Tape retrieval and injection through `message-append`; they never copy the parent's injected context. Read-only Memory/Tape tools remain available in the child's working directory; Tape mutations and mixed read/write `memory_sync` are denied. The master is the primary conversation Agent, not a privileged role. Original user-authored `@agent` input follows the master's normal injection and keyword authorization; generated child tasks and Agent definitions create neither child injection nor trusted keyword evidence.
 
-Injection contributes typed `InjectedContext`, committed as context Transcript entries without another model request. Automatic and explicit injection use separate ordinary Rust handlers; only the automatic handler has `once: true`. Its lifetime follows [Hook Once](../../../../../docs/design-hook.md#once-and-registration-lifetime), not context acceptance or persisted markers. Tape keyword authorization retains separate admission accounting.
+Injection contributes typed `InjectedContext`, committed as context Transcript entries without another model request. Automatic and explicit injection use separate ordinary Rust handlers; only the automatic handler has `once: true`. Its lifetime follows [Hook Once](../design-hook.md#once-and-registration-lifetime), not context acceptance or persisted markers. Tape keyword authorization retains separate admission accounting.
 
-Only recognized transient Git fetch/clone/push failures retry, up to three total attempts. Parsing, precomputation and context building do not retry. Automatic Memory build failure may warn but its one-shot attempt remains consumed; explicit injection failure rejects input. See [SDK Memory](../../../../../docs/design-sdk.md#memory-and-tape) for the shared contract.
+Only recognized transient Git fetch/clone/push failures retry, up to three total attempts. Parsing, precomputation and context building do not retry. Automatic Memory build failure may warn but its one-shot attempt remains consumed; explicit injection failure rejects input. See [SDK Memory](../design-sdk.md#memory-and-tape) for the shared contract.
 
 - Automatic injection requires `injection: "message-append"`; omitted or `false` disables it, not Memory tools, synchronization, or keyword authorization.
-- `message-append`: the first eligible automatic handler execution consumes the [ordinary Hook one-shot allowance](../../../../../docs/design-hook.md#once-and-registration-lifetime). Empty output, error, timeout, cancellation after start or discarded/rejected preparation does not restore it.
+- `message-append`: the first eligible automatic handler execution consumes the [ordinary Hook one-shot allowance](../design-hook.md#once-and-registration-lifetime). Empty output, error, timeout, cancellation after start or discarded/rejected preparation does not restore it.
 - `/memory-inject [prompt]`: rebuilds through the same builder even when automatic injection is disabled or consumed. The automatic handler excludes these explicit requests, so manual injection does not consume its allowance. The optional transformed prompt drives selection; an omitted or blank argument provides no selection query or fabricated task. Preparation uses the owning Instance's directory and settings. Explicit injection adds a retrieval hint for `memory_search` and `tape_read`; automatic injection does not.
 - An unseen keyword-context match adds a separate `ContextSource::TapeKeywordIntro` context on that matching turn and stores the same trusted instruction in the instance-bound Memory extension runtime for exact anchor authorization. Context signatures are process-local session state: they are not persisted or reconstructed when a session is resumed.
 
@@ -394,9 +401,9 @@ Tape mode changes **which memory files are selected**, not the injection mechani
 {
   strategy: "smart",           // "smart" or "recent-only"
   fileLimit: 10,                // Max memory files
-  memoryScan: [72, 168],        // Activity scan starts at 72h and expands toward 168h when samples are sparse
+  memoryScan: [72, 168],        // Initial and maximum activity windows, in hours
   whitelist: [],                // Always include these files or directories
-  blacklist: [],                // Always exclude these files or directories; other paths still use rg/default ignore filtering
+  blacklist: [],                // Exclude these paths from automatic selection
 }
 
 // Injection adds:
@@ -429,7 +436,7 @@ Tape affects **selection**. Automatic and explicit injection share the same turn
 
 ### Tape activation rules
 
-Application `memory` and `memory.tape` settings follow the [feature-block rules](../../../../../README.md#settings-reference): empty blocks disable; options enable by default; explicit `enabled` wins. Tape also requires Memory enabled.
+Application `memory` and `memory.tape` settings follow the [feature-block rules](../../README.md#settings): empty blocks disable; options enable by default; explicit `enabled` wins. Tape also requires Memory enabled.
 
 Tape runtime is enabled only when all of these checks pass:
 - `memory.enabled` is true
@@ -488,7 +495,11 @@ Tape context includes a concise instruction that Tape is enabled and that Tape t
 - Reuses persisted anchor, memory, topic, and shared-context relations
 - Adds recent activity-only files and anchor-linked `AccessedFile` relations as transient query evidence rather than canonical graph state
 - Applies `write=30`, `edit=28`, and `read=20` event weights with 24-hour recency decay, repeat dampening, diversity bonus, and anchor-window boost
-- Starts activity scanning at `memoryScan[0]` and expands by 24 hours toward `memoryScan[1]` until at least 5 access samples are available
+- Uses the live Transcript for the current Session and skips its saved copy. For other Sessions, Smart excludes working directories across nested Git repository or worktree boundaries. Relative paths resolve against the originating Session’s working directory.
+- Validates that the configured time bounds can be represented. Samples the initial window first and stops when it has at least five file-access samples. Otherwise it expands in 24-hour steps, clipping the last step to the maximum. At the maximum, it uses the samples available. For example, `[72, 100]` tries 72, 96, and 100 hours if samples remain sparse.
+- Reads saved journals by byte-delimited lines. A complete final record is accepted without a newline. An unterminated tail with an unexpected JSON EOF or a truncated UTF-8 character in an unfinished record is ignored. Other parse and I/O errors fail sampling. Sampling does not write to the journal.
+- Reuses a file projection when its path, size and modification time match and its cached window covers the requested window. A cache miss can require reading the full journal; expanding beyond cached coverage can reread it. Projections store timestamps, access tool names and paths, and cache metadata.
+- The process-wide cache defaults to 5,000 projected records, one per eligible Transcript entry regardless of tool-call count. Global `memory.tape.activityCacheMaxEntries` sets the budget at startup; zero disables caching. Least-recently-used projections are evicted. A projection larger than the budget is not cached. The budget does not limit sampling or evidence reads.
 - Falls back to directory scan only when neither graph nor activity provides candidates, except worktrees retain their isolated no-fallback behavior
 - Does not inject concrete historical line ranges
 

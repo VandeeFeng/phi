@@ -207,6 +207,9 @@ async fn run_local(cli: cli::Cli, startup_dir: PathBuf, mode: LocalMode) -> anyh
     }
     let mut settings = settings_manager.settings();
     security::initialize_file_trust(settings.trust_remote)?;
+    if let Some(limit) = settings.activity_cache_limit {
+        phi_sdk::extension::memory::set_activity_cache_limit(limit);
+    }
     let offline = settings::offline_mode()?;
     let catalog_options = settings::model_catalog_options(offline);
     let store_path = catalog_options.store_path.clone();

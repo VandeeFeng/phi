@@ -248,7 +248,7 @@ Memory uses ordinary handlers:
 - Explicit `/memory-inject` uses a separate default-repeatable handler. The automatic handler's condition excludes explicit requests, so manual injection neither bypasses nor consumes its one-shot state. Explicit injection remains available after automatic injection and when automatic injection is disabled. Unavailable, disabled or failed explicit injection rejects preparation.
 - `delegated_child` in submission and context events lets Memory skip per-submission synchronization and automatic injection; it grants no authority.
 
-Automatic injection has no separate insertion receipt, admission accounting or Reset retry. Tape keyword authorization retains its own admission accounting, independent of injection Once. Memory owns synchronization, retrieval/precomputation and formatting; the hook subsystem does not inspect Memory types or select files. See [Memory and Tape](design-sdk.md#memory-and-tape) and [Tape injection](../phi-sdk/src/extension/memory/docs/tape-design.md#memory-context-injection).
+Automatic injection has no separate insertion receipt, admission accounting or Reset retry. Tape keyword authorization retains its own admission accounting, independent of injection Once. Memory owns synchronization, retrieval/precomputation and formatting; the hook subsystem does not inspect Memory types or select files. See [Memory and Tape](design-sdk.md#memory-and-tape) and [Tape injection](memory/tape-design.md#memory-context-injection).
 
 ## Boundary catalog
 

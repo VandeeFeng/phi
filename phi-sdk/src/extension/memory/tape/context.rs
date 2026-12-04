@@ -2,9 +2,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::extension::memory::graph::{
-    MemoryGraph, MemoryGraphEdge, MemoryGraphEdgeKind, MemoryGraphNodeKind, MemoryGraphNodeView,
-    MemoryGraphQuery, MemoryGraphSelection, MemoryPathStats, RankedMemoryGraphNode,
-    analyze_path_access, anchor_node_id, project_file_node_id,
+    ActivityEntry, MemoryGraph, MemoryGraphEdge, MemoryGraphEdgeKind, MemoryGraphNodeKind,
+    MemoryGraphNodeView, MemoryGraphQuery, MemoryGraphSelection, MemoryPathStats,
+    RankedMemoryGraphNode, analyze_path_access, anchor_node_id, project_file_node_id,
 };
 use crate::extension::memory::memory_core::{
     self, AnchorMode, MemoryContextMode, MemoryContextOptions,
@@ -18,11 +18,12 @@ use crate::transcript::{
 };
 use crate::utils::workspace::WorkspaceMeta;
 
-use super::reader::get_entries_after_timestamp;
+use super::reader::{get_entries_after_timestamp, project_activity_paths, read_project_activity};
 use super::types::TapeSessionScanOptions;
 
 const CHARS_PER_TOKEN: usize = 4;
 const MIN_SMART_ACCESS_SAMPLES: usize = 5;
+const SMART_SCAN_STEP_HOURS: u64 = 24;
 pub const DEFAULT_FORMATTED_ENTRY_CONTENT_CHARS: usize = 300;
 
 #[derive(Debug, Clone)]
@@ -317,18 +318,6 @@ impl MemoryFileSelector {
         }
     }
 
-    pub fn select_files_for_context(
-        &mut self,
-        strategy: &str,
-        limit: usize,
-    ) -> anyhow::Result<Vec<String>> {
-        if strategy == "recent-only" {
-            self.last_selection_scan_hours = None;
-            return self.scan_memory_directory(limit);
-        }
-        self.select_smart(limit)
-    }
-
     pub fn select_files_for_context_with_tape(
         &mut self,
         strategy: &str,
@@ -341,7 +330,18 @@ impl MemoryFileSelector {
             self.last_selection_scan_hours = None;
             return self.scan_memory_directory(limit);
         }
-        self.select_smart_with_tape(limit, memory_scan, service, transcript)
+        let (activity, scan_hours) =
+            self.analyze_smart_activity(memory_scan, service, transcript)?;
+        self.select_smart_candidates(
+            &activity,
+            limit,
+            GraphRankContext {
+                service,
+                transcript,
+                scan_hours,
+                prompt: None,
+            },
+        )
     }
 
     pub fn finalize_context_files(&self, file_paths: Vec<String>) -> anyhow::Result<Vec<String>> {
@@ -387,43 +387,6 @@ impl MemoryFileSelector {
         self.last_selection_scan_hours
     }
 
-    fn select_smart(&mut self, limit: usize) -> anyhow::Result<Vec<String>> {
-        self.last_selection_scan_hours = None;
-        self.scan_memory_directory(limit)
-    }
-
-    fn select_smart_with_tape(
-        &mut self,
-        limit: usize,
-        memory_scan: (u64, u64),
-        service: &TapeService,
-        transcript: &Transcript,
-    ) -> anyhow::Result<Vec<String>> {
-        let (activity, scan_hours) =
-            self.analyze_smart_activity(memory_scan, service, transcript)?;
-        self.ensure_project_graph()?;
-        let candidates = self.smart_candidate_paths(&activity)?;
-        if candidates.is_empty() {
-            return if self.is_worktree {
-                Ok(Vec::new())
-            } else {
-                self.scan_memory_directory(limit)
-            };
-        }
-        self.last_selection_scan_hours = Some(scan_hours);
-        Ok(self.rank_by_intent_graph(
-            &candidates,
-            &activity,
-            limit,
-            GraphRankContext {
-                service,
-                transcript,
-                scan_hours,
-                prompt: None,
-            },
-        ))
-    }
-
     pub fn precompute_smart_with_tape(
         &mut self,
         memory_scan: (u64, u64),
@@ -458,11 +421,7 @@ impl MemoryFileSelector {
         transcript: &Transcript,
         prompt: &str,
     ) -> anyhow::Result<Vec<String>> {
-        self.ensure_project_graph()?;
-        self.last_selection_scan_hours = Some(precompute.scan_hours);
-        let candidates = self.smart_candidate_paths(&precompute.activity)?;
-        Ok(self.rank_by_intent_graph(
-            &candidates,
+        self.select_smart_candidates(
             &precompute.activity,
             limit,
             GraphRankContext {
@@ -471,7 +430,31 @@ impl MemoryFileSelector {
                 scan_hours: precompute.scan_hours,
                 prompt: Some(prompt),
             },
-        ))
+        )
+    }
+
+    fn select_smart_candidates(
+        &mut self,
+        activity: &HashMap<String, MemoryPathStats>,
+        limit: usize,
+        context: GraphRankContext<'_>,
+    ) -> anyhow::Result<Vec<String>> {
+        if self.project_graph.is_none() {
+            self.project_graph =
+                Some(MemoryService::new(&self.memory_dir, &self.project_name)?.graph()?);
+        }
+        self.last_graph_selection = None;
+        let candidates = self.smart_candidate_paths(activity)?;
+        if candidates.is_empty() {
+            self.last_selection_scan_hours = None;
+            return if self.is_worktree {
+                Ok(Vec::new())
+            } else {
+                self.scan_memory_directory(limit)
+            };
+        }
+        self.last_selection_scan_hours = Some(context.scan_hours);
+        Ok(self.rank_by_intent_graph(&candidates, activity, limit, context))
     }
 
     fn prepare_context_entries(
@@ -663,14 +646,6 @@ impl MemoryFileSelector {
             })
     }
 
-    fn ensure_project_graph(&mut self) -> anyhow::Result<()> {
-        if self.project_graph.is_none() {
-            self.project_graph =
-                Some(MemoryService::new(&self.memory_dir, &self.project_name)?.graph()?);
-        }
-        Ok(())
-    }
-
     fn analyze_smart_activity(
         &self,
         memory_scan: (u64, u64),
@@ -678,20 +653,44 @@ impl MemoryFileSelector {
         transcript: &Transcript,
     ) -> anyhow::Result<(HashMap<String, MemoryPathStats>, u64)> {
         let (start_hours, max_hours) = memory_core::normalize_memory_scan_range(Some(memory_scan));
+        let now = chrono::Utc::now();
+        let cutoff = |hours| {
+            i64::try_from(hours)
+                .ok()
+                .and_then(chrono::Duration::try_hours)
+                .and_then(|duration| now.checked_sub_signed(duration))
+                .map(|time| time.timestamp_millis())
+                .ok_or_else(|| {
+                    anyhow::anyhow!("memoryScan window of {hours} hours is out of range")
+                })
+        };
+        // Validate the configuration without collecting activity for the maximum window.
+        cutoff(max_hours)?;
+        let working_dir = service.working_dir();
+        let paths = project_activity_paths(&self.project_root, &transcript.id)?;
+
         let mut hours = start_hours;
         let mut activity = HashMap::new();
         let mut effective_hours = start_hours;
-        while hours <= max_hours {
-            let entries = self.entries_within_hours(service, transcript, hours)?;
-            let (stats, total) = analyze_path_access(&entries, service, hours, &self.project_root);
+        loop {
+            let since = cutoff(hours)?;
+            let mut entries = read_project_activity(&paths, since)?;
+            entries.extend(
+                transcript
+                    .entries
+                    .iter()
+                    .filter_map(|entry| ActivityEntry::from_transcript(entry, working_dir, since)),
+            );
+            entries.sort_by_key(|entry| entry.timestamp);
+            let (stats, total) = analyze_path_access(&entries, service, hours);
             if !stats.is_empty() {
                 activity = stats;
                 effective_hours = hours;
             }
-            if total >= MIN_SMART_ACCESS_SAMPLES {
+            if total >= MIN_SMART_ACCESS_SAMPLES || hours == max_hours {
                 break;
             }
-            hours += 24;
+            hours = hours.saturating_add(SMART_SCAN_STEP_HOURS).min(max_hours);
         }
         Ok((activity, effective_hours))
     }
@@ -1101,6 +1100,211 @@ mod tests {
     fn truncate_content_respects_unicode_character_boundaries() {
         assert_eq!(truncate_content("这是中文内容", Some(4)), "这是中文...");
         assert_eq!(truncate_content("这是中文", Some(4)), "这是中文");
+    }
+
+    #[test]
+    fn smart_precompute_uses_recent_project_sessions() {
+        const FIXTURE_ROOT: &str = "PHI_TEST_TAPE_PROJECT_HISTORY_ROOT";
+        let Some(root) = std::env::var_os(FIXTURE_ROOT).map(PathBuf::from) else {
+            let root = Path::new("/tmp").join(format!("phi-tape-history-{}", uuid::Uuid::new_v4()));
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    concat!(
+                        module_path!(),
+                        "::smart_precompute_uses_recent_project_sessions"
+                    )
+                    .trim_start_matches("phi_sdk::"),
+                    "--nocapture",
+                ])
+                .env(FIXTURE_ROOT, &root)
+                .env("PHI_SESSION_DIR", root.join("sessions"))
+                .output()
+                .unwrap();
+            std::fs::remove_dir_all(root).unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        };
+        let workspace = root.join("workspace");
+        let nested = workspace.join("nested");
+        let nested_repo = workspace.join("nested-repo");
+        let unrelated = root.join("unrelated");
+        let memory_dir = root.join("memory");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir_all(&unrelated).unwrap();
+        std::fs::create_dir_all(&nested_repo).unwrap();
+        let init = crate::utils::workspace::git_command(&nested_repo, &["init", "--quiet"])
+            .output()
+            .unwrap();
+        assert!(
+            init.status.success(),
+            "{}",
+            String::from_utf8_lossy(&init.stderr)
+        );
+        std::fs::write(nested_repo.join("foreign.rs"), "").unwrap();
+        write_activity_session(&nested_repo, "nested-repo", [("foreign.rs", 1)]);
+        std::fs::write(nested.join("active.rs"), "").unwrap();
+        std::fs::write(nested.join("old.rs"), "").unwrap();
+        std::fs::write(unrelated.join("unrelated.rs"), "").unwrap();
+        write_activity_session(&nested, "previous", [("active.rs", 96), ("old.rs", 192)]);
+        write_activity_session(&unrelated, "unrelated", [("unrelated.rs", 1)]);
+
+        let mut transcript = Transcript::new();
+        std::fs::write(workspace.join("live.rs"), "").unwrap();
+        std::fs::write(workspace.join("persisted.rs"), "").unwrap();
+        write_activity_session(&workspace, &transcript.id, [("persisted.rs", 1)]);
+        let service = TapeService::create(
+            &memory_dir,
+            "workspace",
+            transcript.id.clone(),
+            workspace.to_string_lossy(),
+        )
+        .unwrap();
+        let mut selector = MemoryFileSelector::new(
+            &memory_dir,
+            &WorkspaceMeta::discover(&workspace, None).unwrap(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let prepared = selector
+            .precompute_smart_with_tape((72, 168), &service, &transcript)
+            .unwrap();
+        let selected = selector
+            .select_from_precompute(&prepared, 10, &service, &transcript, "")
+            .unwrap();
+        assert_eq!(
+            selected,
+            vec![nested.join("active.rs").display().to_string()]
+        );
+
+        let capped = selector
+            .precompute_smart_with_tape((72, 100), &service, &transcript)
+            .unwrap();
+        assert_eq!(capped.scan_hours, 100);
+        assert_eq!(capped.activity.len(), 1);
+
+        append_file_activity(&mut transcript, "live.rs", 1);
+        let mut busy = transcript.clone();
+        for _ in 1..MIN_SMART_ACCESS_SAMPLES {
+            append_file_activity(&mut busy, "live.rs", 1);
+        }
+        let narrow = selector
+            .precompute_smart_with_tape((72, 168), &service, &busy)
+            .unwrap();
+        assert_eq!(narrow.scan_hours, 72);
+        assert_eq!(narrow.activity.len(), 1);
+        assert!(
+            selector
+                .precompute_smart_with_tape((72, u64::MAX), &service, &transcript)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("memoryScan")
+        );
+
+        let refreshed = selector
+            .precompute_smart_with_tape((72, 168), &service, &transcript)
+            .unwrap();
+        assert_eq!(refreshed.activity.len(), 2);
+        assert!(
+            refreshed
+                .activity
+                .contains_key(workspace.join("live.rs").to_str().unwrap())
+        );
+        assert!(
+            refreshed
+                .activity
+                .contains_key(nested.join("active.rs").to_str().unwrap())
+        );
+    }
+
+    fn write_activity_session(
+        working_dir: &Path,
+        id: &str,
+        accesses: impl IntoIterator<Item = (&'static str, i64)>,
+    ) {
+        let working_dir = working_dir.to_str().unwrap();
+        let directory = crate::utils::path::session_scope_dir(working_dir);
+        std::fs::create_dir_all(&directory).unwrap();
+        let mut lines = vec![serde_json::json!({"type": "metadata", "version": 1, "id": id, "working_dir": working_dir}).to_string()];
+        let mut transcript = Transcript::new();
+        for (path, hours_ago) in accesses {
+            append_file_activity(&mut transcript, path, hours_ago);
+            let mut record =
+                serde_json::json!({"type": "entry", "entry": transcript.entries.last().unwrap()});
+            record["entry"]["message"]
+                .as_object_mut()
+                .unwrap()
+                .remove("execution");
+            lines.push(record.to_string());
+        }
+        std::fs::write(
+            directory.join(format!("{id}.jsonl")),
+            lines.join("\n") + "\n",
+        )
+        .unwrap();
+    }
+
+    fn append_file_activity(transcript: &mut Transcript, path: &str, hours_ago: i64) {
+        transcript.append_assistant_message(
+            Default::default(),
+            None,
+            vec![ContentBlock::ToolCall {
+                id: uuid::Uuid::new_v4().to_string().into(),
+                provider_call_id: None,
+                provider_item_id: None,
+                name: "edit".into(),
+                args: serde_json::json!({ "path": path }),
+                metadata: None,
+                invalid_arguments: None,
+            }],
+            "test".into(),
+            crate::provider::ProviderApi::OpenAiCompletions,
+            "test".into(),
+            Default::default(),
+            "tool_use".into(),
+        );
+        transcript.entries.last_mut().unwrap().timestamp = (chrono::Utc::now()
+            - chrono::Duration::hours(hours_ago))
+        .to_rfc3339()
+        .into();
+    }
+
+    #[test]
+    fn smart_precompute_falls_back_only_in_an_ordinary_checkout() {
+        let root = Path::new("/tmp").join(format!("phi-tape-fallback-{}", uuid::Uuid::new_v4()));
+        let memory_dir = root.join("memory");
+        std::fs::create_dir_all(memory_dir.join("plan")).unwrap();
+        let note = memory_dir.join("plan/note.md");
+        std::fs::write(&note, "fallback note").unwrap();
+        let mut selector = MemoryFileSelector::new(
+            &memory_dir,
+            &WorkspaceMeta::discover(&root, None).unwrap(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let prepared = SmartTapePrecompute {
+            activity: HashMap::new(),
+            scan_hours: 72,
+            warnings: Vec::new(),
+        };
+        let service = TapeService::default();
+        let transcript = Transcript::new();
+        let normal = selector
+            .select_from_precompute(&prepared, 10, &service, &transcript, "")
+            .unwrap();
+        selector.is_worktree = true;
+        let worktree = selector
+            .select_from_precompute(&prepared, 10, &service, &transcript, "")
+            .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(normal, vec![note.display().to_string()]);
+        assert!(worktree.is_empty());
     }
 
     #[test]

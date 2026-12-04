@@ -370,24 +370,24 @@ pub(crate) fn load() -> anyhow::Result<Settings> {
 }
 
 pub(super) fn read_sources(working_dir: &Path) -> anyhow::Result<(Settings, Settings)> {
-    let global =
-        load_settings_file(&settings_file_path())?.merge(load_mcp_file(&mcp_config_file_path())?);
+    let global = load_settings_file(&settings_file_path(), SettingsScope::Global)?
+        .merge(load_mcp_file(&mcp_config_file_path())?);
     let project = match project_scope_dir_for(working_dir)? {
-        Some(dir) => load_settings_file(&dir.join("settings.json"))?,
+        Some(dir) => load_settings_file(&dir.join("settings.json"), SettingsScope::Project)?,
         None => Settings::default(),
     };
     Ok((global, project))
 }
 
-fn load_settings_file(path: &PathBuf) -> anyhow::Result<Settings> {
-    let mut config = read_settings(path)?;
+fn load_settings_file(path: &PathBuf, scope: SettingsScope) -> anyhow::Result<Settings> {
+    let mut config = read_settings(path, scope)?;
     config.mcp_servers = None;
     config.mcp_settings = None;
     Ok(config)
 }
 
 fn load_mcp_file(path: &PathBuf) -> anyhow::Result<Settings> {
-    let config = read_settings(path)?;
+    let config = read_settings(path, SettingsScope::Project)?;
     Ok(Settings {
         mcp_servers: config.mcp_servers,
         mcp_settings: config.mcp_settings,
@@ -452,10 +452,15 @@ pub(crate) fn replace_config_file(path: &Path, content: &str) -> anyhow::Result<
 
 #[cfg(test)]
 pub(crate) fn load_file(path: &PathBuf) -> anyhow::Result<Settings> {
-    read_settings(path)
+    read_settings(path, SettingsScope::Global)
 }
 
-fn read_settings(path: &PathBuf) -> anyhow::Result<Settings> {
+enum SettingsScope {
+    Global,
+    Project,
+}
+
+fn read_settings(path: &PathBuf, scope: SettingsScope) -> anyhow::Result<Settings> {
     if !path.exists() {
         return Ok(Settings::default());
     }
@@ -467,7 +472,7 @@ fn read_settings(path: &PathBuf) -> anyhow::Result<Settings> {
             &format!("failed to read config: {error}")
         ))
     })?;
-    serde_json::from_str(&content).map_err(|error| {
+    parse_settings(&content, scope).map_err(|error| {
         let message = error.to_string();
         let message = match message.strip_prefix("expected value at line ") {
             Some(location) => format!("missing or invalid value at line {location}"),
@@ -481,9 +486,86 @@ fn read_settings(path: &PathBuf) -> anyhow::Result<Settings> {
     })
 }
 
+fn parse_settings(content: &str, scope: SettingsScope) -> serde_json::Result<Settings> {
+    // Keep typed validation before the JSON object collapses duplicate fields.
+    let mut settings: Settings = serde_json::from_str(content)?;
+    if matches!(scope, SettingsScope::Global) && settings.memory.is_some() {
+        let document: serde_json::Value = serde_json::from_str(content)?;
+        if let Some(budget) = document.pointer("/memory/tape/activityCacheMaxEntries") {
+            settings.activity_cache_limit =
+                Some(serde_json::from_value(budget.clone()).map_err(|error| {
+                    serde::de::Error::custom(format!(
+                        "memory.tape.activityCacheMaxEntries: {error}"
+                    ))
+                })?);
+        }
+    }
+    Ok(settings)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn activity_cache_budget_is_global_only() {
+        let project = parse_settings(
+            r#"{"memory":{"tape":{"activityCacheMaxEntries":1234,"onlyGit":false}}}"#,
+            SettingsScope::Project,
+        )
+        .unwrap();
+        for (document, expected, tape_enabled) in [
+            ("{}", None, false),
+            (r#"{"memory":{"tape":{}}}"#, None, false),
+            (
+                r#"{"memory":{"tape":{"activityCacheMaxEntries":0}}}"#,
+                Some(0),
+                true,
+            ),
+            (
+                r#"{"memory":{"tape":{"activityCacheMaxEntries":8000}}}"#,
+                Some(8000),
+                true,
+            ),
+            (
+                r#"{"memory":{"tape":{"enabled":false,"activityCacheMaxEntries":8000}}}"#,
+                Some(8000),
+                false,
+            ),
+            (
+                r#"{"memory":{"enabled":false,"tape":{"activityCacheMaxEntries":8000}}}"#,
+                Some(8000),
+                false,
+            ),
+        ] {
+            let global = parse_settings(document, SettingsScope::Global).unwrap();
+            assert_eq!(
+                global
+                    .memory
+                    .as_ref()
+                    .is_some_and(|memory| memory.tape_enabled()),
+                tape_enabled,
+                "{document}"
+            );
+            let merged = global.merge_project(project.clone());
+            assert_eq!(merged.activity_cache_limit, expected);
+            assert_eq!(merged.memory.unwrap().tape.unwrap().only_git, Some(false));
+        }
+
+        for invalid in ["-1", "1.5", "true", "null", r#""5000""#] {
+            let document =
+                format!(r#"{{"memory":{{"tape":{{"activityCacheMaxEntries":{invalid}}}}}}}"#);
+            let error = parse_settings(&document, SettingsScope::Global).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("memory.tape.activityCacheMaxEntries")
+            );
+            let ignored = parse_settings(&document, SettingsScope::Project).unwrap();
+            assert!(ignored.activity_cache_limit.is_none());
+            assert!(ignored.memory.unwrap().tape_enabled());
+        }
+    }
 
     fn test_directory() -> PathBuf {
         let directory =
@@ -928,7 +1010,7 @@ mod tests {
 
 #[cfg(test)]
 mod mcp_tests {
-    use super::{load_mcp_file, load_settings_file};
+    use super::{SettingsScope, load_mcp_file, load_settings_file};
 
     #[test]
     fn mcp_exposure_updates_preserve_defaults_and_unseen_overrides() {
@@ -971,7 +1053,7 @@ mod mcp_tests {
         )
         .unwrap();
 
-        let settings = load_settings_file(&path).unwrap();
+        let settings = load_settings_file(&path, SettingsScope::Global).unwrap();
         let mcp = load_mcp_file(&path).unwrap();
 
         let _ = std::fs::remove_file(path);

@@ -204,7 +204,7 @@ MemoryService::create
         │
         └── attach optional TapeService without materializing graph.json
 
-First graph consumer, conditional startup warmup, or explicit refresh
+First graph consumer or explicit refresh
         │
         ├── fingerprint canonical sources
         ├── return cached graph when unchanged
@@ -219,14 +219,14 @@ First graph consumer, conditional startup warmup, or explicit refresh
 Requirements:
 
 1. Shell and Skill initialization never create `graph.json`.
-2. `MemoryService` construction never materializes the graph or creates Memory directories, including when Tape is enabled. Empty-source reads and refreshes also leave missing directories untouched; directories are created only for persistence. Opening an existing Tape store acquires the project lock. Smart Tape may proactively become the first Graph consumer during background startup warmup.
+2. `MemoryService` construction never materializes the graph or creates Memory directories, including when Tape is enabled. Empty-source reads and refreshes also leave missing directories untouched; directories are created only for persistence. Opening an existing Tape store acquires the project lock. Smart Tape prompt preparation can be the first Graph consumer.
 3. Markdown and Anchor JSONL are optional and independently projectable, regardless of whether Tape is enabled.
 5. Reconciliation sorts nodes and edges before serialization.
 6. Empty graphs remain in memory and are not persisted; stale generated files are removed when all projected nodes disappear.
 7. Unchanged sources must not rewrite `graph.json`.
 8. Retrieval returns a successfully reconciled in-memory Graph even when optional materialization fails; explicit refresh/reset remains strict.
 9. Store writes and removals need cross-process coordination; an instance-local mutex is insufficient.
-10. Warmup retains activity evidence, not a frozen candidate list; prompt-time selection derives candidates from the current source-validated Graph.
+10. Prompt preparation derives candidates from the source-validated Graph and sampled activity. The activity cache stores historical file projections, not candidate lists.
 
 ## Query architecture
 
@@ -280,10 +280,9 @@ memory/
 │   ├── store.rs         # atomic persistence and cross-process locking
 │   ├── query.rs         # bounded ranking and traversal
 │   ├── bm25.rs          # Chinese/mixed-language Markdown BM25
-│   └── activity.rs      # selected-file focus ranges only
+│   └── activity.rs      # transient file-access evidence and scoring
 ├── service.rs           # lifecycle, cache, unified graph access
-├── tools.rs             # tool adapters only
-└── docs/unified-memory-graph-design.md
+└── tools.rs             # tool adapters only
 ```
 
 The graph folder is split at durable ownership boundaries, without additional schema/builder/query subdirectories. Memory repository initialization sets up Markdown sources; graph materialization belongs to `MemoryService` consumers.

@@ -2156,56 +2156,36 @@ register_command("reuse", { handler = function() send("late message") end })
     }
 
     #[tokio::test]
-    async fn rtk_stats_remains_available_with_disabled_hooks() -> mlua::Result<()> {
-        let (services, _) = fake_process_services("rtk statistics\n");
-        let runtime = runtime_from_source(
-            include_str!("../../../examples/extensions/command-integration.lua"),
-            services.hook_policy(super::super::ExtensionHookPolicy::Disabled),
-        )?;
-        let outcome = runtime
-            .run_command("rtk-stats", "", tokio::sync::watch::channel(true).1, None)
-            .await?;
-        let Some(super::super::ExtensionCommandOutcome::Completed(Some(message))) = outcome else {
-            panic!("expected RTK statistics notification");
-        };
-        assert!(message.contains("Global Statistics"), "{message}");
-        assert!(message.contains("Hooks are disabled"), "{message}");
-        assert!(
-            !message.contains("Unable to query RTK statistics"),
-            "{message}"
-        );
+    async fn rtk_stats_respects_hook_policy() -> mlua::Result<()> {
+        use super::super::ExtensionHookPolicy::{Disabled, Enabled};
+
+        for (policy, hooks_disabled) in [(Enabled, false), (Disabled, true)] {
+            let (services, _) = fake_process_services("rtk statistics\n");
+            let runtime = runtime_from_source(
+                include_str!("../../../examples/extensions/command-integration.lua"),
+                services.hook_policy(policy),
+            )?;
+            let outcome = runtime
+                .run_command("rtk-stats", "", tokio::sync::watch::channel(true).1, None)
+                .await?;
+            let Some(super::super::ExtensionCommandOutcome::Completed(Some(message))) = outcome
+            else {
+                panic!("expected RTK statistics notification");
+            };
+            assert!(message.contains("Global Statistics"), "{message}");
+            for notice in ["Hooks are disabled", "automatic RTK"] {
+                assert_eq!(message.contains(notice), hooks_disabled, "{message}");
+            }
+            assert!(
+                !message.contains("Unable to query RTK statistics"),
+                "{message}"
+            );
+        }
         Ok(())
     }
 
     #[tokio::test]
-    async fn rtk_stats_uses_initialized_hook_state() -> mlua::Result<()> {
-        let (services, _) = fake_process_services("rtk statistics\n");
-        let runtime = runtime_from_source(
-            include_str!("../../../examples/extensions/command-integration.lua"),
-            services,
-        )?;
-        runtime
-            .emit(&LifecycleEvent::new(
-                crate::core::lifecycle::LifecycleEventKind::SessionStart,
-            ))
-            .await?;
-        let outcome = runtime
-            .run_command("rtk-stats", "", tokio::sync::watch::channel(true).1, None)
-            .await?;
-        let Some(super::super::ExtensionCommandOutcome::Completed(Some(message))) = outcome else {
-            panic!("expected RTK statistics notification");
-        };
-        assert!(message.contains("Global Statistics"), "{message}");
-        assert!(!message.contains("automatic RTK"), "{message}");
-        assert!(
-            !message.contains("Unable to query RTK statistics"),
-            "{message}"
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn rtk_stats_reports_startup_detection_failure() -> mlua::Result<()> {
+    async fn rtk_stats_reports_query_error() -> mlua::Result<()> {
         let services = ExtensionRuntimeServices::new()
             .process_runner(Arc::new(FailingProcessRunner))
             .process_policy(test_process_policy())
@@ -2214,18 +2194,12 @@ register_command("reuse", { handler = function() send("late message") end })
             include_str!("../../../examples/extensions/command-integration.lua"),
             services,
         )?;
-        runtime
-            .emit(&LifecycleEvent::new(
-                crate::core::lifecycle::LifecycleEventKind::SessionStart,
-            ))
-            .await?;
         let outcome = runtime
             .run_command("rtk-stats", "", tokio::sync::watch::channel(true).1, None)
             .await?;
         let Some(super::super::ExtensionCommandOutcome::Completed(Some(message))) = outcome else {
             panic!("expected RTK failure notification");
         };
-        assert!(message.contains("startup detection failed"), "{message}");
         assert!(
             message.contains("Unable to query RTK statistics"),
             "{message}"

@@ -164,7 +164,7 @@ Switch 将服务商、模型、思考级别、模式及可选的提示词覆盖�
 - `/memory-inject [prompt]` 按需注入上下文，即使自动注入已关闭或已使用过，也可以执行。启用 Tape 时，提示词会用于筛选上下文，并与上下文一起提交。
 - 不带参数的 `/memory-inject` 会直接构建上下文，不使用提示词查询，也不会凭空补出一个任务。
 
-手动注入还会附带一条提醒，提示 Agent 使用 `memory_search` 和 `tape_read` 继续查找。注入使用当前的 Memory/Tape 数据，不复用缓存内容。RPC 提交使用进程 Host 的 Memory 配置和会话目录。配置与筛选细节见 [Memory/Tape 设计](phi-sdk/src/extension/memory/docs/tape-design.md)。
+手动注入还会附带一条提醒，提示 Agent 使用 `memory_search` 和 `tape_read` 继续查找。每次请求都根据当前 Memory/Tape 数据重新构建注入内容；Smart 筛选可以复用仍有效的历史活动记录。RPC 提交使用进程 Host 的 Memory 配置和会话目录。配置与筛选细节见 [Memory/Tape 设计](docs/memory/tape-design.md)。
 
 ### Hooks
 
@@ -320,6 +320,7 @@ Switch 将服务商、模型、思考级别、模式及可选的提示词覆盖�
     "tape": {
       "enabled": false, // 同时要求启用 Memory。
       "onlyGit": true, // 在 Git 仓库以外跳过 Tape。
+      "activityCacheMaxEntries": 5000, // 仅全局设置，启动时生效；0 禁用缓存。
       "excludeDirs": [], // 禁用 Tape 的目录，使用绝对路径。
       "context": {
         "strategy": "smart", // "smart" 或 "recent-only"。
@@ -391,4 +392,4 @@ OAuth 操作会临时创建 `auth/<provider>.json.lock` 目录，并在完成、
 - 架构：[总览](docs/design.md) · [SDK](docs/design-sdk.md) · [交互式应用](docs/design-interactive.md)
 - Agent：[AgentInstance、AgentManager 与应用运行时](docs/agent/design-agent-runtime.md) · [并行 Agent](docs/agent/design-parallel-agent.md) · [Git worktree](docs/agent/design-worktree.md)
 - TUI：[设计](docs/tui/design-tui.md) · [性能](docs/tui/design-tui-performance.md)
-- Memory 与 Tape：[Tape](phi-sdk/src/extension/memory/docs/tape-design.md) · [统一记忆图谱](phi-sdk/src/extension/memory/docs/unified-memory-graph-design.md)
+- Memory 与 Tape：[Tape](docs/memory/tape-design.md) · [统一记忆图谱](docs/memory/unified-memory-graph-design.md)

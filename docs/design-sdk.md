@@ -341,7 +341,7 @@ Automatic context injection requires `injection: "message-append"`; omitted or `
 
 Smart selection combines source-validated graph state with recent file activity as transient evidence and uses one canonical query ordering. Prompt-time precomputation does not persist a frozen candidate list. Retrieval materialization is best-effort; explicit refresh/reset remains strict. Derived paths/scores and activity ranges are not canonical persisted state.
 
-Anchor metadata owns workspace and Git checkpoint identity. See [hooks](../phi-sdk/src/extension/memory/hooks.rs), [Memory service](../phi-sdk/src/extension/memory/service.rs), [graph](../phi-sdk/src/extension/memory/graph/), and [Memory/Tape domain designs](../phi-sdk/src/extension/memory/docs/).
+Anchor metadata owns workspace and Git checkpoint identity. See [hooks](../phi-sdk/src/extension/memory/hooks.rs), [Memory service](../phi-sdk/src/extension/memory/service.rs), [graph](../phi-sdk/src/extension/memory/graph/), and [Memory/Tape domain designs](memory/).
 
 ### Tape mutation
 

@@ -216,6 +216,10 @@ impl TapeService {
         self.filter_entries(transcript.entries.clone(), options)
     }
 
+    pub(super) fn working_dir(&self) -> &std::path::Path {
+        std::path::Path::new(&self.working_dir)
+    }
+
     pub fn scan_persisted_entries(
         &self,
         options: &TapeSessionScanOptions,

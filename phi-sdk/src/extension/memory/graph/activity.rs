@@ -41,58 +41,75 @@ struct AnchorWindow {
     boost: f64,
 }
 
-pub fn analyze_path_access(
-    entries: &[TranscriptEntry],
+#[derive(Clone)]
+pub(in crate::extension::memory) struct ActivityEntry {
+    pub timestamp: i64,
+    accesses: Vec<(String, PathBuf)>,
+}
+
+impl ActivityEntry {
+    pub fn new<'a>(
+        timestamp: i64,
+        working_dir: &Path,
+        calls: impl Iterator<Item = (&'a str, &'a str)>,
+    ) -> Self {
+        let accesses = calls
+            .filter(|(name, _)| matches!(*name, "read" | "edit" | "write"))
+            .map(|(name, path)| (name.to_string(), working_dir.join(path)))
+            .collect();
+        Self {
+            timestamp,
+            accesses,
+        }
+    }
+
+    pub fn from_transcript(
+        entry: &TranscriptEntry,
+        working_dir: &Path,
+        since: i64,
+    ) -> Option<Self> {
+        let timestamp = to_timestamp(&entry.timestamp).filter(|time| *time >= since)?;
+        let content = match &entry.kind {
+            TranscriptEntryKind::Message {
+                message: AgentMessage::Assistant { content, .. },
+            } => content.as_slice(),
+            _ => &[],
+        };
+        let calls = content.iter().filter_map(|block| match block {
+            ContentBlock::ToolCall { name, args, .. } => {
+                Some((name.as_str(), args.get("path")?.as_str()?))
+            }
+            _ => None,
+        });
+        Some(Self::new(timestamp, working_dir, calls))
+    }
+}
+
+pub(in crate::extension::memory) fn analyze_path_access(
+    entries: &[ActivityEntry],
     service: &TapeService,
     scan_hours: u64,
-    project_root: &Path,
 ) -> (HashMap<String, MemoryPathStats>, usize) {
     let anchor_windows = create_anchor_windows(entries, service, scan_hours);
     let mut path_stats = HashMap::new();
     let mut total_accesses = 0;
 
     for entry in entries {
-        collect_entry_accesses(
-            entry,
-            project_root,
-            &anchor_windows,
-            &mut path_stats,
-            &mut total_accesses,
-        );
+        for (name, path) in &entry.accesses {
+            let Ok(path) = path.canonicalize() else {
+                continue;
+            };
+            total_accesses += 1;
+            record_access(
+                path,
+                name,
+                entry.timestamp,
+                &anchor_windows,
+                &mut path_stats,
+            );
+        }
     }
     (path_stats, total_accesses)
-}
-
-fn collect_entry_accesses(
-    entry: &TranscriptEntry,
-    project_root: &Path,
-    anchor_windows: &[AnchorWindow],
-    path_stats: &mut HashMap<String, MemoryPathStats>,
-    total_accesses: &mut usize,
-) {
-    let TranscriptEntryKind::Message {
-        message: AgentMessage::Assistant { content, .. },
-    } = &entry.kind
-    else {
-        return;
-    };
-    let access_time = to_timestamp(&entry.timestamp).unwrap_or_else(now_ms);
-    for block in content {
-        let ContentBlock::ToolCall { name, args, .. } = block else {
-            continue;
-        };
-        let Some(entry_path) = args.get("path").and_then(serde_json::Value::as_str) else {
-            continue;
-        };
-        let Some(path) = resolve_tracked_path(name, entry_path, project_root) else {
-            continue;
-        };
-        if !path.exists() {
-            continue;
-        }
-        *total_accesses += 1;
-        record_access(path, name, access_time, anchor_windows, path_stats);
-    }
 }
 
 fn record_access(
@@ -116,13 +133,8 @@ fn record_access(
     }
 }
 
-fn resolve_tracked_path(tool_name: &str, entry_path: &str, project_root: &Path) -> Option<PathBuf> {
-    matches!(tool_name, "read" | "edit" | "write")
-        .then(|| absolutize(project_root.join(entry_path)))
-}
-
 fn create_anchor_windows(
-    entries: &[TranscriptEntry],
+    entries: &[ActivityEntry],
     service: &TapeService,
     scan_hours: u64,
 ) -> Vec<AnchorWindow> {
@@ -136,7 +148,7 @@ fn create_anchor_windows(
 
 fn anchor_window(
     anchor: Option<&TapeAnchor>,
-    entries: &[TranscriptEntry],
+    entries: &[ActivityEntry],
     boost: f64,
 ) -> AnchorWindow {
     AnchorWindow {
@@ -167,14 +179,14 @@ fn latest_anchor(service: &TapeService, scan_hours: u64, keyword_only: bool) -> 
         })
 }
 
-fn anchor_window_end(anchor: Option<&TapeAnchor>, entries: &[TranscriptEntry]) -> Option<i64> {
+fn anchor_window_end(anchor: Option<&TapeAnchor>, entries: &[ActivityEntry]) -> Option<i64> {
     let anchor_time = to_timestamp(anchor?.timestamp.as_str())?;
     entries
         .iter()
-        .filter(|entry| to_timestamp(&entry.timestamp).is_some_and(|time| time >= anchor_time))
+        .map(|entry| entry.timestamp)
+        .filter(|time| *time >= anchor_time)
         .take(ANCHOR_ENTRY_BOOST_WINDOW)
         .last()
-        .and_then(|entry| to_timestamp(&entry.timestamp))
 }
 
 fn access_event_score(
@@ -243,10 +255,6 @@ fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-fn absolutize(path: PathBuf) -> PathBuf {
-    path.canonicalize().unwrap_or(path)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -302,8 +310,12 @@ mod tests {
             "tool_use".into(),
         );
 
-        let (activity, total) =
-            analyze_path_access(&transcript.entries, &TapeService::default(), 72, &root);
+        let entries = transcript
+            .entries
+            .iter()
+            .filter_map(|entry| ActivityEntry::from_transcript(entry, &root, i64::MIN))
+            .collect::<Vec<_>>();
+        let (activity, total) = analyze_path_access(&entries, &TapeService::default(), 72);
         let stats = activity
             .get(&file.canonicalize().unwrap().to_string_lossy().to_string())
             .unwrap();

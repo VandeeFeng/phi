@@ -4,7 +4,8 @@ mod index;
 pub mod query;
 mod store;
 
-pub use activity::{MemoryPathStats, analyze_path_access};
+pub use activity::MemoryPathStats;
+pub(super) use activity::{ActivityEntry, analyze_path_access};
 pub use index::{
     MemoryGraphConfidence, MemoryGraphEdge, MemoryGraphEdgeKind, MemoryGraphEdgeOrigin,
     MemoryGraphNode, MemoryGraphRecord, MemoryGraphSourceState, MemoryGraphSources, anchor_node_id,

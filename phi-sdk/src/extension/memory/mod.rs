@@ -32,6 +32,7 @@ pub use memory_core::{
     precompute_tape_context, settings_from_config, tape_gate_enabled,
 };
 pub use service::MemoryService;
+pub use tape::reader::set_activity_cache_limit;
 pub use tape::{
     GitCheckpoint, KeywordAnchorInstruction, SmartTapePrecompute, TapeAnchor, TapeAnchorConfig,
     TapeAnchorMeta, TapeAnchorMode, TapeAnchorType, TapeConfig, TapeContextConfig,
