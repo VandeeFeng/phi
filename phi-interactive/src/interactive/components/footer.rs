@@ -1,6 +1,6 @@
 use phi_tui::{
-    Footer, FooterAlign, FooterLine, FooterSection, RenderContext, StyledLine, ThemeColor, Widget,
-    home_to_tilde, model_with_thinking_level, path_with_git_branch,
+    RenderContext, StyledLine, StyledSegment, ThemeColor, Widget, home_to_tilde,
+    text::{display_width, truncate},
 };
 
 use super::conversation::UsageStats;
@@ -19,66 +19,67 @@ impl Widget for SessionFooter<'_> {
     type Action = ();
 
     fn render(&self, context: &RenderContext<'_>) -> Vec<StyledLine> {
-        let mcp_status = self.mcp_status.filter(|status| !status.trim().is_empty());
+        const MIN_GAP: usize = 2;
+        let width = context.area.width;
+        let columns = usize::from(width);
+        let path = footer_left(self.session, self.git_branch);
         let metrics = footer_metrics(self.session, self.usage, self.compact_enabled);
-        let model = model_with_thinking_level(
-            self.session.provider.as_str(),
-            self.session.model.as_str(),
-            self.thinking_level,
-        );
-        Footer {
-            lines: footer_lines(
-                &footer_left(self.session, self.git_branch),
-                &metrics,
-                &model,
-                mcp_status,
-            ),
+        let mut stats = truncate_with_ellipsis(metrics, width);
+        let stats_width = display_width(&stats.text);
+        let available = columns.saturating_sub(stats_width + MIN_GAP);
+        if available > 0 {
+            let mut model = self.session.model.to_string();
+            if let Some(level) = self.thinking_level.filter(|level| !level.is_empty()) {
+                model = format!("{model} • {level}");
+            }
+            if !self.session.provider.is_empty() {
+                let full = format!("({}) {model}", self.session.provider);
+                if display_width(&full) <= available {
+                    model = full;
+                }
+            }
+            let model = truncate(&model, available);
+            if !model.is_empty() {
+                let gap = columns - stats_width - display_width(&model);
+                let mut segments = stats.segments;
+                segments.push(StyledSegment::new(" ".repeat(gap), ThemeColor::Dim));
+                segments.push(StyledSegment::new(model, ThemeColor::Dim));
+                stats = StyledLine::rich_segments(segments);
+            }
         }
-        .render(context)
+        let mut lines = vec![
+            truncate_with_ellipsis(StyledLine::segments([(path, ThemeColor::Dim)]), width)
+                .fit(width),
+            stats.fit(width),
+        ];
+        if let Some(status) = self.mcp_status.filter(|status| !status.trim().is_empty()) {
+            lines.push(
+                truncate_with_ellipsis(StyledLine::segments([(status, ThemeColor::Dim)]), width)
+                    .fit(width),
+            );
+        }
+        lines
     }
 }
 
-fn footer_lines(
-    path: &str,
-    metrics: &StyledLine,
-    model: &str,
-    mcp_status: Option<&str>,
-) -> Vec<FooterLine> {
-    let mut lines = vec![
-        FooterLine {
-            sections: vec![FooterSection {
-                text: StyledLine::new(path, ThemeColor::Dim),
-                align: FooterAlign::Left,
-            }],
-        },
-        FooterLine {
-            sections: vec![
-                FooterSection {
-                    text: metrics.clone(),
-                    align: FooterAlign::Left,
-                },
-                FooterSection {
-                    text: StyledLine::new(model, ThemeColor::Dim),
-                    align: FooterAlign::Right,
-                },
-            ],
-        },
-    ];
-
-    if let Some(mcp_status) = mcp_status {
-        lines.push(FooterLine {
-            sections: vec![FooterSection {
-                text: StyledLine::new(mcp_status, ThemeColor::Dim),
-                align: FooterAlign::Left,
-            }],
-        });
+fn truncate_with_ellipsis(line: StyledLine, width: u16) -> StyledLine {
+    const ELLIPSIS: &str = "...";
+    let columns = usize::from(width);
+    if display_width(&line.text) <= columns {
+        return line;
     }
-
-    lines
+    let ellipsis = &ELLIPSIS[..columns.min(ELLIPSIS.len())];
+    let kept = display_width(&truncate(&line.text, columns - ellipsis.len()));
+    let mut segments = line.fit(kept as u16).segments;
+    segments.push(StyledSegment::new(ellipsis, ThemeColor::Dim));
+    StyledLine::rich_segments(segments)
 }
 
 fn footer_left(session: &Session, git_branch: Option<&str>) -> String {
-    let mut pwd = path_with_git_branch(&home_to_tilde(session.working_dir.as_str()), git_branch);
+    let mut pwd = home_to_tilde(session.working_dir.as_str());
+    if let Some(branch) = git_branch.filter(|branch| !branch.is_empty()) {
+        pwd = format!("{pwd} ({branch})");
+    }
     if let Some(agent) = &session.startup_agent {
         pwd = format!("{pwd} @{}", agent.name());
     }
@@ -170,7 +171,7 @@ fn format_tokens(count: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use phi_tui::{Theme, text::display_width};
+    use phi_tui::Theme;
 
     #[test]
     fn footer_uses_the_selected_session_directory() {
@@ -211,16 +212,23 @@ mod tests {
             (110_000, ThemeColor::Error),
         ] {
             usage.context_tokens = tokens;
-            let metrics = footer_metrics(&session, &usage, Some(true));
-            let footer = Footer {
-                lines: footer_lines("path", &metrics, "model", None),
+            let footer = SessionFooter {
+                session: &session,
+                git_branch: None,
+                usage: &usage,
+                compact_enabled: Some(true),
+                thinking_level: None,
+                mcp_status: None,
             };
-            for width in [16, 80] {
+            for width in [18, 80] {
                 let lines = footer.render(&RenderContext::width(width, &Theme::default()));
                 let segments = &lines[1].segments;
                 assert_eq!(segments[0].color(), ThemeColor::Dim);
                 assert_eq!(segments[1].color(), color, "tokens={tokens}, width={width}");
                 assert!(segments[1].text().contains('%'));
+                if width == 18 {
+                    assert!(lines[1].text.ends_with("..."));
+                }
             }
         }
         usage.context_window = 0;
@@ -250,6 +258,42 @@ mod tests {
                     .text
                     .contains(" (auto)")
             );
+        }
+    }
+
+    #[test]
+    fn footer_drops_provider_before_clipping_model() {
+        let mut session = crate::session::new(
+            "provider",
+            "model",
+            128_000,
+            &std::env::current_dir().unwrap(),
+        );
+        session.working_dir = "/long/workspace".into();
+        let footer = SessionFooter {
+            session: &session,
+            git_branch: None,
+            usage: &UsageStats::default(),
+            compact_enabled: None,
+            thinking_level: Some("high"),
+            mcp_status: Some("MCP connected"),
+        };
+        let theme = Theme::default();
+        for (width, expected) in [
+            (28, "?/?  (provider) model • high"),
+            (27, "?/?            model • high"),
+            (17, "?/?  model • high"),
+            (9, "?/?  mode"),
+            (5, "?/?"),
+            (2, ".."),
+            (28, "?/?  (provider) model • high"),
+        ] {
+            let lines = footer.render(&RenderContext::width(width, &theme));
+            assert_eq!(lines[1].text.trim_end(), expected, "width={width}");
+            if width == 9 {
+                assert_eq!(lines[0].text, "/long/...");
+                assert_eq!(lines[2].text, "MCP co...");
+            }
         }
     }
 

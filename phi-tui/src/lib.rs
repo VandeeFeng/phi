@@ -21,9 +21,7 @@ pub use widgets::autocomplete::{Autocomplete, AutocompleteAction};
 pub use widgets::dialog::{
     Choice, ChoiceAction, ConfirmAction, ConfirmDialog, TextInputAction, TextInputDialog,
 };
-pub use widgets::footer::{
-    Footer, FooterAlign, FooterLine, FooterSection, model_with_thinking_level, path_with_git_branch,
-};
+pub use widgets::footer::{Footer, FooterAlign, FooterLine, FooterSection};
 pub use widgets::menu::{
     MenuState, Picker, PickerAction, PickerState, SelectItem, SelectMenu, SelectMenuState,
     VisibleRange, centered_visible_range,

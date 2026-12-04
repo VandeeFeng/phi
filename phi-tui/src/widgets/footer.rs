@@ -27,9 +27,7 @@ impl Widget for Footer {
     type Action = ();
 
     fn render(&self, context: &RenderContext<'_>) -> Vec<StyledLine> {
-        let area = context.area;
-        let width = area.width;
-        let width = width as usize;
+        let width = usize::from(context.area.width);
         self.lines
             .iter()
             .map(|line| render_line(line, width))
@@ -37,38 +35,23 @@ impl Widget for Footer {
     }
 }
 
-pub fn path_with_git_branch(path: &str, branch: Option<&str>) -> String {
-    match branch.filter(|branch| !branch.is_empty()) {
-        Some(branch) => format!("{path} ({branch})"),
-        None => path.to_string(),
-    }
-}
-
-pub fn model_with_thinking_level(
-    provider: &str,
-    model: &str,
-    thinking_level: Option<&str>,
-) -> String {
-    let model_text = format!("({provider}) {model}");
-    match thinking_level.filter(|level| !level.is_empty()) {
-        Some(level) => format!("{model_text} • {level}"),
-        None => model_text,
-    }
-}
-
 fn render_line(line: &FooterLine, width: usize) -> StyledLine {
+    const MIN_PADDING: usize = 2;
     let left = join_sections(line, FooterAlign::Left);
-    let right = join_sections(line, FooterAlign::Right);
-    let min_padding = 2;
-    let left_width = display_width(&truncate(&left.text, width));
-    let available_right = width.saturating_sub(left_width + min_padding);
-    if right.text.is_empty() || available_right == 0 {
+    let left_width = display_width(&left.text);
+    let available_right = width.saturating_sub(left_width + MIN_PADDING);
+    if available_right == 0 {
         return left.fit(width as u16);
     }
 
+    let right = join_sections(line, FooterAlign::Right);
     let right_width = display_width(&truncate(&right.text, available_right));
+    if right_width == 0 {
+        return left.fit(width as u16);
+    }
+
     let padding = width - left_width - right_width;
-    let mut segments = left.fit(left_width as u16).segments;
+    let mut segments = left.segments;
     segments.push(StyledSegment::new(" ".repeat(padding), ThemeColor::Dim));
     segments.extend(right.fit(right_width as u16).segments);
     StyledLine::rich_segments(segments).fit(width as u16)
