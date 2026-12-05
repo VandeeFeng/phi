@@ -510,7 +510,7 @@ mod tests {
             skills
                 .skills
                 .iter()
-                .any(|skill| skill.name == "memory-write"
+                .any(|skill| skill.name == "memory-import"
                     && skill.source == crate::resources::prompts::skills::SkillSource::Builtin)
         );
         assert!(!crate::config::settings::phi_path().exists());

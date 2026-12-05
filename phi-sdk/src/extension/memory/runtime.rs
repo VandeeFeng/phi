@@ -94,7 +94,6 @@ pub(in crate::extension) fn skill_declarations(
         ("memory-digest", tape_enabled),
         ("memory-import", enabled),
         ("memory-init", enabled),
-        ("memory-write", enabled),
         ("planning-with-files", enabled),
     ]
     .into_iter()

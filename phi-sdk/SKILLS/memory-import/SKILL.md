@@ -9,7 +9,7 @@ Use this skill to curate durable memory from external sources. Do not treat impo
 
 ## Core rule
 
-Analyze first, ask when focus is unclear, then generate confirmed memories using the `memory-write` skill.
+Analyze first, ask when focus is unclear, then use native `write` or `edit` for confirmed memories.
 
 ## Workflow
 
@@ -17,8 +17,8 @@ Analyze first, ask when focus is unclear, then generate confirmed memories using
 2. Inspect the source safely and selectively.
 3. Build a source profile: summary, detected topics, useful memory areas, and risks/noise.
 4. Ask the user what to preserve unless they already gave a clear focus.
-5. Ask the user to confirm the final memory folder/file path, and provide 3 concrete path options.
-6. Generate memories with the `memory-write` skill, using confirmed paths, descriptions, tags, source refs, and concise content.
+5. Resolve the project memory root with `memory_check({})`. Confirm the destination with the user, offering 3 concrete paths if they did not provide one.
+6. Apply the write rules below using the confirmed paths, descriptions, tags, source refs, and concise content.
 7. Ask before running `memory_sync` unless the user requested sync.
 
 ## Source inspection
@@ -84,11 +84,10 @@ Pick one, or provide a custom folder/file path.
 
 ## Write rules
 
-- Use concise, topic-based paths such as `core/project/<topic>.md` or `notes/<slug>.md`.
-- Use the `memory-write` skill for each memory, with `description` as a string and `tags` as a string array.
-- Prefer existing project memory structure when known.
-- Avoid overwriting existing memories unless the user explicitly approves an update.
-- When updating an existing memory, read it first and merge rather than replacing blindly.
+- Use relative, topic-based `.md` paths under the verified project memory root. Use `core/` for always-needed context, `core/project/` for project-specific context, and existing non-core folders for reference material. Do not create a root-level `project/` folder.
+- Reject absolute paths, empty, `.` or `..` path segments, and symlinked destinations. Stop if the project memory root or target cannot be verified.
+- For a new file, confirm that it does not exist, then use native `write` with the full Markdown body and YAML frontmatter: `description` as a string, `tags` as a string array, and `created` and `updated` as quoted YYYY-MM-DD dates.
+- For an approved update, use native `read` first, then `edit` to merge relevant content and refresh `updated`. Preserve `created` and other existing metadata unless the confirmed change requires updating it.
 
 ## Quality bar
 
@@ -111,5 +110,4 @@ Avoid importing:
 
 ## Related Skills
 
-- `memory-write`: Create or update Phi memory files with proper metadata and path handling.
 - `memory-sync`: Sync memory repository changes after imports when the user requests or confirms synchronization.

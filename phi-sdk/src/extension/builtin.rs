@@ -259,7 +259,7 @@ mod tests {
             let skills = builtin_skills(&config);
             let enabled = memory_present && memory_enabled && skill != Some(false)
                 && !config.extensions.disabled.contains(&BuiltinExtension::Memory);
-            prop_assert_eq!(skills.len(), 5);
+            prop_assert_eq!(skills.len(), 4);
             for declaration in &skills {
                 let expected = enabled && (declaration.name != "memory-digest"
                     || (tape_present && tape_enabled != Some(false)));
@@ -267,7 +267,7 @@ mod tests {
             }
             let names: std::collections::HashSet<_> = skills.iter().map(|skill| skill.name).collect();
             prop_assert_eq!(names, std::collections::HashSet::from([
-                "memory-digest", "memory-import", "memory-init", "memory-write", "planning-with-files",
+                "memory-digest", "memory-import", "memory-init", "planning-with-files",
             ]));
         }
 

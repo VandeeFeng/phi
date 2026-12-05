@@ -656,9 +656,9 @@ ${PHI_SESSION_DIR:-~/.phi/projects}/        # Phi session storage (read-only to 
 ## Related Skills and Commands
 
 - `memory-init` - Repository initialization through the skill workflow
-- `memory-write` - Durable memory creation/update through Markdown files and frontmatter validation
 - `memory-import` - Import durable knowledge from URLs, folders, or files
 - `memory-digest` - Convert recent tape/session context into confirmed long-term memories
+- Import and digest create or update confirmed Markdown memories with native `write` and `edit`, preserving YAML frontmatter.
 - `/memory-anchor <prompt>` - Attach a request to derive anchor fields and call `tape_anchor` to the same submission. It does not submit a second prompt, change dispatch, or grant tool permission.
 - `/memory-review` - Human-facing anchor timeline, search, jump, `ctrl+d` delete
 - Native tools: `memory_check`, `memory_search`, and `memory_sync`

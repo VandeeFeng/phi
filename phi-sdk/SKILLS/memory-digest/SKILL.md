@@ -9,12 +9,11 @@ Turn recent tape anchors and nearby session context into concise, durable memory
 
 ## Core rule
 
-Inspect recent intent first, read only relevant context, propose memory changes, then write only after user confirmation using the `memory-write` skill.
+Inspect recent intent first, read only relevant context, and use native `write` or `edit` only after the user confirms the proposal.
 
 - Keep each proposed memory focused on one durable topic.
 - Keep proposal details lightweight: explain only why each candidate should be created, updated, or skipped.
 - For possible updates, identify the existing memory file and briefly state why it should change.
-- Defer final description, tags, frontmatter shape, timestamp handling, and file creation/update mechanics to the `memory-write` skill.
 
 ## Workflow
 
@@ -26,14 +25,17 @@ Inspect recent intent first, read only relevant context, propose memory changes,
    - Use `tape_read({ betweenAnchors })` when a clear start/end pair exists.
 4. Extract durable memory candidates only when they are useful across future sessions.
 5. Compare candidates with existing memory using `memory_check({ directory })` or `memory_search` before proposing creates or updates. Then read the specific memory file if needed.
-6. Apply the `memory-write` skill rules before showing proposed paths:
-   - Treat `memory-write` as the single source of truth for placement, filename conventions, and frontmatter shape.
-   - Validate every proposed relative path against `memory-write` rules.
-   - Do not invent root folders or naming schemes outside `memory-write`.
-   - If the correct path is uncertain, propose the candidate without a final path and ask the user to choose or confirm placement.
+6. Resolve the project memory root with `memory_check({})` and use the placement rules below before proposing paths. If placement is unclear, ask the user to choose.
 7. Present proposed changes and ask for confirmation.
-8. After confirmation, use the `memory-write` skill to create or update memory files.
+8. After confirmation, apply the write rules below.
 9. Ask before `memory_sync` unless the user explicitly requested sync.
+
+## Write rules
+
+- Use relative, topic-based `.md` paths under the verified project memory root. Use `core/` for always-needed context, `core/project/` for project-specific context, and existing non-core folders for reference material. Do not create a root-level `project/` folder.
+- Reject absolute paths, empty, `.` or `..` path segments, and symlinked destinations. Stop if the project memory root or target cannot be verified.
+- For a new file, confirm that it does not exist, then use native `write` with the full Markdown body and YAML frontmatter: `description` as a string, `tags` as a string array, and `created` and `updated` as quoted YYYY-MM-DD dates.
+- For an update, use native `read` first, then `edit` the relevant content and refresh `updated`. Preserve `created` and other existing metadata unless the confirmed change requires updating it.
 
 ## Save candidates
 
@@ -77,7 +79,3 @@ Before writing, respond with:
 ```
 
 End by explicitly asking the user for confirmation with: `Proceed with these memory updates?`
-
-## Related skills
-
-- `memory-write`: Create or update memory files with valid frontmatter.
