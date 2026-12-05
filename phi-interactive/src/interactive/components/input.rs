@@ -12,7 +12,7 @@ use phi_tui::{
 use super::super::keybindings::{FILE_MENTIONS, PromptAction, SLASH_MENU, UserKeymap};
 use super::super::state::{PickerKind, UiState};
 use super::completion::{fuzzy_match, matching_arguments, matching_commands, preferred_highlight};
-use super::mentions::{complete_mention, file_mention_context};
+use super::mentions::complete_mention;
 use super::picker::model;
 use super::picker::session::{ResumePickerAction, handle_resume_picker_input};
 use crate::commands::{MODEL_COMMAND_NAME, SlashCommand, SlashCommandSource};
@@ -1052,7 +1052,7 @@ fn submit(
 ) -> anyhow::Result<UiAction> {
     let display = state.editor.text().trim().to_string();
     let user_prompt = state.editor.expanded_text(&display);
-    let file_context = file_mention_context(&user_prompt, agents);
+    let file_context = state.file_mentions.file_context(&user_prompt, agents);
     if user_prompt.is_empty() {
         return Ok(UiAction::None);
     }

@@ -2,8 +2,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::config::{MemoryConfig, merge_tape_config};
-use super::hooks::HookConfig;
-use super::tape::context::SmartTapePrecompute;
+use super::hooks::{ContextPathPolicy, HookConfig};
+use super::tape::context::{MemoryFileSelector, SmartTapePrecompute};
 use super::tape::gate::resolve_tape_gate;
 use super::tape::{TapeAnchor, TapeConfig, TapeService};
 use super::types::{MemoryContextKind, MemoryFile, MemoryFrontmatter, MemorySettings};
@@ -208,7 +208,17 @@ pub fn read_memory_file(file_path: &Path) -> anyhow::Result<MemoryFile> {
 }
 
 pub fn list_memory_files(memory_dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    list_memory_files_with_policy(memory_dir, &|_| true)
+}
+
+fn list_memory_files_with_policy(
+    memory_dir: &Path,
+    allows: &ContextPathPolicy,
+) -> anyhow::Result<Vec<PathBuf>> {
     let mut files = Vec::new();
+    if !allows(memory_dir) {
+        return Ok(files);
+    }
     let Ok(metadata) = fs::symlink_metadata(memory_dir) else {
         return Ok(files);
     };
@@ -224,11 +234,15 @@ pub fn list_memory_files(memory_dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
         }
         return Ok(files);
     }
-    collect_memory_files(memory_dir, &mut files)?;
+    collect_memory_files(memory_dir, &mut files, allows)?;
     Ok(files)
 }
 
-fn collect_memory_files(dir: &Path, files: &mut Vec<PathBuf>) -> anyhow::Result<()> {
+fn collect_memory_files(
+    dir: &Path,
+    files: &mut Vec<PathBuf>,
+    allows: &ContextPathPolicy,
+) -> anyhow::Result<()> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Ok(());
     };
@@ -236,11 +250,11 @@ fn collect_memory_files(dir: &Path, files: &mut Vec<PathBuf>) -> anyhow::Result<
         let entry = entry?;
         let path = entry.path();
         let metadata = fs::symlink_metadata(&path)?;
-        if metadata.file_type().is_symlink() {
+        if metadata.file_type().is_symlink() || !allows(&path) {
             continue;
         }
         if metadata.is_dir() {
-            collect_memory_files(&path, files)?;
+            collect_memory_files(&path, files, allows)?;
         } else if path.extension().is_some_and(|ext| ext == "md") {
             files.push(path);
         }
@@ -361,18 +375,27 @@ pub fn build_memory_context(
     settings: &MemorySettings,
     working_dir: &Path,
 ) -> anyhow::Result<String> {
+    build_memory_context_with_policy(settings, working_dir, &|_| true)
+}
+
+fn build_memory_context_with_policy(
+    settings: &MemorySettings,
+    working_dir: &Path,
+    allows: &ContextPathPolicy,
+) -> anyhow::Result<String> {
     let project_memory_dir = get_memory_dir(settings, working_dir)?;
     let global_memory_dir = get_global_memory_dir(settings);
     let mut lines = memory_context(&[], MemoryContextMode::Normal);
 
     if let Some(global_dir) = global_memory_dir.filter(|dir| *dir != project_memory_dir) {
-        append_memory_context_section(&mut lines, "global", &global_dir, &global_dir)?;
+        append_memory_context_section(&mut lines, "global", &global_dir, &global_dir, allows)?;
     }
     append_memory_context_section(
         &mut lines,
         "project",
         &project_memory_dir,
         &get_memory_core_dir(&project_memory_dir),
+        allows,
     )?;
 
     lines.push("</memory_context>".to_string());
@@ -386,6 +409,24 @@ pub fn build_tape_injection_with_prompt(
     prompt: Option<&str>,
     precompute: Option<&SmartTapePrecompute>,
 ) -> anyhow::Result<Option<MemoryInjection>> {
+    build_tape_injection_with_policy(
+        settings,
+        working_dir,
+        transcript,
+        prompt,
+        precompute,
+        &|_| true,
+    )
+}
+
+pub(super) fn build_tape_injection_with_policy(
+    settings: &MemorySettings,
+    working_dir: &Path,
+    transcript: &Transcript,
+    prompt: Option<&str>,
+    precompute: Option<&SmartTapePrecompute>,
+    allows: &ContextPathPolicy,
+) -> anyhow::Result<Option<MemoryInjection>> {
     let tape_context = settings
         .tape
         .as_ref()
@@ -395,19 +436,15 @@ pub fn build_tape_injection_with_prompt(
     let limit = tape_context.file_limit.unwrap_or(10);
     let memory_scan = normalize_memory_scan_range(tape_context.memory_scan);
     let workspace = WorkspaceMeta::discover(working_dir, None)?;
-    let project_memory_dir = get_memory_repo_dir(settings).join(workspace.name());
-    let service = TapeService::create(
-        &project_memory_dir,
-        workspace.name(),
-        transcript.id.clone(),
-        working_dir.to_string_lossy().to_string(),
-    )?;
-    let mut selector = super::tape::context::MemoryFileSelector::new(
-        &project_memory_dir,
+    let (service, mut selector) = prepare_tape_selection(
+        settings,
+        working_dir,
         &workspace,
+        transcript,
         tape_context.whitelist,
         tape_context.blacklist,
-    );
+        allows,
+    )?;
     let selected = match precompute.filter(|_| strategy.as_str() == "smart") {
         Some(precompute) => selector.select_from_precompute(
             precompute,
@@ -425,7 +462,7 @@ pub fn build_tape_injection_with_prompt(
         )?,
     };
     let mut files = tape_context.always_include;
-    files.extend(selected.clone());
+    files.extend(selected.iter().cloned());
     let files = selector.finalize_context_files(files)?;
     let highlighted = selected
         .into_iter()
@@ -444,7 +481,15 @@ pub fn build_memory_injection(
     settings: &MemorySettings,
     working_dir: &Path,
 ) -> anyhow::Result<Option<MemoryInjection>> {
-    let content = build_memory_context(settings, working_dir)?;
+    build_memory_injection_with_policy(settings, working_dir, &|_| true)
+}
+
+pub(super) fn build_memory_injection_with_policy(
+    settings: &MemorySettings,
+    working_dir: &Path,
+    allows: &ContextPathPolicy,
+) -> anyhow::Result<Option<MemoryInjection>> {
+    let content = build_memory_context_with_policy(settings, working_dir, allows)?;
     let file_count = count_memory_context_files(&content);
     Ok((file_count > 0).then(|| {
         MemoryInjection::new(vec![MemoryContext::new(
@@ -459,6 +504,15 @@ pub fn precompute_tape_context(
     settings: &MemorySettings,
     working_dir: &Path,
     transcript: &Transcript,
+) -> anyhow::Result<Option<SmartTapePrecompute>> {
+    precompute_tape_with_policy(settings, working_dir, transcript, &|_| true)
+}
+
+pub(super) fn precompute_tape_with_policy(
+    settings: &MemorySettings,
+    working_dir: &Path,
+    transcript: &Transcript,
+    allows: &ContextPathPolicy,
 ) -> anyhow::Result<Option<SmartTapePrecompute>> {
     let tape_context = settings
         .tape
@@ -478,19 +532,15 @@ pub fn precompute_tape_context(
     let workspace = gate
         .workspace
         .ok_or_else(|| anyhow::anyhow!("enabled Tape gate has no workspace"))?;
-    let project_memory_dir = get_memory_repo_dir(settings).join(workspace.name());
-    let service = TapeService::create(
-        &project_memory_dir,
-        workspace.name(),
-        transcript.id.clone(),
-        working_dir.to_string_lossy().to_string(),
-    )?;
-    let mut selector = super::tape::context::MemoryFileSelector::new(
-        &project_memory_dir,
+    let (service, mut selector) = prepare_tape_selection(
+        settings,
+        working_dir,
         &workspace,
+        transcript,
         tape_context.whitelist,
         tape_context.blacklist,
-    );
+        allows,
+    )?;
     selector
         .precompute_smart_with_tape(
             normalize_memory_scan_range(tape_context.memory_scan),
@@ -500,13 +550,35 @@ pub fn precompute_tape_context(
         .map(Some)
 }
 
+fn prepare_tape_selection<'a>(
+    settings: &MemorySettings,
+    working_dir: &Path,
+    workspace: &WorkspaceMeta,
+    transcript: &Transcript,
+    whitelist: Vec<String>,
+    blacklist: Vec<String>,
+    allows: &'a ContextPathPolicy,
+) -> anyhow::Result<(TapeService, MemoryFileSelector<'a>)> {
+    let project_memory_dir = get_memory_repo_dir(settings).join(workspace.name());
+    let service = TapeService::create(
+        &project_memory_dir,
+        workspace.name(),
+        transcript.id.clone(),
+        working_dir.to_string_lossy().to_string(),
+    )?;
+    let selector =
+        MemoryFileSelector::new(project_memory_dir, workspace, whitelist, blacklist, allows);
+    Ok((service, selector))
+}
+
 fn append_memory_context_section(
     lines: &mut Vec<String>,
     source: &str,
     memory_dir: &Path,
     scan_dir: &Path,
+    allows: &ContextPathPolicy,
 ) -> anyhow::Result<()> {
-    let files = list_memory_files(scan_dir)?;
+    let files = list_memory_files_with_policy(scan_dir, allows)?;
     if files.is_empty() {
         return Ok(());
     }

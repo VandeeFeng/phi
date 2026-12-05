@@ -1,3 +1,5 @@
+use std::{fmt, path::Path, sync::Arc};
+
 use serde::{Deserialize, Serialize};
 
 use super::memory_core;
@@ -78,11 +80,24 @@ fn default_session_start_hooks() -> Vec<HookAction> {
     vec![HookAction::Pull]
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct MemoryHooks {
     settings: MemorySettings,
     background_startup: bool,
     prompt_only: bool,
+    path_policy: Arc<ContextPathPolicy>,
+}
+
+pub(super) type ContextPathPolicy = dyn Fn(&Path) -> bool + Send + Sync;
+
+impl fmt::Debug for MemoryHooks {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MemoryHooks")
+            .field("settings", &self.settings)
+            .field("background_startup", &self.background_startup)
+            .field("prompt_only", &self.prompt_only)
+            .finish_non_exhaustive()
+    }
 }
 
 impl MemoryHooks {
@@ -91,7 +106,18 @@ impl MemoryHooks {
             settings,
             background_startup: false,
             prompt_only: false,
+            path_policy: Arc::new(|_| true),
         }
+    }
+
+    /// Sets the host's file admission policy for generated Memory and Tape context.
+    /// Returning false excludes a path even when explicitly listed in the whitelist.
+    pub fn context_path_policy(
+        mut self,
+        allows: impl Fn(&Path) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.path_policy = Arc::new(allows);
+        self
     }
 
     pub fn background_startup(mut self) -> Self {
@@ -223,28 +249,35 @@ impl MemoryHooks {
             return Ok(outcome);
         }
         let settings = self.settings.clone();
+        let path_policy = Arc::clone(&self.path_policy);
         let result = tokio::task::spawn_blocking(move || {
             if memory_core::tape_gate_enabled(&settings, &event.working_dir) {
-                let mut prepared = memory_core::precompute_tape_context(
+                let mut prepared = memory_core::precompute_tape_with_policy(
                     &settings,
                     &event.working_dir,
                     &event.transcript,
+                    path_policy.as_ref(),
                 )?;
                 let warnings = prepared
                     .as_mut()
                     .map(|context| context.take_warnings())
                     .unwrap_or_default();
-                let context = memory_core::build_tape_injection_with_prompt(
+                let context = memory_core::build_tape_injection_with_policy(
                     &settings,
                     &event.working_dir,
                     &event.transcript,
                     (!event.prompt.is_empty()).then_some(event.prompt.as_str()),
                     prepared.as_ref(),
+                    path_policy.as_ref(),
                 )?;
                 Ok((context, warnings))
             } else {
-                memory_core::build_memory_injection(&settings, &event.working_dir)
-                    .map(|context| (context, Vec::new()))
+                memory_core::build_memory_injection_with_policy(
+                    &settings,
+                    &event.working_dir,
+                    path_policy.as_ref(),
+                )
+                .map(|context| (context, Vec::new()))
             }
         })
         .await
@@ -528,6 +561,13 @@ mod tests {
         let memory_dir = root.join("memory/workspace/core/project");
         std::fs::create_dir_all(&working_dir).unwrap();
         std::fs::create_dir_all(&memory_dir).unwrap();
+        let denied_dir = memory_dir.join(".private");
+        std::fs::create_dir(&denied_dir).unwrap();
+        std::fs::write(
+            denied_dir.join("quartz-denied.md"),
+            "---\ndescription: quartz\ntags: [quartz]\n---\nquartz notes",
+        )
+        .unwrap();
         for topic in ["nebula", "quartz"] {
             std::fs::write(
                 memory_dir.join(format!("{topic}.md")),
@@ -550,6 +590,8 @@ mod tests {
                 only_git: Some(false),
                 context: Some(super::super::TapeContextConfig {
                     file_limit: Some(1),
+                    whitelist: vec!["core/project/.private".into()],
+                    always_include: vec!["core/project/.private/quartz-denied.md".into()],
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -557,12 +599,14 @@ mod tests {
             ..Default::default()
         });
         let outcome = MemoryHooks::new(settings)
+            .context_path_policy(move |path| !path.starts_with(&denied_dir))
             .prepare_context(context_event(working_dir))
             .await
             .unwrap();
         assert_eq!(outcome.contexts.len(), 1);
         assert!(outcome.contexts[0].content.contains("quartz.md"));
         assert!(!outcome.contexts[0].content.contains("nebula.md"));
+        assert!(!outcome.contexts[0].content.contains("quartz-denied.md"));
         assert_eq!(
             outcome.contexts[0].source,
             MemoryContextKind::Graph.source()

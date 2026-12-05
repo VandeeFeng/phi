@@ -249,6 +249,9 @@ async fn directed_memory_keeps_scope_without_retrying_automatic_injection() {
         "---\ndescription: updated host context\ntags: [test]\n---\nlatest-host-memory",
     )
     .unwrap();
+    let protected_dir = memory_dir.join(".git");
+    std::fs::create_dir(&protected_dir).unwrap();
+    std::fs::write(protected_dir.join("blocked.md"), "protected test note").unwrap();
     for (command, expected_prompt) in [
         ("/memory-inject inspect latest", "inspect latest"),
         ("/memory-inject", ""),

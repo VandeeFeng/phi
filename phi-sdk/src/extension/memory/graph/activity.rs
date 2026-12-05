@@ -89,6 +89,7 @@ pub(in crate::extension::memory) fn analyze_path_access(
     entries: &[ActivityEntry],
     service: &TapeService,
     scan_hours: u64,
+    allows: &super::super::hooks::ContextPathPolicy,
 ) -> (HashMap<String, MemoryPathStats>, usize) {
     let anchor_windows = create_anchor_windows(entries, service, scan_hours);
     let mut path_stats = HashMap::new();
@@ -96,9 +97,15 @@ pub(in crate::extension::memory) fn analyze_path_access(
 
     for entry in entries {
         for (name, path) in &entry.accesses {
+            if !allows(path) {
+                continue;
+            }
             let Ok(path) = path.canonicalize() else {
                 continue;
             };
+            if !allows(&path) {
+                continue;
+            }
             total_accesses += 1;
             record_access(
                 path,
@@ -315,7 +322,8 @@ mod tests {
             .iter()
             .filter_map(|entry| ActivityEntry::from_transcript(entry, &root, i64::MIN))
             .collect::<Vec<_>>();
-        let (activity, total) = analyze_path_access(&entries, &TapeService::default(), 72);
+        let (activity, total) =
+            analyze_path_access(&entries, &TapeService::default(), 72, &|_| true);
         let stats = activity
             .get(&file.canonicalize().unwrap().to_string_lossy().to_string())
             .unwrap();

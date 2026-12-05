@@ -4,7 +4,7 @@ use crate::interactive::RewindAnnotations;
 use crate::interactive::state::{MenuKind, PickerKind, PickerState, UiState};
 use crate::session::discovery::SessionSummary;
 use crate::session::{AgentMessage, ContentBlock, Session, TranscriptEntryKind, UserContentBlock};
-use phi_sdk::extension::memory::TapeAnchorType;
+use phi_sdk::extension::memory::{MemoryContextKind, TapeAnchorType};
 use phi_sdk::transcript::SharedText;
 use phi_tui::{
     InputOutcome, KeyInput, NotifyKind, PickerAction, SelectItem, StyledLine, ThemeColor,
@@ -746,7 +746,7 @@ fn rewind_entry_label(
     let TranscriptEntryKind::Message { message } = kind else {
         return None;
     };
-    let (role, content) = match message {
+    let (source, content) = match message {
         AgentMessage::User { content } => {
             return Some(format!(
                 "user: {}",
@@ -754,20 +754,8 @@ fn rewind_entry_label(
             ));
         }
         AgentMessage::Context {
-            source:
-                phi_sdk::transcript::ContextSource::FileMention
-                | phi_sdk::transcript::ContextSource::WorkflowIntro,
-            ..
-        } => return None,
-        AgentMessage::Context { source, .. }
-            if phi_sdk::extension::memory::MemoryContextKind::from_source(source)
-                == Some(phi_sdk::extension::memory::MemoryContextKind::KeywordIntro) =>
-        {
-            return None;
-        }
-        AgentMessage::Context {
             source, content, ..
-        } => (context_source_label(source), content),
+        } => (source, content),
         AgentMessage::Agent { content } => {
             let summary = summarize_blocks(content);
             return (!summary.is_empty()).then(|| format!("agent: {summary}"));
@@ -792,19 +780,24 @@ fn rewind_entry_label(
         }
         AgentMessage::System { content } => return Some(format!("system: {content}")),
     };
-    Some(format!("{role}: {}", summarize_blocks(content)))
-}
+    use phi_sdk::transcript::ContextSource;
 
-fn context_source_label(source: &phi_sdk::transcript::ContextSource) -> String {
-    match source {
-        phi_sdk::transcript::ContextSource::FileMention => "file-context",
-        phi_sdk::transcript::ContextSource::Hook => "hook-context",
-        phi_sdk::transcript::ContextSource::WorkflowIntro => "workflow-intro",
-        phi_sdk::transcript::ContextSource::Extension(key) => {
-            return format!("{}/{}", key.name(), key.kind());
-        }
+    let kind = MemoryContextKind::from_source(source);
+    if kind == Some(MemoryContextKind::KeywordIntro) {
+        return None;
     }
-    .to_string()
+    let role = match source {
+        ContextSource::Hook => std::borrow::Cow::Borrowed("hook-context"),
+        ContextSource::Extension(key) => format!("{}/{}", key.name(), key.kind()).into(),
+        ContextSource::FileMention | ContextSource::WorkflowIntro => return None,
+    };
+    let summary = summarize_blocks(content);
+    Some(match kind {
+        Some(MemoryContextKind::Static | MemoryContextKind::Graph) => {
+            format!("[{role}: {summary}]")
+        }
+        _ => format!("{role}: {summary}"),
+    })
 }
 
 fn format_tool_result(
@@ -1072,6 +1065,33 @@ mod tests {
                 .contains_key(&format!("rewind:{failure_id}"))
         );
         assert_eq!(session.leaf_id.as_ref(), Some(&failure_id));
+    }
+
+    #[test]
+    fn rewind_brackets_memory_preview() {
+        use phi_sdk::transcript::ContextScope;
+
+        for (kind, role) in [
+            (MemoryContextKind::Static, "builtin:memory/static"),
+            (MemoryContextKind::Graph, "builtin:memory/graph"),
+        ] {
+            let mut session =
+                crate::session::new("local", "test", 1_000, &std::env::current_dir().unwrap());
+            let content = "记忆".repeat(REWIND_PREVIEW_CHARS);
+            session
+                .transcript
+                .append_context_message(kind.source(), ContextScope::Turn, &content);
+            let (items, _) = rewind_items(&session, &RewindAnnotations::default());
+            let wide = render_rewind_item(&items[0], true, 180);
+            assert!(wide.text.starts_with(&format!("› • [{role}: 记忆")));
+            assert!(wide.text.trim_end().ends_with(']'));
+
+            let narrow = render_rewind_item(&items[0], true, 40);
+            let text = narrow.text.trim_end();
+            assert!(text.starts_with(&format!("› • [{role}: 记忆")));
+            assert!(!text.ends_with(']'));
+            assert!(wide.text.starts_with(text));
+        }
     }
 
     #[test]

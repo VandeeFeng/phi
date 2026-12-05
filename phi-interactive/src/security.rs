@@ -1,7 +1,10 @@
 //! Application security policy, independent of configuration parsing and resource discovery.
 //! SDK file/process enforcement remains separate from these application write guards.
 
-use std::{path::Path, sync::OnceLock};
+use std::{
+    path::{Path, PathBuf},
+    sync::OnceLock,
+};
 
 use crate::cli::Cli;
 
@@ -74,6 +77,64 @@ pub(crate) fn ensure_writable(path: &Path) -> anyhow::Result<()> {
         .copied()
         .unwrap_or_default()
         .ensure_writable(path, REMOTE_FILE_TRUST.get().copied().unwrap_or(false))
+}
+
+pub(crate) struct FileProtection {
+    auth_dir: PathBuf,
+    resolved_auth_dir: Option<PathBuf>,
+}
+
+impl FileProtection {
+    pub(crate) fn current() -> Self {
+        let auth_dir = crate::config::settings::auth_dir();
+        let auth_dir = std::path::absolute(&auth_dir).unwrap_or(auth_dir);
+        let resolved_auth_dir = auth_dir.canonicalize().ok();
+        Self {
+            auth_dir,
+            resolved_auth_dir,
+        }
+    }
+
+    pub(crate) fn is_protected(&self, path: &Path) -> bool {
+        path.starts_with(&self.auth_dir)
+            || self
+                .resolved_auth_dir
+                .as_ref()
+                .is_some_and(|auth_dir| path.starts_with(auth_dir))
+            || path.iter().any(|part| {
+                part.to_str().is_some_and(|part| {
+                    part.eq_ignore_ascii_case(".git")
+                        || part.eq_ignore_ascii_case(".env")
+                        || part
+                            .get(..".env.".len())
+                            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(".env."))
+                })
+            })
+    }
+
+    pub(crate) fn resolve(&self, path: &Path) -> anyhow::Result<PathBuf> {
+        self.check(path)?;
+        let resolved = path.canonicalize()?;
+        self.check(&resolved)?;
+        Ok(resolved)
+    }
+
+    pub(crate) fn allows_reference(&self, path: &Path) -> bool {
+        match self.resolve(path) {
+            Ok(_) => true,
+            Err(error) => error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+        }
+    }
+
+    fn check(&self, path: &Path) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.is_protected(path),
+            "protected file cannot be attached"
+        );
+        Ok(())
+    }
 }
 
 fn protects_execution(cli: &crate::cli::Cli) -> bool {
@@ -152,6 +213,26 @@ mod tests {
 
     use super::*;
     use crate::cli::Cli;
+
+    #[test]
+    fn protects_sensitive_paths() {
+        let policy = FileProtection {
+            auth_dir: "/tmp/phi-auth".into(),
+            resolved_auth_dir: Some("/tmp/credential-store".into()),
+        };
+        for path in [
+            "/tmp/phi-auth/token.json",
+            "/tmp/credential-store/token.json",
+            "/tmp/project/.Git/config",
+            "/tmp/project/.ENV",
+            "/tmp/project/.Env.local/example.md",
+        ] {
+            assert!(policy.is_protected(Path::new(path)), "{path}");
+        }
+        for path in ["/tmp/phi-authors.md", "/tmp/project/.phi/notes.md"] {
+            assert!(!policy.is_protected(Path::new(path)), "{path}");
+        }
+    }
 
     #[test]
     fn remote_mcp_policy_rejects_url_transports_without_affecting_local_use() {

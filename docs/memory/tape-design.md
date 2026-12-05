@@ -162,7 +162,7 @@ impl TapeService {
 - **Smart strategy**: Combines persisted MemoryGraph evidence with transient `read` / `edit` / `write` activity nodes, behavior seed scores, and `AccessedFile` relations before one bounded graph selection
 - **Activity scoring**: Reuses tool weights, recency decay, repeat dampening, tool-diversity bonus, and anchor-window boost without exposing line ranges in injected context
 - **Keyword anchor helper**: Normalizes configured keywords and builds a hidden anchor instruction when a user prompt in the `[10, 300]` character range matches a keyword. During the active in-memory session, it suppresses a repeated match when the same keyword has the same nearest two context units on both sides.
-- **Recent-only strategy**: Scans memory files and returns the most recently modified files
+- **Directory scans**: Recent-only and Smart fallback share the [directory selection rules](#context-strategy).
 
 ### 5. Tape Tools (`memory/tools.rs`)
 
@@ -394,30 +394,31 @@ Only recognized transient Git fetch/clone/push failures retry, up to three total
 
 `MemoryContext` is one Static or Graph memory-tag section. `MemoryInjection` is the complete typed Memory or Tape contribution from one build operation; it does not encode whether injection was automatic or explicitly requested.
 
-Tape mode changes **which memory files are selected**, not the injection mechanism itself. The injected content is assembled from the selected memory index/summary and Tape guidance.
+Tape mode changes **which files are selected**, not the injection mechanism. Static Memory context lists files with descriptions and tags. Tape context projects graph nodes and relations with selection markers and Tape guidance, not the selected files’ contents.
 
 ```typescript
 // memory.tape.context
 {
   strategy: "smart",           // "smart" or "recent-only"
-  fileLimit: 10,                // Max memory files
+  fileLimit: 10,               // Limits strategy results, not explicit inclusions
   memoryScan: [72, 168],        // Initial and maximum activity windows, in hours
-  whitelist: [],                // Always include these files or directories
-  blacklist: [],                // Exclude these paths from automatic selection
+  alwaysInclude: [],           // Add explicit paths outside ranking
+  whitelist: [],               // Add files or Markdown from directories
+  blacklist: [],               // Exclude paths from candidate selection
 }
 
 // Injection adds:
-- Memory file list with descriptions/tags
 - Persisted MemoryGraph selection over memory/project files using the latest user prompt plus recent anchor summary/purpose/keywords
-- Files under the memory directory retain descriptions/tags in their graph-node search text
+- Descriptions and tags contribute to Memory-file search text; the emitted graph uses node labels, not search text
 - Project files connected by persisted anchor relations or discovered through recent tool activity
 - Recent `read` / `edit` / `write` activity contributes graph seed scores and transient `AccessedFile` relations
 - No historical line ranges or tool activity details are included in the injected context
 - Smart-mode filtering skips graph paths whose files no longer exist
-- Hidden keyword-triggered anchor instruction when configured keywords match
 - Optional `anchor.mode: "manual"` policy that asks through the existing permission UI before Tape mutations; keyword matches independently authorize only the matching `tape_anchor`
 - Tape hint with tool usage instructions
 ```
+
+`blacklist` filters strategy candidates before `fileLimit` and also filters `alwaysInclude`. `whitelist` adds entries separately and can override the blacklist, but neither explicit list bypasses the host’s path policy. `fileLimit` is not a cap on the final file count or graph size. The blacklist controls file selection, not redaction of related graph nodes. These selection rules apply to both automatic injection and `/memory-inject`.
 
 ### Injection behavior
 
@@ -464,6 +465,7 @@ Tape context includes a concise instruction that Tape is enabled and that Tape t
         "strategy": "smart",
         "fileLimit": 10,
         "memoryScan": [72, 168],
+        "alwaysInclude": [],
         "whitelist": [],
         "blacklist": []
       },
@@ -489,7 +491,7 @@ Tape context includes a concise instruction that Tape is enabled and that Tape t
 
 **Smart** (default):
 - Loads memory and project-file candidates through `MemoryService`, lazily materializing `graph.json` when needed
-- Filters stale or blacklisted paths before querying
+- Filters missing, blacklisted, and host-denied paths from the candidate set before querying
 - Builds intent text from the current prompt, latest user message, and recent anchor metadata
 - Uses lexical and behavior seed scores plus bounded, relation-aware MemoryGraph traversal
 - Reuses persisted anchor, memory, topic, and shared-context relations
@@ -500,15 +502,13 @@ Tape context includes a concise instruction that Tape is enabled and that Tape t
 - Reads saved journals by byte-delimited lines. A complete final record is accepted without a newline. An unterminated tail with an unexpected JSON EOF or a truncated UTF-8 character in an unfinished record is ignored. Other parse and I/O errors fail sampling. Sampling does not write to the journal.
 - Reuses a file projection when its path, size and modification time match and its cached window covers the requested window. A cache miss can require reading the full journal; expanding beyond cached coverage can reread it. Projections store timestamps, access tool names and paths, and cache metadata.
 - The process-wide cache defaults to 5,000 projected records, one per eligible Transcript entry regardless of tool-call count. Global `memory.tape.activityCacheMaxEntries` sets the budget at startup; zero disables caching. Least-recently-used projections are evicted. A projection larger than the budget is not cached. The budget does not limit sampling or evidence reads.
-- Falls back to directory scan only when neither graph nor activity provides candidates, except worktrees retain their isolated no-fallback behavior
+- Falls back to the directory scan when no eligible graph or activity candidates remain, except in worktrees
 - Does not inject concrete historical line ranges
 
 **Recent-only**:
-- Scans memory directory directly
-- Sorts files by modification time (newest first)
-- Returns the top N memory files
-- Does not include project file paths from tape history
-- Faster but less context-aware
+- Scans Markdown files in the configured project’s Memory directory without using Tape activity. Smart fallback uses the same scan.
+- Allows ordinary hidden notes in that directory. Default Tape path exclusions apply to candidates outside it; the host path policy still applies inside it.
+- Excludes blacklisted files, then takes up to `fileLimit` eligible files by modification time (newest first).
 
 ### Anchor Types
 

@@ -30,7 +30,7 @@
 
 Quote multi-word prompts so the shell passes them as one argument, e.g. `phi "Explain this repository"`. Single-word prompts need no quotes. For a prompt matching a subcommand, use `phi -- "list"`: quotes alone are removed by the shell before clap parses arguments.
 
-In interactive and print modes, positional `@file` arguments attach files to the first turn. For example, `phi @notes.md '@./screen capture.bmp' "Compare these"` includes the UTF-8 text and sends the image as a PNG. Paths may be absolute, relative to the launch directory, or start with `~/`. This does not change TUI file mentions or clipboard paste.
+In interactive and print modes, positional `@file` arguments attach files to the first turn. For example, `phi @notes.md '@./screen capture.bmp' "Compare these"` includes the UTF-8 text and sends the image as a PNG. Paths may be absolute, relative to the launch directory, or start with `~/`. Unlike CLI attachments, TUI `@file` mentions add path references without reading the files. See [file input and path protection](../docs/design-interactive.md#cli-input-filters-and-diagnostics).
 
 `--tools` sets an allowlist of comma-separated names or `*` patterns. A list of only `+Name` and `-Name` entries modifies `defaultTools` instead. Modifiers use exact registered names, not aliases or patterns, and cannot be mixed with bare entries. `/reload` reapplies modifiers to the refreshed defaults.
 
@@ -55,7 +55,7 @@ There is no Dashboard, detached startup, `serve`, or cross-process `attach`. RPC
 | `/switch` | Choose or configure a switch (provider, model, thinking level, mode, prompt). Use `/switch NAME` or an alias for direct selection; Ctrl+↑/↓ cycles presets. |
 | `/reload` | Reload settings, prompts, context, and extensions. |
 | `/tui` | Show the current TUI mode. Use `/tui fullscreen` or `/tui classic` (`/tui default` is an alias for classic) to switch for this run. |
-| `@file`, `/skill:` | Include file context or expand a skill into the prompt. |
+| `@file`, `/skill:` | Reference a file by path or expand a skill into the prompt. |
 | `/mcp` | Open the MCP panel. |
 | `/memory-inject [prompt]` | Rebuild and inject Memory/Tape context with an optional prompt; when Memory is enabled. |
 | `/tasks`, Ctrl+T | Open the task panel; Tab or ← / → switches between checklist and execution tabs. |

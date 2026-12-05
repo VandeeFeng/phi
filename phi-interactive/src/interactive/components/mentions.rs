@@ -10,6 +10,7 @@ use phi_tui::{
 
 use super::completion::preferred_highlight;
 use crate::runtime::attachment::{AgentAttachment, AgentCatalog};
+use crate::security::FileProtection;
 
 #[derive(Default)]
 pub(in crate::interactive) struct AgentMentions {
@@ -121,6 +122,49 @@ impl MentionState {
             directory: directory.is_absolute().then(|| directory.to_path_buf()),
             ..Self::default()
         }
+    }
+
+    pub(super) fn file_context(&self, input: &str, agents: &AgentCatalog) -> Option<String> {
+        let policy = FileProtection::current();
+        let references = reference_tokens(input)
+            .filter_map(|token| {
+                let rest = token.strip_prefix('@')?;
+                let path = if let Some(quoted) = rest.strip_prefix('"') {
+                    unescape_path(&quoted[..closing_quote(quoted)?])
+                } else {
+                    if rest.starts_with('@') || agents.get(rest).is_some() {
+                        return None;
+                    }
+                    Cow::Borrowed(rest)
+                };
+                if path.is_empty() || path.contains(char::is_control) {
+                    return None;
+                }
+                let expanded = phi_sdk::workspace::expand_home_path(path.as_ref());
+                let allowed = if expanded.is_absolute() {
+                    policy.allows_reference(&expanded)
+                } else if let Some(directory) = &self.directory {
+                    policy.allows_reference(&directory.join(expanded))
+                } else {
+                    !policy.is_protected(&expanded)
+                };
+                allowed.then(|| {
+                    let attribute = path
+                        .replace('&', "&amp;")
+                        .replace('"', "&quot;")
+                        .replace('<', "&lt;")
+                        .replace('>', "&gt;");
+                    format!("<file path=\"{attribute}\" />")
+                })
+            })
+            .collect::<Vec<_>>();
+        if references.is_empty() {
+            return None;
+        }
+        let references = references.join("\n");
+        Some(format!(
+            "The user referenced these files. Read them with the read tool if needed:\n<file-references>\n{references}\n</file-references>"
+        ))
     }
 
     pub(super) fn render_menu(&self, context: &RenderContext<'_>) -> Vec<StyledLine> {
@@ -332,33 +376,6 @@ pub(crate) fn complete_mention(editor: &mut EditorState, selected: &SelectedMent
     }
 }
 
-pub(crate) fn file_mention_context(input: &str, agents: &AgentCatalog) -> Option<String> {
-    let paths = mentioned_paths(input, agents);
-    if paths.is_empty() {
-        return None;
-    }
-
-    Some(format_references(&paths))
-}
-
-fn format_references(paths: &[String]) -> String {
-    let references = paths
-        .iter()
-        .map(|path| {
-            let attribute = path
-                .replace('&', "&amp;")
-                .replace('"', "&quot;")
-                .replace('<', "&lt;")
-                .replace('>', "&gt;");
-            format!("<file path=\"{attribute}\" />")
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    format!(
-        "The user referenced these files. Read them with the read tool if needed:\n<file-references>\n{references}\n</file-references>"
-    )
-}
-
 struct MentionRange<'a> {
     start: usize,
     query: Cow<'a, str>,
@@ -478,6 +495,10 @@ fn path_items(token: &str) -> Vec<SelectItem> {
     if !directory.is_absolute() {
         return Vec::new();
     }
+    let policy = FileProtection::current();
+    let Ok(directory) = policy.resolve(&directory) else {
+        return Vec::new();
+    };
     let Ok(entries) = std::fs::read_dir(directory) else {
         return Vec::new();
     };
@@ -489,7 +510,7 @@ fn path_items(token: &str) -> Vec<SelectItem> {
             if !name.to_lowercase().starts_with(&query)
                 || (name.starts_with('.') && !query.starts_with('.'))
                 || name.contains(char::is_control)
-                || is_ignored_path(&name)
+                || policy.resolve(&entry.path()).is_err()
             {
                 return None;
             }
@@ -506,7 +527,12 @@ fn path_items(token: &str) -> Vec<SelectItem> {
 }
 
 fn discover_paths_at(root: &Path, sender: &oneshot::Sender<Vec<String>>) -> Vec<String> {
-    WalkBuilder::new(root)
+    let policy = FileProtection::current();
+    let Ok(root) = policy.resolve(root) else {
+        return Vec::new();
+    };
+    WalkBuilder::new(&root)
+        .filter_entry(move |entry| !policy.is_protected(entry.path()))
         .hidden(false)
         .git_ignore(true)
         .git_exclude(true)
@@ -517,8 +543,8 @@ fn discover_paths_at(root: &Path, sender: &oneshot::Sender<Vec<String>>) -> Vec<
         .filter_map(Result::ok)
         .filter_map(|entry| {
             let kind = entry.file_type()?;
-            let mut path = relative_path(root, entry.path())?;
-            if path.is_empty() || path.contains(char::is_control) || is_ignored_path(&path) {
+            let mut path = relative_path(&root, entry.path())?;
+            if path.is_empty() || path.contains(char::is_control) {
                 return None;
             }
             if kind.is_dir() {
@@ -603,35 +629,6 @@ fn file_name(path: &str) -> &str {
         .unwrap_or(path)
 }
 
-fn mentioned_paths(input: &str, agents: &AgentCatalog) -> Vec<String> {
-    reference_tokens(input)
-        .filter_map(|token| {
-            let rest = token.strip_prefix('@')?;
-            let path = if let Some(quoted) = rest.strip_prefix('"') {
-                unescape_path(&quoted[..closing_quote(quoted)?])
-            } else {
-                if rest.starts_with('@') || agents.get(rest).is_some() {
-                    return None;
-                }
-                Cow::Borrowed(rest)
-            };
-            (!path.is_empty() && !path.contains(char::is_control) && !is_ignored_path(&path))
-                .then(|| path.into_owned())
-        })
-        .collect()
-}
-
-fn is_ignored_path(path: &str) -> bool {
-    path.split('/').any(|part| part == ".git") || is_env_path(path)
-}
-
-fn is_env_path(path: &str) -> bool {
-    Path::new(path).components().any(|component| {
-        matches!(component, std::path::Component::Normal(name)
-            if name.to_str().is_some_and(|name| name == ".env" || name.starts_with(".env.")))
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -699,17 +696,42 @@ mod tests {
         assert_eq!(state.items().len(), 1);
         complete_mention(&mut editor, state.selected().unwrap());
         assert_eq!(editor.text(), "review @\"my docs/a & b.md\" ");
+        let context = state.file_context(editor.text(), &agents).unwrap();
         assert_eq!(
-            mentioned_paths(editor.text(), &agents),
-            ["my docs/a & b.md"]
-        );
-        assert!(
-            file_mention_context(editor.text(), &agents)
-                .unwrap()
-                .contains("my docs/a &amp; b.md")
+            context
+                .lines()
+                .filter(|line| line.starts_with("<file "))
+                .collect::<Vec<_>>(),
+            [r#"<file path="my docs/a &amp; b.md" />"#]
         );
 
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn file_mentions_exclude_protected_paths() {
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        std::fs::create_dir(root.path().join(".GIT")).unwrap();
+        std::fs::write(root.path().join(".GIT/notes.md"), "").unwrap();
+        std::fs::write(root.path().join("notes.md"), "").unwrap();
+        let state = MentionState::for_directory(root.path());
+        let agents = AgentCatalog::default();
+        let context = state
+            .file_context("@.GIT/notes.md @notes.md @missing.md @.ENV.local", &agents)
+            .unwrap();
+        assert!(!context.contains(".GIT"));
+        assert!(!context.contains(".ENV.local"));
+        assert!(context.contains("<file path=\"notes.md\" />"));
+        assert!(context.contains("<file path=\"missing.md\" />"));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                root.path().join(".GIT/notes.md"),
+                root.path().join("alias.md"),
+            )
+            .unwrap();
+            assert!(state.file_context("@alias.md", &agents).is_none());
+        }
     }
 
     #[test]

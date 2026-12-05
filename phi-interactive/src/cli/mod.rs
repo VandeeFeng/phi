@@ -470,11 +470,7 @@ fn read_attachment(
         "attachment path contains a control character"
     );
     let path = startup_dir.join(phi_sdk::workspace::expand_home_path(path));
-    let auth_dir = crate::config::settings::auth_dir();
-    ensure_shareable(&path, &auth_dir)?;
-    let resolved = path.canonicalize()?;
-    let auth_dir = auth_dir.canonicalize().unwrap_or(auth_dir);
-    ensure_shareable(&resolved, &auth_dir)?;
+    let resolved = crate::security::FileProtection::current().resolve(&path)?;
     let metadata = resolved.metadata()?;
     ensure!(metadata.is_file(), "attachment is not a regular file");
     ensure!(
@@ -490,21 +486,6 @@ fn read_attachment(
         "attachments exceed the {MAX_ATTACHMENT_BYTES} byte total limit"
     );
     Ok((path, bytes))
-}
-
-fn ensure_shareable(path: &Path, auth_dir: &Path) -> anyhow::Result<()> {
-    let protected = path.starts_with(auth_dir)
-        || path.iter().any(|part| {
-            part.to_str().is_some_and(|part| {
-                part.eq_ignore_ascii_case(".git")
-                    || part.eq_ignore_ascii_case(".env")
-                    || part
-                        .get(..".env.".len())
-                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(".env."))
-            })
-        });
-    ensure!(!protected, "protected file cannot be attached");
-    Ok(())
 }
 
 const SCREEN_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);

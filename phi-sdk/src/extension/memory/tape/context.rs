@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -6,6 +7,7 @@ use crate::extension::memory::graph::{
     MemoryGraphNodeView, MemoryGraphQuery, MemoryGraphSelection, MemoryPathStats,
     RankedMemoryGraphNode, analyze_path_access, anchor_node_id, project_file_node_id,
 };
+use crate::extension::memory::hooks::ContextPathPolicy;
 use crate::extension::memory::memory_core::{
     self, AnchorMode, MemoryContextMode, MemoryContextOptions,
 };
@@ -283,8 +285,10 @@ struct ActivityQueryGraph {
     seed_scores: Vec<(String, f64)>,
 }
 
-pub struct MemoryFileSelector {
+pub struct MemoryFileSelector<'a> {
     memory_dir: PathBuf,
+    allows: &'a ContextPathPolicy,
+    path_admission: RefCell<HashMap<PathBuf, bool>>,
     project_name: String,
     project_root: PathBuf,
     whitelist: Vec<String>,
@@ -295,18 +299,21 @@ pub struct MemoryFileSelector {
     is_worktree: bool,
 }
 
-impl MemoryFileSelector {
+impl<'a> MemoryFileSelector<'a> {
     pub fn new(
         memory_dir: impl Into<PathBuf>,
         workspace: &WorkspaceMeta,
         whitelist: Vec<String>,
         blacklist: Vec<String>,
+        allows: &'a ContextPathPolicy,
     ) -> Self {
         let project_root = workspace.root.clone();
-        let memory_dir = memory_dir.into();
+        let memory_dir = absolutize(&memory_dir.into());
         let is_worktree = workspace.is_worktree();
         Self {
             memory_dir,
+            allows,
+            path_admission: RefCell::default(),
             project_name: workspace.name().to_string(),
             project_root,
             whitelist: dedup(whitelist),
@@ -316,6 +323,17 @@ impl MemoryFileSelector {
             project_graph: None,
             is_worktree,
         }
+    }
+
+    fn admits_path(&self, path: &Path) -> bool {
+        // All selection stages share the result for this context build only.
+        let mut admission = self.path_admission.borrow_mut();
+        if let Some(&allowed) = admission.get(path) {
+            return allowed;
+        }
+        let allowed = (self.allows)(path);
+        admission.insert(path.to_path_buf(), allowed);
+        allowed
     }
 
     pub fn select_files_for_context_with_tape(
@@ -348,7 +366,7 @@ impl MemoryFileSelector {
         let selected_paths = self.filter_injectable_paths(file_paths)?;
         let selected_set = selected_paths
             .iter()
-            .map(|path| absolutize(&self.to_absolute_path(path)))
+            .map(|path| self.to_absolute_path(path))
             .collect::<HashSet<_>>();
         let whitelisted_paths = self
             .resolve_listed_paths(&self.whitelist)?
@@ -374,11 +392,7 @@ impl MemoryFileSelector {
         }
         let highlighted_paths = highlighted_files
             .iter()
-            .map(|path| {
-                absolutize(&self.to_absolute_path(path))
-                    .to_string_lossy()
-                    .to_string()
-            })
+            .map(|path| self.to_absolute_path(path).to_string_lossy().to_string())
             .collect::<HashSet<_>>();
         self.render_context_from_entries(&file_entries, &highlighted_paths, anchor_mode)
     }
@@ -464,8 +478,11 @@ impl MemoryFileSelector {
         let mut seen = HashSet::new();
         let mut entries = Vec::new();
         for file_path in file_paths {
-            let absolute_path = absolutize(&self.to_absolute_path(&file_path));
-            if !absolute_path.exists() || !seen.insert(absolute_path.clone()) {
+            let absolute_path = self.to_absolute_path(&file_path);
+            if !self.admits_path(&absolute_path)
+                || !absolute_path.exists()
+                || !seen.insert(absolute_path.clone())
+            {
                 continue;
             }
             entries.push(ContextFileEntry {
@@ -537,7 +554,7 @@ impl MemoryFileSelector {
             let node = RankedMemoryGraphNode {
                 node: MemoryGraphNodeView {
                     id: (*id).clone(),
-                    kind: if self.to_memory_relative_path(&entry.absolute_path).is_some() {
+                    kind: if self.is_memory_path(&entry.absolute_path) {
                         MemoryGraphNodeKind::MemoryFile
                     } else {
                         MemoryGraphNodeKind::ProjectFile
@@ -581,8 +598,9 @@ impl MemoryFileSelector {
 
     fn scan_memory_directory(&self, limit: usize) -> anyhow::Result<Vec<String>> {
         let mut files = Vec::new();
-        collect_markdown_files(&self.memory_dir, &mut files)?;
-        files.retain(|path| !matches_default_ignored_path(path, Some(&self.project_root)));
+        collect_markdown_files(&self.memory_dir, &mut files, &|path| self.admits_path(path))?;
+        let blacklist = self.resolve_listed_paths(&self.blacklist)?;
+        files.retain(|path| self.is_injectable(path, &blacklist));
         files.sort_by_key(|path| {
             std::fs::metadata(path)
                 .and_then(|metadata| metadata.modified())
@@ -601,15 +619,18 @@ impl MemoryFileSelector {
         Ok(file_paths
             .into_iter()
             .filter(|file_path| {
-                let absolute_path = absolutize(&self.to_absolute_path(file_path));
-                !blacklist
-                    .iter()
-                    .any(|blocked| path_inside_or_equal(&absolute_path, blocked))
-                    && absolute_path.exists()
-                    && (self.to_memory_relative_path(&absolute_path).is_some()
-                        || !matches_default_ignored_path(&absolute_path, Some(&self.project_root)))
+                let absolute_path = self.to_absolute_path(file_path);
+                self.is_injectable(&absolute_path, &blacklist)
             })
             .collect())
+    }
+
+    fn is_injectable(&self, path: &Path, blacklist: &[PathBuf]) -> bool {
+        self.admits_path(path)
+            && !blacklist.iter().any(|blocked| path.starts_with(blocked))
+            && path.exists()
+            && (self.is_memory_path(path)
+                || !matches_default_ignored_path(path, Some(&self.project_root)))
     }
 
     fn entries_within_hours(
@@ -682,7 +703,7 @@ impl MemoryFileSelector {
                     .filter_map(|entry| ActivityEntry::from_transcript(entry, working_dir, since)),
             );
             entries.sort_by_key(|entry| entry.timestamp);
-            let (stats, total) = analyze_path_access(&entries, service, hours);
+            let (stats, total) = analyze_path_access(&entries, service, hours, self.allows);
             if !stats.is_empty() {
                 activity = stats;
                 effective_hours = hours;
@@ -712,7 +733,7 @@ impl MemoryFileSelector {
         let mut seen = HashSet::new();
         let paths = paths
             .into_iter()
-            .filter(|path| seen.insert(absolutize(&self.to_absolute_path(path))))
+            .filter(|path| seen.insert(self.to_absolute_path(path)))
             .collect();
         self.filter_injectable_paths(paths)
     }
@@ -762,13 +783,20 @@ impl MemoryFileSelector {
         activity: &HashMap<String, MemoryPathStats>,
     ) -> Option<ActivityQueryGraph> {
         let persisted = self.project_graph.as_ref()?;
-        let mut nodes = persisted.nodes().cloned().collect::<Vec<_>>();
-        let mut edges = persisted.edges().to_vec();
-        let existing = persisted
+        let mut nodes = persisted
             .nodes()
+            .filter(|node| {
+                graph_file_path(node)
+                    .is_none_or(|path| self.admits_path(&self.to_absolute_path(path)))
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut edges = persisted.edges().to_vec();
+        let existing = nodes
+            .iter()
             .filter_map(|node| {
                 let path = graph_file_path(node)?;
-                Some((absolutize(&self.to_absolute_path(path)), node.id.clone()))
+                Some((self.to_absolute_path(path), node.id.clone()))
             })
             .collect::<HashMap<_, _>>();
         let activity = activity
@@ -778,7 +806,7 @@ impl MemoryFileSelector {
         let mut paths = HashMap::new();
         let mut seed_scores = Vec::new();
         for candidate in candidates {
-            let path = absolutize(&self.to_absolute_path(candidate));
+            let path = self.to_absolute_path(candidate);
             let id = existing
                 .get(&path)
                 .cloned()
@@ -797,7 +825,7 @@ impl MemoryFileSelector {
     }
 
     fn push_activity_node(&self, nodes: &mut Vec<MemoryGraphNodeView>, path: &Path) -> String {
-        let is_memory = self.to_memory_relative_path(path).is_some();
+        let is_memory = self.is_memory_path(path);
         let id = if is_memory {
             format!("memory:{}", path.to_string_lossy())
         } else {
@@ -870,9 +898,14 @@ impl MemoryFileSelector {
     fn resolve_listed_paths(&self, paths: &[String]) -> anyhow::Result<Vec<PathBuf>> {
         let mut resolved = Vec::new();
         for path in paths {
-            let absolute_path = absolutize(&self.to_absolute_path(path));
+            let absolute_path = self.to_absolute_path(path);
+            if !self.admits_path(&absolute_path) {
+                continue;
+            }
             if absolute_path.is_dir() {
-                collect_markdown_files(&absolute_path, &mut resolved)?;
+                collect_markdown_files(&absolute_path, &mut resolved, &|path| {
+                    self.admits_path(path)
+                })?;
             } else if absolute_path.exists() {
                 resolved.push(absolute_path);
             }
@@ -889,16 +922,13 @@ impl MemoryFileSelector {
             if memory_path.exists() {
                 memory_path
             } else {
-                self.project_root.join(path)
+                absolutize(&self.project_root.join(path))
             }
         }
     }
 
-    fn to_memory_relative_path(&self, file_path: &Path) -> Option<PathBuf> {
-        absolutize(file_path)
-            .strip_prefix(&self.memory_dir)
-            .ok()
-            .map(PathBuf::from)
+    fn is_memory_path(&self, path: &Path) -> bool {
+        path.starts_with(&self.memory_dir)
     }
 }
 
@@ -1055,15 +1085,19 @@ fn escape_xml(value: &str) -> String {
         .replace('\'', "&apos;")
 }
 
-fn collect_markdown_files(root: &Path, files: &mut Vec<PathBuf>) -> anyhow::Result<()> {
-    if !root.exists() {
+fn collect_markdown_files(
+    root: &Path,
+    files: &mut Vec<PathBuf>,
+    allows: &impl Fn(&Path) -> bool,
+) -> anyhow::Result<()> {
+    if !allows(root) || !root.exists() {
         return Ok(());
     }
     for entry in std::fs::read_dir(root)? {
         let path = entry?.path();
         if path.is_dir() {
-            collect_markdown_files(&path, files)?;
-        } else if path.extension().is_some_and(|ext| ext == "md") {
+            collect_markdown_files(&path, files, allows)?;
+        } else if path.extension().is_some_and(|ext| ext == "md") && allows(&path) {
             files.push(path);
         }
     }
@@ -1086,10 +1120,6 @@ fn absolutize(path: &Path) -> PathBuf {
             .unwrap_or_else(|_| PathBuf::from("."))
             .join(path)
     }
-}
-
-fn path_inside_or_equal(path: &Path, parent: &Path) -> bool {
-    path == parent || path.starts_with(parent)
 }
 
 #[cfg(test)]
@@ -1170,6 +1200,7 @@ mod tests {
             &WorkspaceMeta::discover(&workspace, None).unwrap(),
             Vec::new(),
             Vec::new(),
+            &|_| true,
         );
         let prepared = selector
             .precompute_smart_with_tape((72, 168), &service, &transcript)
@@ -1278,15 +1309,46 @@ mod tests {
     #[test]
     fn smart_precompute_falls_back_only_in_an_ordinary_checkout() {
         let root = Path::new("/tmp").join(format!("phi-tape-fallback-{}", uuid::Uuid::new_v4()));
-        let memory_dir = root.join("memory");
+        let workspace = root.join("workspace");
+        let memory_dir = root.join(".phi/memory/workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
         std::fs::create_dir_all(memory_dir.join("plan")).unwrap();
         let note = memory_dir.join("plan/note.md");
         std::fs::write(&note, "fallback note").unwrap();
+        let hidden_note = memory_dir.join(".notes/context.md");
+        std::fs::create_dir_all(memory_dir.join(".notes")).unwrap();
+        std::fs::write(&hidden_note, "hidden note").unwrap();
+        let blocked_note = memory_dir.join("plan/blocked.md");
+        std::fs::write(&blocked_note, "blocked note").unwrap();
+        std::fs::File::open(&blocked_note)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60))
+            .unwrap();
+        let denied_root = memory_dir.join(".git");
+        std::fs::create_dir(&denied_root).unwrap();
+        std::fs::write(denied_root.join("metadata.md"), "protected note").unwrap();
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let note_checks = Arc::new(AtomicUsize::new(0));
+        let allows = {
+            let note = note.clone();
+            let note_checks = Arc::clone(&note_checks);
+            move |path: &Path| {
+                if path == note {
+                    note_checks.fetch_add(1, Ordering::Relaxed);
+                }
+                !path.starts_with(&denied_root)
+            }
+        };
         let mut selector = MemoryFileSelector::new(
             &memory_dir,
-            &WorkspaceMeta::discover(&root, None).unwrap(),
+            &WorkspaceMeta::discover(&workspace, None).unwrap(),
             Vec::new(),
-            Vec::new(),
+            vec!["plan/blocked.md".into()],
+            &allows,
         );
         let prepared = SmartTapePrecompute {
             activity: HashMap::new(),
@@ -1296,15 +1358,29 @@ mod tests {
         let service = TapeService::default();
         let transcript = Transcript::new();
         let normal = selector
-            .select_from_precompute(&prepared, 10, &service, &transcript, "")
+            .select_from_precompute(&prepared, 2, &service, &transcript, "")
             .unwrap();
         selector.is_worktree = true;
         let worktree = selector
             .select_from_precompute(&prepared, 10, &service, &transcript, "")
             .unwrap();
-        std::fs::remove_dir_all(root).unwrap();
-        assert_eq!(normal, vec![note.display().to_string()]);
+        let recent = selector
+            .select_files_for_context_with_tape("recent-only", 2, (72, 168), &service, &transcript)
+            .unwrap();
+        let expected = [&hidden_note, &note].map(|path| path.display().to_string());
         assert!(worktree.is_empty());
+        for mut selected in [normal, recent] {
+            selected.sort();
+            assert_eq!(selected, expected);
+            let files = selector.finalize_context_files(selected).unwrap();
+            let injection = selector
+                .build_context_from_files_with_highlights(files, &[], None)
+                .unwrap()
+                .unwrap();
+            assert_eq!(injection.file_count(), expected.len());
+        }
+        assert_eq!(note_checks.load(Ordering::Relaxed), 1);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1320,6 +1396,7 @@ mod tests {
             &WorkspaceMeta::discover(&root, None).unwrap(),
             Vec::new(),
             Vec::new(),
+            &|_| true,
         );
         selector.project_graph = Some(MemoryGraph::new(
             vec![MemoryGraphNodeView {

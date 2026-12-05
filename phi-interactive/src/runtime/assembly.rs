@@ -997,9 +997,11 @@ impl AgentRuntimeAssembler {
         }
         prompt_hooks.extend(options.phi.hooks);
         let background_startup = !options.phi.cli.print && options.phi.cli.command.is_none();
+        let file_policy = crate::security::FileProtection::current();
         let hooks = phi_sdk::extension::memory::MemoryHooks::new(
             phi_sdk::extension::memory::settings_from_config(&memory),
-        );
+        )
+        .context_path_policy(move |path| file_policy.resolve(path).is_ok());
         let hooks = if background_startup {
             hooks.background_startup()
         } else {
