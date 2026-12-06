@@ -1,6 +1,10 @@
-use std::fs::{File, OpenOptions};
+use std::fs::{File, FileTimes, Metadata, OpenOptions};
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
+
+use anyhow::Context;
 
 use rig::completion::{CompletionRequest, CompletionResponse};
 use rig::error::ProviderError as CompletionError;
@@ -17,8 +21,11 @@ use serde::{Deserialize, Serialize};
 
 const LEASE_SECONDS: i64 = 30 * 24 * 60 * 60;
 const STATE_VERSION: u32 = 1;
-const LOCK_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
-const LOCK_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(10);
+const LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+const LOCK_STALE_AFTER: Duration = Duration::from_secs(30);
+const LOCK_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+const LOCK_HEARTBEAT_RETRY: Duration = Duration::from_secs(1);
 const SIGN_IN_REQUIRED: &str =
     "Phi OAuth authorization required; sign in explicitly on this machine";
 
@@ -95,36 +102,168 @@ fn validate_credentials(credentials: &serde_json::Value) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct LockStamp {
+    modified: SystemTime,
+    #[cfg(unix)]
+    identity: (u64, u64),
+}
+
+impl LockStamp {
+    fn read(path: &Path) -> io::Result<Self> {
+        Self::from_metadata(std::fs::symlink_metadata(path)?)
+    }
+
+    fn from_metadata(metadata: Metadata) -> io::Result<Self> {
+        if !metadata.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "OAuth lock is not a directory",
+            ));
+        }
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Ok(Self {
+            modified: metadata.modified()?,
+            #[cfg(unix)]
+            identity: (metadata.dev(), metadata.ino()),
+        })
+    }
+
+    fn is_stale(&self) -> bool {
+        self.modified
+            .elapsed()
+            .is_ok_and(|age| age > LOCK_STALE_AFTER)
+    }
+
+    fn check(&self, path: &Path) -> io::Result<()> {
+        if *self == Self::read(path)? {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "OAuth lock ownership changed",
+            ))
+        }
+    }
+}
+
 #[derive(Debug)]
 struct AuthLock {
     path: PathBuf,
+    stamp: Arc<Mutex<Option<LockStamp>>>,
+    heartbeat: tokio::task::JoinHandle<()>,
 }
 
 impl AuthLock {
-    async fn acquire(path: PathBuf, timeout: std::time::Duration) -> anyhow::Result<Self> {
+    async fn acquire(path: PathBuf, timeout: Duration) -> anyhow::Result<Self> {
         let wait = async {
             loop {
-                match private_directory(&path) {
-                    Ok(()) => return Ok(Self { path: path.clone() }),
-                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                        tokio::time::sleep(LOCK_RETRY_INTERVAL).await;
-                    }
-                    Err(error) => return Err(anyhow::Error::from(error)),
+                if let Some(lock) = Self::try_acquire(&path)? {
+                    return Ok(lock);
                 }
+                tokio::time::sleep(LOCK_RETRY_INTERVAL).await;
             }
         };
-        tokio::time::timeout(timeout, wait).await.map_err(|_| anyhow::anyhow!(
-            "OAuth lock wait timed out at {}; stop other Phi processes before removing an abandoned lock",
-            path.display()
-        ))?
+        tokio::time::timeout(timeout, wait)
+            .await
+            .with_context(|| format!("OAuth lock wait timed out at {}", path.display()))?
+    }
+
+    fn try_acquire(path: &Path) -> io::Result<Option<Self>> {
+        match private_directory(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                let stale = match LockStamp::read(path) {
+                    Ok(stamp) if stamp.is_stale() => stamp,
+                    Ok(_) => return Ok(None),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                    Err(error) => return Err(error),
+                };
+                return match stale.check(path).and_then(|()| std::fs::remove_dir(path)) {
+                    Ok(()) => Ok(None),
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+                        ) =>
+                    {
+                        Ok(None)
+                    }
+                    Err(error) => Err(error),
+                };
+            }
+            Err(error) => return Err(error),
+        }
+        let directory = File::open(path)?;
+        let stamp = LockStamp::from_metadata(directory.metadata()?)?;
+        stamp.check(path)?;
+        let stamp = Arc::new(Mutex::new(Some(stamp)));
+        let heartbeat = tokio::spawn(Self::heartbeat(path.to_owned(), directory, stamp.clone()));
+        Ok(Some(Self {
+            path: path.to_owned(),
+            stamp,
+            heartbeat,
+        }))
+    }
+
+    async fn heartbeat(path: PathBuf, directory: File, stamp: Arc<Mutex<Option<LockStamp>>>) {
+        let mut last_update = tokio::time::Instant::now();
+        let mut delay = LOCK_HEARTBEAT_INTERVAL;
+        loop {
+            tokio::time::sleep_until(last_update + delay).await;
+            let mut stamp = stamp
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(current) = stamp.as_mut() else { break };
+            let refreshed = current.check(&path).and_then(|()| {
+                // Touch the held directory, never a successor at the same path.
+                directory.set_times(FileTimes::new().set_modified(SystemTime::now()))?;
+                LockStamp::from_metadata(directory.metadata()?)
+            });
+            match refreshed {
+                Ok(updated) => {
+                    *current = updated;
+                    last_update = tokio::time::Instant::now();
+                    delay = LOCK_HEARTBEAT_INTERVAL;
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+                    ) || last_update.elapsed() >= LOCK_STALE_AFTER =>
+                {
+                    tracing::warn!(%error, path = %path.display(), "OAuth lock compromised");
+                    *stamp = None;
+                    break;
+                }
+                Err(_) => delay += LOCK_HEARTBEAT_RETRY,
+            }
+        }
+    }
+
+    fn while_owned(&self, action: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+        let stamp = self
+            .stamp
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let current = stamp
+            .as_ref()
+            .filter(|stamp| !stamp.is_stale())
+            .ok_or_else(|| io::Error::other("OAuth lock compromised or stale"))?;
+        current.check(&self.path)?;
+        action()
     }
 }
 
 impl Drop for AuthLock {
     fn drop(&mut self) {
-        if let Err(error) = std::fs::remove_dir(&self.path) {
-            tracing::warn!(%error, path = %self.path.display(), "failed to remove OAuth lock directory");
-        }
+        self.heartbeat.abort();
+        let _ = self.while_owned(|| {
+            std::fs::remove_dir(&self.path).inspect_err(|error| {
+                tracing::warn!(%error, path = %self.path.display(), "failed to remove OAuth lock directory");
+            })
+        });
     }
 }
 
@@ -159,7 +298,7 @@ impl AuthStore {
             .map_err(|_| anyhow::anyhow!("legacy or malformed Phi OAuth state; {SIGN_IN_REQUIRED}"))
     }
 
-    fn publish(&self, state: &AuthState) -> anyhow::Result<()> {
+    fn publish(&self, lock: &AuthLock, state: &AuthState) -> anyhow::Result<()> {
         let parent = File::open(
             self.path
                 .parent()
@@ -170,7 +309,8 @@ impl AuthStore {
         let mut file = private_file(&candidate.path)?;
         serde_json::to_writer(&mut file, state)?;
         file.sync_all()?;
-        std::fs::rename(&candidate.path, &self.path)?;
+        lock.while_owned(|| std::fs::rename(&candidate.path, &self.path))
+            .context("failed to commit OAuth state under lock")?;
         // Rename is the commit point; a durability warning cannot report a failed login.
         if let Err(error) = parent.sync_all() {
             tracing::warn!(%error, "OAuth state committed but directory synchronization failed");
@@ -183,8 +323,8 @@ impl AuthStore {
         F: FnOnce(Arc<MemoryTokenStore>) -> Fut,
         Fut: std::future::Future<Output = anyhow::Result<()>>,
     {
-        let _lock = self.lock().await?;
-        let mut state = self.prepare(login)?;
+        let lock = self.lock().await?;
+        let mut state = self.prepare(&lock, login)?;
         // Rig only mutates this transaction's memory; Phi alone publishes the lease and tokens.
         let candidate = Arc::new(MemoryTokenStore::default());
         if let Some(state) = &state {
@@ -206,17 +346,17 @@ impl AuthStore {
             .map_err(|_| anyhow::anyhow!("invalid OAuth candidate credentials"))?;
         validate_credentials(&credentials).map_err(AuthorizationError)?;
         let state = self.finish(&mut state, credentials)?;
-        self.publish(&state)?;
+        self.publish(&lock, &state)?;
         Ok(state.credentials)
     }
 
-    fn prepare(&self, login: bool) -> anyhow::Result<Option<AuthState>> {
+    fn prepare(&self, lock: &AuthLock, login: bool) -> anyhow::Result<Option<AuthState>> {
         if login {
             return Ok(None);
         }
         let mut state = self.load().map_err(AuthorizationError)?;
         state.check((self.clock)()).map_err(AuthorizationError)?;
-        self.publish(&state)?;
+        self.publish(lock, &state)?;
         Ok(Some(state))
     }
 
@@ -511,12 +651,18 @@ mod tests {
         }
 
         fn seed(&self) {
+            let lock = AuthLock::try_acquire(&self.store.lock_path())
+                .unwrap()
+                .unwrap();
             self.store
-                .publish(&AuthState {
-                    version: STATE_VERSION,
-                    lease: lease(),
-                    credentials: credentials("original"),
-                })
+                .publish(
+                    &lock,
+                    &AuthState {
+                        version: STATE_VERSION,
+                        lease: lease(),
+                        credentials: credentials("original"),
+                    },
+                )
                 .unwrap();
         }
     }
@@ -686,7 +832,10 @@ mod tests {
         fixture.seed();
         let mut state = fixture.store.load().unwrap();
         state.credentials = serde_json::json!({"access_token": "expired", "expires_at": 1});
-        fixture.store.publish(&state).unwrap();
+        {
+            let lock = fixture.store.lock().await.unwrap();
+            fixture.store.publish(&lock, &state).unwrap();
+        }
         let error = fixture.store.credentials().await.unwrap_err().to_string();
         assert!(error.contains("sign-in required"), "{error}");
         assert_eq!(
@@ -1222,6 +1371,82 @@ mod tests {
                 .is_err()
         );
         assert!(path.is_dir());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn auth_lock_heartbeat_refreshes_mtime() {
+        let fixture = Fixture::new();
+        let path = fixture.store.lock_path();
+        let lock = fixture.store.lock().await.unwrap();
+        let initial_mtime = {
+            let mut stamp = lock.stamp.lock().unwrap();
+            let directory = File::open(&path).unwrap();
+            let now = SystemTime::now();
+            directory
+                .set_times(FileTimes::new().set_modified(now - LOCK_HEARTBEAT_INTERVAL))
+                .unwrap();
+            let aged = LockStamp::read(&path).unwrap();
+            let initial_mtime = aged.modified;
+            *stamp = Some(aged);
+            initial_mtime
+        };
+        tokio::task::yield_now().await;
+        tokio::time::sleep(LOCK_HEARTBEAT_INTERVAL + Duration::from_secs(1)).await;
+        assert!(LockStamp::read(&path).unwrap().modified > initial_mtime);
+        drop(lock);
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn stale_auth_lock_is_reclaimed() {
+        let fixture = Fixture::new();
+        let path = fixture.store.lock_path();
+        private_directory(&path).unwrap();
+        age_lock(&path);
+        let lock = fixture.store.lock().await.unwrap();
+        assert!(path.is_dir());
+        drop(lock);
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn displaced_auth_owner_cannot_publish_or_release_successor() {
+        let fixture = Fixture::new();
+        fixture.seed();
+        let path = fixture.store.lock_path();
+        let store = fixture.store.clone();
+        let (entered, waiting) = tokio::sync::oneshot::channel();
+        let (resume, paused) = tokio::sync::oneshot::channel();
+        let login = tokio::spawn(async move {
+            store
+                .maintain(true, |candidate| async move {
+                    write_credentials(candidate, "displaced-login").await?;
+                    entered.send(()).unwrap();
+                    paused.await.unwrap();
+                    Ok(())
+                })
+                .await
+        });
+        waiting.await.unwrap();
+        age_lock(&path);
+        let successor = fixture.store.lock().await.unwrap();
+        resume.send(()).unwrap();
+        assert!(login.await.unwrap().is_err());
+        assert_eq!(
+            fixture.store.load().unwrap().credentials["access_token"],
+            "original"
+        );
+        assert!(path.is_dir());
+        drop(successor);
+        assert!(!path.exists());
+    }
+
+    fn age_lock(path: &Path) {
+        let old = SystemTime::now() - 2 * LOCK_STALE_AFTER;
+        File::open(path)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(old))
+            .unwrap();
     }
 
     #[test]
