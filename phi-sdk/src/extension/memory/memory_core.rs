@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use super::config::{MemoryConfig, merge_tape_config};
 use super::hooks::{ContextPathPolicy, HookConfig};
 use super::tape::context::{MemoryFileSelector, SmartTapePrecompute};
-use super::tape::gate::resolve_tape_gate;
+use super::tape::gate::{TapeGateReason, resolve_tape_gate};
 use super::tape::{TapeAnchor, TapeConfig, TapeService};
 use super::types::{MemoryContextKind, MemoryFile, MemoryFrontmatter, MemorySettings};
 use super::utils::{DEFAULT_TAPE_EXCLUDE_DIRS, escape_xml};
@@ -12,6 +12,7 @@ use crate::context::InjectedContext;
 use crate::transcript::Transcript;
 pub use crate::utils::path::expand_home_path;
 use crate::utils::workspace::WorkspaceMeta;
+use anyhow::Context;
 
 pub const DEFAULT_MEMORY_SCAN: (u64, u64) = (72, 168);
 pub const DEFAULT_GLOBAL_MEMORY_DIRNAME: &str = "global";
@@ -199,6 +200,48 @@ pub fn tape_gate_enabled(settings: &MemorySettings, working_dir: &Path) -> bool 
     .is_ok_and(|gate| gate.enabled)
 }
 
+/// Resolve an explicitly requested Tape operation, preserving why Tape cannot run.
+pub fn require_tape_workspace(
+    config: &MemoryConfig,
+    working_dir: &Path,
+) -> anyhow::Result<WorkspaceMeta> {
+    use serde_json::json;
+
+    let tape = config.tape.as_ref();
+    anyhow::ensure!(
+        config.tape_enabled(),
+        "Settings.json: {}\nTape requires Memory and Tape to be enabled.",
+        json!({"memory": {"enabled": config.enabled, "tape": tape.map(|tape| json!({"enabled": tape.enabled.unwrap_or(true)}))}})
+    );
+    let settings = settings_from_config(config);
+    let only_git = tape.and_then(|tape| tape.only_git).unwrap_or(true);
+    let git_settings = json!({"memory": {"tape": {"onlyGit": only_git}}});
+    let gate = resolve_tape_gate(&working_dir.to_string_lossy(), settings.tape.as_ref())
+        .with_context(|| {
+            format!(
+                "Settings.json: {git_settings}\nCannot resolve Tape workspace at {}",
+                working_dir.display()
+            )
+        })?;
+    match gate.reason {
+        TapeGateReason::Disabled => anyhow::bail!("Tape is disabled in settings"),
+        TapeGateReason::ExcludedDir => anyhow::bail!(
+            "Settings.json: {}\nTape is disabled for {}: the directory is inside {}.",
+            json!({"memory": {"tape": {"excludeDirs": tape.map(|tape| tape.exclude_dirs.as_slice()).unwrap_or_default()}}}),
+            working_dir.display(),
+            gate.matched_exclude_dir
+                .as_deref()
+                .unwrap_or("an excluded directory")
+        ),
+        TapeGateReason::MissingGit => anyhow::bail!(
+            "Settings.json: {git_settings}\nTape requires a Git workspace, but {} is not in a Git repository. Start phi in the project repository or use {}.",
+            working_dir.display(),
+            json!({"memory": {"tape": {"onlyGit": false}}})
+        ),
+        TapeGateReason::Enabled => gate.workspace.context("Tape workspace was not resolved"),
+    }
+}
+
 pub fn is_memory_initialized(memory_dir: &Path) -> bool {
     get_memory_core_dir(memory_dir).exists()
 }
@@ -208,19 +251,35 @@ pub fn read_memory_file(file_path: &Path) -> anyhow::Result<MemoryFile> {
 }
 
 pub fn list_memory_files(memory_dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
-    list_memory_files_with_policy(memory_dir, &|_| true)
+    list_memory_files_with_policy(memory_dir, &|_| true, ScanMode::Strict)
+}
+
+#[derive(Clone, Copy)]
+enum ScanMode {
+    Strict,
+    BestEffort,
 }
 
 fn list_memory_files_with_policy(
     memory_dir: &Path,
     allows: &ContextPathPolicy,
+    mode: ScanMode,
 ) -> anyhow::Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     if !allows(memory_dir) {
         return Ok(files);
     }
-    let Ok(metadata) = fs::symlink_metadata(memory_dir) else {
-        return Ok(files);
+    let metadata = match fs::symlink_metadata(memory_dir) {
+        Ok(metadata) => metadata,
+        Err(error)
+            if matches!(mode, ScanMode::BestEffort)
+                || error.kind() == std::io::ErrorKind::NotFound =>
+        {
+            return Ok(files);
+        }
+        Err(error) => {
+            return Err(error).with_context(|| format!("Cannot inspect {}", memory_dir.display()));
+        }
     };
     if metadata.file_type().is_symlink() {
         return Ok(files);
@@ -234,7 +293,7 @@ fn list_memory_files_with_policy(
         }
         return Ok(files);
     }
-    collect_memory_files(memory_dir, &mut files, allows)?;
+    collect_memory_files(memory_dir, &mut files, allows, mode)?;
     Ok(files)
 }
 
@@ -242,19 +301,24 @@ fn collect_memory_files(
     dir: &Path,
     files: &mut Vec<PathBuf>,
     allows: &ContextPathPolicy,
+    mode: ScanMode,
 ) -> anyhow::Result<()> {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Ok(());
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(_) if matches!(mode, ScanMode::BestEffort) => return Ok(()),
+        Err(error) => return Err(error).with_context(|| format!("Cannot list {}", dir.display())),
     };
     for entry in entries {
-        let entry = entry?;
-        let path = entry.path();
-        let metadata = fs::symlink_metadata(&path)?;
+        let path = entry
+            .with_context(|| format!("Cannot read entry in {}", dir.display()))?
+            .path();
+        let metadata = fs::symlink_metadata(&path)
+            .with_context(|| format!("Cannot inspect {}", path.display()))?;
         if metadata.file_type().is_symlink() || !allows(&path) {
             continue;
         }
         if metadata.is_dir() {
-            collect_memory_files(&path, files, allows)?;
+            collect_memory_files(&path, files, allows, mode)?;
         } else if path.extension().is_some_and(|ext| ext == "md") {
             files.push(path);
         }
@@ -578,7 +642,7 @@ fn append_memory_context_section(
     scan_dir: &Path,
     allows: &ContextPathPolicy,
 ) -> anyhow::Result<()> {
-    let files = list_memory_files_with_policy(scan_dir, allows)?;
+    let files = list_memory_files_with_policy(scan_dir, allows, ScanMode::BestEffort)?;
     if files.is_empty() {
         return Ok(());
     }
@@ -689,7 +753,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn ignores_symlinked_memory_files() {
+    fn memory_scan_preserves_scope_and_context_fallback() {
         use std::os::unix::fs::symlink;
 
         let directory =
@@ -701,6 +765,21 @@ mod tests {
         symlink(&outside_file, memory_dir.join("linked.md")).unwrap();
 
         assert!(list_memory_files(&memory_dir).unwrap().is_empty());
-        std::fs::remove_dir_all(directory).unwrap();
+
+        let workspace = directory.join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        let project_dir = memory_dir.join("workspace");
+        symlink(&project_dir, &project_dir).unwrap();
+        assert!(list_memory_files(&project_dir.join("core")).is_err());
+        let settings = MemorySettings {
+            local_path: Some(memory_dir.display().to_string()),
+            ..default_settings()
+        };
+        assert!(
+            build_memory_injection(&settings, &workspace)
+                .unwrap()
+                .is_none()
+        );
+        fs::remove_dir_all(directory).unwrap();
     }
 }

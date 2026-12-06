@@ -134,12 +134,11 @@ pub(super) fn handle_memory_review_command(
     state: &mut UiState,
 ) {
     match memory.review(limit) {
-        Ok(Some(review)) => super::overlays::open_memory_review(
+        Ok(review) => super::overlays::open_memory_review(
             state,
             super::components::panel::memory::MemoryReviewState::new(review),
         ),
-        Ok(None) => state.notify(NotifyKind::Warning, "tape memory is disabled in settings"),
-        Err(error) => state.notify(NotifyKind::Error, error.to_string()),
+        Err(error) => state.notify(NotifyKind::Error, format!("{error:#}")),
     }
 }
 

@@ -10,7 +10,7 @@ use super::tape::gate::{
     detect_unseen_keyword_context, set_keyword_anchor,
 };
 use super::tools::collect_memory_tools;
-use super::{MemoryContextKind, MemorySettings};
+use super::{MemoryConfig, MemoryContextKind};
 use crate::config::RuntimeConfig;
 use crate::core::lifecycle::{PromptContextOutcome, UserPromptSubmitSource};
 use crate::core::turn::{InjectedContext, TurnPrompt};
@@ -238,7 +238,8 @@ impl MemorySession {
         working_dir: &Path,
         prompt: &str,
     ) -> anyhow::Result<Option<KeywordAnchorCandidate>> {
-        let Some(settings) = memory_settings(config)
+        let Some(settings) = memory_config(config)
+            .map(super::settings_from_config)
             .filter(|settings| super::tape_gate_enabled(settings, working_dir))
         else {
             return Ok(None);
@@ -256,13 +257,12 @@ impl MemorySession {
     }
 }
 
-fn memory_settings(config: &RuntimeConfig) -> Option<MemorySettings> {
+fn memory_config(config: &RuntimeConfig) -> Option<&MemoryConfig> {
     config
         .extensions
         .memory
         .as_ref()
         .filter(|_| config.extensions.is_enabled(BuiltinExtension::Memory))
-        .map(super::settings_from_config)
 }
 
 fn manual_anchor_prompt(input: &str) -> Option<&str> {
@@ -277,21 +277,13 @@ fn register_anchor_prompt_hook(
     hooks: &mut HookRegistry,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(!description.is_empty(), "Usage: /{MEMORY_ANCHOR} <prompt>");
-    let unavailable =
-        || anyhow::anyhow!("Tape is unavailable for /{MEMORY_ANCHOR} in this workspace");
-    let settings = memory_settings(config).ok_or_else(unavailable)?;
-    let gate = super::tape::gate::resolve_tape_gate(
-        working_dir.to_string_lossy().as_ref(),
-        settings.tape.as_ref(),
-    )?;
-    if !gate.enabled {
-        if gate.reason == super::tape::gate::TapeGateReason::MissingGit {
-            anyhow::bail!(
-                r#"/{MEMORY_ANCHOR} requires a Git workspace with `{{"memory": {{"tape": {{"onlyGit": true}}}}}}` (the default). Use a Git workspace or set `"onlyGit": false` in that section."#
-            );
-        }
-        return Err(unavailable());
-    }
+    let memory = memory_config(config).ok_or_else(|| {
+        anyhow::anyhow!(
+            "Settings.json: {}\nTape is unavailable for /{MEMORY_ANCHOR} because Memory is disabled.",
+            serde_json::json!({"memory": {"enabled": false}})
+        )
+    })?;
+    super::require_tape_workspace(memory, working_dir)?;
     let content = format!(
         "The user requested a Tape anchor via /{MEMORY_ANCHOR}. Call `tape_anchor` once with a concrete hierarchical name, a brief summary in the user's language (under 18 words), and a one- or two-word purpose. Derive these fields from the description below.\n\nUser description:\n{description}"
     );

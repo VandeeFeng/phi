@@ -1,14 +1,14 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use crate::commands::{MemoryCheckOptions, MemoryScope};
-#[cfg(test)]
-use phi_sdk::extension::memory::get_memory_dir;
+use anyhow::Context;
+use serde_json::{Value, json};
 
+use crate::commands::{MemoryCheckOptions, MemoryScope};
 use phi_sdk::extension::memory::{
     MemoryConfig, MemoryService, MemorySettings, TapeAnchor, TapeQuery, TapeService,
     get_global_memory_dir, get_memory_repo_dir, is_memory_initialized, list_memory_files,
-    settings_from_config, tape_gate_enabled,
+    require_tape_workspace, settings_from_config, tape_gate_enabled,
 };
 
 #[derive(Debug, Clone)]
@@ -33,10 +33,22 @@ impl MemoryAdministration {
         }
     }
 
+    fn memory_path_settings(&self) -> Value {
+        let path = self
+            .memory
+            .memory_dir
+            .as_ref()
+            .and_then(|dir| dir.local_path.as_ref());
+        json!({"memory": {"memoryDir": {"localPath": path}}})
+    }
+
     pub(crate) fn check(&self, options: &MemoryCheckOptions) -> Vec<MemoryNotice> {
         if !self.memory.enabled {
             return vec![MemoryNotice::Warning {
-                message: "memory is disabled in settings".into(),
+                message: format!(
+                    "Settings.json: {}\nMemory is disabled.",
+                    json!({"memory": {"enabled": false}})
+                ),
             }];
         }
         let settings = settings_from_config(&self.memory);
@@ -44,39 +56,65 @@ impl MemoryAdministration {
             Ok(workspace) => workspace,
             Err(error) => {
                 return vec![MemoryNotice::Warning {
-                    message: format!("Memory workspace unavailable: {error}"),
+                    message: format!("Memory workspace unavailable: {error:#}"),
                 }];
             }
         };
+        let path_settings = self.memory_path_settings();
         let repo_dir = get_memory_repo_dir(&settings);
         let memory_dir = repo_dir.join(workspace.name());
-        let status = MemoryService::repository_is_dirty(&settings);
-        let is_dirty = matches!(status, Ok(true));
-        let repo_status = match status {
-            Ok(true) => "Uncommitted changes",
-            Ok(false) => "Clean",
-            Err(_) if !repo_dir.exists() => "Not cloned",
-            Err(_) => "Unavailable",
+        let status = std::fs::metadata(&repo_dir);
+        let (repo_status, repo_warning) = match status {
+            Ok(metadata) if !metadata.is_dir() => {
+                return vec![MemoryNotice::Warning {
+                    message: format!(
+                        "Settings.json: {path_settings}\nMemory path {} is not a directory.",
+                        repo_dir.display()
+                    ),
+                }];
+            }
+            Ok(_) => match MemoryService::repository_is_dirty(&settings) {
+                Ok(true) => ("Uncommitted changes".to_owned(), true),
+                Ok(false) => ("Clean".to_owned(), false),
+                Err(error) => (
+                    format!("Unavailable at {}: {error:#}", repo_dir.display()),
+                    true,
+                ),
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                ("Not cloned".to_owned(), false)
+            }
+            Err(error) => {
+                return vec![MemoryNotice::Warning {
+                    message: format!(
+                        "Settings.json: {path_settings}\nCannot access Memory directory {}: {error}",
+                        repo_dir.display()
+                    ),
+                }];
+            }
         };
         if !is_memory_initialized(&memory_dir) {
             return vec![MemoryNotice::Info {
                 message: format!(
-                    "Memory: {} | Status: Not initialized | Repo: {repo_status} | Use /memory-init to set up | Path: {}",
+                    "Settings.json: {path_settings}\nMemory: {} | Status: Not initialized | Repo: {repo_status} | Use /memory-init to set up | Path: {}",
                     workspace.name(),
                     memory_dir.display()
                 ),
             }];
         }
-        let project_file_count = list_memory_files(&memory_dir)
-            .map(|files| files.len())
-            .unwrap_or_default();
+        let (project_file_count, list_failed) = match list_memory_files(&memory_dir) {
+            Ok(files) => (files.len().to_string(), false),
+            Err(error) => (format!("Unavailable: {error:#}"), true),
+        };
         let message = format!(
             "Memory: {} | Repo: {repo_status} | Files: {project_file_count} | Path: {}",
             workspace.name(),
             memory_dir.display()
         );
-        let mut notices = vec![if is_dirty {
-            MemoryNotice::Warning { message }
+        let mut notices = vec![if list_failed || repo_warning {
+            MemoryNotice::Warning {
+                message: format!("Settings.json: {path_settings}\n{message}"),
+            }
         } else {
             MemoryNotice::Info { message }
         }];
@@ -95,9 +133,14 @@ impl MemoryAdministration {
             });
             return notices;
         };
-        notices.push(MemoryNotice::Info {
-            message: render_memory_tree(&memory_scope, options.max_tree_lines),
-        });
+        notices.push(
+            match render_memory_tree(&memory_scope, options.max_tree_lines) {
+                Ok(message) => MemoryNotice::Info { message },
+                Err(error) => MemoryNotice::Warning {
+                    message: format!("{error:#}"),
+                },
+            },
+        );
         notices
     }
 
@@ -112,107 +155,119 @@ impl MemoryAdministration {
             .and_then(|tape| tape.anchor.as_ref())
             .and_then(|anchor| anchor.label_prefix.clone())
             .unwrap_or_default();
-        let anchors = self
-            .load_rewind_anchors(&settings, session_id)
-            .unwrap_or_default();
+        let anchors = (|| {
+            if !tape_gate_enabled(&settings, &self.working_dir) {
+                return None;
+            }
+            let workspace =
+                phi_sdk::workspace::WorkspaceMeta::discover(&self.working_dir, None).ok()?;
+            self.read_tape(
+                &settings,
+                workspace.name(),
+                TapeQuery {
+                    session_id: Some(session_id.into()),
+                    ..Default::default()
+                },
+            )
+            .ok()
+            .map(|(_, anchors)| anchors)
+        })()
+        .unwrap_or_default();
         RewindAnnotations {
             anchors,
             label_prefix,
         }
     }
 
-    fn load_rewind_anchors(
+    pub(crate) fn refresh(&self) -> MemoryNotice {
+        let settings = json!({"memory": {"enabled": self.memory.enabled}});
+        let reason = if self.memory.enabled {
+            "Manual memory context refresh is not implemented."
+        } else {
+            "Memory is disabled."
+        };
+        MemoryNotice::Warning {
+            message: format!("Settings.json: {settings}\n{reason}"),
+        }
+    }
+
+    pub(crate) fn review(&self, limit: usize) -> anyhow::Result<TapeReview> {
+        let workspace = require_tape_workspace(&self.memory, &self.working_dir)?;
+        let settings = settings_from_config(&self.memory);
+        let (tape, anchors) = self
+            .read_tape(
+                &settings,
+                workspace.name(),
+                TapeQuery {
+                    limit: Some(limit),
+                    ..Default::default()
+                },
+            )
+            .with_context(|| {
+                format!(
+                    "Settings.json: {}\nTape review failed",
+                    self.memory_path_settings()
+                )
+            })?;
+        Ok(TapeReview::new(anchors, tape))
+    }
+
+    fn read_tape(
         &self,
         settings: &MemorySettings,
-        session_id: &str,
-    ) -> Option<Vec<TapeAnchor>> {
-        if !tape_gate_enabled(settings, &self.working_dir) {
-            return None;
-        }
-        let workspace =
-            phi_sdk::workspace::WorkspaceMeta::discover(&self.working_dir, None).ok()?;
+        project_name: &str,
+        query: TapeQuery,
+    ) -> anyhow::Result<(TapeService, Vec<TapeAnchor>)> {
+        let memory_dir = get_memory_repo_dir(settings).join(project_name);
         let tape = TapeService::create(
-            get_memory_repo_dir(settings).join(workspace.name()),
-            workspace.name(),
-            session_id,
+            &memory_dir,
+            project_name,
+            query.session_id.as_deref().unwrap_or_default(),
             self.working_dir.display().to_string(),
         )
-        .ok()?;
-        tape.search(TapeQuery {
-            session_id: Some(session_id.into()),
-            ..Default::default()
-        })
-        .ok()
-    }
-
-    pub(crate) fn refresh(&self) -> MemoryNotice {
-        MemoryNotice::Warning {
-            message: if self.memory.enabled {
-                "No memory files found to refresh"
-            } else {
-                "memory is disabled in settings"
-            }
-            .into(),
-        }
-    }
-
-    pub(crate) fn review(&self, limit: usize) -> anyhow::Result<Option<TapeReview>> {
-        if !self.memory.tape_enabled() {
-            return Ok(None);
-        }
-        let settings = settings_from_config(&self.memory);
-        anyhow::ensure!(
-            tape_gate_enabled(&settings, &self.working_dir),
-            "Tape runtime is unavailable."
-        );
-        let workspace = phi_sdk::workspace::WorkspaceMeta::discover(&self.working_dir, None)?;
-        let tape = TapeService::create(
-            get_memory_repo_dir(&settings).join(workspace.name()),
-            workspace.name(),
-            "",
-            self.working_dir.display().to_string(),
-        )
-        .map_err(|_| anyhow::anyhow!("Tape runtime is unavailable."))?;
+        .with_context(|| format!("Cannot open Tape storage at {}", memory_dir.display()))?;
         let anchors = tape
-            .search(TapeQuery {
-                limit: Some(limit),
-                ..Default::default()
-            })
-            .map_err(|error| anyhow::anyhow!("memory review failed: {error}"))?;
-        Ok(Some(TapeReview::new(anchors, tape)))
+            .search(query)
+            .with_context(|| format!("Cannot read Tape anchors at {}", memory_dir.display()))?;
+        Ok((tape, anchors))
     }
 }
 
-fn render_memory_tree(memory_dir: &std::path::Path, max_lines: usize) -> String {
-    let max_lines = max_lines.max(1);
-    if let Ok(output) = std::process::Command::new("tree")
+fn render_memory_tree(memory_dir: &Path, max_lines: usize) -> anyhow::Result<String> {
+    let tree = std::process::Command::new("tree")
         .args(["-L", "3", "-I", "node_modules", "--noreport"])
         .arg(memory_dir)
-        .output()
-    {
-        if !output.status.success() {
-            return find_memory_dirs(memory_dir);
+        .output();
+    let output = match tree {
+        Ok(output) if output.status.success() => output,
+        _ => {
+            let output = std::process::Command::new("find")
+                .arg(memory_dir)
+                .args(["-type", "d", "-not", "-path", "*/node_modules/*"])
+                .output()
+                .with_context(|| format!("Cannot run find for {}", memory_dir.display()))?;
+            anyhow::ensure!(
+                output.status.success(),
+                "Cannot list directories at {} (find {}): {}",
+                memory_dir.display(),
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+            output
         }
-        let tree = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        let lines = tree.lines().collect::<Vec<_>>();
-        if lines.len() > max_lines {
-            return format!("{}\n...", lines[..max_lines].join("\n"));
-        }
-        return tree;
+    };
+    let max_lines = max_lines.max(1);
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut lines = text.trim().lines();
+    let mut result = lines
+        .by_ref()
+        .take(max_lines)
+        .collect::<Vec<_>>()
+        .join("\n");
+    if lines.next().is_some() {
+        result.push_str("\n...");
     }
-    find_memory_dirs(memory_dir)
-}
-
-fn find_memory_dirs(memory_dir: &std::path::Path) -> String {
-    std::process::Command::new("find")
-        .arg(memory_dir)
-        .args(["-type", "d", "-not", "-path", "*/node_modules/*"])
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
-        .filter(|output| !output.is_empty())
-        .unwrap_or_else(|| "Unable to generate directory tree.".to_string())
+    Ok(result)
 }
 
 #[derive(Default)]
@@ -260,7 +315,7 @@ impl TapeReview {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use phi_sdk::extension::memory::TapeAnchorType;
+    use phi_sdk::extension::memory::{TapeAnchorType, get_memory_dir};
 
     fn administration(root: &std::path::Path) -> MemoryAdministration {
         MemoryAdministration {
@@ -292,7 +347,8 @@ mod tests {
         let notices = admin.check(&options);
         assert!(matches!(&notices[1], MemoryNotice::Warning { message }
             if message == "Memory global directory is not configured or does not exist."));
-        std::fs::create_dir_all(get_global_memory_dir(&settings).unwrap()).unwrap();
+        let global = get_global_memory_dir(&settings).unwrap();
+        std::fs::create_dir_all(global.join("core")).unwrap();
         let repo = get_memory_repo_dir(&settings);
         assert!(
             std::process::Command::new("git")
@@ -307,8 +363,63 @@ mod tests {
         assert!(matches!(&notices[0], MemoryNotice::Warning { message }
             if message.contains("Uncommitted changes") && message.contains(&memory_dir.display().to_string())));
         assert!(matches!(&notices[1], MemoryNotice::Info { message }
-            if message.contains("global")));
+            if message.contains(&global.display().to_string()) && message.ends_with("\n...")
+            && message.lines().count() == options.max_tree_lines + 1));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn check_explains_unusable_memory_paths() {
+        let root = tempfile::TempDir::with_prefix_in("phi-memory-check-", "/tmp").unwrap();
+        let admin = administration(root.path());
+        std::fs::create_dir(&admin.working_dir).unwrap();
+        let path = root.path().join("memory");
+        std::fs::write(&path, "not a directory").unwrap();
+        let notices = admin.check(&MemoryCheckOptions {
+            scope: MemoryScope::Project,
+            max_tree_lines: 1,
+        });
+        assert!(notices.iter().any(|notice| matches!(notice, MemoryNotice::Warning { message }
+            if message.contains(&path.display().to_string()) && message.contains("not a directory"))), "{notices:?}");
+    }
+
+    #[test]
+    fn review_reports_gate_and_storage_errors() {
+        let root = tempfile::TempDir::with_prefix_in("phi-memory-review-", "/tmp").unwrap();
+        let mut admin = administration(root.path());
+        std::fs::create_dir(&admin.working_dir).unwrap();
+        let repo = root.path().join("memory");
+        let project = repo.join("project");
+
+        let tape = admin.memory.tape.as_mut().unwrap();
+        tape.exclude_dirs = vec![root.path().display().to_string()];
+        let message = admin.review(10).err().unwrap().to_string();
+        assert!(
+            message.contains("excludeDirs") && message.contains("is inside"),
+            "{message}"
+        );
+        assert!(
+            message.contains(&admin.working_dir.display().to_string()),
+            "{message}"
+        );
+        assert!(!repo.exists());
+
+        admin.memory.tape.as_mut().unwrap().exclude_dirs.clear();
+        std::fs::write(&repo, "not a directory").unwrap();
+        let error = admin.review(10).err().unwrap();
+        assert!(error.to_string().contains("localPath"), "{error:#}");
+        assert!(format!("{error:#}").contains(&format!(
+            "Cannot open Tape storage at {}",
+            project.display()
+        )));
+
+        std::fs::remove_file(&repo).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        let index = project.join("project__anchors.jsonl");
+        std::fs::create_dir(&index).unwrap();
+        let message = format!("{:#}", admin.review(10).err().unwrap());
+        assert!(message.contains("Cannot read Tape anchors"), "{message}");
+        assert!(message.contains(&index.display().to_string()), "{message}");
     }
 
     #[test]
@@ -381,15 +492,14 @@ mod tests {
                 .label_prefix
                 .is_empty()
         );
-        assert_eq!(tape.search(Default::default()).unwrap().len(), 3);
-        let review = admin.review(1).unwrap().unwrap();
+        let review = admin.review(1).unwrap();
         assert_eq!(review.snapshot().len(), 1);
         let retained_id = review.snapshot()[0].id.to_string();
         admin.memory.enabled = false;
         admin.working_dir = root.join("other-agent");
-        assert!(admin.review(1).unwrap().is_none());
+        assert!(admin.review(1).is_err());
         assert!(matches!(admin.refresh(), MemoryNotice::Warning { message }
-            if message == "memory is disabled in settings"));
+            if message.contains("Memory is disabled")));
         assert!(review.delete("missing").is_err());
         assert_eq!(review.snapshot()[0].id, retained_id);
         assert!(review.delete(&retained_id).unwrap().is_empty());

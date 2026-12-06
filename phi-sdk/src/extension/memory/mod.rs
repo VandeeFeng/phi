@@ -29,7 +29,7 @@ pub use memory_core::{
     MemoryContext, MemoryInjection, build_memory_context, build_memory_injection,
     build_tape_injection_with_prompt, count_memory_context_files, get_global_memory_dir,
     get_memory_dir, get_memory_repo_dir, is_memory_initialized, list_memory_files,
-    precompute_tape_context, settings_from_config, tape_gate_enabled,
+    precompute_tape_context, require_tape_workspace, settings_from_config, tape_gate_enabled,
 };
 pub use service::MemoryService;
 pub use tape::reader::set_activity_cache_limit;

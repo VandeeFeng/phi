@@ -2081,9 +2081,14 @@ pub(crate) mod tests {
             max_tree_lines: 25,
         })[..],
             [crate::interactive::MemoryNotice::Warning { message }]
-            if message == "memory is disabled in settings")
+            if message == "Settings.json: {\"memory\":{\"enabled\":false}}\nMemory is disabled.")
         );
-        assert!(policy.memory_admin.review(50).unwrap().is_none());
+        let error = policy.memory_admin.review(50).err().unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("Tape requires Memory and Tape to be enabled.")
+        );
         assert_eq!(
             policy.choices.picker_seed().switch_names(),
             ["default", "plan", "startup-switch"]

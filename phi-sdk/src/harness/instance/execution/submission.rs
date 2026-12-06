@@ -1311,7 +1311,7 @@ mod tests {
             (
                 "/memory-anchor record this",
                 Some(git_only),
-                r#"{"memory": {"tape": {"onlyGit": true}}}"#,
+                "Settings.json: {\"memory\":{\"tape\":{\"onlyGit\":true}}}",
             ),
         ] {
             state.generation.cfg.extensions.memory = memory;
