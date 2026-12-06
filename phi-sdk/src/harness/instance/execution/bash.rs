@@ -194,7 +194,7 @@ impl AgentInstanceState {
                 continue;
             }
             if let Err(error) = self.validate_tool_scope(&request.scope) {
-                let _ = request.reply.send(Err(error));
+                let _ = request.reply.send(Err(crate::agent::tools::ToolError::Msg(error)));
                 continue;
             }
             request.lifetime = if self

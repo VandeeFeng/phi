@@ -79,6 +79,10 @@ impl Tool for ReadTool {
         })
     }
 
+    fn map_error(&self, error: ToolError) -> rig::tool::ToolExecutionError {
+        error.into_file_feedback()
+    }
+
     async fn call(
         &self,
         context: &mut rig::tool::ToolContext,
@@ -89,12 +93,18 @@ impl Tool for ReadTool {
             .into_owned();
         check_perm_path(&self.permission, "read", &args.path).await?;
 
-        let mut file = tokio::fs::File::open(&args.path).await?;
+        let mut file = tokio::fs::File::open(&args.path)
+            .await
+            .map_err(|error| ToolError::Msg(format!("Could not open '{}': {error}", args.path)))?;
+        let read_error = |error: std::io::Error| {
+            ToolError::Msg(format!("Could not read '{}': {error}", args.path))
+        };
         let mut bytes = Vec::new();
         (&mut file)
             .take(IMAGE_PROBE_BYTES)
             .read_to_end(&mut bytes)
-            .await?;
+            .await
+            .map_err(read_error)?;
         let probe = match std::str::from_utf8(&bytes) {
             Err(error) if error.error_len().is_none() => &bytes[..error.valid_up_to()],
             _ => &bytes,
@@ -103,7 +113,8 @@ impl Tool for ReadTool {
             (&mut file)
                 .take(MAX_IMAGE_BYTES + 1 - bytes.len() as u64)
                 .read_to_end(&mut bytes)
-                .await?;
+                .await
+                .map_err(read_error)?;
             if bytes.len() as u64 > MAX_IMAGE_BYTES {
                 return Err(ToolError::Msg("Image too large. Max 10 MiB.".into()));
             }

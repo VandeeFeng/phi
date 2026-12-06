@@ -674,7 +674,9 @@ async fn outer_turn_policy_survives_inner_rounds_and_retires_before_follow_up() 
                     .iter()
                     .any(|message| {
                         message["tool_call_id"] == "read_4"
-                            && message["content"] == "the tool failed"
+                            && message["content"]
+                                .as_str()
+                                .is_some_and(|text| text.starts_with("Permission denied"))
                     })
             );
         }
@@ -804,13 +806,121 @@ async fn failed_outer_turn_hands_unconsumed_steer_to_a_fresh_policy_scope() {
             .unwrap()
             .iter()
             .any(|message| {
-                message["tool_call_id"] == "handoff_read" && message["content"] == "the tool failed"
+                message["tool_call_id"] == "handoff_read"
+                    && message["content"]
+                        .as_str()
+                        .is_some_and(|text| text.starts_with("Permission denied"))
             })
     );
     instance.stop().await.unwrap();
     base.stop().await.unwrap();
     server.abort();
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn file_tool_errors_reach_model_and_ui_events() {
+    let root =
+        std::path::Path::new("/tmp").join(format!("phi-file-errors-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(root.join("directory")).unwrap();
+    std::fs::write(root.join("file.txt"), "original").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = instance_for_provider(&root, listener.local_addr().unwrap(), false).await;
+    let phi = base.phi.clone().with_runtime_services(
+        base.phi.runtime_services.clone().permission_policy(
+            PermissionConfig {
+                mode: crate::permission::PermissionMode::Allow,
+                ..Default::default()
+            },
+            Some(root.clone()),
+        ),
+    );
+    let cases = [
+        (
+            "Edit",
+            json!({"path": "file.txt", "edits": [{"old_text": "missing", "new_text": "replacement"}]}),
+            "edits[0].old_text not found",
+        ),
+        (
+            "Write",
+            json!({"path": "directory", "content": "replacement"}),
+            "Could not write",
+        ),
+        ("Read", json!({"path": "missing.txt"}), "Could not open"),
+        ("Grep", json!({"pattern": "["}), "regex"),
+        (
+            "Glob",
+            json!({"path": "file.txt", "pattern": "*"}),
+            "Not a directory",
+        ),
+    ];
+    let instance = base
+        .manager
+        .register_agent(
+            phi.agent_instance_builder()
+                .working_dir(root.clone())
+                .tools(cases.iter().map(|(name, _, _)| *name))
+                .build()
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+    let (requests, mut received) = mpsc::unbounded_channel();
+    let calls = cases
+        .iter()
+        .enumerate()
+        .map(|(index, (name, args, _))| {
+            json!({"index": index, "id": format!("failed_{name}"), "type": "function", "function": {
+                "name": name, "arguments": args.to_string()
+            }})
+        })
+        .collect::<Vec<_>>();
+    let server = tokio::spawn(mock_provider(listener, requests, move |request| {
+        let choice = if request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| message["role"] == "tool")
+        {
+            json!({"delta": {"content": "done"}, "finish_reason": "stop"})
+        } else {
+            json!({"delta": {"tool_calls": calls}, "finish_reason": "tool_calls"})
+        };
+        json!({"id": "completion", "model": "test", "choices": [choice]})
+    }));
+    let mut events = instance.subscribe();
+    instance
+        .submit(TurnPrompt {
+            prompt: "update files".into(),
+            source: UserPromptSubmitSource::Sdk,
+            injected_context: Vec::new(),
+            images: Vec::new(),
+            tool_policy: Default::default(),
+        })
+        .await
+        .unwrap();
+    let view = tokio::time::timeout(Duration::from_secs(10), instance.wait_for_quiescence(None))
+        .await
+        .unwrap()
+        .unwrap();
+    let _first = received.try_recv().unwrap();
+    let continuation = received.try_recv().unwrap();
+    let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+    assert_eq!(
+        std::fs::read_to_string(root.join("file.txt")).unwrap(),
+        "original"
+    );
+    assert!(root.join("directory").is_dir());
+    instance.stop().await.unwrap();
+    base.stop().await.unwrap();
+    server.abort();
+    std::fs::remove_dir_all(root).unwrap();
+
+    for (name, _, expected) in cases {
+        let id = format!("failed_{name}");
+        let output = tool_failure_text(&id, &continuation, &view.transcript, &events);
+        assert!(output.contains(expected), "{id}: {output}");
+    }
 }
 
 #[tokio::test]

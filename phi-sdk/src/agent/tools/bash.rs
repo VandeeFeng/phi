@@ -72,6 +72,14 @@ impl Tool for BashTool {
         })
     }
 
+    fn map_error(&self, error: ToolError) -> rig::tool::ToolExecutionError {
+        if matches!(&error, ToolError::BashSpawn(_)) {
+            rig::tool::ToolExecutionError::other(error.to_string()).with_source(error)
+        } else {
+            rig::tool::ToolExecutionError::from_error(error)
+        }
+    }
+
     async fn call(
         &self,
         context: &mut rig::tool::ToolContext,
@@ -104,8 +112,7 @@ impl Tool for BashTool {
                 .map_err(|_| ToolError::Msg("Bash dispatcher is unavailable".into()))?;
             let reply = result
                 .await
-                .map_err(|_| ToolError::Msg("Bash result channel closed".into()))?
-                .map_err(ToolError::Msg)?;
+                .map_err(|_| ToolError::Msg("Bash result channel closed".into()))??;
             match reply {
                 BashReply::Finished(text, output) => (text, output),
                 BashReply::Stopped { reason, output } => return Err(stopped_error(reason, output)),
@@ -269,7 +276,7 @@ async fn run_with_output(
     #[cfg(unix)]
     command.process_group(0);
 
-    let mut child = command.spawn()?;
+    let mut child = command.spawn().map_err(ToolError::BashSpawn)?;
     let guard = ProcessGroupGuard::new(child.id());
     let managed = on_spawn.is_some();
     if let Some(on_spawn) = on_spawn {

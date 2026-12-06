@@ -7,7 +7,8 @@ use tokio::process::Command;
 use tokio::task::yield_now;
 
 use crate::agent::tools::{
-    GlobArgs, ToolError, check_perm_path, is_skip_dir, resolve_tool_path, search_glob,
+    GlobArgs, ToolError, check_perm_path, is_skip_dir, resolve_tool_path, ripgrep_output,
+    search_glob, search_metadata,
 };
 use crate::permission::runtime::PermissionRuntime;
 
@@ -135,24 +136,15 @@ impl GlobTool {
             .arg("!target")
             .arg(".");
 
-        let output = match cmd.output().await {
-            Ok(output) => output,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e.into()),
+        let Some(output) = ripgrep_output(cmd).await? else {
+            return Ok(None);
         };
-
-        if output.status.success() || output.status.code() == Some(1) {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let end = stdout.lines().try_for_each(|path| {
-                let path = Path::new(path);
-                page.push(path.strip_prefix(".").unwrap_or(path))
-            });
-            return Ok(Some(page.finish(end)));
-        }
-
-        Err(ToolError::Msg(
-            String::from_utf8_lossy(&output.stderr).trim().to_string(),
-        ))
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let end = stdout.lines().try_for_each(|path| {
+            let path = Path::new(path);
+            page.push(path.strip_prefix(".").unwrap_or(path))
+        });
+        Ok(Some(page.finish(end)))
     }
 
     async fn run_builtin(mut page: GlobPage<'_>, options: WalkOptions) -> String {
@@ -210,6 +202,10 @@ impl Tool for GlobTool {
         })
     }
 
+    fn map_error(&self, error: ToolError) -> rig::tool::ToolExecutionError {
+        error.into_file_feedback()
+    }
+
     async fn call(
         &self,
         _context: &mut rig::tool::ToolContext,
@@ -234,7 +230,7 @@ impl Tool for GlobTool {
         )
         .await?;
 
-        if !tokio::fs::metadata(&search_path).await?.is_dir() {
+        if !search_metadata(&search_path).await?.is_dir() {
             return Err(ToolError::Msg(format!(
                 "Not a directory: {}",
                 search_path.display()

@@ -42,6 +42,23 @@ pub const MAX_GREP_RESULTS: usize = 200;
 pub enum ToolError {
     #[error("{0}")]
     Msg(String),
+    #[error("Could not start Bash process: {0}")]
+    BashSpawn(#[source] io::Error),
+}
+
+impl ToolError {
+    fn into_file_feedback(self) -> rig::tool::ToolExecutionError {
+        const MAX_DIAGNOSTIC_BYTES: usize = 4 * 1024;
+        let message = self.to_string();
+        let feedback = if message.len() > MAX_DIAGNOSTIC_BYTES {
+            let suffix = "… [diagnostic truncated]";
+            let end = message.floor_char_boundary(MAX_DIAGNOSTIC_BYTES - suffix.len());
+            format!("{}{suffix}", &message[..end])
+        } else {
+            message
+        };
+        rig::tool::ToolExecutionError::other(feedback).with_source(self)
+    }
 }
 
 impl From<io::Error> for ToolError {
@@ -216,6 +233,37 @@ where
         .map_err(to_tool_error)
 }
 
+async fn search_metadata(path: &Path) -> Result<std::fs::Metadata, ToolError> {
+    tokio::fs::metadata(path).await.map_err(|error| {
+        ToolError::Msg(format!(
+            "Could not access search path '{}': {error}",
+            path.display()
+        ))
+    })
+}
+
+async fn ripgrep_output(
+    mut command: tokio::process::Command,
+) -> Result<Option<std::process::Output>, ToolError> {
+    let output = match command.output().await {
+        Ok(output) => output,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(ToolError::Msg(format!("Could not run ripgrep: {error}"))),
+    };
+    if output.status.success() || output.status.code() == Some(1) {
+        return Ok(Some(output));
+    }
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let reason = stderr.trim();
+    let status = output.status;
+    Err(ToolError::Msg(if reason.is_empty() {
+        format!("ripgrep failed ({status}).")
+    } else {
+        format!("ripgrep failed ({status}): {reason}")
+    }))
+}
+
 fn normalize_search_glob(pattern: &str) -> std::borrow::Cow<'_, str> {
     if let Some(rest) = pattern.strip_prefix('!') {
         let normalized = rest.trim_start_matches("./");
@@ -241,6 +289,19 @@ fn to_tool_error(error: anyhow::Error) -> ToolError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_feedback_truncates_on_utf8_boundary() {
+        const LIMIT: usize = 4 * 1024;
+        let suffix = "… [diagnostic truncated]";
+        let prefix = "x".repeat(LIMIT - suffix.len() - 1);
+        let message = format!("{prefix}界{}", "x".repeat(suffix.len()));
+
+        let error = ToolError::Msg(message).into_file_feedback();
+        let feedback = error.model_feedback().unwrap();
+        assert_eq!(feedback, format!("{prefix}{suffix}"));
+        assert!(feedback.len() <= LIMIT);
+    }
 
     #[tokio::test]
     async fn file_tools_share_injected_write_protection_without_permission_rules() {

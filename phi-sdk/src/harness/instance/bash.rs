@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 
-use crate::agent::tools::{BashOutputTail, BashRunEnd, ManagedBashOutput};
+use crate::agent::tools::{BashOutputTail, BashRunEnd, ManagedBashOutput, ToolError};
 use crate::core::event::{CoreEvent, CoreEventEnvelope, CoreEventScope, ToolOutputDetails};
 
 const RECENT_EXECUTION_LIMIT: usize = 64;
@@ -69,7 +69,7 @@ pub(crate) struct BashRequest {
     pub(crate) completion: BashCompletion,
     pub(crate) timeout: Option<Duration>,
     pub(crate) lifetime: BashLifetime,
-    pub(crate) reply: oneshot::Sender<Result<BashReply, String>>,
+    pub(crate) reply: oneshot::Sender<Result<BashReply, ToolError>>,
 }
 
 #[derive(Debug)]
@@ -112,7 +112,7 @@ struct Execution {
     view: BashExecution,
     scope: CoreEventScope,
     started_at: Option<(chrono::DateTime<chrono::Utc>, Instant)>,
-    reply: Option<oneshot::Sender<Result<BashReply, String>>>,
+    reply: Option<oneshot::Sender<Result<BashReply, ToolError>>>,
     deadline: Option<Instant>,
     wait_limit: Option<Duration>,
     background_limit: Option<Duration>,
@@ -140,7 +140,7 @@ enum WorkerMessage {
     Started(String, (chrono::DateTime<chrono::Utc>, Instant)),
     Finished {
         id: String,
-        result: Result<BashRunEnd, String>,
+        result: Result<BashRunEnd, ToolError>,
         finished_at: Instant,
     },
 }
@@ -212,20 +212,20 @@ impl BashExecutions {
         {
             let _ = request
                 .reply
-                .send(Err("Bash execution limit reached".into()));
+                .send(Err(ToolError::Msg("Bash execution limit reached".into())));
             return;
         }
         let scope = request.scope.clone();
         let Some(turn_id) = request.scope.turn_id else {
             let _ = request
                 .reply
-                .send(Err("Bash requires an active turn".into()));
+                .send(Err(ToolError::Msg("Bash requires an active turn".into())));
             return;
         };
         let Some(tool_call_id) = request.scope.parent_tool_call_id else {
-            let _ = request
-                .reply
-                .send(Err("Bash requires a tool-call identity".into()));
+            let _ = request.reply.send(Err(ToolError::Msg(
+                "Bash requires a tool-call identity".into(),
+            )));
             return;
         };
         let id = uuid::Uuid::new_v4().to_string();
@@ -506,7 +506,7 @@ impl BashExecutions {
                         }
                         Err(error) => {
                             entry.view.status = BashStatus::Failed;
-                            entry.view.error = Some(error.clone());
+                            entry.view.error = Some(error.to_string());
                         }
                     }
                     if let Some(reply) = entry.reply.take() {
@@ -522,7 +522,8 @@ impl BashExecutions {
                         // Feedback already includes the execution's error field.
                         let (output, stop_reason) = match result {
                             Ok(BashRunEnd::Stopped { output, .. }) => (output, entry.stop_reason),
-                            Ok(BashRunEnd::Exited(output, _)) | Err(output) => (output, None),
+                            Ok(BashRunEnd::Exited(output, _)) => (output, None),
+                            Err(_) => (String::new(), None),
                         };
                         self.outcomes.push_back(BashOutcome {
                             execution: entry.view.clone(),
@@ -608,8 +609,7 @@ async fn run_execution(
         },
         cancellation,
     )
-    .await
-    .map_err(|error| error.to_string());
+    .await;
     let _ = sender.send(WorkerMessage::Finished {
         id,
         result,
@@ -668,7 +668,7 @@ mod tests {
             &mut self,
             command: &str,
             mode: BashMode,
-        ) -> oneshot::Receiver<Result<BashReply, String>> {
+        ) -> oneshot::Receiver<Result<BashReply, ToolError>> {
             let (reply, result) = oneshot::channel();
             self.executions.start(BashRequest {
                 command: Sandbox::new(false, &self.root)
@@ -887,7 +887,10 @@ mod tests {
         );
         for (result, status) in [
             (Ok(exited), BashStatus::Completed),
-            (Err("output capture failed".into()), BashStatus::Failed),
+            (
+                Err(ToolError::Msg("output capture failed".into())),
+                BashStatus::Failed,
+            ),
         ] {
             let mut fixture = Fixture::new();
             let _reply = fixture.start("true", BashMode::Background);
@@ -919,6 +922,15 @@ mod tests {
             assert_eq!(outcome.execution.status, status);
             assert_eq!(outcome.execution.completion, BashCompletion::Resume);
             assert!(outcome.stop_reason.is_none());
+            if status == BashStatus::Failed {
+                assert_eq!(
+                    outcome.execution.error.as_deref(),
+                    Some("output capture failed")
+                );
+                assert!(outcome.output.is_empty());
+            } else {
+                assert_eq!(outcome.output, "done");
+            }
             fixture.shutdown().await;
         }
     }

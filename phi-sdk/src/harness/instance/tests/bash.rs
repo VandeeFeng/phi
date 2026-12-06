@@ -22,6 +22,82 @@ fn bash_lifecycle(transcript: &Transcript, id: &str) -> Vec<BashStatus> {
 }
 
 #[tokio::test]
+async fn bash_spawn_failure_reaches_model_and_ui() {
+    let root =
+        std::path::Path::new("/tmp").join(format!("phi-bash-spawn-{}", uuid::Uuid::new_v4()));
+    let working_dir = root.join("work");
+    std::fs::create_dir_all(&working_dir).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fixture = instance_for_provider(&root, listener.local_addr().unwrap(), false).await;
+    let services = fixture
+        .phi
+        .runtime_services
+        .clone()
+        .sandbox(crate::sandbox::Sandbox::new(false, &working_dir).unwrap())
+        .permission_policy(
+            PermissionConfig {
+                bash: Some(ToolPerm::Simple(Action::Allow)),
+                ..Default::default()
+            },
+            Some(working_dir.clone()),
+        );
+    let candidate = fixture
+        .phi
+        .clone()
+        .with_runtime_services(services)
+        .agent_instance_builder()
+        .working_dir(working_dir.clone())
+        .build()
+        .await
+        .unwrap();
+    let instance = fixture.manager.register_agent(candidate).unwrap();
+    let mut events = instance.subscribe();
+    let (requests, mut received) = mpsc::unbounded_channel();
+    let server = tokio::spawn(mock_provider(listener, requests, move |request| {
+        let choice = if request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| message["role"] == "tool")
+        {
+            json!({"delta": {"content": "done"}, "finish_reason": "stop"})
+        } else {
+            std::fs::remove_dir(&working_dir).unwrap();
+            json!({"delta": {"tool_calls": [{"index": 0, "id": "failed-spawn", "type": "function", "function": {
+                "name": "Bash", "arguments": json!({"command": "true"}).to_string()
+            }}]}, "finish_reason": "tool_calls"})
+        };
+        json!({"id": "spawn-test", "model": "test", "choices": [choice]})
+    }));
+    instance
+        .submit(TurnPrompt {
+            prompt: "run command".into(),
+            source: UserPromptSubmitSource::Sdk,
+            injected_context: Vec::new(),
+            images: Vec::new(),
+            tool_policy: Default::default(),
+        })
+        .await
+        .unwrap();
+    let view = tokio::time::timeout(Duration::from_secs(10), instance.wait_for_quiescence(None))
+        .await
+        .unwrap()
+        .unwrap();
+    received.try_recv().unwrap();
+    let continuation = received.try_recv().unwrap();
+    let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+    fixture.manager.shutdown().await.unwrap();
+    server.abort();
+    std::fs::remove_dir_all(root).unwrap();
+
+    let output = tool_failure_text("failed-spawn", &continuation, &view.transcript, &events);
+    assert!(
+        output.starts_with("Could not start Bash process"),
+        "{output}"
+    );
+}
+
+#[tokio::test]
 async fn bash_timing_excludes_permission_waiting_and_unstarted_calls() {
     use crate::interaction::{InteractionResponse, PermissionDecision};
     use crate::permission::{Action, PermissionConfig, ToolPerm};

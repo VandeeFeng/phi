@@ -8,7 +8,7 @@ use tokio::task::yield_now;
 
 use crate::agent::tools::{
     GrepArgs, GrepOutputMode, MAX_GREP_RESULTS, ToolError, check_perm_path, is_skip_dir,
-    normalize_search_glob, resolve_tool_path, search_glob,
+    normalize_search_glob, resolve_tool_path, ripgrep_output, search_glob, search_metadata,
 };
 use crate::permission::runtime::PermissionRuntime;
 
@@ -128,24 +128,15 @@ impl GrepTool {
 
         cmd.arg(search_path);
 
-        let output = match cmd.output().await {
-            Ok(output) => output,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e.into()),
+        let Some(output) = ripgrep_output(cmd).await? else {
+            return Ok(None);
         };
-
-        if output.status.success() || output.status.code() == Some(1) {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            return Ok(Some(Self::format_page(
-                stdout.lines().map(str::to_owned),
-                args,
-                "ripgrep",
-            )));
-        }
-
-        Err(ToolError::Msg(
-            String::from_utf8_lossy(&output.stderr).trim().to_string(),
-        ))
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        Ok(Some(Self::format_page(
+            stdout.lines().map(str::to_owned),
+            args,
+            "ripgrep",
+        )))
     }
 
     async fn run_builtin(
@@ -377,6 +368,10 @@ impl Tool for GrepTool {
         })
     }
 
+    fn map_error(&self, error: ToolError) -> rig::tool::ToolExecutionError {
+        error.into_file_feedback()
+    }
+
     async fn call(
         &self,
         _context: &mut rig::tool::ToolContext,
@@ -390,7 +385,7 @@ impl Tool for GrepTool {
         )
         .await?;
 
-        let search_root = if tokio::fs::metadata(&search_path).await?.is_dir() {
+        let search_root = if search_metadata(&search_path).await?.is_dir() {
             search_path.as_path()
         } else {
             search_path.parent().unwrap_or(&search_path)

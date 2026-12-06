@@ -1,7 +1,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use rig::tool::Tool;
+use rig::tool::{Tool, ToolExecutionError};
 
 use crate::agent::tools::{
     EditArgs, TextReplacement, ToolError, check_perm_path_with_preview, diff, resolve_tool_path,
@@ -66,6 +66,10 @@ impl Tool for EditTool {
         })
     }
 
+    fn map_error(&self, error: ToolError) -> ToolExecutionError {
+        error.into_file_feedback()
+    }
+
     async fn call(
         &self,
         context: &mut rig::tool::ToolContext,
@@ -94,7 +98,7 @@ impl Tool for EditTool {
             self.sandbox
                 .write_file(std::path::Path::new(&path), after.as_bytes(), false)
                 .await
-                .map_err(|error| ToolError::Msg(error.to_string()))?;
+                .map_err(|error| ToolError::Msg(format!("Could not write '{path}': {error}")))?;
             context
                 .insert_result(ToolResultDetails {
                     diff: Some(diff),
@@ -111,7 +115,9 @@ async fn prepare_edit(
     path: &str,
     edits: &[TextReplacement],
 ) -> Result<(ToolDiffDetails, String, usize), ToolError> {
-    let original = tokio::fs::read_to_string(path).await?;
+    let original = tokio::fs::read_to_string(path)
+        .await
+        .map_err(|error| ToolError::Msg(format!("Could not read '{path}': {error}")))?;
     let content = original.replace("\r\n", "\n");
     let removed_cr: Vec<_> = original
         .match_indices("\r\n")
@@ -141,8 +147,11 @@ async fn prepare_edit(
             let line_starts: Vec<_> = std::iter::once(0)
                 .chain(content.match_indices('\n').map(|(pos, _)| pos + 1))
                 .collect();
-            let locations = std::iter::once(first)
-                .chain(positions)
+            const MAX_REPORTED_MATCHES: usize = 5;
+            let mut matches = std::iter::once(first).chain(positions);
+            let locations = matches
+                .by_ref()
+                .take(MAX_REPORTED_MATCHES)
                 .map(|pos| {
                     line_starts
                         .partition_point(|&start| start <= pos)
@@ -150,8 +159,13 @@ async fn prepare_edit(
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
+            let more = if matches.next().is_some() {
+                ", …"
+            } else {
+                ""
+            };
             return Err(ToolError::Msg(format!(
-                "{label} matched multiple times in '{path}' (lines {locations}). Provide more surrounding context."
+                "{label} matched multiple times in '{path}' (lines {locations}{more}). Provide more surrounding context."
             )));
         }
         replacements.push((first..first + target.len(), &edit.new_text));

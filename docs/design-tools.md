@@ -249,6 +249,10 @@ Pi v1.6.0 references: [`edit.ts`](https://github.com/earendil-works/pi/blob/v1.6
 
 ## File tool output
 
+`Write` creates or overwrites the destination without reading its previous contents. It still requires authorization, but produces neither a permission diff preview nor a result diff. `Edit` retains both.
+
+`Read`, `Grep`, `Glob`, `Edit`, and `Write` publish actionable execution errors as failed tool results. The model, Transcript, and UI receive the same diagnostic, capped at 4 KiB. Other tools retain their own error presentation policy; arbitrary internal errors are not unwrapped globally.
+
 - `Read` scans UTF-8 text in chunks, keeping only the current page while counting lines through EOF. There is no text input size cap. Pages contain at most 2,000 lines or 50 KiB of raw text, excluding line numbers and notices. `offset` is 1-based. Read never splits a line: if the first requested line exceeds the byte budget, it reports the omission and gives the following line's offset when one exists.
 - `Grep` applies the same 50 KiB result-body budget to ripgrep and the built-in backend, in addition to `head_limit`. `head_limit: 0` removes only the row limit. A first row that exceeds the byte budget is clipped at a UTF-8 boundary and marked. A continuation `offset` advances by the number of rows returned, including a clipped row.
 - `Glob` returns at most 100 paths or 50 KiB of path text, with no offset. The 100-path cap follows Claude Code's documented Glob behavior; narrow the search when truncated.

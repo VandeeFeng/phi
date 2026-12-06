@@ -24,6 +24,33 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
+fn tool_failure_text<'a>(
+    id: &str,
+    continuation: &'a serde_json::Value,
+    transcript: &Transcript,
+    events: &[AgentInstanceEvent],
+) -> &'a str {
+    use crate::transcript::{AgentMessage, ContentBlock, TranscriptEntryKind};
+
+    let message = continuation["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["tool_call_id"] == id)
+        .unwrap_or_else(|| panic!("Missing provider tool result: {id}"));
+    let output = message["content"].as_str().unwrap();
+    assert!(events.iter().any(|event| matches!(event,
+        AgentInstanceEvent::Phi(envelope) if matches!(&envelope.event,
+            PhiEvent::ToolCallFinished { id: event_id, output: displayed, is_error: true, details: None }
+                if event_id == id && displayed == output)
+    )), "Missing matching failed UI event: {id}");
+    assert!(transcript.entries.iter().any(|entry| matches!(&entry.kind,
+        TranscriptEntryKind::Message { message: AgentMessage::ToolResult { tool_call_id, is_error: true, content, .. } }
+            if tool_call_id.as_str() == id && matches!(content.as_slice(), [ContentBlock::Text { text, .. }] if text.as_str() == output)
+    )), "Missing matching failed Transcript result: {id}");
+    output
+}
+
 pub(super) fn test_catalog() -> Arc<ModelCatalog> {
     let descriptor = ModelDescriptor {
         provider: "openai-codex".to_string(),
