@@ -387,19 +387,19 @@ impl EventPipeline {
                     .push_back(CoreEvent::ProviderRecovery { recovery });
                 let _ = reply.send(Ok(decision));
             }
-            RoundRequest::LoadTools(names, reply) => {
+            RoundRequest::LoadTools(names, namespace, reply) => {
                 if reply.is_closed() {
                     return;
                 }
                 let loaded = super::search::read_loaded_tools(transcript);
                 let additions = names
                     .into_iter()
-                    .filter(|name| !loaded.contains(name))
+                    .filter(|name| !loaded.contains_key(name))
                     .collect::<std::collections::BTreeSet<_>>();
                 if !additions.is_empty() {
                     transcript.append_entry(crate::transcript::TranscriptEntryKind::Event {
                         name: super::search::LOAD_EVENT.into(),
-                        data: serde_json::json!({"tools": additions}),
+                        data: serde_json::json!({"tools": additions, "namespace": namespace}),
                     });
                 }
                 let _ = reply.send(());

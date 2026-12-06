@@ -1127,7 +1127,7 @@ for line in sys.stdin:
                 ..Default::default()
             })
             .run(async {
-                let scoped = registry.discovery_registry().await.unwrap();
+                let scoped = registry.discovery_registry(None).await.unwrap();
                 assert!(!scoped.is_script_callable("fixture_probe"));
                 assert!(
                     scoped

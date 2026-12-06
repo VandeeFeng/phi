@@ -640,11 +640,13 @@ impl McpClientManager {
     pub(crate) async fn deferred_registrations(
         &self,
         permission: PermissionRuntime,
+        matches_namespace: impl Fn(&str) -> bool,
     ) -> Vec<ExtensionToolRegistration> {
         let mut live = self.clone();
         live.tool_specs = None;
-        futures::stream::iter(self.inner.configs.iter().filter(|(_, config)| {
-            self.inner.transport_policy.allows(config)
+        futures::stream::iter(self.inner.configs.iter().filter(|(server, config)| {
+            matches_namespace(server)
+                && self.inner.transport_policy.allows(config)
                 && config.has_exposure(&self.inner.settings, ToolExposure::Deferred)
         }))
         .for_each_concurrent(STARTUP_CONNECTION_CONCURRENCY, |(server, _)| {
@@ -659,7 +661,13 @@ impl McpClientManager {
         live.tool_registrations(Some(permission))
             .await
             .into_iter()
-            .filter(|registration| registration.metadata.runtime.exposure == ToolExposure::Deferred)
+            .filter(|registration| {
+                registration.metadata.runtime.exposure == ToolExposure::Deferred
+                    && registration
+                        .namespace
+                        .as_deref()
+                        .is_some_and(&matches_namespace)
+            })
             .collect()
     }
 

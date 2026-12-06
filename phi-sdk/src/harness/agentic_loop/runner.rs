@@ -53,7 +53,7 @@ impl From<ProviderError> for LoopError {
 
 pub(crate) struct RequestContext {
     pub(crate) messages: Vec<Message>,
-    pub(crate) loaded_tools: std::collections::BTreeSet<String>,
+    pub(crate) loaded_tools: std::collections::BTreeMap<String, Option<String>>,
     pub(crate) budget: Option<crate::context::RequestBudget>,
     pub(crate) compaction: Option<crate::context::PreparedCompaction>,
 }
@@ -70,7 +70,7 @@ pub(crate) enum CompletionBudget {
 }
 
 pub(crate) enum RoundRequest {
-    LoadTools(Vec<String>, oneshot::Sender<()>),
+    LoadTools(Vec<String>, Option<String>, oneshot::Sender<()>),
     CodemodeStore(oneshot::Sender<std::collections::BTreeMap<String, serde_json::Value>>),
     CommitCodemodeStore(phi_codemode::StoreWrites, oneshot::Sender<()>),
     Context(
@@ -134,10 +134,14 @@ impl RoundControl {
         (Self(sender), receiver)
     }
 
-    pub(super) async fn load_tools(&self, names: Vec<String>) -> Result<(), String> {
+    pub(super) async fn load_tools(
+        &self,
+        names: Vec<String>,
+        namespace: Option<String>,
+    ) -> Result<(), String> {
         let (reply, result) = oneshot::channel();
         self.0
-            .send(RoundRequest::LoadTools(names, reply))
+            .send(RoundRequest::LoadTools(names, namespace, reply))
             .await
             .map_err(|_| unavailable().to_string())?;
         result.await.map_err(|_| unavailable().to_string())

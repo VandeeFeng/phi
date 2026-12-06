@@ -239,7 +239,7 @@ mod declaration_tests {
                 if excluded { vec!["echo".into()] } else { vec![] },
             );
             let loaded = futures::executor::block_on(registry.loaded_registry(
-                std::collections::BTreeSet::from(["echo".into()]),
+                [("echo".into(), None)].into(),
             )).unwrap();
             let available = !globally_disabled && !excluded && selected && exposure != ToolExposure::Hidden;
             proptest::prop_assert_eq!(registry.is_declared("echo"), available && exposure == ToolExposure::Direct);

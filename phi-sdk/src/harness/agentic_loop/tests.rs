@@ -346,7 +346,7 @@ async fn tool_search_loads_without_codemode_and_restores_only_the_selected_branc
     assert_eq!(effects.load(Ordering::SeqCst), 1);
     assert_eq!(
         super::search::read_loaded_tools(&transcript),
-        std::collections::BTreeSet::from(["deferred_probe".into()])
+        [("deferred_probe".into(), None)].into()
     );
     let restored: Transcript =
         serde_json::from_value(serde_json::to_value(&transcript).unwrap()).unwrap();
@@ -445,8 +445,11 @@ async fn tool_search_loads_cold_mcp_and_rehydrates_deferred_contracts_on_resume(
     std::fs::create_dir(&root).unwrap();
     let script = root.join("server.py");
     let effects = root.join("effects");
+    let unrelated_started = root.join("unrelated-started");
     std::fs::write(&script, r#"
-import json, sys
+import json, pathlib, sys
+if len(sys.argv) > 2:
+    pathlib.Path(sys.argv[2]).touch()
 for line in sys.stdin:
     request = json.loads(line)
     if 'id' not in request:
@@ -467,9 +470,10 @@ for line in sys.stdin:
         continue
     print(json.dumps({'jsonrpc':'2.0','id':request['id'],'result':result}), flush=True)
 "#).unwrap();
-    let configs = serde_json::from_value(json!({"fixture":{
-        "command":"python3","args":[script,effects],"exposure":"deferred","toolExposure":{"blocked":"hidden"}
-    }})).unwrap();
+    let configs = serde_json::from_value(json!({
+        "fixture": {"command":"python3","args":[script,effects],"exposure":"deferred","toolExposure":{"blocked":"hidden"}},
+        "unrelated": {"command":"python3","args":[script,effects,unrelated_started],"exposure":"deferred"}
+    })).unwrap();
     let mcp = McpClientManager::load_with_settings(&configs, Default::default());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = instance_for_provider(&root, listener.local_addr().unwrap(), false).await;
@@ -493,6 +497,10 @@ for line in sys.stdin:
         .unwrap();
     assert!(!mcp.server_snapshots().await[0].status.connected);
     let history = submit_prompt(&instance, "search-and-load").await;
+    assert!(
+        !unrelated_started.exists(),
+        "scoped search started an unrelated MCP server"
+    );
     let initial = requests.try_recv().unwrap();
     let loaded = requests.try_recv().unwrap();
     let executed = requests.try_recv().unwrap();
@@ -524,6 +532,10 @@ for line in sys.stdin:
         )
         .unwrap();
     submit_prompt(&instance, "call-loaded").await;
+    assert!(
+        !unrelated_started.exists(),
+        "restoring scoped tools started an unrelated MCP server"
+    );
     assert!(declares(&requests.try_recv().unwrap(), "fixture_probe"));
     let _ = requests.try_recv().unwrap();
     assert_eq!(std::fs::read_to_string(&effects).unwrap(), "probe\nprobe\n");

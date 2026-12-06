@@ -9,7 +9,7 @@ use rig::serve::adapters::ToolAdapter;
 use rig::tool::{
     ContextValue, DynamicTool, Tool, ToolContext, ToolExecutionError, ToolOutput, ToolResult,
 };
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -599,6 +599,10 @@ fn previous_extension_owner(registration: &ToolRegistration) -> Option<&ToolAuth
     }
 }
 
+fn namespace_matches(name: &str, namespace: &str) -> bool {
+    name == namespace || phi_codemode::to_codemode_identifier(name) == namespace
+}
+
 fn append_schema_text(schema: &serde_json::Value, text: &mut String) {
     if let Some(description) = schema
         .get("description")
@@ -883,7 +887,7 @@ impl ToolRegistry {
         self
     }
 
-    pub(crate) async fn discovery_registry(&self) -> anyhow::Result<Self> {
+    pub(crate) async fn discovery_registry(&self, namespace: Option<&str>) -> anyhow::Result<Self> {
         let Some(manager) = self
             .mcp_manager
             .as_ref()
@@ -894,7 +898,9 @@ impl ToolRegistry {
         let mut catalog = ToolCatalogBuilder::new(false);
         catalog.permission(Some(self.permission.clone()));
         for registration in manager
-            .deferred_registrations(self.permission.clone())
+            .deferred_registrations(self.permission.clone(), |server| {
+                namespace.is_none_or(|namespace| namespace_matches(server, namespace))
+            })
             .await
         {
             if self.entry(registration.tool.name()).is_none() {
@@ -918,14 +924,24 @@ impl ToolRegistry {
 
     pub(crate) async fn loaded_registry(
         &self,
-        names: std::collections::BTreeSet<String>,
+        tools: BTreeMap<String, Option<String>>,
     ) -> anyhow::Result<Self> {
-        let mut projected = if names.iter().any(|name| self.entry(name).is_none()) {
-            self.discovery_registry().await?
-        } else {
-            self.clone()
-        };
-        projected.loaded_tools = names;
+        let mut projected = self.clone();
+        let namespaces = tools
+            .iter()
+            .filter(|(name, _)| self.entry(name).is_none())
+            .filter_map(|(_, namespace)| namespace.as_deref())
+            .collect::<BTreeSet<_>>();
+        for namespace in namespaces {
+            projected = projected.discovery_registry(Some(namespace)).await?;
+        }
+        if tools
+            .iter()
+            .any(|(name, namespace)| namespace.is_none() && projected.entry(name).is_none())
+        {
+            projected = projected.discovery_registry(None).await?;
+        }
+        projected.loaded_tools = tools.into_keys().collect();
         Ok(projected)
     }
 
@@ -949,13 +965,7 @@ impl ToolRegistry {
     ) -> Vec<phi_codemode::ToolDefinition> {
         let candidates = tools
             .iter()
-            .filter(|tool| {
-                namespace.is_none_or(|namespace| {
-                    self.tool_namespace(&tool.name).is_some_and(|name| {
-                        name == namespace || phi_codemode::to_codemode_identifier(name) == namespace
-                    })
-                })
-            })
+            .filter(|tool| namespace.is_none_or(|scope| self.tool_in_namespace(&tool.name, scope)))
             .collect::<Vec<_>>();
         if candidates.is_empty() || limit == 0 {
             return Vec::new();
@@ -1107,8 +1117,13 @@ impl ToolRegistry {
             .collect()
     }
 
-    pub(crate) fn tool_namespace(&self, name: &str) -> Option<&str> {
+    fn tool_namespace(&self, name: &str) -> Option<&str> {
         self.entry(name)?.namespace.as_deref()
+    }
+
+    pub(crate) fn tool_in_namespace(&self, tool: &str, namespace: &str) -> bool {
+        self.tool_namespace(tool)
+            .is_some_and(|name| namespace_matches(name, namespace))
     }
 
     pub(crate) fn is_script_callable(&self, name: &str) -> bool {
@@ -1794,7 +1809,7 @@ mod runtime_tests {
             assert!(registry.deferred_declarations().is_empty());
             assert!(registry.script_declarations().is_empty());
             let restored = registry
-                .loaded_registry(["Grep".into()].into())
+                .loaded_registry([("Grep".into(), None)].into())
                 .await
                 .unwrap();
             assert!(restored.provider_declarations().is_empty());
@@ -1902,7 +1917,7 @@ mod runtime_tests {
                 .as_ptr()
         );
         let loaded = registry
-            .loaded_registry(std::collections::BTreeSet::from(["first".into()]))
+            .loaded_registry([("first".into(), None)].into())
             .await
             .unwrap();
         assert_eq!(names(&loaded), ["second"]);

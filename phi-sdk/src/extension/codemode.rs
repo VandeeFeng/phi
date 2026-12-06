@@ -210,7 +210,7 @@ impl CodemodeHost {
             let mut host = self.clone();
             host.tools = self
                 .tools
-                .discovery_registry()
+                .discovery_registry(None)
                 .await
                 .map_err(|error| error.to_string())?;
             let declarations = host.tools.script_declarations();
@@ -401,7 +401,7 @@ fn discovery_globals(
                     "describeTool" => Ok(tools.iter().find(|tool| tool.name == query || to_codemode_identifier(&tool.name) == query)
                         .map(|tool| Value::String(tool_description(tool)))),
                     "describeNamespace" => {
-                        let names = tools.iter().filter(|tool| registry.tool_namespace(&tool.name).is_some_and(|name| name == query || to_codemode_identifier(name) == query))
+                        let names = tools.iter().filter(|tool| registry.tool_in_namespace(&tool.name, query))
                             .map(|tool| to_codemode_identifier(&tool.name)).collect::<Vec<_>>();
                         Ok((!names.is_empty()).then(|| json!({"name":query,"tools":names})))
                     }

@@ -7,7 +7,7 @@ use crate::transcript::{Transcript, TranscriptEntryKind};
 use rig::tool::{DynamicTool, ToolExecutionError, ToolOutput};
 use serde::Deserialize;
 use serde_json::json;
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 pub(super) const LOAD_EVENT: &str = "tools_loaded";
 
@@ -57,7 +57,7 @@ pub(crate) fn registration() -> ToolRegistration {
                 }
                 let tools = host
                     .tools
-                    .discovery_registry()
+                    .discovery_registry(input.namespace.as_deref())
                     .await
                     .map_err(|error| ToolExecutionError::other(error.to_string()))?;
                 let matches = tools.search_tools(
@@ -70,7 +70,10 @@ pub(crate) fn registration() -> ToolRegistration {
                     return Ok(ToolOutput::text("No matching deferred tools found."));
                 }
                 host.control
-                    .load_tools(matches.iter().map(|tool| tool.name.clone()).collect())
+                    .load_tools(
+                        matches.iter().map(|tool| tool.name.clone()).collect(),
+                        input.namespace,
+                    )
                     .await
                     .map_err(ToolExecutionError::other)?;
                 Ok(ToolOutput::text(format!(
@@ -103,18 +106,20 @@ pub(crate) fn registration() -> ToolRegistration {
     )
 }
 
-pub(super) fn read_loaded_tools(transcript: &Transcript) -> BTreeSet<String> {
-    transcript
-        .current_branch()
-        .into_iter()
-        .filter_map(|entry| match &entry.kind {
-            TranscriptEntryKind::Event { name, data } if name == LOAD_EVENT => {
-                serde_json::from_value::<Vec<String>>(data["tools"].clone()).ok()
+pub(super) fn read_loaded_tools(transcript: &Transcript) -> BTreeMap<String, Option<String>> {
+    let mut loaded = BTreeMap::new();
+    for entry in transcript.current_branch() {
+        if let TranscriptEntryKind::Event { name, data } = &entry.kind
+            && name == LOAD_EVENT
+            && let Ok(tools) = serde_json::from_value::<Vec<String>>(data["tools"].clone())
+        {
+            let namespace = data["namespace"].as_str().map(str::to_owned);
+            for tool in tools {
+                loaded.insert(tool, namespace.clone());
             }
-            _ => None,
-        })
-        .flatten()
-        .collect()
+        }
+    }
+    loaded
 }
 
 #[cfg(test)]
@@ -180,24 +185,24 @@ mod tests {
         let compacted = transcript.leaf_id.clone().unwrap();
         assert_eq!(
             read_loaded_tools(&transcript),
-            BTreeSet::from(["first".into()])
+            [("first".into(), None)].into()
         );
         transcript.select_branch(Some(&root)).unwrap();
         assert!(read_loaded_tools(&transcript).is_empty());
         transcript.append_entry(TranscriptEntryKind::Event {
             name: LOAD_EVENT.into(),
-            data: json!({"tools":["second"]}),
+            data: json!({"tools":["second"],"namespace":"fixture"}),
         });
         assert_eq!(
             read_loaded_tools(&transcript),
-            BTreeSet::from(["second".into()])
+            [("second".into(), Some("fixture".into()))].into()
         );
         let mut restored: Transcript =
             serde_json::from_value(serde_json::to_value(transcript).unwrap()).unwrap();
         restored.select_branch(Some(&compacted)).unwrap();
         assert_eq!(
             read_loaded_tools(&restored),
-            BTreeSet::from(["first".into()])
+            [("first".into(), None)].into()
         );
     }
 }

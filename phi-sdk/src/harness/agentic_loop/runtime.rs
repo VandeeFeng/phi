@@ -296,9 +296,9 @@ impl<M: GenerationModel> AgentRuntime<M> {
 
     pub(super) async fn restore_loaded_tools(
         &mut self,
-        names: std::collections::BTreeSet<String>,
+        tools: std::collections::BTreeMap<String, Option<String>>,
     ) -> anyhow::Result<()> {
-        self.tools = self.tools.loaded_registry(names).await?;
+        self.tools = self.tools.loaded_registry(tools).await?;
         Ok(())
     }
 
