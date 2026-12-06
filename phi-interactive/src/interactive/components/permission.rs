@@ -386,12 +386,17 @@ fn project_permission_request(
             .agent_id
             .as_deref()
             .is_none_or(|id| id == main_id.as_str())
-        && let Some(preview) = &request.preview
         && let Some(block_id) = state.conversation.live_active_tool_block()
     {
-        state
-            .conversation
-            .set_tool_diff_status(block_id, preview, BlockStatus::Running);
+        if let Some(preview) = &request.preview {
+            state
+                .conversation
+                .set_tool_diff_status(block_id, preview, BlockStatus::Running);
+        } else if request.tool == "write" && request.origin.is_none() {
+            state
+                .conversation
+                .set_tool_output(block_id, None, BlockStatus::Running, None);
+        }
     }
     let title = request
         .origin
@@ -463,6 +468,53 @@ mod tests {
             screen.handle_input(&KeyInput::Enter),
             InputOutcome::Action(Some(crate::config::HookTrust::Trusted))
         );
+    }
+
+    #[test]
+    fn write_content_follows_permission_and_result() {
+        let main_id = AgentInstanceId::new("main");
+        let envelope = InteractionEnvelope {
+            request_id: "permission".into(),
+            emitted_at: chrono::Utc::now(),
+            scope: Default::default(),
+            request: InteractionRequest::Permission(PermissionInteraction {
+                tool: "write".into(),
+                input: "file.rs".into(),
+                preview: None,
+                origin: None,
+            }),
+        };
+        for (needs_prompt, is_error) in [(true, false), (false, false), (true, true)] {
+            let mut state = UiState::default();
+            let block_id = state.conversation.project_tool_call_started(
+                "call",
+                "Write",
+                r#"{"path":"file.rs","content":"first\nsecond"}"#,
+                None,
+            );
+            let assert_output = |state: &UiState, expected: &str| {
+                let block = state
+                    .conversation
+                    .blocks
+                    .iter()
+                    .find(|entry| entry.id == block_id);
+                assert!(matches!(block.map(|entry| &entry.block.body),
+                    Some(phi_tui::BlockBody::Output(text)) if text == expected));
+            };
+            if needs_prompt {
+                project_permission_request(&envelope, &main_id, &main_id, &mut state);
+                assert_output(&state, "first\nsecond");
+            }
+            let (output, expected) = if is_error {
+                ("Permission denied", "Permission denied")
+            } else {
+                ("Written 12 bytes", "first\nsecond\nWritten 12 bytes")
+            };
+            state
+                .conversation
+                .project_tool_call_finished("call", output, is_error, None);
+            assert_output(&state, expected);
+        }
     }
 
     #[tokio::test]

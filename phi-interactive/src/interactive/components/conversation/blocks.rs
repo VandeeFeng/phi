@@ -812,7 +812,7 @@ impl ConversationView {
         if let Some(diff) = details.and_then(|details| details.diff.as_ref()) {
             self.set_tool_diff_view_status(block_id, tool_diff_view(diff), status);
         } else {
-            self.set_tool_output(block_id, output, status, output_details);
+            self.set_tool_output(block_id, Some(output), status, output_details);
         }
         if let Some(calls) = details.and_then(|details| details.nested_calls.as_ref()) {
             for call in &calls.calls {
@@ -986,20 +986,32 @@ impl ConversationView {
     pub(in crate::interactive) fn set_tool_output(
         &mut self,
         id: BlockId,
-        output: &str,
+        output: Option<&str>,
         status: BlockStatus,
         details: Option<&ToolOutputDetails>,
     ) {
-        self.stop_bash_timer(id);
         let view = self.tool_block_meta.get(&id);
         let bash_details =
             details.filter(|_| view.is_some_and(|meta| meta.name.eq_ignore_ascii_case("bash")));
         let notice = bash_details.and_then(bash_output_notice);
-        let output = match status {
-            BlockStatus::Success => bash_details
-                .and_then(|details| details.strip_truncation_notice(output))
-                .unwrap_or(output),
-            _ => output,
+        let content = view.and_then(|view| view.display.content.as_deref());
+        let output = match (output, status, content) {
+            (None, BlockStatus::Running, Some(content))
+                if view.is_some_and(|view| view.name == "Write") =>
+            {
+                content.to_owned()
+            }
+            (None, _, _) => return,
+            (Some(output), BlockStatus::Success, content) => {
+                let output = bash_details
+                    .and_then(|details| details.strip_truncation_notice(output))
+                    .unwrap_or(output);
+                content.map_or_else(
+                    || output.to_owned(),
+                    |content| format!("{content}\n{output}"),
+                )
+            }
+            (Some(output), _, _) => output.to_owned(),
         };
         let is_codemode = view.is_some_and(|view| view.name == "Codemode");
         let expand = self.blocks_expanded.unwrap_or_else(|| {
@@ -1009,13 +1021,7 @@ impl ConversationView {
                 view.is_some_and(|view| view.display.expand)
             }
         });
-        let content = view
-            .filter(|_| status == BlockStatus::Success)
-            .and_then(|view| view.display.content.as_deref());
-        let output = content.map_or_else(
-            || output.to_owned(),
-            |content| format!("{content}\n{output}"),
-        );
+        self.stop_bash_timer(id);
         if let Some(block) = self.touch_block(id) {
             let body = if is_codemode {
                 codemode_output_body(&output)
@@ -1958,7 +1964,7 @@ mod tests {
         state.buffer_first_block = Some(retained);
 
         assert!(state.toggle_all_collapsible_blocks());
-        state.set_tool_output(retained, "result", BlockStatus::Success, None);
+        state.set_tool_output(retained, Some("result"), BlockStatus::Success, None);
         let future = state.project_tool_block("Read", "{}");
         assert!(!state.block_is_expanded(retired));
         assert!(state.block_is_expanded(retained));

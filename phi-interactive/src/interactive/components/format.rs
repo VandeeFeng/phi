@@ -153,6 +153,10 @@ pub(in crate::interactive) fn format_tool_display(name: &str, args: &str) -> Too
     ToolDisplay {
         title: Some(title.to_string()),
         input: Some(input),
+        content: value.filter(|_| name == "Write").and_then(|value| {
+            let content = value.get("content")?.as_str()?;
+            (!content.is_empty()).then(|| content.to_owned())
+        }),
         title_suffix,
         ..ToolDisplay::default()
     }

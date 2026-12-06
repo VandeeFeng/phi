@@ -52,7 +52,7 @@ impl ShellCommands {
         };
         state
             .conversation
-            .set_tool_output(block, &output, status, None);
+            .set_tool_output(block, Some(&output), status, None);
         if state.features.extensions {
             let _ = attachment.extension_after_command(display, true).await;
         }
