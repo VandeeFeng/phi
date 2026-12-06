@@ -2,15 +2,16 @@ use super::policy::{ToolAvailabilityPolicy, ToolExposure, canonical_tool_name};
 use crate::config::{AgentMode, CodemodeConfig};
 use crate::core::event::ToolResultDetails;
 use crate::permission::runtime::PermissionRuntime;
+use bm25::{DefaultTokenizer, Tokenizer};
 use compact_str::CompactString;
 use rig::completion::ToolDefinition;
 use rig::serve::adapters::ToolAdapter;
 use rig::tool::{
     ContextValue, DynamicTool, Tool, ToolContext, ToolExecutionError, ToolOutput, ToolResult,
 };
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 pub(crate) const DEFAULT_TOOL_SEARCH_LIMIT: usize = 8;
 
@@ -653,9 +654,147 @@ pub(crate) struct ToolCallOutput {
     pub(crate) terminate_on_success: bool,
 }
 
+#[derive(PartialEq, Eq)]
+struct ToolSearchDocument {
+    name: String,
+    text: String,
+    namespace: String,
+}
+
+struct ToolSearchTerms {
+    name: BTreeSet<String>,
+    local_name: BTreeSet<String>,
+    text: HashMap<String, usize>,
+    text_len: usize,
+    namespace: BTreeSet<String>,
+}
+
+impl ToolSearchTerms {
+    fn new(document: &ToolSearchDocument) -> Self {
+        let words = search_tokens(&document.text);
+        let text_len = words.len();
+        let mut text = HashMap::new();
+        for word in words {
+            *text.entry(word).or_insert(0) += 1;
+        }
+        let local_name = document.name.rsplit("__").next().unwrap_or_default();
+        Self {
+            name: search_tokens(&document.name).into_iter().collect(),
+            local_name: search_tokens(local_name).into_iter().collect(),
+            text,
+            text_len,
+            namespace: search_tokens(&document.namespace).into_iter().collect(),
+        }
+    }
+
+    fn contains(&self, term: &str) -> bool {
+        self.name.contains(term) || self.text.contains_key(term) || self.namespace.contains(term)
+    }
+}
+
+fn search_tokens(text: &str) -> Vec<String> {
+    static TOKENIZER: LazyLock<DefaultTokenizer> =
+        LazyLock::new(|| DefaultTokenizer::new(bm25::Language::English));
+    TOKENIZER.tokenize(&text.replace('_', " "))
+}
+
 struct ToolSearchIndex {
-    documents: Vec<bm25::Document<String>>,
-    engine: bm25::SearchEngine<String>,
+    documents: Vec<ToolSearchDocument>,
+    terms: Vec<ToolSearchTerms>,
+    avg_text_len: f64,
+}
+
+impl ToolSearchIndex {
+    fn new(documents: Vec<ToolSearchDocument>) -> Self {
+        let terms = documents
+            .iter()
+            .map(ToolSearchTerms::new)
+            .collect::<Vec<_>>();
+        let total = terms.iter().map(|terms| terms.text_len).sum::<usize>();
+        let avg_text_len = if total == 0 {
+            1.0
+        } else {
+            total as f64 / terms.len() as f64
+        };
+        Self {
+            documents,
+            terms,
+            avg_text_len,
+        }
+    }
+
+    fn rank(&self, query: &str, limit: usize) -> Vec<usize> {
+        const NAME_WEIGHT: f64 = 3.0;
+        const NAMESPACE_WEIGHT: f64 = 0.5;
+        const K1: f64 = 1.2;
+        const B: f64 = 0.75;
+
+        let query_terms = search_tokens(query).into_iter().collect::<BTreeSet<_>>();
+        let exact_query = ToolRegistry::normalize_search_name(query);
+        let exact_suffix = format!("__{exact_query}");
+        let idf = query_terms
+            .iter()
+            .map(|term| {
+                let frequency = self
+                    .terms
+                    .iter()
+                    .filter(|terms| terms.contains(term))
+                    .count();
+                let remaining = self.terms.len() - frequency;
+                (
+                    term,
+                    ((remaining as f64 + 0.5) / (frequency as f64 + 0.5)).ln_1p(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let full_name_bonus = idf.iter().map(|(_, weight)| weight).sum::<f64>();
+        let mut matches = Vec::new();
+        for (index, terms) in self.terms.iter().enumerate() {
+            let norm = K1 * (1.0 - B + B * terms.text_len as f64 / self.avg_text_len);
+            let mut score = 0.0;
+            let mut covered = 0;
+            for &(term, idf) in &idf {
+                let count = terms.text.get(term).copied().unwrap_or_default() as f64;
+                let name = if terms.name.contains(term) {
+                    NAME_WEIGHT
+                } else {
+                    0.0
+                };
+                let namespace = if terms.namespace.contains(term) {
+                    NAMESPACE_WEIGHT
+                } else {
+                    0.0
+                };
+                let weight = name + namespace + count * (K1 + 1.0) / (count + norm);
+                if weight > 0.0 {
+                    covered += 1;
+                    score += idf * weight;
+                }
+            }
+            if covered == 0 {
+                continue;
+            }
+            if !terms.local_name.is_empty() && terms.local_name.is_subset(&query_terms) {
+                score += full_name_bonus;
+            }
+            let name = ToolRegistry::normalize_search_name(&self.documents[index].name);
+            let exact = name == exact_query || name.ends_with(&exact_suffix);
+            matches.push((index, exact, covered, score));
+        }
+        matches.sort_by(
+            |(_, exact, covered, score), (_, other_exact, other_covered, other_score)| {
+                other_exact
+                    .cmp(exact)
+                    .then_with(|| other_covered.cmp(covered))
+                    .then_with(|| other_score.total_cmp(score))
+            },
+        );
+        matches
+            .into_iter()
+            .take(limit)
+            .map(|(index, ..)| index)
+            .collect()
+    }
 }
 
 #[derive(Clone)]
@@ -818,37 +957,21 @@ impl ToolRegistry {
                 })
             })
             .collect::<Vec<_>>();
-        let exact_query = Self::normalize_search_name(query);
-        let exact_suffix = format!("__{exact_query}");
-        let exact = candidates
-            .iter()
-            .copied()
-            .filter(|tool| {
-                if exact_query.is_empty() {
-                    return false;
-                }
-                let name = Self::normalize_search_name(&tool.name);
-                name == exact_query || name.ends_with(&exact_suffix)
-            })
-            .take(limit)
-            .collect::<Vec<_>>();
-        if exact.len() == limit || candidates.is_empty() {
-            return exact.into_iter().cloned().collect();
+        if candidates.is_empty() || limit == 0 {
+            return Vec::new();
         }
         let documents = candidates
             .iter()
             .map(|tool| {
-                let mut text = format!(
-                    "{} {} {} {}",
-                    tool.name,
-                    tool.name.replace('_', " "),
-                    tool.description,
-                    self.tool_namespace(&tool.name).unwrap_or_default()
-                );
+                let mut text = tool.description.clone();
                 if let Some(schema) = &tool.input_schema {
                     append_schema_text(schema, &mut text);
                 }
-                bm25::Document::new(tool.name.clone(), text)
+                ToolSearchDocument {
+                    name: tool.name.clone(),
+                    text,
+                    namespace: self.tool_namespace(&tool.name).unwrap_or_default().into(),
+                }
             })
             .collect::<Vec<_>>();
         let mut cache = self
@@ -857,32 +980,12 @@ impl ToolRegistry {
             .unwrap_or_else(|error| error.into_inner());
         let index = match cache.as_mut() {
             Some(index) if index.documents == documents => index,
-            _ => {
-                let engine = bm25::SearchEngineBuilder::with_documents(
-                    bm25::Language::English,
-                    documents.clone(),
-                )
-                .build();
-                cache.insert(ToolSearchIndex { documents, engine })
-            }
+            _ => cache.insert(ToolSearchIndex::new(documents)),
         };
-        let fallback = index
-            .engine
-            .search(query, limit.min(candidates.len()))
+        index
+            .rank(query, limit)
             .into_iter()
-            .filter(|found| !exact.iter().any(|tool| tool.name == found.document.id))
-            .filter_map(|found| {
-                candidates
-                    .iter()
-                    .copied()
-                    .find(|tool| tool.name == found.document.id)
-            });
-        exact
-            .iter()
-            .copied()
-            .chain(fallback)
-            .take(limit)
-            .cloned()
+            .map(|index| candidates[index].clone())
             .collect()
     }
 
@@ -1892,6 +1995,36 @@ mod runtime_tests {
         assert_eq!(names("peekaboo app", 2), ["peekaboo_app", "manual"]);
         assert_eq!(names("thread read", 1), ["mcp__app__thread_read"]);
         assert_eq!(names("app__thread_read", 1), ["mcp__app__thread_read"]);
+    }
+
+    #[test]
+    fn tool_search_prioritizes_coverage_without_rejecting_weak_matches() {
+        let registry = test_registry(vec![
+            tool_definition("window", ""),
+            tool_definition(
+                "capture",
+                &format!(
+                    "Capture a screenshot of a window. {}",
+                    "Help text. ".repeat(200)
+                ),
+            ),
+            tool_definition("exa_agent_run", "Run research"),
+        ]);
+        let tools = registry.script_declarations();
+        let names = |query, limit| {
+            registry
+                .search_tools(&tools, query, None, limit)
+                .into_iter()
+                .map(|tool| tool.name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names("screenshot window", 2), ["capture", "window"]);
+        assert_eq!(names("window", 1), ["window"]);
+        assert_eq!(
+            names("spawn subagent independent review agent", 8),
+            ["exa_agent_run"]
+        );
+        assert!(names("spawn subagent", 8).is_empty());
     }
 
     #[test]

@@ -132,6 +132,8 @@ Exposure describes supported access paths. Declaration is the concrete schema se
 
 Ordinary tools default to `Direct`. `Deferred` does not mean disabled or permission-approved. `ToolSearch` searches deferred metadata and loads matches for direct calls from the next model request without changing their exposure. Loaded names persist as branch-local Transcript events, survive compaction and restore from the selected branch; current availability and permission still apply. Codemode discovery does not load direct declarations.
 
+Tool discovery ranks positive lexical matches by exact tool name (full name or `__` suffix), distinct query-term coverage, then field-weighted BM25. Name matches weigh more than description and parameter text; the namespace name weighs less. `limit` caps the results rather than setting a relevance threshold. ToolSearch loads every returned match; Codemode uses the same ranking without loading direct declarations.
+
 `Hidden` means withdrawn, not merely visually hidden. Its effective projection is unavailable to Agent execution. It may retain an internal registration or MCP metadata for administration; those facts cannot make it discoverable or callable. Do not maintain a second mutable disabled state alongside the resolved policy.
 
 These values are not a state machine. Keep the distinctions explicit:
