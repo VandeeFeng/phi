@@ -1832,6 +1832,8 @@ mod tests {
                 route_editor(&mut state, KeyInput::Enter, &agents).unwrap(),
                 InputOutcome::Action(UiAction::Submit { .. })
             ));
+            assert_eq!(state.editor.text(), "/inspect");
+            clear_submitted_input(&mut state);
             state.editor.set_text("/inspect");
             update_completion_menus(&mut state, &agents);
             assert!(input_hint(&state).is_some());

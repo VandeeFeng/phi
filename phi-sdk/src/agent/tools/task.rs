@@ -310,8 +310,17 @@ fn tool_output(result: TaskResult) -> Value {
             insert_optional(&mut output, "next", &next);
             output
         }
-        TaskResult::Updated(details) => {
-            json!({"success": true, "task_id": details.task.id.clone(), "task": task_detail(details)})
+        TaskResult::Updated {
+            details,
+            assignment_message_error,
+        } => {
+            let mut output = json!({"success": true, "task_id": details.task.id.clone(), "task": task_detail(details)});
+            insert_optional(
+                &mut output,
+                "assignment_message_error",
+                &assignment_message_error,
+            );
+            output
         }
         TaskResult::Deleted(id) => json!({"success": true, "task_id": id, "deleted": true}),
     }
@@ -541,6 +550,31 @@ mod tests {
             let mut input = input.clone();
             input["status"] = status;
             assert!(serde_json::from_value::<TaskArgs>(input).is_err());
+        }
+    }
+
+    #[test]
+    fn task_update_reports_assignment_message_failure() {
+        for error in [None, Some("mailbox unavailable")] {
+            let output = tool_output(TaskResult::Updated {
+                details: TaskDetails {
+                    task: serde_json::from_value(json!({
+                        "id": "1", "subject": "Review", "description": "Inspect",
+                        "status": "pending", "blocked_by": [],
+                    }))
+                    .unwrap(),
+                    blocks: Vec::new(),
+                    unresolved: Vec::new(),
+                    eligible: true,
+                },
+                assignment_message_error: error.map(str::to_owned),
+            });
+            assert_eq!(output["success"], true);
+            assert_eq!(output["task"]["id"], "1");
+            assert_eq!(
+                output.get("assignment_message_error").cloned(),
+                error.map(Value::from),
+            );
         }
     }
 

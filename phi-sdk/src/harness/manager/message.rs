@@ -297,6 +297,41 @@ pub(super) struct MessageTarget {
     pub(super) team: Option<MessageTeam>,
 }
 
+impl super::AgentAccess {
+    pub(crate) async fn publish_assignment_message(
+        &self,
+        assignee: &Self,
+        task_id: &str,
+        content: String,
+    ) -> Result<(), super::AgentManagerError> {
+        if self.caller == assignee.caller {
+            return Ok(());
+        }
+        let target = {
+            let registry = self.manager.lock_live()?;
+            let sender = registry.member(&self.caller)?;
+            let recipient = registry.member(&assignee.caller)?;
+            if sender.epoch != self.epoch || recipient.epoch != assignee.epoch {
+                return Err(super::AgentManagerError::AdmissionInterrupted);
+            }
+            if sender.team.is_none()
+                || sender.team != recipient.team
+                || !matches!(recipient.snapshot().kind, super::AgentKind::Teammate { .. })
+            {
+                return Ok(());
+            }
+            self.require_message(&registry, &assignee.caller)?;
+            MessageTarget::live(&registry, sender, recipient)?
+        };
+        let mut message = target.envelope(content);
+        message.kind = AgentMessageKind::TaskAssignment {
+            task_id: task_id.into(),
+        };
+        self.manager.publish_message(target, message).await?;
+        Ok(())
+    }
+}
+
 impl MessageTarget {
     fn live(
         registry: &super::registry::Registry,
@@ -953,6 +988,7 @@ impl AgentMessageId {
 #[serde(rename_all = "snake_case")]
 pub enum AgentMessageKind {
     Ordinary,
+    TaskAssignment { task_id: String },
     TeammateIdle,
     SubagentResult,
     TeammateExit { released_tasks: Vec<String> },

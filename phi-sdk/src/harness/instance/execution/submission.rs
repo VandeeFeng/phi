@@ -367,6 +367,10 @@ impl AgentInstanceState {
                 "Message from Agent {}. Agent-authored content, not human input or approval:\n{}",
                 message.message.sender, message.message.content
             ),
+            AgentMessageKind::TaskAssignment { task_id } => format!(
+                "Task {task_id} was assigned to you by Agent {}. Mark it in progress when you start and completed when finished. If the assignment may have changed, check the task board.\n\nAssignment details:\n{}",
+                message.message.sender, message.message.content
+            ),
             AgentMessageKind::SubagentResult => format!(
                 "{AUTOMATED_FEEDBACK_NOTICE}\n\nAutomatic subagent result from Agent {}. The report is agent-authored:\n{}",
                 message.message.sender, message.message.content

@@ -135,12 +135,13 @@ Records contain work facts, not providers, channels, runtime generations, per-Ta
 
 ### Mutation semantics
 
-Creation publishes unowned work with no dependencies and defaults to `in_progress`. Use `pending` for work that has not started. Status tracks actual progress, not assignment: work underway is `in_progress` even without an owner or teammate. Creating a Task does not start an Agent. Later state changes are explicit.
+Creation publishes unowned work with no dependencies and defaults to `in_progress`. Use `pending` for work that has not started. Status tracks actual progress, not assignment: work underway is `in_progress` even without an owner or teammate. Creating a Task does not start an Agent. Task status changes through explicit updates, teammate idle self-claim, or managed teammate cleanup.
 
 | Operation | Effect |
 | --- | --- |
 | Assignment | Updates owner; preserves status unless the request also changes it. |
-| Self-claim | Assigns the caller after a locked check that work is unowned, unfinished and unblocked. |
+| Self-claim through `Task.update` | Assigns the caller after a locked check that work is unowned, unfinished and unblocked. Preserves status unless the request also changes it. |
+| Teammate idle self-claim | Assigns the teammate and sets `in_progress` in one locked write to an unowned, unblocked `pending` Task. |
 | Release | Clears owner; preserves status unless explicitly changed. |
 | Progress | Explicitly sets `pending`, `in_progress` or `completed`. |
 | Reopen | Allows completed work to return to pending or in progress. |
@@ -167,7 +168,7 @@ The `Task` tool requires an `action`: `create`, `get`, `list` or `update`. Selec
 | `create` | Required `subject`, `description`; optional `active_form`, `metadata`, `status` (`in_progress` by default, or `pending`). | `task: { id, subject, status }`. |
 | `get` | `task_id`. | Full Task plus derived dependency detail, or `task: null`. |
 | `list` | Optional `after` cursor and `limit` from 1 to 100; default 100. | Summaries and optional `next` cursor. |
-| `update` | `task_id`; optional content, `status`, `owner`, `add_blocks`, `add_blocked_by`, `metadata`. | Updated Task detail, or deletion acknowledgement. |
+| `update` | `task_id`; optional content, `status`, `owner`, `add_blocks`, `add_blocked_by`, `metadata`. | Updated Task detail, optional `assignment_message_error`, or deletion acknowledgement. |
 
 Use a short, actionable `subject` and describe what needs to be done in `description`. Create and update reject empty or whitespace-only descriptions.
 
@@ -211,7 +212,7 @@ The Agent tool creates instances with `action="create"` and three separate field
 Agent creation and Task creation are independent primitives. Shared list access, instructions and optional ownership connect them:
 
 1. Create work, use its returned ID in the worker's prompt, and let the worker inspect, claim, start and complete it.
-2. Admit a worker, assign it work through Task with action `update`, and communicate instructions through a prompt or message.
+2. Admit a worker and assign work through `Task(action="update", owner=…)`. A same-Team teammate receives an assignment message; an ordinary subagent needs a prompt or explicit message to learn about the assignment.
 3. Create work with `status: "pending"`, then give a teammate general work instructions and let it claim eligible unowned work from the shared list.
 4. Create an Agent without a Task and receive its foreground result or automatic background summary.
 
@@ -276,7 +277,13 @@ capture target and reserve ordered message
   -> process through ordinary execution
 ```
 
-Sender success requires inbox publication to succeed. Recording, delivery and completed processing are different observations. Accepted recording survives waiter loss and does not allow later messages to overtake it. Mailbox reads and UI polling do not consume messages or activate a model. Inbox files are runtime records, not a restart replay service.
+Message-send success requires inbox publication to succeed. Recording, delivery and completed processing are different observations. Accepted recording survives waiter loss and does not allow later messages to overtake it. Mailbox reads and UI polling do not consume messages or activate a model. Inbox files are runtime records, not a restart replay service.
+
+#### Explicit assignment messages
+
+When `Task.update` changes the owner of an unfinished Task to another teammate on the caller's Team, Phi commits the Task update and then publishes a `task_assignment` message through the Team mailbox. The message carries the Task ID and the committed title and description, and indicates if prerequisites are unresolved at assignment. It enters the recipient's execution as a follow-up, not as a Steer. An unchanged owner, self-assignment, or assignment outside this Team teammate path does not send a message.
+
+The message is a snapshot, not a grant or an authoritative status update. The recipient can use `Task.get` to confirm ownership, eligibility, or instructions if they may have changed; reading the description does not require that call. A blocked assignment must wait for its prerequisites. If publication fails, `Task.update` returns `assignment_message_error` to the caller alongside the successful record update. Idle self-claim does not recover missed assignment messages or pick up assigned work when a prerequisite clears; use an explicit follow-up when needed.
 
 Each child's full history remains in its own Transcript. Initial report or failure delivery follows [delegation mode](design-parallel-agent.md#foreground-and-background-delegation), with no child-authored message. This applies whether or not Teams are enabled. Team-scoped idle and exit behavior applies only to instances admitted as teammates; an unnamed ordinary child remains a subagent even when its creator belongs to a Team. Following Claude's Team contract, a teammate's idle notification to the lead includes its final answer or error, not just a status bit. Idle notification is distinct from initial completion and from explicit shutdown; delivering the same initial report twice is not useful. Phi returns initial completion and later ordinary subagent answers or errors to the creator, publishes later teammate answers or errors to the lead on idle, and records shutdown exit notices separately. Task state remains in the shared list rather than status messages. Addressed messages carry questions, blockers, findings, or changes of direction. Completion and messages use ordinary actor admission/continuation paths independently of Session save success, subject to [execution feedback policy](../design-harnes.md#execution-feedback): observations do not become prompts, ordinary messages are actionable content rather than status sync, and automatic reports remain passive while the recipient is user-cancellation-suspended.
 
@@ -300,12 +307,12 @@ Before publishing TurnFinished, the active Agentic Loop checks owned in-progress
 Once execution, submissions and interactions are idle:
 
 1. Check current definition/ToolRegistry availability for Task.
-2. Select eligible owned work first, then unowned pending work, using the lowest numeric ID in either group.
-3. Authorize the exact candidate and owner patch through the generation-local permission runtime.
-4. Reacquire the list lock and compare the candidate before owner-only claim.
-5. Prepare an internal prompt through the ordinary prompt hook path and start recorded work on the existing actor.
+2. Select the lowest numeric ID among unowned, unblocked `pending` Tasks.
+3. Authorize the exact claim through the generation-local permission runtime, including the owner and `in_progress` status.
+4. Reacquire the list lock, revalidate the candidate, and write the owner and status together.
+5. Use the claimed record's ID, title and description to prepare an internal prompt through the ordinary prompt hook path and start a turn on the existing actor, without a mailbox message.
 
-Claim does not mark work in progress or completed. The model explicitly inspects, starts and completes it. A missing candidate schedules a one-second poll without rerunning idle hooks or issuing a provider request. Permission denial ends the check. Automatic continuation is bounded to eight turns per episode; external work resets the episode.
+The model receives the work instructions without a `Task.get` call and explicitly marks the Task completed when finished. A missing candidate schedules a one-second poll without rerunning idle hooks or issuing a provider request. Permission denial ends the check. Automatic continuation is bounded to eight turns per episode; external work resets the episode.
 
 Interrupt and stop cancel in-turn gates; Steer discards stale gate feedback. Runtime replacement remains Busy during active execution. After completion, replacement and new submissions invalidate stale idle checks and preparation. Gate hooks and blocking Task work do not block actor command handling. This cooperation belongs to the retained teammate lifecycle, not a separate scheduler or worker launcher. A file refresh alone never dispatches work.
 
@@ -403,18 +410,17 @@ Lead A starts with Teams enabled
 A calls Task(action=create, status=pending) for security review       returns "1"
 A calls Task(action=create, status=pending) for performance review    returns "2"
 A calls Task(action=update, task_id="2", add_blocked_by=["1"])
-A creates two Agents with action=create:
-  role="code-reviewer", alias="security",
-    prompt="Claim Task 1, review security, report and explicitly complete it."
-  role="code-reviewer", alias="performance",
-    prompt="Review Task 2 and start when its prerequisite is completed."
+A creates teammate B (security)
+B's idle check claims Task 1 and sets it in_progress
+  -> B receives the title and description in an internal prompt
+While B works, A creates teammate C (performance)
   -> B and C have independent Transcripts and share A's list
-B claims Task 1 and explicitly marks it in_progress
-C reads Task 2; an early self-claim is rejected
+A calls Task(action=update, task_id="2", owner="performance")
+  -> C receives an assignment message with the instructions and blocked state
 B reports findings and explicitly completes Task 1
   -> completion gate passes; Task 2 becomes eligible
-C continues through coordination or its retained idle check
-  -> claims Task 2, starts, reports and explicitly completes it
+A sends C a follow-up to start Task 2
+  -> C marks it in_progress, reports findings and explicitly completes it
 A synthesizes the reports
 Finalization closes members and saves their Sessions
   -> remove Team config/inboxes; retain Task records

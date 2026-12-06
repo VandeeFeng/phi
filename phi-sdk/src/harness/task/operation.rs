@@ -313,7 +313,10 @@ pub(crate) enum TaskResult {
         tasks: Vec<TaskDetails>,
         next: Option<TaskId>,
     },
-    Updated(TaskDetails),
+    Updated {
+        details: TaskDetails,
+        assignment_message_error: Option<String>,
+    },
     Deleted(TaskId),
 }
 
@@ -370,7 +373,7 @@ impl PreparedTaskRequest {
 
     pub(crate) async fn execute(self, hooks: HookRegistry) -> Result<TaskResult, TaskListError> {
         self.access.validate()?;
-        let list = TaskList::new(self.access, hooks);
+        let list = TaskList::new(self.access.clone(), hooks);
         Ok(match self.request {
             TaskRequest::Create {
                 subject,
@@ -419,7 +422,30 @@ impl PreparedTaskRequest {
                     add_blocked_by: changes.add_blocked_by.unwrap_or_default(),
                     metadata: changes.metadata.unwrap_or_default(),
                 };
-                TaskResult::Updated(list.update(task_id, patch).await?)
+                let (details, owner_changed) = list.update(task_id, patch).await?;
+                let assignment_message_error = if owner_changed
+                    && details.task.status != TaskStatus::Completed
+                    && details.task.owner.is_some()
+                    && let Some(assignee) = &self.access.owner_registration
+                {
+                    let mut content =
+                        format!("{}\n\n{}", details.task.subject, details.task.description);
+                    if !details.eligible {
+                        content.insert_str(0, "Blocked at assignment: do not start until the prerequisites are complete.\n\n");
+                    }
+                    self.access
+                        .caller
+                        .publish_assignment_message(assignee, details.task.id.as_str(), content)
+                        .await
+                        .err()
+                        .map(|error| error.to_string())
+                } else {
+                    None
+                };
+                TaskResult::Updated {
+                    details,
+                    assignment_message_error,
+                }
             }
             TaskRequest::Delete(id) => {
                 list.delete(id.clone()).await?;

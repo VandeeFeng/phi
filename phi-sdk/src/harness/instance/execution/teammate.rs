@@ -5,8 +5,6 @@ use crate::harness::task::{TaskAccessError, TeammateTasks};
 use crate::permission::runtime::PermissionRuntime;
 use futures::future::BoxFuture;
 
-const MAX_CONTINUATION_BYTES: usize = 16 * 1024;
-
 pub(crate) enum TeammateDecision {
     Idle,
     Waiting,
@@ -46,25 +44,22 @@ impl TeammateCheck {
         {
             return Ok(TeammateDecision::Idle);
         }
-        let Some(id) = self.tasks.take_idle_work(candidate).await? else {
+        let Some(task) = self.tasks.take_idle_work(candidate).await? else {
             return Ok(TeammateDecision::Waiting);
         };
-        self.prepare(format!(
-            "Task {} is assigned to you. Use Task with action get to inspect it, action update to start work, \
-             and explicitly mark it completed when finished. Do not infer completion from a turn ending.",
-            id.as_str(),
-        )).await
-    }
-
-    async fn prepare(&self, feedback: String) -> anyhow::Result<TeammateDecision> {
-        if self.remaining_continuations == 0 {
-            anyhow::bail!("teammate automatic continuation limit reached");
-        }
-        if feedback.trim().is_empty() || feedback.len() > MAX_CONTINUATION_BYTES {
-            anyhow::bail!("teammate continuation feedback must be nonempty and bounded");
-        }
+        let assignment = serde_json::json!({
+            "id": task.id.as_str(),
+            "subject": task.subject,
+            "description": task.description,
+        })
+        .to_string()
+        .replace('<', "\\u003c");
         let prompt = TurnPrompt {
-            prompt: feedback,
+            prompt: format!(
+                "Task {} is assigned to you. It is already in progress. Use Task with action update \
+                 to mark it completed when finished.\n\n<task-assignment source=\"task-list\">\n{assignment}\n</task-assignment>",
+                task.id.as_str(),
+            ),
             source: UserPromptSubmitSource::Internal,
             tool_policy: Default::default(),
             injected_context: Vec::new(),

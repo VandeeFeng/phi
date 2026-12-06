@@ -201,7 +201,7 @@ impl TaskList {
         &self,
         id: TaskId,
         patch: TaskPatch,
-    ) -> Result<TaskDetails, TaskListError> {
+    ) -> Result<(TaskDetails, bool), TaskListError> {
         if patch.add_blocks.len() + patch.add_blocked_by.len() > super::store::MAX_TASKS
             || serde_json::to_vec(&patch)
                 .map_err(|error| TaskListError::Worker(error.to_string()))?
@@ -211,25 +211,31 @@ impl TaskList {
             return Err(TaskStoreError::Limit("update payload").into());
         }
         let gated = self.hooks.has_task_completed();
-        let (updated, pending) = self
+        let (updated, owner_changed, pending) = self
             .run(move |store, mut records, access| {
                 let previous = records.clone();
                 apply_patch(&mut records, &id, patch, access)?;
                 validate_records(&records)?;
+                let before = previous.get(&id).expect("existing task");
                 let updated = view(records.get(&id).expect("patched task"), &records);
+                let owner_changed = before.owner != updated.task.owner;
                 if gated
-                    && previous.get(&id).expect("existing task").status != TaskStatus::Completed
+                    && before.status != TaskStatus::Completed
                     && updated.task.status == TaskStatus::Completed
                 {
-                    Ok((updated, Some((previous, records, access.context()?))))
+                    Ok((
+                        updated,
+                        owner_changed,
+                        Some((previous, records, access.context()?)),
+                    ))
                 } else {
                     persist(store, access, &previous, &records, None)?;
-                    Ok((updated, None))
+                    Ok((updated, owner_changed, None))
                 }
             })
             .await?;
         let Some((previous, candidate, context)) = pending else {
-            return Ok(updated);
+            return Ok((updated, owner_changed));
         };
         allow(
             self.hooks
@@ -268,9 +274,12 @@ impl TaskList {
             }
             validate_records(&records)?;
             persist(store, access, &current, &records, None)?;
-            Ok(view(
-                records.get(&updated.task.id).expect("completed task"),
-                &records,
+            Ok((
+                view(
+                    records.get(&updated.task.id).expect("completed task"),
+                    &records,
+                ),
+                owner_changed,
             ))
         })
         .await
@@ -341,7 +350,7 @@ impl TaskList {
     pub(super) async fn idle_candidate(&self) -> Result<Option<Task>, TaskListError> {
         self.run(|_, records, access| {
             access.teammate_context()?;
-            Ok(idle_candidate(&records, &access))
+            Ok(idle_candidate(&records))
         })
         .await
     }
@@ -365,7 +374,7 @@ impl TaskList {
     ) -> Result<Option<Task>, TaskListError> {
         self.run(move |store, records, access| {
             let context = access.teammate_context()?;
-            let Some(mut task) = idle_candidate(&records, &access) else {
+            let Some(mut task) = idle_candidate(&records) else {
                 return Ok(None);
             };
             if task != candidate || cancellation.is_closed() {
@@ -374,23 +383,22 @@ impl TaskList {
             if access.teammate_context()? != context {
                 return Err(TaskListError::Conflict);
             }
-            if task.owner.is_none() {
-                task.owner = Some(TaskOwner {
-                    instance_id: access.caller_id().clone(),
-                });
-                task.validate()?;
-                TaskStore::validate_size(
-                    records
-                        .values()
-                        .filter(|previous| previous.id != task.id)
-                        .chain(std::iter::once(&task)),
-                )?;
-                access.validate()?;
-                if cancellation.is_closed() {
-                    return Ok(None);
-                }
-                store.write(&task)?;
+            task.owner = Some(TaskOwner {
+                instance_id: access.caller_id().clone(),
+            });
+            task.status = TaskStatus::InProgress;
+            task.validate()?;
+            TaskStore::validate_size(
+                records
+                    .values()
+                    .filter(|previous| previous.id != task.id)
+                    .chain(std::iter::once(&task)),
+            )?;
+            access.validate()?;
+            if cancellation.is_closed() {
+                return Ok(None);
             }
+            store.write(&task)?;
             Ok(Some(task))
         })
         .await
@@ -667,30 +675,16 @@ fn view(task: &Task, records: &Records) -> TaskDetails {
     }
 }
 
-fn idle_candidate(records: &Records, access: &TaskListAccess) -> Option<Task> {
-    let eligible = |task: &&Task| {
-        task.status != TaskStatus::Completed
-            && task
-                .blocked_by
-                .iter()
-                .all(|id| records.get(id).expect("validated graph").status == TaskStatus::Completed)
-    };
+fn idle_candidate(records: &Records) -> Option<Task> {
     records
         .values()
+        .filter(|task| task.owner.is_none() && task.status == TaskStatus::Pending)
         .filter(|task| {
-            task.owner
-                .as_ref()
-                .is_some_and(|owner| &owner.instance_id == access.caller_id())
+            task.blocked_by
+                .iter()
+                .all(|id| records.get(id).expect("validated graph").status == TaskStatus::Completed)
         })
-        .filter(eligible)
         .min_by_key(|task| number(&task.id))
-        .or_else(|| {
-            records
-                .values()
-                .filter(|task| task.owner.is_none() && task.status == TaskStatus::Pending)
-                .filter(eligible)
-                .min_by_key(|task| number(&task.id))
-        })
         .cloned()
 }
 
@@ -1191,7 +1185,7 @@ mod tests {
         ] {
             for assigned in [None, Some(&security), Some(&performance)] {
                 let task = list.create(input("retained work")).await.unwrap();
-                let task = list
+                let (details, _) = list
                     .update(
                         task.id,
                         TaskPatch {
@@ -1201,9 +1195,8 @@ mod tests {
                         },
                     )
                     .await
-                    .unwrap()
-                    .task;
-                before.push(task);
+                    .unwrap();
+                before.push(details.task);
             }
         }
         list.update(
@@ -1335,7 +1328,7 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            let task = list
+            let (details, _) = list
                 .update(
                     task.id,
                     TaskPatch {
@@ -1345,9 +1338,8 @@ mod tests {
                     },
                 )
                 .await
-                .unwrap()
-                .task;
-            tasks.push(task);
+                .unwrap();
+            tasks.push(details.task);
         }
         let mut previous = libc::rlimit {
             rlim_cur: 0,
@@ -1476,7 +1468,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn teammate_idle_claims_are_ordered_and_owner_only() {
+    async fn teammate_idle_claims_start_unassigned_work_in_order() {
         let root = TestRoot::new();
         let manager = AgentManager::new();
         let (lead, list) = register(&manager, &root.0, "idle-claims").await;
@@ -1497,7 +1489,7 @@ mod tests {
         let results = [left.unwrap(), right.unwrap()];
         assert_eq!(results.iter().filter(|task| task.is_some()).count(), 1);
         let claimed = list.get(task.id.clone()).await.unwrap().unwrap().task;
-        assert_eq!(claimed.status, TaskStatus::Pending);
+        assert_eq!(claimed.status, TaskStatus::InProgress);
         assert!(claimed.owner.is_some());
         list.create(input("ordered work")).await.unwrap();
         let active = list
@@ -1529,25 +1521,13 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(
-            security_list.take_idle_work().await.unwrap().unwrap().id,
-            assigned.id
-        );
-        list.update(
-            assigned.id.clone(),
-            TaskPatch {
-                add_blocked_by: vec![TaskId::try_from("2".to_owned()).unwrap()],
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+
         manager
             .set_team_capability(&team, crate::agent_manager::TeamCapability::Disabled)
             .unwrap();
         let selected = security_list.take_idle_work().await.unwrap().unwrap();
         assert_eq!(selected.id.as_str(), "2");
-        assert_eq!(selected.status, TaskStatus::Pending);
+        assert_eq!(selected.status, TaskStatus::InProgress);
         assert_eq!(selected.owner.unwrap().instance_id, *security.id());
         manager.interrupt(security.id()).await.unwrap();
         assert_eq!(
@@ -1558,7 +1538,7 @@ mod tests {
                 .unwrap()
                 .id
                 .as_str(),
-            "2"
+            "4"
         );
         assert_eq!(
             performance_list
@@ -1568,7 +1548,7 @@ mod tests {
                 .unwrap()
                 .id
                 .as_str(),
-            "4"
+            "5"
         );
         let active = list.get(active.id).await.unwrap().unwrap().task;
         assert_eq!(active.status, TaskStatus::InProgress);
@@ -1584,29 +1564,12 @@ mod tests {
             .await
             .unwrap();
         }
-        assert_eq!(
-            security_list.take_idle_work().await.unwrap().unwrap().id,
-            assigned.id
-        );
-        list.update(
-            assigned.id,
-            TaskPatch {
-                status: Some(TaskStatus::Completed),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+        assert!(security_list.take_idle_work().await.unwrap().is_none());
+        let assigned = list.get(assigned.id).await.unwrap().unwrap().task;
+        assert_eq!(assigned.status, TaskStatus::Pending);
+        assert_eq!(assigned.owner.unwrap().instance_id, *security.id());
         assert!(performance_list.take_idle_work().await.unwrap().is_none());
-        assert_eq!(
-            list.get(TaskId::try_from("3".to_owned()).unwrap())
-                .await
-                .unwrap()
-                .unwrap()
-                .task
-                .owner,
-            None
-        );
+
         security.close_registration();
         assert!(matches!(
             security_list.take_idle_work().await,
@@ -1995,7 +1958,7 @@ mod tests {
                 Ok(TaskGateOutcome::Allow)
             }
         }));
-        let completed = list
+        let (completed, owner_changed) = list
             .update(
                 task.id,
                 TaskPatch {
@@ -2006,6 +1969,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(completed.task.status, TaskStatus::Completed);
+        assert!(!owner_changed);
         assert_eq!(
             list.get(unrelated.id)
                 .await
@@ -2126,7 +2090,7 @@ mod tests {
         let dependant = list.create(input("Review integration")).await.unwrap();
         assert_eq!(prerequisite.id.as_str(), "1");
         assert!(isolated.list(None, 10).await.unwrap().tasks.is_empty());
-        let assigned = list
+        let (assigned, owner_changed) = list
             .update(
                 dependant.id.clone(),
                 TaskPatch {
@@ -2143,6 +2107,7 @@ mod tests {
             .unwrap();
         assert_eq!(assigned.task.status, TaskStatus::Pending);
         assert!(!assigned.eligible);
+        assert!(owner_changed);
         assert_eq!(worker.snapshot().status, AgentInstanceStatus::Idle);
         assert_eq!(lead.snapshot().status, AgentInstanceStatus::Idle);
         assert!(worker.transcript().await.unwrap().entries.is_empty());
@@ -2157,7 +2122,7 @@ mod tests {
                 .blocks,
             [dependant.id.clone()]
         );
-        let claimed = peer
+        let (claimed, _) = peer
             .update(
                 prerequisite.id.clone(),
                 TaskPatch {
@@ -2407,8 +2372,8 @@ mod tests {
                 )
                 .await;
             let outcome = match result {
-                Ok(task) => {
-                    assert_eq!(task.task.status, TaskStatus::Pending);
+                Ok((details, _)) => {
+                    assert_eq!(details.task.status, TaskStatus::Pending);
                     "won"
                 }
                 Err(TaskListError::Claim(_)) => "lost",
@@ -2516,14 +2481,8 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(
-            list.update(task.id, patch)
-                .await
-                .unwrap()
-                .task
-                .owner
-                .is_some()
-        );
+        let (details, _) = list.update(task.id, patch).await.unwrap();
+        assert!(details.task.owner.is_some());
         manager.shutdown().await.unwrap();
     }
 

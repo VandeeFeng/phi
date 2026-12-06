@@ -1,5 +1,5 @@
 use super::list::{TaskList, TaskListError};
-use super::model::{Task, TaskId};
+use super::model::{Task, TaskStatus};
 use super::operation::{TaskAccessError, TaskAssignment, TaskChanges, TaskListAccess, TaskRequest};
 use crate::core::lifecycle::{TeammateIdleEvent, TeammateIdleOutcome};
 use crate::harness::manager::AgentAccess;
@@ -48,6 +48,7 @@ impl IdleTask {
             task_id: self.task.id.clone(),
             changes: TaskChanges {
                 owner: TaskAssignment::Assign(self.caller.clone()),
+                status: Some(TaskStatus::InProgress),
                 ..Default::default()
             },
         }
@@ -74,7 +75,7 @@ impl TeammateTasks {
     pub(crate) async fn take_idle_work(
         &self,
         candidate: IdleTask,
-    ) -> Result<Option<TaskId>, TaskListError> {
+    ) -> Result<Option<Task>, TaskListError> {
         if self.access.teammate_context()? != candidate.context {
             return Err(TaskListError::Conflict);
         }
@@ -85,7 +86,7 @@ impl TeammateTasks {
             .take_idle_candidate(candidate.task, cancellation)
             .await?;
         drop(active);
-        Ok(selected.map(|task| task.id))
+        Ok(selected)
     }
 
     pub(crate) async fn check_boundary(&self) -> anyhow::Result<TeammateIdleOutcome> {
