@@ -152,7 +152,12 @@ impl AgentInstanceState {
         default_role: Option<String>,
         limits: WorkflowLimits,
     ) -> Result<WorkflowScope, WorkflowError> {
-        if !self.generation.runtime.is_tool_available("Agent") {
+        if !self
+            .generation
+            .model
+            .as_ref()
+            .is_some_and(|model| model.runtime.is_tool_available("Agent"))
+        {
             return Err(WorkflowError::Unavailable);
         }
         if let Some(role) = &default_role
@@ -338,14 +343,17 @@ impl<'a> AgentInstanceBuilder<'a> {
             let mut phi = phi;
             if let Some(model) = &self.options.model {
                 if crate::models::canonical_provider(&model.provider)
-                    != crate::models::canonical_provider(&phi.model.provider)
+                    != phi
+                        .selected_model()
+                        .map(|model| crate::models::canonical_provider(&model.provider))
+                        .unwrap_or_default()
                 {
                     return Err(AgentInstanceBuildError::InvalidOption {
                         field: "model",
                         reason: "provider must match the factory model",
                     });
                 }
-                phi.model = Arc::new(model.clone());
+                phi.model = Some(Arc::new(model.clone()));
             }
             if !phi.options.no_tools
                 && let Some(manager) = phi.runtime_services.mcp_manager_ref()
@@ -367,16 +375,6 @@ impl<'a> AgentInstanceBuilder<'a> {
             }
             phi
         };
-        let client = provider::build_client(
-            &phi.model.provider,
-            phi.api_key.as_deref(),
-            &phi.cfg.custom_providers,
-            phi.cfg.max_provider_http_retries.unwrap_or_default(),
-        )
-        .map_err(|source| AgentInstanceBuildError::Provider {
-            provider: phi.model.provider.clone(),
-            source,
-        })?;
         let mut runtime_cfg = resolve_runtime_config(&phi, &self.options);
         let session = create_session(transcript, &runtime_cfg, &working_dir)
             .map_err(|source| AgentInstanceBuildError::Session { source })?;
@@ -385,22 +383,54 @@ impl<'a> AgentInstanceBuilder<'a> {
         let resources = phi
             .prepare_resources(&working_dir, permission_tx)
             .map_err(|source| AgentInstanceBuildError::Runtime { source })?;
-        let (runtime, descriptor, catalog, agent_requests, task_requests, bash_requests) =
-            build_runtime(
-                &phi,
-                &resources,
-                &client,
-                &self.options,
-                definition,
-                &runtime_cfg,
-                &session.services,
-                elicitation_tx,
+        let catalog = phi
+            .runtime_services
+            .resolve_model_catalog(
+                phi.selected_model()
+                    .map_or("", |model| model.provider.as_str()),
             )
-            .await?;
+            .unwrap_or_else(|_| Arc::new(crate::models::ModelCatalog::empty()));
+        let (model, agent_requests, task_requests, bash_requests) =
+            if let Some(descriptor) = phi.selected_model() {
+                let client = provider::build_client(
+                    &descriptor.provider,
+                    phi.api_key.as_deref(),
+                    &phi.cfg.custom_providers,
+                    phi.cfg.max_provider_http_retries.unwrap_or_default(),
+                )
+                .map_err(|source| AgentInstanceBuildError::Provider {
+                    provider: descriptor.provider.clone(),
+                    source,
+                })?;
+                let (runtime, agent_requests, task_requests, bash_requests) = build_runtime(
+                    &phi,
+                    &resources,
+                    &client,
+                    descriptor,
+                    &self.options,
+                    definition,
+                    &runtime_cfg,
+                    &session.services,
+                    elicitation_tx,
+                )
+                .await?;
+                runtime_cfg.context_window = runtime_cfg
+                    .context_window
+                    .or(Some(descriptor.context_window));
+                (
+                    Some(ModelExecution {
+                        client,
+                        runtime,
+                        descriptor: descriptor.clone(),
+                    }),
+                    Some(agent_requests),
+                    Some(task_requests),
+                    Some(bash_requests),
+                )
+            } else {
+                (None, None, None, None)
+            };
         let (child_worker_sender, child_worker_messages) = tokio::sync::mpsc::unbounded_channel();
-        runtime_cfg.context_window = runtime_cfg
-            .context_window
-            .or(Some(descriptor.context_window));
         Ok(AgentInstanceCandidate {
             state: AgentInstanceState {
                 delegated_child: self.delegated_child,
@@ -419,9 +449,7 @@ impl<'a> AgentInstanceBuilder<'a> {
                 delegated_agent: None,
                 generation: AgentRuntime {
                     team_capability: self.team_capability,
-                    client,
-                    runtime,
-                    descriptor,
+                    model,
                     catalog,
                     agent_options: phi.options.clone(),
                     cfg: runtime_cfg,
@@ -506,6 +534,7 @@ async fn build_runtime(
     phi: &Phi,
     resources: &crate::factory::AgentRuntimeResources,
     client: &AnyClient,
+    descriptor: &crate::models::ModelDescriptor,
     query_options: &AgentInstanceOptions,
     definition: Option<&AgentDefinition>,
     runtime_cfg: &crate::config::RuntimeConfig,
@@ -514,19 +543,12 @@ async fn build_runtime(
 ) -> Result<
     (
         AnyRuntime,
-        crate::models::ModelDescriptor,
-        Arc<crate::models::ModelCatalog>,
-        Option<tokio::sync::mpsc::UnboundedReceiver<AgentToolRequest>>,
-        Option<tokio::sync::mpsc::UnboundedReceiver<TaskToolRequest>>,
-        Option<tokio::sync::mpsc::UnboundedReceiver<crate::harness::instance::bash::BashRequest>>,
+        tokio::sync::mpsc::UnboundedReceiver<AgentToolRequest>,
+        tokio::sync::mpsc::UnboundedReceiver<TaskToolRequest>,
+        tokio::sync::mpsc::UnboundedReceiver<crate::harness::instance::bash::BashRequest>,
     ),
     AgentInstanceBuildError,
 > {
-    let descriptor = phi.model.as_ref();
-    let catalog = phi
-        .runtime_services
-        .resolve_model_catalog(&descriptor.provider)
-        .unwrap_or_else(|_| Arc::new(crate::models::ModelCatalog::empty()));
     let resolved_model = crate::models::validate_descriptor(descriptor)
         .and_then(|()| client.resolve_model(descriptor))
         .map_err(|source| AgentInstanceBuildError::ModelConfiguration {
@@ -534,7 +556,6 @@ async fn build_runtime(
             model: descriptor.id.clone(),
             source,
         })?;
-    let runtime_descriptor = descriptor.clone();
     let sandbox = phi
         .runtime_services
         .resolve_sandbox(&session.working_dir)
@@ -583,14 +604,7 @@ async fn build_runtime(
         runtime = runtime.append_system_prompt(system_prompt);
     }
     runtime = runtime.defer_system_prompt(&resources.hooks, &session.working_dir);
-    Ok((
-        runtime,
-        runtime_descriptor,
-        catalog,
-        Some(agent_requests),
-        Some(task_requests),
-        Some(bash_requests),
-    ))
+    Ok((runtime, agent_requests, task_requests, bash_requests))
 }
 
 impl AgentInstanceCandidate {

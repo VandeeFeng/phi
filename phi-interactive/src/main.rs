@@ -18,19 +18,6 @@ use phi_sdk::lifecycle::SessionEndReason;
 #[cfg(test)]
 use runtime::AgentBuildOptions;
 
-fn missing_auth_message(provider: &str) -> Option<String> {
-    if !matches!(provider, "chatgpt" | "openai-codex") {
-        return None;
-    }
-    let path = settings::provider_auth_file(provider);
-    (!path.exists()).then(|| {
-        format!(
-            "{provider} auth missing: run /login {provider} (auth file: {})",
-            path.display()
-        )
-    })
-}
-
 async fn ensure_model_catalog(
     catalog: &phi_sdk::models::ModelCatalog,
     store_path: &std::path::Path,
@@ -280,18 +267,15 @@ async fn run_local(cli: cli::Cli, startup_dir: PathBuf, mode: LocalMode) -> anyh
         }
     }
 
-    let prepare_local = |persist, warnings: &mut Vec<String>| -> anyhow::Result<_> {
+    let prepare_local = |persist, requirement| -> anyhow::Result<_> {
         let activation =
             runtime::session::SessionActivation::new(sessions.clone(), preparation.clone())?;
         let (startup, model_warning) =
-            activation.prepare_local_startup(session, persist, session_lock)?;
+            activation.prepare_local_startup(session, persist, session_lock, requirement)?;
         if let Some(warning) = model_warning {
             eprintln!("{warning}");
         }
-        let (provider, model) = startup.provider_model();
-        if let Some(warning) = cli.startup_warning(&model_catalog, provider, model) {
-            warnings.push(warning);
-        }
+        let (provider, _) = startup.provider_model();
         for warning in runtime::preparation::model_scope_warnings(&cli, &model_catalog, provider) {
             eprintln!("{warning}");
         }
@@ -307,7 +291,11 @@ async fn run_local(cli: cli::Cli, startup_dir: PathBuf, mode: LocalMode) -> anyh
             Err(error) => finalize_local(&sessions, mcp_manager, Err(error)).await,
         },
         LocalMode::Print => {
-            let (_, startup) = prepare_local(!cli.no_session, &mut startup_warnings)?;
+            let (_, startup) = prepare_local(!cli.no_session, runtime::ModelRequirement::Required)?;
+            let (provider, model) = startup.provider_model();
+            if let Some(warning) = cli.startup_warning(&model_catalog, provider, model) {
+                startup_warnings.push(warning);
+            }
             if let Some(manager) = &mcp_manager {
                 manager.start().await;
             }
@@ -354,8 +342,8 @@ async fn run_local(cli: cli::Cli, startup_dir: PathBuf, mode: LocalMode) -> anyh
             }
         }
         LocalMode::Interactive => {
-            let (activation, startup) = prepare_local(true, &mut startup_warnings)?;
-            let startup_error = missing_auth_message(startup.provider_model().0);
+            let (activation, startup) =
+                prepare_local(true, runtime::ModelRequirement::AllowUnselected)?;
             let result = async {
                 let startup_turn = cli::prepare_cli_turn(
                     &cli.message,
@@ -390,7 +378,6 @@ async fn run_local(cli: cli::Cli, startup_dir: PathBuf, mode: LocalMode) -> anyh
                     &mut session,
                     startup_turn,
                     (!startup_warnings.is_empty()).then(|| startup_warnings.join("\n")),
-                    startup_error,
                 )
                 .await
             }

@@ -2796,7 +2796,7 @@ mod tests {
         );
         assert_eq!(manager.list().unwrap().len(), 1);
         let mut unavailable = phi.clone();
-        std::sync::Arc::make_mut(&mut unavailable.model).context_window = 0;
+        std::sync::Arc::make_mut(unavailable.model.as_mut().unwrap()).context_window = 0;
         for _ in 0..=super::super::policy::MAX_CHILD_WORKERS_PER_PARENT {
             assert!(matches!(
                 manager

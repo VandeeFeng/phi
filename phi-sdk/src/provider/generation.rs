@@ -181,9 +181,12 @@ impl GenerationCore {
         selections: &[ModelSelection],
         max_http_retries: u32,
     ) -> Result<Self, MessageError> {
+        let model = phi.selected_model().ok_or_else(|| {
+            MessageError::new(MessageErrorKind::InvalidRequest, "no model selected")
+        })?;
         let catalog = phi
             .runtime_services
-            .resolve_model_catalog(&phi.model.provider)
+            .resolve_model_catalog(&model.provider)
             .map_err(|error| {
                 MessageError::new(
                     MessageErrorKind::InvalidRequest,
@@ -226,7 +229,7 @@ impl GenerationCore {
         for selection in selections {
             if !clients.contains_key(selection.provider()) {
                 // A primary-provider override must never leak to another provider.
-                let api_key = (selection.provider() == phi.model.provider)
+                let api_key = (selection.provider() == model.provider)
                     .then_some(phi.api_key.as_deref())
                     .flatten();
                 let client = super::build_client(

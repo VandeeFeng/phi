@@ -872,7 +872,7 @@ async fn instance_accepts_unregistered_model_descriptor() {
         .unwrap()
         .into_state();
 
-    assert_eq!(state.generation.descriptor, model);
+    assert_eq!(state.generation.model.as_ref().unwrap().descriptor, model);
     assert!(
         state
             .generation
@@ -1690,7 +1690,13 @@ async fn late_steer_stays_in_the_steer_queue() {
             .tool_policy,
         intent
     );
-    assert!(client.generation.runtime.is_tool_available("Read"));
+    assert!(
+        client
+            .require_model()
+            .unwrap()
+            .runtime
+            .is_tool_available("Read")
+    );
     assert!(client.follow_up_submissions.is_empty());
     assert_eq!(client.pending_submission_ids().len(), 1);
     client
@@ -1722,7 +1728,13 @@ async fn late_steer_stays_in_the_steer_queue() {
     assert!(events.is_empty());
     assert!(failure.is_none());
     assert!(client.pending_submission_ids().is_empty());
-    assert!(client.generation.runtime.is_tool_available("Read"));
+    assert!(
+        client
+            .require_model()
+            .unwrap()
+            .runtime
+            .is_tool_available("Read")
+    );
     client.abort();
 }
 
@@ -2077,7 +2089,8 @@ async fn queued_dispatch_prioritizes_steer_and_runs_follow_up() {
 #[tokio::test]
 async fn text_only_model_rejects_image_before_turn_mutation() {
     let mut client = test_client().await;
-    client.generation.descriptor.input = vec![crate::models::ModelInput::Text];
+    client.generation.model.as_mut().unwrap().descriptor.input =
+        vec![crate::models::ModelInput::Text];
 
     let mut input = turn_prompt("inspect");
     input.images.push(crate::core::turn::ImageInput::url(

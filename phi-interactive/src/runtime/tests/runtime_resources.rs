@@ -1121,7 +1121,13 @@ async fn reload_candidate_retains_prepared_resource_policy() {
     let runtime = EffectiveSwitch::for_session_switch(&session, &configuration.settings);
     let prepared = test_runtime
         .preparation
-        .prepare_scoped_candidate(&configuration, &session, &runtime, resources)
+        .prepare_scoped_candidate(
+            &configuration,
+            &session,
+            &runtime,
+            resources,
+            ModelRequirement::Required,
+        )
         .await
         .unwrap();
     assert!(

@@ -175,11 +175,15 @@ enum ChildWorkerMessage {
 #[cfg(test)]
 mod tests;
 
-pub(crate) struct AgentRuntime {
-    team_capability: crate::agent_manager::TeamCapability,
+struct ModelExecution {
     client: AnyClient,
     runtime: AnyRuntime,
     descriptor: crate::models::ModelDescriptor,
+}
+
+pub(crate) struct AgentRuntime {
+    team_capability: crate::agent_manager::TeamCapability,
+    model: Option<ModelExecution>,
     catalog: Arc<crate::models::ModelCatalog>,
     agent_options: AgentOptions,
     cfg: RuntimeConfig,
@@ -218,11 +222,18 @@ impl AgentInstanceState {
         self.transcript.append_context_edit(target_id, replacement)
     }
 
+    fn require_model(&self) -> Result<&ModelExecution, PhiTurnError> {
+        self.generation
+            .model
+            .as_ref()
+            .ok_or(PhiTurnError::NoModelSelected)
+    }
+
     fn validate_prompt(
         &self,
         prompt: &mut PreparedTurnPrompt,
     ) -> Result<Vec<crate::hooks::HookNotice>, PhiTurnError> {
-        self.generation
+        self.require_model()?
             .runtime
             .validate_turn_policy(&prompt.tool_policy)
             .map_err(|source| PhiTurnError::InvalidToolPolicy { source })?;
@@ -245,10 +256,15 @@ impl AgentInstanceState {
         let Some(mut active) = self.main_run.take() else {
             return Vec::new();
         };
+        let model = self
+            .generation
+            .model
+            .as_ref()
+            .expect("active turn has a model");
         let events = active.abort(
             &mut self.transcript,
-            &self.generation.descriptor.provider,
-            &self.generation.descriptor.id,
+            &model.descriptor.provider,
+            &model.descriptor.id,
         );
         self.record_failures(&events);
         events
@@ -297,12 +313,17 @@ impl AgentInstanceState {
             turn_id: Some(turn_id.clone()),
             ..CoreEventScope::default()
         };
+        let model = self
+            .generation
+            .model
+            .as_ref()
+            .expect("prepared turn has a model");
         let mut pipeline = EventPipeline::new(runner, scope).with_compaction(
-            self.generation.client.clone(),
+            model.client.clone(),
             crate::context::HistoryTarget {
-                provider: self.generation.descriptor.provider.clone(),
-                api: Some(self.generation.descriptor.api),
-                model: self.generation.descriptor.id.clone(),
+                provider: model.descriptor.provider.clone(),
+                api: Some(model.descriptor.api),
+                model: model.descriptor.id.clone(),
             },
             self.generation.cfg.clone(),
             self.generation.hooks.clone(),
@@ -446,10 +467,15 @@ impl AgentInstanceState {
             .effective_context()
             .map_err(|source| PhiTurnError::Dispatch { source })?;
         let source = prompt.source;
+        let runtime = self
+            .generation
+            .model
+            .as_ref()
+            .ok_or(PhiTurnError::NoModelSelected)?;
         let start = start_prepared_turn_with_role(
             prompt,
             &mut self.transcript,
-            &self.generation.runtime,
+            &runtime.runtime,
             self.generation.hooks.clone(),
             transcript_role,
         );
@@ -770,7 +796,13 @@ impl AgentInstanceState {
             }
         };
         let permission = self.generation.resources.permission().clone();
-        let mut runtime = self.generation.runtime.clone();
+        let Some(model) = &self.generation.model else {
+            let _ = request
+                .reply
+                .send(Err(PhiTurnError::NoModelSelected.to_string()));
+            return;
+        };
+        let mut runtime = model.runtime.clone();
         if let Some(agent) = &self.delegated_agent {
             runtime = runtime.delegated_tools(&agent.definition);
         }

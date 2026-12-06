@@ -9,8 +9,6 @@ use super::PickerDraft;
 use crate::runtime::attachment::AgentAttachment;
 use crate::runtime::preparation::ModelChoices;
 
-const INITIAL_DEFAULT_MODEL: &str = "deepseek/deepseek-v4-flash";
-
 pub(in crate::interactive::components) fn completion_query(state: &UiState) -> Option<&str> {
     let input = state.editor.text();
     if input.contains(['\n', '\r']) || state.editor.cursor() != input.len() {
@@ -73,35 +71,6 @@ enum ChoiceSource {
 pub(in crate::interactive) struct ModelPicker {
     choices: ChoiceSource,
     updates: Option<CatalogUpdates>,
-    default_configuration: Option<DefaultModelConfiguration>,
-}
-
-pub(in crate::interactive) struct DefaultModelConfiguration {
-    draft: PickerDraft,
-}
-
-impl DefaultModelConfiguration {
-    pub(in crate::interactive) fn new(draft: PickerDraft) -> Self {
-        Self { draft }
-    }
-
-    pub(in crate::interactive) fn prepare(&self, state: &mut UiState) {
-        let mut settings = self.draft.borrow_mut();
-        if settings.default_model().is_some() {
-            return;
-        }
-        settings.default_model = Some(INITIAL_DEFAULT_MODEL.into());
-        use crate::config::settings::{SettingsWriteOutcome, persist_default_model};
-        match persist_default_model(INITIAL_DEFAULT_MODEL.into()) {
-            SettingsWriteOutcome::Saved => {
-                state.notify(NotifyKind::Info, "generated defaultModel setting")
-            }
-            SettingsWriteOutcome::Denied { message } => state.notify(NotifyKind::Warning, message),
-            SettingsWriteOutcome::Failed => {
-                state.notify(NotifyKind::Error, "failed to generate defaultModel setting")
-            }
-        }
-    }
 }
 
 pub(in crate::interactive) struct CatalogUpdates {
@@ -131,7 +100,6 @@ impl ModelPicker {
         Self {
             choices: ChoiceSource::Runtime,
             updates: None,
-            default_configuration: None,
         }
     }
 
@@ -139,20 +107,11 @@ impl ModelPicker {
         Self {
             choices: ChoiceSource::Catalog { models, draft },
             updates: None,
-            default_configuration: None,
         }
     }
 
     pub(in crate::interactive) fn with_updates(mut self, updates: CatalogUpdates) -> Self {
         self.updates = Some(updates);
-        self
-    }
-
-    pub(in crate::interactive) fn with_default_configuration(
-        mut self,
-        configuration: DefaultModelConfiguration,
-    ) -> Self {
-        self.default_configuration = Some(configuration);
         self
     }
 
@@ -168,9 +127,6 @@ impl ModelPicker {
         state: &mut UiState,
         session: &Session,
     ) {
-        if let Some(configuration) = &self.default_configuration {
-            configuration.prepare(state);
-        }
         if let Some(choices) = self.read_choices(attachment, state, session).await {
             update_model_completions(state, &choices);
             open_model_choices(choices, state, session);

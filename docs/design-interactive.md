@@ -22,7 +22,19 @@ CLI resume selection happens before runtime construction, using the same picker 
 
 Print, RPC and interactive workflows use concrete runtime preparation and Session associations over the same SDK instance path.
 
-Custom providers declare a supported wire protocol, endpoint, credential reference and models together in the model catalog configuration. Provider/model-specific fields, bootstrap formats and source filters belong to [catalog/config implementation](../phi-sdk/src/models/) and [application settings](../phi-interactive/src/config/settings.rs), not duplicated design contracts.
+### Local interactive startup without a model
+
+Local startup resolves settings, CLI, Switch and catalog selection before opening the TUI. `StartupSession` distinguishes fresh and restored Sessions; `--models` supplies an initial selection only for fresh Sessions. Interactive mode permits an unselected model; print mode requires one. Runtime preparation and assembly enforce the same model requirement. A selection that fails normal model resolution remains an error. RPC and Gateway validate models during Session initialization.
+
+With or without a selected model, SessionActivation prepares the Session and SessionBindings binds it to an AgentInstance before the TUI mounts. Both cases use the same attachment and UI.
+
+`/login` and `/model` are available without a selected model. `/new` and `/resume` inherit the outgoing effective model selection, including an unselected model; recovery does not select a model from saved history. `/reload` prepares resources through the same path with or without a model and can resolve a model from refreshed settings.
+
+A first model selected through `/model` or `/reload` is installed through candidate-first replacement on the same AgentInstance and Session. The controller installs the accepted Session and declarations without remounting input or repeating `SessionStart`. A failed replacement preserves the active runtime. Neither opening the picker nor selecting a session model writes default settings.
+
+The local TUI shows an unselected model as a startup warning and routes local commands ahead of the model check. For an ordinary prompt without a model, it shows an error without admitting a turn or recording input history. Text already in the editor stays there. A rejected CLI first turn is neither copied into the editor nor retried, including when it contains attachments. Login and model selection do not submit a draft. With a model selected, [SDK providers own authentication](design-sdk.md#provider-protocols-and-reasoning).
+
+Custom providers declare a supported wire protocol, endpoint and models together, with credential configuration where applicable in the model catalog configuration. Provider/model-specific fields, bootstrap formats and source filters belong to [catalog/config implementation](../phi-sdk/src/models/) and [application settings](../phi-interactive/src/config/settings.rs), not duplicated design contracts.
 
 ### CLI input, filters and diagnostics
 
@@ -195,7 +207,7 @@ No particular construction mechanism is required: concrete collaborators and con
 
 ##### Example: ModelPicker
 
-The Model module separates candidate display/search/selection, catalog updates and default-model initialization. Assembly can enable the capabilities needed by a component without enabling the others. For example, local catalog candidates can be used with selection alone, without updates or configuration writes:
+The Model module separates candidate display/search/selection from optional catalog updates. Opening the picker does not change settings:
 
 ```text
 Model module defines capabilities; assembly selects them
@@ -208,31 +220,25 @@ Model module defines capabilities; assembly selects them
     |                 | display / search / selection |
     |                 +------------------------------+
     |
-    +-- optional CatalogUpdates
-    |     update / discovery tasks, results and notices
-    |
-    `-- optional DefaultModelConfiguration
-          generate and persist a missing default model
+    `-- optional CatalogUpdates
+          update / discovery tasks, results and notices
 
-current assembly selections:
-Local:   selection + catalog updates + default initialization
-Gateway: selection with runtime catalog; no updates or default initialization
-
-another valid selection:
-selection with local catalog; no updates or default initialization
+Assembly selections:
+Local:   selection + catalog updates
+Gateway: selection with runtime catalog; no updates
 ```
 
-`DefaultModelConfiguration` is the existing default-model initialization workflow, not a general model-configuration editor. Candidate selection alone never implies configuration writes. Local Model and Switch components share only the safe picker draft so generated defaults remain visible to Switch editing; that draft is neither application Settings nor accepted runtime configuration.
+Candidate selection does not write configuration. Local Model and Switch components share the safe picker draft; it is neither application Settings nor accepted runtime configuration.
 
 ##### Mode policy
 
-Local and Gateway consume the same module-defined capabilities. The table records their current assembly selections, not two sets of capability definitions or the only valid combinations. Changing a selection changes component assembly, not module capability boundaries. Available collaborators and application/transport authorization constrain valid assembly choices; capability selection does not bypass them. Execution ownership and Session lifetime remain separate policies.
+Local and Gateway consume the same module-defined capabilities. The table records their assembly selections, not two sets of capability definitions or the only valid combinations. Changing a selection changes component assembly, not module capability boundaries. Available collaborators and application/transport authorization constrain valid assembly choices; capability selection does not bypass them. Execution ownership and Session lifetime remain separate policies.
 
 | Assembly | Local (embedded) | Gateway client |
 | --- | --- | --- |
 | Application access | In-process attachment | Gateway attachment to service-owned Sessions |
 | Module capability selection | Enable shared interaction, administration, Activities, extension handlers, shell, Agent mentions and Workflow observation | Enable shared interaction and runtime/Session selection; omit the administrative, activity-control, extension-handler, shell, Agent-mention and Workflow-observation capabilities |
-| Picker capability selection | Inject catalog updates/default initialization, Switch editing and Session deletion separately | Omit those capabilities; inject runtime catalog and saved-Session discovery without placeholder configuration |
+| Picker capability selection | Inject catalog updates, Switch editing and Session deletion separately | Omit those capabilities; inject runtime catalog and saved-Session discovery without placeholder configuration |
 | Session choices | Saved Session discovery | Gateway-side saved Session discovery; excludes unsaved hosted Sessions |
 | New/resume | SessionActivation prepares the target; SessionBindings stops and finalizes the outgoing root on replacement | Selects another attachment; outgoing Session keeps running |
 | Exit | Cleans up owned execution | Disconnects; service retains execution ownership |

@@ -1133,6 +1133,7 @@ async fn session_grants_survive_replacement_branch_reload_and_saved_resume() {
         &current,
         &EffectiveSwitch::for_session_switch(&current, &configuration.settings),
         resources,
+        ModelRequirement::Required,
     ))
     .await
     .unwrap();

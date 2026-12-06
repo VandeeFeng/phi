@@ -177,7 +177,7 @@ impl AgentInstanceState {
         let access = scope.access()?;
         let tasks = access.teammate_tasks(self.generation.hooks.clone())?;
         let runtime = self
-            .generation
+            .require_model()?
             .runtime
             .clone()
             .delegated_tools(&agent.definition);

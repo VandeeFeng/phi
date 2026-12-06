@@ -68,6 +68,7 @@ use state::{UiState, state_from_session};
 use terminal::{clipboard, next_terminal_event};
 
 const PHI_TITLE: &str = "φ";
+const NO_MODEL_GUIDANCE: &str = "No model selected. Use /model to choose one. For a Codex subscription, run /login codex first.";
 const SAVE_STATUS_INTERVAL: Duration = Duration::from_millis(100);
 const SHUTDOWN_HOOK_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const INTERRUPTED_EXIT_CODE: i32 = 130;
@@ -234,7 +235,6 @@ async fn run(
     session: &mut Session,
     mut startup_turn: Option<phi_sdk::turn::TurnPrompt>,
     startup_warning: Option<String>,
-    startup_error: Option<String>,
 ) -> anyhow::Result<()> {
     let features = components.features();
     let tool_display_names = if features.mcp {
@@ -270,8 +270,8 @@ async fn run(
     if let Some(message) = startup_warning {
         state.notify(NotifyKind::Warning, message);
     }
-    if let Some(message) = startup_error {
-        state.notify(NotifyKind::Error, message);
+    if owned_sessions.is_some() && session.model.is_empty() {
+        state.notify(NotifyKind::Warning, NO_MODEL_GUIDANCE);
     }
     let mut observed_instance_id = agent_instance.id().clone();
     let mut subagents = SubagentProjection::default();
@@ -1007,6 +1007,7 @@ async fn run(
                             break 'input;
                         }
                         if shell.execute(&display, &mut state, &agent_instance).await {
+                            components::input::clear_submitted_input(&mut state);
                             if let Some((history_entry, _)) = editor_submission {
                                 state.editor.add_history_entry(history_entry);
                             }
@@ -1032,6 +1033,9 @@ async fn run(
                             );
                             needs_render = true;
                             break 'input;
+                        }
+                        if editor_submission.is_some() {
+                            components::input::clear_submitted_input(&mut state);
                         }
                         let previous_session_id = session.id.clone();
                         let outcome = interactive_controller!()
@@ -1062,6 +1066,11 @@ async fn run(
                         needs_render = true;
                         break 'input;
                     }
+                    if owned_sessions.is_some() && session.model.is_empty() {
+                        state.notify(NotifyKind::Error, NO_MODEL_GUIDANCE);
+                        needs_render = true;
+                        break 'input;
+                    }
                     let directed = match directed_agent_invocation(&display, supported_agents) {
                         Some(Ok(constraint)) => Some(constraint),
                         Some(Err(error)) => {
@@ -1083,6 +1092,7 @@ async fn run(
                         tool_policy: query_prompt.tool_policy,
                     };
                     let dispatch = editor_submission.map(|(history_entry, dispatch)| {
+                        components::input::clear_submitted_input(&mut state);
                         state.editor.add_history_entry(history_entry);
                         dispatch
                     });
@@ -1965,15 +1975,6 @@ mod tests {
             catalog,
         );
         let mut picker_draft = models.picker_seed();
-        characterize_model_open(
-            &models,
-            &path,
-            &mut picker_draft,
-            &mut state,
-            &session,
-            protected,
-        )
-        .await;
         characterize_switch_save(&path, &mut picker_draft, &mut state, &session, protected);
         assert!(settings.default_model.is_none());
         assert_eq!(
@@ -2275,57 +2276,6 @@ mod tests {
             .await
             .unwrap();
         std::fs::remove_dir_all(root).unwrap();
-    }
-
-    async fn characterize_model_open(
-        models: &crate::runtime::preparation::ModelChoices,
-        path: &std::path::Path,
-        settings: &mut SwitchSettings,
-        state: &mut UiState,
-        session: &Session,
-        protected: bool,
-    ) {
-        let before = std::fs::read_to_string(path).unwrap();
-        let draft = Rc::new(RefCell::new(settings.clone()));
-        let configuration = model::DefaultModelConfiguration::new(draft.clone());
-        configuration.prepare(state);
-        *settings = draft.borrow().clone();
-        let choices = models.model_choices(
-            session.provider.as_str(),
-            session.model.as_str(),
-            settings.default_model(),
-        );
-        model::open_model_choices(choices, state, session);
-        assert!(matches!(
-            state.picker.as_ref().unwrap().kind,
-            state::PickerKind::Model
-        ));
-        assert_eq!(settings.default_model(), Some("deepseek/deepseek-v4-flash"));
-        if protected {
-            assert_configuration_notice(state, NotifyKind::Warning, "read-only");
-        } else {
-            assert_configuration_notice(state, NotifyKind::Info, "generated defaultModel setting");
-        }
-        let saved: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-        assert_eq!(saved["temperature"], 0.25);
-        if protected {
-            assert_eq!(std::fs::read_to_string(path).unwrap(), before);
-        } else {
-            assert_eq!(saved["defaultModel"], settings.default_model().unwrap());
-        }
-        std::fs::write(path, r#"{"defaultModel":"external","temperature":0.5}"#).unwrap();
-        configuration.prepare(state);
-        let choices = models.model_choices(
-            session.provider.as_str(),
-            session.model.as_str(),
-            settings.default_model(),
-        );
-        model::open_model_choices(choices, state, session);
-        assert_eq!(
-            std::fs::read_to_string(path).unwrap(),
-            r#"{"defaultModel":"external","temperature":0.5}"#
-        );
     }
 
     fn characterize_switch_save(

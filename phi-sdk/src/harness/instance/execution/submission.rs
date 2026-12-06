@@ -83,6 +83,8 @@ pub(super) fn record_prepared_prompt(
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum PhiTurnError {
+    #[error("no model selected")]
+    NoModelSelected,
     #[error("prompt preparation failed: {source}")]
     Preparation {
         #[source]
@@ -165,6 +167,7 @@ impl AgentInstanceState {
         mut prompt: TurnPrompt,
         intent: SubmissionIntent,
     ) -> Result<SubmissionPreparation, PhiTurnError> {
+        self.validate_turn_prompt(&prompt)?;
         if let SubmissionIntent::Directed(constraint) = &intent {
             if self.delegated_child || !self.is_idle() {
                 return Err(PhiTurnError::DirectedUnavailable);
@@ -174,11 +177,10 @@ impl AgentInstanceState {
                     name: constraint.agent.clone(),
                 });
             }
-            if !self.generation.runtime.is_tool_available("Agent") {
+            if !self.require_model()?.runtime.is_tool_available("Agent") {
                 return Err(PhiTurnError::DirectedToolUnavailable);
             }
         }
-        self.validate_turn_prompt(&prompt)?;
         let dispatch = if self.can_start_submission() {
             UserPromptDispatch::Immediate
         } else if let SubmissionIntent::Dispatch(dispatch) = &intent {
@@ -503,7 +505,7 @@ impl AgentInstanceState {
         let disposition = if let SubmissionIntent::Directed(constraint) = intent {
             let admitted = Arc::new(OnceLock::new());
             let runtime = self
-                .generation
+                .require_model()?
                 .runtime
                 .clone()
                 .turn_instruction(constraint.instruction())
@@ -655,7 +657,7 @@ impl AgentInstanceState {
             }
         } else {
             let turn_id: CompactString = uuid::Uuid::new_v4().to_string().into();
-            let runner = self.generation.runtime.clone().spawn_runner(
+            let runner = self.require_model()?.runtime.clone().spawn_runner(
                 self.generation.hooks.clone(),
                 CoreEventScope {
                     session_id: Some(self.transcript.id.clone()),
@@ -779,7 +781,8 @@ impl AgentInstanceState {
                 source: anyhow::anyhow!(USER_CANCELLED_AGENT_MESSAGE),
             });
         }
-        self.generation
+        let model = self.require_model()?;
+        model
             .runtime
             .validate_turn_policy(&turn_prompt.tool_policy)
             .map_err(|source| PhiTurnError::InvalidToolPolicy { source })?;
@@ -789,15 +792,14 @@ impl AgentInstanceState {
                 .map_err(|source| PhiTurnError::InvalidImage { index, source })?;
         }
         if !turn_prompt.images.is_empty()
-            && !self
-                .generation
+            && !model
                 .descriptor
                 .input
                 .contains(&crate::models::ModelInput::Image)
         {
             return Err(PhiTurnError::UnsupportedImageInput {
-                provider: self.generation.descriptor.provider.clone(),
-                model: self.generation.descriptor.id.clone(),
+                provider: model.descriptor.provider.clone(),
+                model: model.descriptor.id.clone(),
             });
         }
         Ok(())

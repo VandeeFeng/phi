@@ -355,10 +355,11 @@ impl AgentInstanceState {
         if scope.session_id.is_none() {
             anyhow::bail!("agent run scope requires a session id");
         }
-        let runner = self.generation.runtime.clone().spawn_agent_runner(
+        let model = self.require_model()?;
+        let runner = model.runtime.clone().spawn_agent_runner(
             agent,
             self.generation.hooks.clone(),
-            &self.generation.client,
+            &model.client,
             &self.generation.catalog,
             &self.generation.agent_options,
             &self.generation.cfg,
@@ -368,13 +369,13 @@ impl AgentInstanceState {
         )?;
         let model_name = agent
             .model_override()
-            .unwrap_or(&self.generation.descriptor.id)
+            .unwrap_or(&model.descriptor.id)
             .to_owned();
         let mut cfg = self.generation.cfg.clone();
         if let Some(descriptor) = self
             .generation
             .catalog
-            .get(&self.generation.descriptor.provider, &model_name)
+            .get(&model.descriptor.provider, &model_name)
         {
             cfg.context_window = self
                 .generation
@@ -384,10 +385,10 @@ impl AgentInstanceState {
                 .or(Some(descriptor.context_window));
         }
         let mut pipeline = EventPipeline::new(runner, scope).with_compaction(
-            self.generation.client.clone(),
+            model.client.clone(),
             crate::context::HistoryTarget {
-                provider: self.generation.descriptor.provider.clone(),
-                api: Some(self.generation.descriptor.api),
+                provider: model.descriptor.provider.clone(),
+                api: Some(model.descriptor.api),
                 model: model_name,
             },
             cfg,

@@ -1057,10 +1057,6 @@ fn submit(
         return Ok(UiAction::None);
     }
     let history_entry = state.editor.history_entry(display.clone());
-    state.editor.clear();
-    state.argument_hint.refresh(state.editor.text());
-    state.file_mentions.close();
-    state.slash_menu.open();
     Ok(UiAction::Submit {
         query_prompt: QueryPrompt {
             user_prompt,
@@ -1077,6 +1073,13 @@ fn submit(
         display,
         editor_submission: Some((history_entry, dispatch)),
     })
+}
+
+pub(in crate::interactive) fn clear_submitted_input(state: &mut UiState) {
+    state.editor.clear();
+    state.argument_hint.refresh(state.editor.text());
+    state.file_mentions.close();
+    state.slash_menu.open();
 }
 
 pub(in crate::interactive) fn paste_text(state: &mut UiState, text: &str, agents: &AgentCatalog) {

@@ -249,13 +249,11 @@ pub async fn run_interactive(
     session: &mut Session,
     startup_turn: Option<phi_sdk::turn::TurnPrompt>,
     startup_warning: Option<String>,
-    startup_error: Option<String>,
 ) -> anyhow::Result<()> {
     let draft = Rc::new(RefCell::new(models.picker_seed()));
     let mut components = InteractiveComponents::new(
         model::ModelPicker::catalog(models.clone(), draft.clone())
-            .with_updates(model::CatalogUpdates::new(models.clone()))
-            .with_default_configuration(model::DefaultModelConfiguration::new(draft.clone())),
+            .with_updates(model::CatalogUpdates::new(models.clone())),
         switch::SwitchPicker::new().with_configuration(switch::SwitchEditor::new(models, draft)),
         session::SessionPicker::new(SessionSelection::Embedded(workflows.clone()))
             .with_deletion(session::SessionDeletion::new(sessions.clone())),
@@ -288,7 +286,6 @@ pub async fn run_interactive(
         session,
         startup_turn,
         startup_warning,
-        startup_error,
     )
     .await
 }
@@ -305,7 +302,7 @@ pub(crate) async fn run_gateway(cli: &Cli) -> anyhow::Result<()> {
     let mut session = attachment.session().await?;
     let mut components = InteractiveComponents::gateway();
     components.configure_display(&gateway_display_settings(&working_dir));
-    run(components, None, attachment, &mut session, None, None, None).await
+    run(components, None, attachment, &mut session, None, None).await
 }
 
 fn gateway_display_settings(working_dir: &std::path::Path) -> Settings {
@@ -627,23 +624,16 @@ mod tests {
         );
         let session = attachment.session().await.unwrap();
 
-        for capabilities in 0..16 {
+        for capabilities in 0..8 {
             let catalog_updates = capabilities & 1 != 0;
-            let default_configuration = capabilities & 2 != 0;
-            let switch_configuration = capabilities & 4 != 0;
-            let session_deletion = capabilities & 8 != 0;
+            let switch_configuration = capabilities & 2 != 0;
+            let session_deletion = capabilities & 4 != 0;
             let draft = Rc::new(RefCell::new(models.picker_seed()));
+            draft.borrow_mut().default_model = None;
             let mut model_picker = model::ModelPicker::catalog(models.clone(), draft.clone());
             if catalog_updates {
                 model_picker =
                     model_picker.with_updates(model::CatalogUpdates::new(models.clone()));
-            }
-            if default_configuration {
-                model_picker = model_picker.with_default_configuration(
-                    model::DefaultModelConfiguration::new(draft.clone()),
-                );
-            } else {
-                draft.borrow_mut().default_model = None;
             }
             let mut switch_picker = switch::SwitchPicker::new();
             if switch_configuration {
@@ -707,12 +697,10 @@ mod tests {
                 state.picker.as_ref().unwrap().kind,
                 PickerKind::Model
             ));
-            if !default_configuration {
-                assert!(
-                    draft.borrow().default_model.is_none(),
-                    "selection must not create configuration"
-                );
-            }
+            assert!(
+                draft.borrow().default_model.is_none(),
+                "opening the picker must not create a default model"
+            );
             let intent = pickers
                 .switches
                 .pick("switch:configure", &mut state, &session);

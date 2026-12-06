@@ -8,10 +8,10 @@ use phi_sdk::hooks::Hook;
 #[cfg(test)]
 use phi_sdk::lifecycle::{SessionEndReason, SessionStartReason};
 
-use super::ensure_master_session;
 use super::session::NewSessionOptions;
 #[cfg(test)]
 use super::session::SessionActivation;
+use super::{ModelRequirement, ensure_master_session};
 use phi_sdk::models::{ModelCatalog, ModelDescriptor, ThinkingLevel};
 use serde::{Deserialize, Serialize};
 
@@ -116,6 +116,7 @@ pub(crate) struct ModelChoices {
 pub(super) struct StartupSelection {
     runtime: EffectiveSwitch,
     context: Option<ContextFiles>,
+    requirement: ModelRequirement,
 }
 
 pub(super) enum StartupSession {
@@ -129,6 +130,7 @@ fn resolve_startup(
     session: &mut Session,
     catalog: &ModelCatalog,
     startup_session: StartupSession,
+    requirement: ModelRequirement,
 ) -> anyhow::Result<(StartupSelection, Option<String>)> {
     let (mut runtime, warning) =
         EffectiveSwitch::startup(settings, cli).with_cli_model(cli, settings, catalog, None)?;
@@ -146,9 +148,16 @@ fn resolve_startup(
     } else if matches!(startup_session, StartupSession::New) {
         runtime = runtime.with_model_scope(cli, catalog);
     }
-    runtime.apply_validated(session, settings, catalog)?;
+    runtime.apply_validated(session, settings, catalog, requirement)?;
     session.startup_agent = agent;
-    Ok((StartupSelection { runtime, context }, warning))
+    Ok((
+        StartupSelection {
+            runtime,
+            context,
+            requirement,
+        },
+        warning,
+    ))
 }
 
 fn load_context(cli: &Cli, settings: &Settings, working_dir: &std::path::Path) -> ContextFiles {
@@ -167,7 +176,7 @@ impl EffectiveSwitch {
     fn from_runtime(
         session: &Session,
         runtime: &phi_sdk::config::RuntimeConfig,
-        descriptor: &ModelDescriptor,
+        descriptor: Option<&ModelDescriptor>,
     ) -> Self {
         Self {
             switch: session.current_switch.to_string(),
@@ -176,7 +185,7 @@ impl EffectiveSwitch {
             thinking_level: runtime.default_thinking_level.clone(),
             mode: Some(runtime.agent_mode.as_str().into()),
             prompt: runtime.mode_prompt_override.clone(),
-            descriptor: Some(descriptor.clone()),
+            descriptor: descriptor.cloned(),
         }
     }
 
@@ -349,7 +358,12 @@ impl EffectiveSwitch {
         session: &mut Session,
         settings: &Settings,
         catalog: &ModelCatalog,
+        requirement: ModelRequirement,
     ) -> anyhow::Result<()> {
+        if requirement.allows_unselected(&self.model) {
+            self.apply_to_session(session);
+            return Ok(());
+        }
         if self.descriptor_for(&self.provider, &self.model).is_none() {
             self.descriptor = catalog.get(&self.provider, &self.model);
         }
@@ -487,7 +501,13 @@ impl ConfigurationGeneration {
         )?;
         let resources = resources.with_started_mcp(&self.cli, &self.settings).await;
         preparation
-            .prepare_scoped_candidate(self, session, runtime, resources)
+            .prepare_scoped_candidate(
+                self,
+                session,
+                runtime,
+                resources,
+                ModelRequirement::Required,
+            )
             .await
     }
 
@@ -1055,9 +1075,12 @@ impl RuntimePreparation {
         session: &Session,
         runtime: &EffectiveSwitch,
         resources: RuntimeResources,
+        requirement: ModelRequirement,
     ) -> anyhow::Result<PreparedAgentRuntime> {
+        let mut options = policy.build_options_for(session, runtime);
+        options.instance.model_requirement = requirement;
         AgentRuntimeAssembler::assemble_from_resources(
-            self.with_child_preparation(policy.build_options_for(session, runtime)),
+            self.with_child_preparation(options),
             resources,
         )
         .await
@@ -1136,7 +1159,12 @@ impl RuntimePreparation {
         if let Some(selection) = selection {
             runtime = runtime.select(selection, &session, &seed.source_settings)?;
         }
-        runtime.apply_validated(&mut session, &seed.source_settings, &catalog)?;
+        runtime.apply_validated(
+            &mut session,
+            &seed.source_settings,
+            &catalog,
+            ModelRequirement::Required,
+        )?;
         runtime.apply_to_runtime(&mut runtime_config);
         let prepared = AgentRuntimeAssembler::reassemble_for_selection(
             &seed.runtime,
@@ -1224,9 +1252,15 @@ impl RuntimePreparation {
                 settings_manager,
             )
             .await?;
-        runtime.apply_validated(&mut session, &policy.settings, &policy.model_catalog)?;
+        let requirement = ModelRequirement::inherit(&seed.runtime);
+        runtime.apply_validated(
+            &mut session,
+            &policy.settings,
+            &policy.model_catalog,
+            requirement,
+        )?;
         let prepared = self
-            .prepare_scoped_candidate(&policy, &session, &runtime, resources)
+            .prepare_scoped_candidate(&policy, &session, &runtime, resources, requirement)
             .await?;
         let preparation = self.clone();
         let configuration = configuration.clone();
@@ -1320,7 +1354,12 @@ impl RuntimeConfiguration {
         let policy = policy.load_for_session(session, &source)?;
         let (mut runtime, warning) = EffectiveSwitch::for_session_switch(session, &policy.settings)
             .with_cli_model(&policy.cli, &policy.settings, &policy.model_catalog, None)?;
-        runtime.apply_validated(session, &policy.settings, &policy.model_catalog)?;
+        runtime.apply_validated(
+            session,
+            &policy.settings,
+            &policy.model_catalog,
+            ModelRequirement::Required,
+        )?;
         if let Some(warning) = warning {
             tracing::warn!("{warning}");
         }
@@ -1401,7 +1440,12 @@ impl RuntimeConfiguration {
         if let Some(model) = params.model {
             runtime.model = model;
         }
-        runtime.apply_validated(&mut session, &policy.settings, &policy.model_catalog)?;
+        runtime.apply_validated(
+            &mut session,
+            &policy.settings,
+            &policy.model_catalog,
+            ModelRequirement::Required,
+        )?;
         let policy = policy.bind_settings(std::path::Path::new(&session.working_dir))?;
         ensure_master_session(&session)?;
         let prepared = if let Some(directory) = &target_dir {
@@ -1419,6 +1463,7 @@ impl RuntimeConfiguration {
         &self,
         session: &mut Session,
         startup_session: StartupSession,
+        requirement: ModelRequirement,
     ) -> anyhow::Result<(StartupSelection, Option<String>)> {
         let policy = self.snapshot();
         resolve_startup(
@@ -1427,6 +1472,7 @@ impl RuntimeConfiguration {
             session,
             &policy.model_catalog,
             startup_session,
+            requirement,
         )
     }
 
@@ -1440,8 +1486,14 @@ impl RuntimeConfiguration {
             .snapshot()
             .bind_settings(std::path::Path::new(&session.working_dir))?;
         let options = match startup {
-            Some(StartupSelection { runtime, context }) => {
-                policy.build_options(session, &runtime, context)
+            Some(StartupSelection {
+                runtime,
+                context,
+                requirement,
+            }) => {
+                let mut options = policy.build_options(session, &runtime, context);
+                options.instance.model_requirement = requirement;
+                options
             }
             None => policy.initial_build_options(session)?,
         };
@@ -1475,6 +1527,7 @@ impl RuntimeConfiguration {
         );
         runtime.apply_to_session(&mut target);
         let mut options = policy.build_options_for(&target, &runtime);
+        options.instance.model_requirement = ModelRequirement::inherit(&seed.runtime);
         options.phi.runtime_cfg.custom_providers = accepted_config.custom_providers;
         let prepared = AgentRuntimeAssembler::new(seed.runtime.resources.clone())
             .assemble(
@@ -1513,8 +1566,10 @@ impl ResumeRuntime {
             .0
             .load_for_session(target, seed.runtime.settings_manager()?)?;
         policy.model_catalog = seed.runtime.model_catalog();
-        runtime.apply_validated(target, &policy.settings, &policy.model_catalog)?;
+        let requirement = ModelRequirement::inherit(&seed.runtime);
+        runtime.apply_validated(target, &policy.settings, &policy.model_catalog, requirement)?;
         let mut options = policy.build_options_for(target, &runtime);
+        options.instance.model_requirement = requirement;
         let config = &mut options.phi.runtime_cfg;
         config.custom_providers = accepted_config.custom_providers;
         let effort = accepted_config
@@ -2166,6 +2221,7 @@ pub(crate) mod tests {
             &mut session,
             &config.model_catalog,
             StartupSession::New,
+            ModelRequirement::AllowUnselected,
         )
         .unwrap();
         assert_eq!(
@@ -2211,6 +2267,7 @@ Inspect.",
                 &mut session,
                 &config.model_catalog,
                 StartupSession::New,
+                ModelRequirement::AllowUnselected,
             )
             .err()
             .unwrap();
@@ -2234,6 +2291,7 @@ Inspect.",
             &mut session,
             &config.model_catalog,
             StartupSession::New,
+            ModelRequirement::AllowUnselected,
         )
         .unwrap();
         assert_eq!(session.model, "test");
@@ -2279,11 +2337,20 @@ Inspect.",
             &mut restored,
             &catalog,
             StartupSession::Restored,
+            ModelRequirement::AllowUnselected,
         )
         .unwrap();
         assert_eq!(restored.model, "startup");
         let mut fresh = SessionManager::create("local", "startup", 128_000, root.path());
-        resolve_startup(&cli, &settings, &mut fresh, &catalog, StartupSession::New).unwrap();
+        resolve_startup(
+            &cli,
+            &settings,
+            &mut fresh,
+            &catalog,
+            StartupSession::New,
+            ModelRequirement::AllowUnselected,
+        )
+        .unwrap();
         assert_eq!(fresh.model, "scoped");
     }
 
@@ -2378,6 +2445,7 @@ Inspect.",
                     &mut session,
                     &configuration.model_catalog,
                     StartupSession::New,
+                    ModelRequirement::AllowUnselected,
                 )
                 .unwrap();
                 assert_eq!(session.model, "test", "{args:?}");
@@ -2460,6 +2528,7 @@ Inspect.",
                     &mut session,
                     &configuration.model_catalog,
                     StartupSession::New,
+                    ModelRequirement::AllowUnselected,
                 )
                 .unwrap();
                 assert_eq!(startup.runtime.thinking_level.as_deref(), Some("low"));
@@ -2557,6 +2626,7 @@ Inspect.",
                             &mut session,
                             &configuration.settings,
                             &configuration.model_catalog,
+                            ModelRequirement::Required,
                         );
                         if provider == "local" && model == "test" {
                             result.unwrap();
@@ -2593,6 +2663,7 @@ Inspect.",
                     &mut session,
                     &configuration.model_catalog,
                     StartupSession::New,
+                    ModelRequirement::AllowUnselected,
                 )
                 .is_err()
             );

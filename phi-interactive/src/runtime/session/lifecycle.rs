@@ -21,7 +21,9 @@ use super::binding::{AgentSession, RuntimeView, SessionNotices};
 use super::manager::{SaveOperation, SavedSessionLocator, SessionManager};
 #[cfg(test)]
 use crate::runtime::RuntimeBuildOptions;
-use crate::runtime::{PreparedAgentRuntime, RuntimePreparation, ensure_master_session};
+use crate::runtime::{
+    ModelRequirement, PreparedAgentRuntime, RuntimePreparation, ensure_master_session,
+};
 use crate::session::SavedBoundary;
 
 #[derive(Debug)]
@@ -1227,15 +1229,16 @@ impl SessionActivation {
         mut session: Session,
         persist: bool,
         lock: Option<storage::SessionLock>,
+        requirement: ModelRequirement,
     ) -> anyhow::Result<(LocalStartup, Option<String>)> {
         let kind = if lock.is_some() {
             StartupSession::Restored
         } else {
             StartupSession::New
         };
-        let (selection, warning) = self
-            .configuration
-            .resolve_local_startup(&mut session, kind)?;
+        let (selection, warning) =
+            self.configuration
+                .resolve_local_startup(&mut session, kind, requirement)?;
         Ok((
             LocalStartup {
                 activation: self.clone(),

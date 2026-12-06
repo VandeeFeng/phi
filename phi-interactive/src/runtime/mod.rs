@@ -47,6 +47,26 @@ fn ensure_master_session(session: &Session) -> anyhow::Result<()> {
     session.validate_storage()
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum ModelRequirement {
+    Required,
+    AllowUnselected,
+}
+
+impl ModelRequirement {
+    fn inherit(runtime: &SessionRuntime) -> Self {
+        if runtime.model_descriptor().is_none() {
+            Self::AllowUnselected
+        } else {
+            Self::Required
+        }
+    }
+
+    fn allows_unselected(self, model: &str) -> bool {
+        matches!(self, Self::AllowUnselected) && model.is_empty()
+    }
+}
+
 pub(crate) struct RuntimePreparation {
     configuration: OnceLock<Arc<self::preparation::RuntimeConfiguration>>,
     runtime_assembler: RwLock<Arc<AgentRuntimeAssembler>>,

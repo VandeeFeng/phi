@@ -1,6 +1,169 @@
 use super::*;
 
 #[tokio::test]
+async fn local_startup_without_model_keeps_binding_on_first_selection() {
+    let (root, policy, test_runtime) = session_test_runtime();
+    let mut configuration = policy.configuration.snapshot();
+    configuration.settings = Settings::default();
+    policy.configuration.publish_configuration(configuration);
+    policy.install(&test_runtime.preparation);
+    let activation = SessionActivation::new(
+        test_runtime.sessions.clone(),
+        test_runtime.preparation.clone(),
+    )
+    .unwrap();
+    let mut session = crate::session::new("", "", 128_000, &root);
+    session.transcript.append_user_message("existing history");
+    assert!(
+        activation
+            .prepare_local_startup(session.clone(), false, None, ModelRequirement::Required)
+            .is_err()
+    );
+    let (startup, _) = activation
+        .prepare_local_startup(session, false, None, ModelRequirement::AllowUnselected)
+        .unwrap();
+    let binding = Box::pin(startup.start()).await.unwrap();
+    let id = binding.instance().id().clone();
+    let access = test_runtime.sessions.session_access(&id);
+    let before = binding.recovery().await.unwrap();
+    assert!(before.session.model.is_empty());
+    let error = binding
+        .submit(
+            phi_sdk::turn::TurnPrompt {
+                prompt: "not admitted".into(),
+                source: phi_sdk::lifecycle::UserPromptSubmitSource::Interactive,
+                injected_context: Vec::new(),
+                images: Vec::new(),
+                tool_policy: Default::default(),
+            },
+            None,
+            None,
+        )
+        .await
+        .err()
+        .unwrap();
+    assert!(format!("{error:#}").contains("no model selected"));
+    assert_eq!(
+        binding.recovery().await.unwrap().session.entries.len(),
+        before.session.entries.len()
+    );
+    assert!(
+        test_runtime
+            .preparation
+            .configure_runtime(
+                &access,
+                RuntimeSelection::Model {
+                    selection: "model:local:missing".into()
+                }
+            )
+            .await
+            .is_err()
+    );
+    assert!(binding.recovery().await.unwrap().session.model.is_empty());
+    let accepted = test_runtime
+        .preparation
+        .configure_runtime(
+            &access,
+            RuntimeSelection::Model {
+                selection: "model:local:test".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(accepted.session.id, before.session.id);
+    assert_eq!(accepted.session.model, "test");
+    assert_eq!(accepted.session.entries.len(), before.session.entries.len());
+    assert_eq!(binding.instance().id(), &id);
+    test_runtime
+        .sessions
+        .stop(&id, SessionEndReason::Quit)
+        .await
+        .unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn unselected_session_transitions() {
+    use crate::runtime::SavedSessionLocator;
+    if run_isolated_test(concat!(module_path!(), "::unselected_session_transitions")) {
+        return;
+    }
+    let (root, policy, runtime) = session_test_runtime();
+    install_reload_catalog(&root, &policy.configuration.snapshot().model_catalog);
+    let mut configuration = policy.configuration.snapshot();
+    configuration.settings = Settings::default();
+    policy.configuration.publish_configuration(configuration);
+    policy.install(&runtime.preparation);
+    let activation =
+        SessionActivation::new(runtime.sessions.clone(), runtime.preparation.clone()).unwrap();
+    let mut saved = crate::session::new("local", "test", 128_000, &root);
+    saved.transcript.append_user_message("saved history");
+    saved.transcript.append_assistant_message(
+        Default::default(),
+        None,
+        Vec::new(),
+        "local".into(),
+        phi_sdk::providers::ProviderApi::OpenAiCompletions,
+        "test".into(),
+        Default::default(),
+        "stop".into(),
+    );
+    assert!(
+        crate::session::storage::save_session(&saved)
+            .unwrap()
+            .is_some()
+    );
+    let saved_path = crate::session::storage::session_path(&saved);
+    let (startup, _) = activation
+        .prepare_local_startup(
+            crate::session::new("", "", 128_000, &root),
+            true,
+            None,
+            ModelRequirement::AllowUnselected,
+        )
+        .unwrap();
+    let initial = Box::pin(startup.start()).await.unwrap();
+    let fresh = Box::pin(activation.replace_with_new(initial.instance().id()))
+        .await
+        .unwrap();
+    assert!(fresh.accepted.session.model.is_empty());
+    let resumed = Box::pin(activation.replace_with_saved(
+        fresh.attachment.id(),
+        SavedSessionLocator::IdOrPath(saved_path.to_str().unwrap()),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(resumed.accepted.session.id, saved.id);
+    assert!(resumed.accepted.session.model.is_empty());
+    assert_eq!(resumed.accepted.session.entries.len(), saved.entries.len());
+    let id = resumed.attachment.id();
+    let access = runtime.sessions.session_access(id);
+    let reloaded = Box::pin(runtime.preparation.reload_resources(&access))
+        .await
+        .unwrap();
+    assert_eq!(reloaded.session.id, saved.id);
+    assert!(reloaded.session.model.is_empty());
+    std::fs::create_dir_all(root.join(".phi")).unwrap();
+    std::fs::write(
+        root.join(".phi/settings.json"),
+        r#"{"defaultProvider":"local","defaultModel":"test"}"#,
+    )
+    .unwrap();
+    let selected = Box::pin(runtime.preparation.reload_resources(&access))
+        .await
+        .unwrap();
+    assert_eq!(selected.session.id, saved.id);
+    assert_eq!(selected.session.model, "test");
+    assert_eq!(selected.session.entries.len(), saved.entries.len());
+    runtime
+        .sessions
+        .stop(id, SessionEndReason::Quit)
+        .await
+        .unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn edited_switch_definitions_apply_without_reload_and_reject_invalid_models() {
     let (root, policy, _) = session_test_runtime();
     let model_path = root.join("models.json");

@@ -220,12 +220,6 @@ pub(crate) enum SettingsWriteOutcome {
     Failed,
 }
 
-pub(crate) fn persist_default_model(model: String) -> SettingsWriteOutcome {
-    write_settings(|settings| {
-        settings.insert("defaultModel".into(), serde_json::json!(model));
-    })
-}
-
 pub(crate) fn save_switches(switches: Option<Vec<SwitchConfig>>) -> SettingsWriteOutcome {
     write_settings(|settings| {
         settings.insert("switches".into(), serde_json::json!(switches));
@@ -865,35 +859,20 @@ mod tests {
         let path = settings_file_path();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         for content in ["{\"defaultModel\":", "not JSON", "[]", "null", "17"] {
-            for model_only in [false, true] {
-                std::fs::write(&path, content).unwrap();
-                let outcome = if model_only {
-                    persist_default_model("selected".into())
-                } else {
-                    save_switches(None)
-                };
-                assert!(matches!(outcome, SettingsWriteOutcome::Failed));
-                assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
-            }
+            std::fs::write(&path, content).unwrap();
+            assert!(matches!(save_switches(None), SettingsWriteOutcome::Failed));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
         }
-        std::fs::remove_file(&path).unwrap();
-        assert!(matches!(
-            persist_default_model("initial".into()),
-            SettingsWriteOutcome::Saved
-        ));
-        let mut original: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        original["untouched"] = serde_json::json!({"label": "retained"});
+        let original = serde_json::json!({
+            "defaultModel": "configured",
+            "untouched": {"label": "retained"},
+        });
         std::fs::write(&path, original.to_string()).unwrap();
         assert!(matches!(save_switches(None), SettingsWriteOutcome::Saved));
-        assert!(matches!(
-            persist_default_model("selected".into()),
-            SettingsWriteOutcome::Saved
-        ));
         let saved = std::fs::read(&path).unwrap();
         let settings: serde_json::Value = serde_json::from_slice(&saved).unwrap();
         assert_eq!(settings["untouched"], original["untouched"]);
-        assert_eq!(settings["defaultModel"], "selected");
+        assert_eq!(settings["defaultModel"], original["defaultModel"]);
         assert!(settings["switches"].is_null());
         assert!(
             super::update_settings_file::<()>(&path, |settings| {

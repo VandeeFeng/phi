@@ -55,7 +55,7 @@ pub struct PhiBuilder {
 
 #[derive(Clone)]
 pub struct Phi {
-    pub(crate) model: Arc<crate::models::ModelDescriptor>,
+    pub(crate) model: Option<Arc<crate::models::ModelDescriptor>>,
     pub(crate) api_key: Option<String>,
     pub(crate) cfg: crate::config::RuntimeConfig,
     pub(crate) context: crate::context::ContextFiles,
@@ -76,8 +76,13 @@ impl Phi {
         PhiBuilder::default()
     }
 
+    /// Returns the selected model. Panics for factories built with `build_model_unselected`.
     pub fn model(&self) -> &crate::models::ModelDescriptor {
-        &self.model
+        self.selected_model().expect("Phi has no selected model")
+    }
+
+    pub fn selected_model(&self) -> Option<&crate::models::ModelDescriptor> {
+        self.model.as_deref()
     }
 
     pub fn messages(
@@ -94,14 +99,15 @@ impl Phi {
     }
 
     pub async fn discover_models(&self) -> anyhow::Result<crate::models::ModelDiscoveryResult> {
+        let model = self.selected_model().ok_or(PhiBuildError::MissingModel)?;
         let catalog = self
             .runtime_services
-            .resolve_model_catalog(&self.model.provider)?;
+            .resolve_model_catalog(&model.provider)?;
         if catalog.offline() {
             anyhow::bail!("model discovery disabled by PHI_OFFLINE");
         }
         let client = crate::provider::build_client(
-            &self.model.provider,
+            &model.provider,
             self.api_key.as_deref(),
             &self.cfg.custom_providers,
             0,
@@ -403,6 +409,19 @@ impl PhiBuilder {
     }
 
     pub fn build(self) -> Result<Phi, PhiBuildError> {
+        if self.model.is_none() {
+            return Err(PhiBuildError::MissingModel);
+        }
+        self.build_factory()
+    }
+
+    /// Builds a session factory with no selected model. Model-backed input is unavailable.
+    pub fn build_model_unselected(mut self) -> Result<Phi, PhiBuildError> {
+        self.model = None;
+        self.build_factory()
+    }
+
+    fn build_factory(self) -> Result<Phi, PhiBuildError> {
         let mut cfg = self.runtime_config.unwrap_or_default();
         if let Some(codemode) = self.codemode {
             cfg.extensions.codemode = codemode;
@@ -420,7 +439,6 @@ impl PhiBuilder {
         let builtins = self.builtins.with_disabled(&cfg.extensions.disabled);
         let mut runtime_services = self.runtime_services;
         runtime_services.enforce_extensions(&cfg);
-        let model = self.model.ok_or(PhiBuildError::MissingModel)?;
         let no_context_files = self
             .no_context_files
             .unwrap_or_else(|| cfg.no_context_files.unwrap_or(false));
@@ -463,7 +481,7 @@ impl PhiBuilder {
             tool_display.push(Arc::new(builtins.clone()));
         }
         Ok(Phi {
-            model: Arc::new(model),
+            model: self.model.map(Arc::new),
             api_key: self.api_key,
             context,
             hooks,

@@ -16,6 +16,7 @@ use crate::cli::Cli;
 use crate::config::{HookTrust, Settings, SettingsManager};
 use crate::session::Session;
 
+use super::ModelRequirement;
 use super::subagents::ChildRuntimePolicy;
 
 pub(super) fn require_agent<'a>(
@@ -47,6 +48,7 @@ pub(crate) struct AgentInstanceBuildOptions {
     task_list: Option<Option<phi_sdk::tasks::TaskListBinding>>,
     permission_allowlist: Vec<(String, String)>,
     pub(super) model_descriptor: Option<phi_sdk::models::ModelDescriptor>,
+    pub(super) model_requirement: ModelRequirement,
     pub(super) resource_settings: Option<Arc<Settings>>,
     pub(super) settings_manager: Option<crate::config::SettingsManager>,
     pub(super) resource_policy: Option<Arc<crate::resources::ResourcePolicy>>,
@@ -70,6 +72,7 @@ impl AgentInstanceBuildOptions {
             task_list: None,
             permission_allowlist: Self::permission_allowlist(session),
             model_descriptor: None,
+            model_requirement: ModelRequirement::Required,
             resource_settings: None,
             settings_manager: None,
             resource_policy: None,
@@ -258,12 +261,12 @@ impl SessionRuntime {
         self.resources.model_catalog.clone()
     }
 
-    pub(super) fn model_descriptor(&self) -> &phi_sdk::models::ModelDescriptor {
-        self.phi.model()
+    pub(super) fn model_descriptor(&self) -> Option<&phi_sdk::models::ModelDescriptor> {
+        self.phi.selected_model()
     }
 
     fn retained_model(&self, session: &Session) -> Option<phi_sdk::models::ModelDescriptor> {
-        let model = self.model_descriptor();
+        let model = self.model_descriptor()?;
         (model.provider == session.provider.as_str() && model.id == session.model.as_str())
             .then(|| model.clone())
     }
@@ -828,6 +831,7 @@ impl AgentRuntimeAssembler {
     ) -> AgentInstanceBuildOptions {
         let mut instance = AgentInstanceBuildOptions::from_session(session);
         instance.model_descriptor = descriptor;
+        instance.model_requirement = ModelRequirement::inherit(runtime);
         instance.team_capability = runtime.team_capability;
         instance.resource_settings = runtime.source_settings.clone();
         instance
@@ -1028,23 +1032,25 @@ impl AgentRuntimeAssembler {
         let compact_enabled = options.phi.runtime_cfg.resolve_compact_enabled();
         let background_required = options.phi.runtime_cfg.agent_background;
         let thinking_level = options.phi.runtime_cfg.default_thinking_level.clone();
-        let model = options
-            .instance
-            .model_descriptor
-            .take()
-            .or_else(|| {
-                resources
-                    .model_catalog
-                    .get(options.phi.provider, options.phi.model)
-            })
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "unknown model {}/{}",
-                    options.phi.provider,
-                    options.phi.model
-                )
-            })?;
-        let supported_thinking_levels = model.supported_thinking_levels();
+        let model = options.instance.model_descriptor.take().or_else(|| {
+            resources
+                .model_catalog
+                .get(options.phi.provider, options.phi.model)
+        });
+        anyhow::ensure!(
+            model.is_some()
+                || options
+                    .instance
+                    .model_requirement
+                    .allows_unselected(options.phi.model),
+            "unknown model {}/{}",
+            options.phi.provider,
+            options.phi.model
+        );
+        let supported_thinking_levels = model
+            .as_ref()
+            .map(|model| model.supported_thinking_levels())
+            .unwrap_or_default();
         let source_settings = options.instance.resource_settings.clone();
         let settings_manager = options.instance.settings_manager.clone();
         let hook_trust = settings_manager
@@ -1085,7 +1091,6 @@ impl AgentRuntimeAssembler {
         let workflow_requested = workflow_enabled && options.phi.cli.workflow;
         let tools = workflow_enabled.then(|| workflow_tool.declaration(generation_id.clone()));
         let mut builder = Phi::builder()
-            .model(model)
             .runtime_config(options.phi.runtime_cfg)
             .context(options.phi.context)
             .hooks(prompt_hooks)
@@ -1108,9 +1113,11 @@ impl AgentRuntimeAssembler {
         if let Some(api_key) = &options.phi.cli.api_key {
             builder = builder.api_key(api_key.clone());
         }
-        let phi = builder
-            .build()?
-            .with_runtime_services(resources.sdk.clone());
+        let phi = match model {
+            Some(model) => builder.model(model).build(),
+            None => builder.build_model_unselected(),
+        }?
+        .with_runtime_services(resources.sdk.clone());
         let working_dir = options.instance.working_dir.clone();
         let instance = Self::prepare_instance(&phi, options.instance, team_capability).await?;
         let sdk_resources = instance.resources();
