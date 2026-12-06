@@ -185,6 +185,8 @@ Bodies retain distinct semantics for log, tool output, diff, thinking, prompt di
 
 Assistant Markdown uses `pulldown-cmark` as the syntax parser. Phi owns only terminal presentation and projection: explicit parser extensions, parser-event-to-`StyledLine` mapping, themes, Unicode wrapping, tables, row budgets, and incremental stable/mutable layout. Stable source boundaries come from the same parser event stream and offsets used for presentation; `phi-tui` must not maintain a second handwritten Markdown grammar.
 
+Code block bodies wrap within the available display columns without changing the source. Each original line wraps independently, preferring ASCII space breaks and splitting at Unicode grapheme boundaries when no space break fits. Layout preserves the code's spaces, including leading indentation and spaces at wrap boundaries, and adds no code-block-specific indent. Leading spaces are valid break points, so an indented word that fits only on its own row can leave an indentation-only display row. Fences do not use code-body wrapping. Native terminal selection can copy visual breaks as newlines.
+
 ### Other widgets
 
 `Choice` renders horizontal options within the supplied width. Left/Right/Tab wrap selection; Enter emits its index, Esc/Ctrl+C cancel, and empty choices cannot select. Compose it within a prompt; business mappings remain application-owned.

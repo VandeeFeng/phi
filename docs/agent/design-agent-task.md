@@ -169,6 +169,8 @@ The `Task` tool requires an `action`: `create`, `get`, `list` or `update`. Selec
 | `list` | Optional `after` cursor and `limit` from 1 to 100; default 100. | Summaries and optional `next` cursor. |
 | `update` | `task_id`; optional content, `status`, `owner`, `add_blocks`, `add_blocked_by`, `metadata`. | Updated Task detail, or deletion acknowledgement. |
 
+Use a short, actionable `subject` and describe what needs to be done in `description`. Create and update reject empty or whitespace-only descriptions.
+
 List summaries include ID, subject, status, optional owner/active form, prerequisites, unresolved prerequisites and eligibility. Get and successful Update include the full record plus `blocks`, `unresolved` and `eligible`. Pagination follows numeric Task ID order; pass `next` as `after` to continue reading.
 
 Update patch intent is explicit:
