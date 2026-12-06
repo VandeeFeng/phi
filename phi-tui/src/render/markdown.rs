@@ -252,6 +252,7 @@ struct MarkdownRenderer {
     quote_depth: usize,
     in_code_block: bool,
     code_lang: String,
+    partial_code_line: String,
     pending_heading: Option<HeadingLevel>,
     table: Option<TableState>,
     line_budget: Option<usize>,
@@ -275,6 +276,7 @@ impl MarkdownRenderer {
             quote_depth: 0,
             in_code_block: false,
             code_lang: String::new(),
+            partial_code_line: String::new(),
             pending_heading: None,
             table: None,
             line_budget,
@@ -438,12 +440,7 @@ impl MarkdownRenderer {
             return;
         }
         if self.in_code_block {
-            for line in text.split('\n') {
-                self.push_line(StyledLine::new(
-                    format!("  {line}"),
-                    ThemeColor::MdCodeBlock,
-                ));
-            }
+            self.push_code_text(text);
             return;
         }
         if self.inline.link {
@@ -589,10 +586,63 @@ impl MarkdownRenderer {
         ));
     }
 
+    fn push_code_text(&mut self, text: &str) {
+        // A parser event can end in the middle of a line, e.g. before a normalized CRLF.
+        for part in text.split_inclusive('\n') {
+            if let Some(line) = part.strip_suffix('\n') {
+                if self.partial_code_line.is_empty() {
+                    self.push_code_line(line);
+                } else {
+                    let mut partial = std::mem::take(&mut self.partial_code_line);
+                    partial.push_str(line);
+                    self.push_code_line(&partial);
+                    partial.clear();
+                    self.partial_code_line = partial;
+                }
+            } else {
+                self.partial_code_line.push_str(part);
+            }
+        }
+    }
+
+    fn push_code_line(&mut self, mut line: &str) {
+        if display_width(line) <= self.width {
+            self.push_line(StyledLine::new(line, ThemeColor::MdCodeBlock));
+            return;
+        }
+        loop {
+            let mut used = 0;
+            let mut space_break = None;
+            let mut split = line.len();
+            for (offset, grapheme) in line.grapheme_indices(true) {
+                let cols = display_width(grapheme);
+                if used > 0 && used + cols > self.width {
+                    split = if grapheme == " " {
+                        offset
+                    } else {
+                        space_break.unwrap_or(offset)
+                    };
+                    break;
+                }
+                used += cols;
+                if grapheme == " " {
+                    space_break = Some(offset + grapheme.len());
+                }
+            }
+            let (row, rest) = line.split_at(split);
+            self.push_line(StyledLine::new(row, ThemeColor::MdCodeBlock));
+            if rest.is_empty() {
+                break;
+            }
+            line = rest;
+        }
+    }
+
     fn end_code_block(&mut self) {
         self.in_code_block = false;
-        if self.lines.back().is_some_and(|line| line.text == "  ") {
-            self.lines.pop_back();
+        if !self.partial_code_line.is_empty() {
+            let line = std::mem::take(&mut self.partial_code_line);
+            self.push_code_line(&line);
         }
         self.push_line(StyledLine::new("```", ThemeColor::MdCodeBlockBorder));
         self.push_blank();
@@ -1078,6 +1128,33 @@ mod tests {
 
         assert_eq!(lines[0].text, "- hello");
         assert_eq!(lines[1].text, "  world");
+    }
+
+    #[test]
+    fn wraps_code_at_spaces_without_dropping_them() {
+        let code = "    return build(alpha, beta);";
+        let lines = render_markdown(&format!("```js\n{code}\n```"), 16, ThemeColor::Default);
+        let body = line_texts(&lines[1..lines.len() - 1]);
+
+        assert_eq!(body, ["    return ", "build(alpha, ", "beta);"]);
+        assert_eq!(body.concat(), code);
+    }
+
+    #[test]
+    fn wraps_code_without_losing_columns() {
+        let text = "```\r\néé界xyz  \r\n\r\nlast\r\n```";
+        let lines = render_markdown(text, 6, ThemeColor::Default);
+
+        assert_eq!(
+            line_texts(&lines),
+            ["```", "éé界xy", "z  ", "", "last", "```"]
+        );
+        assert!(lines.iter().all(|line| display_width(&line.text) <= 6));
+        let wide = render_markdown(text, 20, ThemeColor::Default);
+        assert_eq!(wide[1].text, "éé界xyz  ");
+        let narrow = render_markdown_tail(text, 6, ThemeColor::Default, 3);
+        assert_eq!(narrow.omitted_rows, 3);
+        assert_eq!(narrow.lines, lines[3..]);
     }
 
     #[test]

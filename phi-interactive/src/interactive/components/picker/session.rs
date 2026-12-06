@@ -346,14 +346,13 @@ pub(crate) fn open_rewind_picker(
         state.notify(NotifyKind::Info, "no rewind points");
         return;
     }
-    state.open_picker(
-        MenuKind::Other,
-        PickerState::with_kind(
-            PickerKind::Rewind,
-            "rewind conversation · / search · enter restore · escape cancel",
-            items,
-        ),
+    let mut picker = PickerState::with_kind(
+        PickerKind::Rewind,
+        "rewind conversation · / search · enter restore · escape cancel",
+        items,
     );
+    picker.menu.selected = picker.items.len() - 1;
+    state.open_picker(MenuKind::Other, picker);
     state.rewind_search = search;
     state.runtime.request_render();
 }
@@ -1016,6 +1015,21 @@ fn split_rewind_label(label: &str) -> (&str, &str, &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rewind_opens_on_last_item() {
+        let mut session =
+            crate::session::new("local", "test", 1_000, &std::env::current_dir().unwrap());
+        session.transcript.append_user_message("first");
+        session.transcript.append_user_message("latest");
+        let mut state = UiState::default();
+
+        open_rewind_picker(&mut state, &session, &RewindAnnotations::default());
+
+        let picker = state.picker.as_ref().unwrap();
+        assert_eq!(picker.items.len(), 2);
+        assert_eq!(picker.selected_item().unwrap().label, "• user: latest");
+    }
 
     #[test]
     fn rewind_hides_execution_failures() {

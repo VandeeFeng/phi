@@ -103,15 +103,25 @@ fn parse_task_id(id: String) -> Result<TaskId, ToolExecutionError> {
     TaskId::try_from(id).map_err(|error| tool_error(error.to_string()))
 }
 
-impl From<TaskCreateArgs> for TaskRequest {
-    fn from(args: TaskCreateArgs) -> Self {
-        Self::Create {
+fn validate_description(description: &str) -> Result<(), ToolExecutionError> {
+    if description.trim().is_empty() {
+        return Err(tool_error("description must not be blank"));
+    }
+    Ok(())
+}
+
+impl TryFrom<TaskCreateArgs> for TaskRequest {
+    type Error = ToolExecutionError;
+
+    fn try_from(args: TaskCreateArgs) -> Result<Self, Self::Error> {
+        validate_description(&args.description)?;
+        Ok(Self::Create {
             subject: args.subject,
             description: args.description,
             active_form: args.active_form,
             status: args.status,
             metadata: args.metadata,
-        }
+        })
     }
 }
 
@@ -151,6 +161,9 @@ impl TryFrom<TaskUpdateArgs> for TaskRequest {
                 return Err(tool_error("deleted accepts only task_id and status"));
             }
             return Ok(Self::Delete(task_id));
+        }
+        if let Some(description) = &args.description {
+            validate_description(description)?;
         }
         Ok(Self::Update {
             task_id,
@@ -199,7 +212,7 @@ impl TryFrom<TaskArgs> for TaskRequest {
 
     fn try_from(args: TaskArgs) -> Result<Self, Self::Error> {
         match args {
-            TaskArgs::Create(args) => Ok(args.into()),
+            TaskArgs::Create(args) => args.try_into(),
             TaskArgs::Get(args) => args.try_into(),
             TaskArgs::List(args) => args.try_into(),
             TaskArgs::Update(args) => args.try_into(),
@@ -490,6 +503,23 @@ mod tests {
     }
 
     #[test]
+    fn task_rejects_blank_descriptions_on_create_and_update() {
+        for mut input in [
+            json!({"action": "create", "subject": "Review"}),
+            json!({"action": "update", "task_id": "1"}),
+        ] {
+            for description in ["", " \t\n", "\u{2003}"] {
+                input["description"] = json!(description);
+                let args: TaskArgs = serde_json::from_value(input.clone()).unwrap();
+                assert!(TaskRequest::try_from(args).is_err(), "{input}");
+            }
+            input["description"] = json!("Inspect the changes");
+            let args: TaskArgs = serde_json::from_value(input.clone()).unwrap();
+            assert!(TaskRequest::try_from(args).is_ok(), "{input}");
+        }
+    }
+
+    #[test]
     fn task_create_validates_and_resolves_initial_status() {
         let input = json!({"action": "create", "subject": "Review", "description": "Inspect"});
         let args: TaskArgs = serde_json::from_value(input.clone()).unwrap();
@@ -587,7 +617,7 @@ impl Tool for TaskTool {
     fn description(&self) -> String {
         concat!(
             "Manage shared work records with action: create, get, list or update. Tasks do not start or stop Agents. ",
-            "create defaults to in_progress. Use pending only for work that has not started. If you are already doing the work, it is in_progress even without an owner or teammate. Use task.id for later calls. get returns detail or task: null. list returns summaries; pass next as after for pagination. ",
+            "create requires subject (a short, actionable title) and description (what needs to be done). It defaults to in_progress. Use pending only for work that has not started. If you are already doing the work, it is in_progress even without an owner or teammate. Use task.id for later calls. get returns detail or task: null. list returns summaries; pass next as after for pagination. ",
             "update patches supplied fields only. Omit status unless progress changes. Ownership is separate: self-claim requires unowned, unfinished, unblocked work, but assigning or releasing an owner does not change status. ",
             "When starting pending work, set it to in_progress without waiting for assignment. Successfully update to completed before reporting completion. Replies, turn endings and active_form never complete work. Completed tasks can be reopened. ",
             "add_blocks/add_blocked_by add same-list dependencies. Metadata merges top-level keys; null values remove keys. ",
@@ -604,7 +634,7 @@ impl Tool for TaskTool {
                 "after": {"type": "string", "pattern": "^[1-9][0-9]*$"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": DEFAULT_PAGE_SIZE, "default": DEFAULT_PAGE_SIZE},
                 "subject": {"type": "string", "minLength": 1},
-                "description": {"type": "string"},
+                "description": {"type": "string", "description": "What needs to be done. Must not be blank."},
                 "active_form": {"type": "string", "description": "In-progress display wording only; use status, not this field, to mark completion"},
                 "status": {"type": "string", "enum": ["pending", "in_progress", "completed", "deleted"], "description": "Actual work progress, independent of ownership. Use pending for work not started and in_progress for work underway. Defaults to in_progress on create; omission preserves status on update."},
                 "owner": {"type": ["string", "null"], "minLength": 1, "description": "Live instance ID or same-Team alias; null releases ownership"},
