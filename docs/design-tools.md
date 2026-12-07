@@ -251,7 +251,7 @@ Pi v1.6.0 references: [`edit.ts`](https://github.com/earendil-works/pi/blob/v1.6
 
 ## File tool output
 
-`Write` creates or fully overwrites the destination without reading its previous contents or generating a diff. It still requires write authorization. The TUI displays the supplied content in the tool block while waiting for write confirmation and after success, including writes that did not need a prompt. `Edit` still provides a permission diff preview and a structured result diff.
+`Write` requires write authorization. It creates or overwrites the file with the supplied content without reading the old file or generating a diff. `Edit` supplies a permission diff preview and a structured result diff. See [tool display projection](design-interactive.md#tool-display-projection) for the separate Write preview policy.
 
 `Read`, `Grep`, `Glob`, `Edit`, and `Write` publish actionable execution errors as failed tool results. The model, Transcript, and UI receive the same diagnostic, capped at 4 KiB. Other tools retain their own error presentation policy; arbitrary internal errors are not unwrapped globally.
 

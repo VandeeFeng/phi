@@ -386,17 +386,12 @@ fn project_permission_request(
             .agent_id
             .as_deref()
             .is_none_or(|id| id == main_id.as_str())
+        && let Some(preview) = &request.preview
         && let Some(block_id) = state.conversation.live_active_tool_block()
     {
-        if let Some(preview) = &request.preview {
-            state
-                .conversation
-                .set_tool_diff_status(block_id, preview, BlockStatus::Running);
-        } else if request.tool == "write" && request.origin.is_none() {
-            state
-                .conversation
-                .set_tool_output(block_id, None, BlockStatus::Running, None);
-        }
+        state
+            .conversation
+            .set_tool_diff_status(block_id, preview, BlockStatus::Running);
     }
     let title = request
         .origin
@@ -484,36 +479,76 @@ mod tests {
                 origin: None,
             }),
         };
+        let content = "preview line\n".repeat(10) + "expanded only";
+        let args = serde_json::json!({"path": "file.rs", "content": content}).to_string();
         for (needs_prompt, is_error) in [(true, false), (false, false), (true, true)] {
             let mut state = UiState::default();
-            let block_id = state.conversation.project_tool_call_started(
-                "call",
-                "Write",
-                r#"{"path":"file.rs","content":"first\nsecond"}"#,
-                None,
-            );
-            let assert_output = |state: &UiState, expected: &str| {
-                let block = state
-                    .conversation
+            let block_id = state
+                .conversation
+                .project_tool_call_started("call", "Write", &args, None);
+            let assert_output = |state: &mut UiState, status, error| {
+                let view = &mut state.conversation;
+                let rendered = view.materialize(phi_tui::TranscriptRenderRequest {
+                    width: 80,
+                    row_budget: 32,
+                    projection_revision: view.projection_revision,
+                    theme_revision: 0,
+                    expansion_key_hint: None,
+                    text_expansion_row_limit: None,
+                });
+                let lines = rendered
+                    .lines
+                    .iter()
+                    .map(|line| line.text.trim())
+                    .collect::<Vec<_>>();
+                let first = lines
+                    .iter()
+                    .position(|line| *line == "preview line")
+                    .unwrap();
+                let mut expected = vec!["preview line"; 10];
+                expected.push("… 1 more line (expand)");
+                expected.extend(error);
+                assert_eq!(lines[first..], expected);
+                if let Some(error) = error {
+                    assert!(
+                        rendered
+                            .lines
+                            .last()
+                            .unwrap()
+                            .segments
+                            .iter()
+                            .any(|segment| {
+                                segment.text().contains(error)
+                                    && segment.color() == phi_tui::ThemeColor::Error
+                            })
+                    );
+                }
+                let block = view
                     .blocks
                     .iter()
-                    .find(|entry| entry.id == block_id);
-                assert!(matches!(block.map(|entry| &entry.block.body),
-                    Some(phi_tui::BlockBody::Output(text)) if text == expected));
+                    .find(|block| block.id == block_id)
+                    .unwrap();
+                assert_eq!(block.block.status, status);
             };
+            assert_output(&mut state, BlockStatus::Running, None);
             if needs_prompt {
                 project_permission_request(&envelope, &main_id, &main_id, &mut state);
-                assert_output(&state, "first\nsecond");
+                assert_output(&mut state, BlockStatus::Running, None);
             }
-            let (output, expected) = if is_error {
-                ("Permission denied", "Permission denied")
+            assert_eq!(state.interaction.is_some(), needs_prompt);
+            let (output, status, error) = if is_error {
+                (
+                    "Permission denied",
+                    BlockStatus::Error,
+                    Some("Error: Permission denied"),
+                )
             } else {
-                ("Written 12 bytes", "first\nsecond\nWritten 12 bytes")
+                ("Written successfully", BlockStatus::Success, None)
             };
             state
                 .conversation
                 .project_tool_call_finished("call", output, is_error, None);
-            assert_output(&state, expected);
+            assert_output(&mut state, status, error);
         }
     }
 

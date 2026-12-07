@@ -558,9 +558,9 @@ mod tests {
         let mut conversation = ConversationView::default();
         let id = conversation.project_tool_block(
             "Write",
-            serde_json::json!({ "path": "中文.txt" }).to_string(),
+            serde_json::json!({ "path": "中文.txt", "content": "output marker" }).to_string(),
         );
-        conversation.project_tool_result(id, "output marker", false, None);
+        conversation.project_tool_result(id, "Written 13 bytes", false, None);
         let mut view = FullscreenView::default();
         let original = frame(&mut view, &conversation, 12);
         let cell = |target| {
@@ -681,7 +681,9 @@ mod tests {
                 working_dir: working_dir.clone(),
                 ..ConversationView::default()
             };
+            let output = format!("result for {path}");
             let args = match name {
+                "Write" => serde_json::json!({"path": path, "content": &output}).to_string(),
                 "Read" => serde_json::json!({"path": path, "offset": 209, "limit": 31}).to_string(),
                 "Grep" | "Glob" => {
                     // Keep the duplicate pattern text before the link label.
@@ -691,8 +693,8 @@ mod tests {
                 _ => serde_json::json!({"path": path}).to_string(),
             };
             let id = conversation.project_tool_block(name, args);
-            let output = format!("result for {path}");
-            conversation.project_tool_result(id, &output, false, None);
+            let result = if name == "Write" { "Written" } else { &output };
+            conversation.project_tool_result(id, result, false, None);
             let expected = BlockClick::OpenFile(
                 url::Url::from_file_path(working_dir.join(path))
                     .unwrap()

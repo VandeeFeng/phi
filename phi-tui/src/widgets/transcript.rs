@@ -4,7 +4,7 @@ use std::{
 };
 
 use super::diff::DiffView;
-use crate::{NotifyMessage, StyledLine, StyledSegment, TerminalImage};
+use crate::{NotifyMessage, StyledLine, StyledSegment, TerminalImage, ThemeColor};
 
 mod render;
 mod viewport;
@@ -66,10 +66,15 @@ pub struct TranscriptBlock {
     pub input: Option<String>,
     pub input_link: Option<InputLink>,
     pub body: BlockBody,
-    pub output_notice: Option<String>,
+    pub output_notice: Option<(String, ThemeColor)>,
     pub footer: Option<StyledLine>,
     pub expansion: BlockExpansion,
     pub output_preview: OutputPreview,
+    /// Caller-supplied prefix for output and disclosure summary rows.
+    pub detail_prefix: Option<String>,
+    /// Formats the hidden-row count and optional expand key. `None` omits the summary.
+    pub disclosure_summary: Option<fn(usize, Option<&str>) -> StyledSegment>,
+    pub output_gap: bool,
     pub status: BlockStatus,
     pub indent: usize,
 }
@@ -86,6 +91,9 @@ impl TranscriptBlock {
             footer: None,
             expansion: BlockExpansion::Fixed,
             output_preview: OutputPreview::Summary,
+            detail_prefix: None,
+            disclosure_summary: None,
+            output_gap: false,
             status: BlockStatus::Idle,
             indent: 0,
         }
@@ -113,6 +121,19 @@ impl TranscriptBlock {
             status: BlockStatus::Running,
             ..Self::with_body(BlockBody::Output(String::new().into()))
         }
+    }
+
+    pub fn with_detail_prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.detail_prefix = Some(prefix.into());
+        self
+    }
+
+    pub fn with_disclosure_summary(
+        mut self,
+        format: fn(usize, Option<&str>) -> StyledSegment,
+    ) -> Self {
+        self.disclosure_summary = Some(format);
+        self
     }
 
     pub fn is_collapsible(&self) -> bool {
@@ -152,10 +173,11 @@ pub enum BlockExpansion {
     Expanded,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OutputPreview {
     Summary,
     Tail,
+    Excerpt(Option<(usize, String)>),
 }
 
 #[derive(Debug, Clone)]
@@ -330,6 +352,9 @@ fn styled_block(text: &str) -> TranscriptBlock {
         footer: None,
         expansion: BlockExpansion::Fixed,
         output_preview: OutputPreview::Summary,
+        detail_prefix: None,
+        disclosure_summary: None,
+        output_gap: false,
         status: BlockStatus::Idle,
         indent: 0,
     }

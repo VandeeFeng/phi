@@ -594,7 +594,17 @@ fn source_bytes(block: &TranscriptBlock) -> usize {
             bytes.saturating_add(segment.text().len())
         }))
         .saturating_add(block.input.as_ref().map_or(0, String::len))
-        .saturating_add(block.output_notice.as_ref().map_or(0, String::len))
+        .saturating_add(
+            block
+                .output_notice
+                .as_ref()
+                .map_or(0, |(text, _)| text.len()),
+        )
+        .saturating_add(block.detail_prefix.as_ref().map_or(0, String::len))
+        .saturating_add(match &block.output_preview {
+            super::OutputPreview::Excerpt(Some((_, label))) => label.len(),
+            _ => 0,
+        })
         .saturating_add(block.footer.as_ref().map_or(0, |footer| footer.text.len()))
 }
 

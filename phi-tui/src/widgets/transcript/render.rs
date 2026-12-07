@@ -221,7 +221,7 @@ fn render_block_expansion(
         BlockBody::Log(text) => render_log(text, inner_width, row_budget),
         BlockBody::Styled(lines) => render_styled(lines, inner_width, row_budget),
         BlockBody::Text(text) if block.block.is_collapsible() => render_collapsible_text(
-            block.role,
+            block,
             text,
             expanded,
             inner_width,
@@ -241,12 +241,12 @@ fn render_block_expansion(
             row_budget,
         ),
     };
-    if let Some(notice) = &block.block.output_notice {
+    if let Some((notice, color)) = &block.block.output_notice {
         let indent = block_indent();
         let (rows, total) = wrap_tail(notice, block_body_width(inner_width) as usize, row_budget);
         rendered.omitted_rows = rendered.omitted_rows.saturating_add(total - rows.len());
         rendered.lines.extend(rows.into_iter().map(|row| {
-            StyledLine::new(row, ThemeColor::Warning)
+            StyledLine::new(row, *color)
                 .prepend_segment(indent.as_str(), ThemeColor::Default)
                 .fit(inner_width)
         }));
@@ -442,13 +442,14 @@ fn render_text(
 }
 
 fn render_collapsible_text(
-    role: BlockRole,
+    block: TranscriptBlockView<'_>,
     text: &str,
     expanded: bool,
     width: u16,
     expansion_key_hint: Option<&str>,
     row_budget: usize,
 ) -> BlockRender {
+    let role = block.role;
     if expanded {
         let mut rendered = render_text(
             block_prefix(role),
@@ -483,14 +484,14 @@ fn render_collapsible_text(
             .collect(),
         ..BlockRender::default()
     };
-    if hidden_rows > 0 {
-        let unit = if hidden_rows == 1 { "line" } else { "lines" };
-        let hint = expansion_hint(false, expansion_key_hint);
-        let footer = format!("{indent}└╴ +{hidden_rows} {unit}{hint}");
-        rendered
-            .lines
-            .push(StyledLine::new(footer, ThemeColor::Dim).fit(width));
-    }
+    rendered.lines.extend(render_disclosure_summary(
+        block.block.detail_prefix.as_deref(),
+        block.block.disclosure_summary,
+        &indent,
+        hidden_rows,
+        expansion_key_hint,
+        width,
+    ));
     retain_render_tail(rendered, row_budget)
 }
 
@@ -572,13 +573,25 @@ fn render_output(
 ) -> BlockRender {
     let mut retained = TailBuffer::new(row_budget);
     retained.extend_title(render_output_header(entry, width, expanded));
+    if entry.output_gap && (!output.is_empty() || entry.output_notice.is_some()) {
+        retained.push(block_separator(width));
+    }
     if output.is_empty() {
         return retained.finish();
     }
-    let output = output.trim_end();
-    if output.is_empty() {
+    let indent = block_indent();
+    let detail_prefix = entry.detail_prefix.as_deref().unwrap_or_default();
+    let prefix = format!("{indent}{detail_prefix}");
+    let (output, label) = match &entry.output_preview {
+        OutputPreview::Excerpt(Some((end, label))) if !expanded => {
+            (output.get(..*end).unwrap_or(output), Some(label))
+        }
+        OutputPreview::Excerpt(_) => (output, None),
+        _ => (output.trim_end(), None),
+    };
+    if output.is_empty() && label.is_none() {
         retained.extend(
-            wrap(&format!("{}done", output_prefix()), width as usize)
+            wrap(&format!("{prefix}done"), width as usize)
                 .into_iter()
                 .map(|line| StyledLine::new(line, ThemeColor::Dim).fit(width)),
         );
@@ -591,16 +604,13 @@ fn render_output(
     } else {
         Cow::Borrowed(output)
     };
-    let prefix = output_prefix();
-    let continuation = " ".repeat(display_width(&prefix));
-    let content_width = (width as usize)
-        .saturating_sub(display_width(&prefix))
-        .max(1);
-    let sections = matches!(entry.body, BlockBody::OutputSections(_));
-    let tail_preview = !sections && entry.output_preview == OutputPreview::Tail;
-    let (rows, total_rows) = if expanded {
+    let prefix_width = display_width(&prefix);
+    let continuation = " ".repeat(prefix_width);
+    let content_width = (width as usize).saturating_sub(prefix_width).max(1);
+    let retain_rows = expanded || matches!(entry.output_preview, OutputPreview::Excerpt(_));
+    let (rows, total_rows) = if retain_rows {
         wrap_tail(&output, content_width, row_budget.max(1))
-    } else if sections {
+    } else if matches!(entry.body, BlockBody::OutputSections(_)) {
         (
             Vec::new(),
             output
@@ -608,7 +618,7 @@ fn render_output(
                 .filter(|line| !line.trim().is_empty())
                 .count(),
         )
-    } else if tail_preview {
+    } else if entry.output_preview == OutputPreview::Tail {
         wrap_tail(&output, content_width, OUTPUT_COLLAPSE_ROWS)
     } else {
         let (rows, total) = wrap_head(&output, content_width, OUTPUT_COLLAPSE_ROWS - 1);
@@ -619,20 +629,17 @@ fn render_output(
         }
     };
     let omitted_rows = total_rows.saturating_sub(rows.len());
-    if !expanded && omitted_rows > 0 {
-        let unit = if omitted_rows == 1 { "line" } else { "lines" };
-        let summary = format!(
-            "{prefix}+{omitted_rows} {unit}{}",
-            expansion_hint(false, expansion_key_hint)
-        );
-        retained.extend(
-            wrap(&summary, width as usize)
-                .into_iter()
-                .map(|line| StyledLine::new(line, ThemeColor::Dim).fit(width)),
-        );
-    }
-    if expanded {
+    if retain_rows {
         retained.omit_rows(omitted_rows);
+    } else {
+        retained.extend(render_disclosure_summary(
+            entry.detail_prefix.as_deref(),
+            entry.disclosure_summary,
+            &indent,
+            omitted_rows,
+            expansion_key_hint,
+            width,
+        ));
     }
     retained.extend(rows.into_iter().enumerate().map(|(index, line)| {
         let indent = if omitted_rows == 0 && index == 0 {
@@ -644,6 +651,14 @@ fn render_output(
             .prepend_segment(indent, ThemeColor::Dim)
             .fit(width)
     }));
+    if let Some(label) = label {
+        let summary = format!("{label}{}", expansion_hint(false, expansion_key_hint));
+        retained.extend(wrap(&summary, content_width).into_iter().map(|line| {
+            StyledLine::new(line, ThemeColor::Dim)
+                .prepend_segment(continuation.as_str(), ThemeColor::Dim)
+                .fit(width)
+        }));
+    }
     retained.finish()
 }
 
@@ -932,8 +947,25 @@ fn status_color(status: BlockStatus) -> ThemeColor {
     }
 }
 
-fn output_prefix() -> String {
-    format!("{}└╴ ", block_indent())
+fn render_disclosure_summary(
+    detail_prefix: Option<&str>,
+    formatter: Option<fn(usize, Option<&str>) -> StyledSegment>,
+    indent: &str,
+    hidden_rows: usize,
+    key_hint: Option<&str>,
+    width: u16,
+) -> impl Iterator<Item = StyledLine> {
+    formatter
+        .filter(|_| hidden_rows > 0)
+        .into_iter()
+        .flat_map(move |format| {
+            let summary = format(hidden_rows, key_hint);
+            let detail_prefix = detail_prefix.unwrap_or_default();
+            let text = format!("{indent}{detail_prefix}{}", summary.text());
+            wrap(&text, width as usize).into_iter().map(move |line| {
+                StyledLine::rich_segments([summary.clone().with_text(&line)]).fit(width)
+            })
+        })
 }
 
 fn expansion_hint(expanded: bool, key_hint: Option<&str>) -> String {
@@ -976,38 +1008,64 @@ mod tests {
         }
     }
 
+    fn test_disclosure(rows: usize, key: Option<&str>) -> StyledSegment {
+        let key = key.unwrap_or("enter");
+        StyledSegment::new(
+            format!("Hidden: {rows} ({key} to open)"),
+            ThemeColor::Accent,
+        )
+        .with_bold(true)
+    }
+
     #[test]
     fn user_text_previews_five_rows() {
         let rows = ['a', 'b', 'c', 'd', 'e', 'f'].map(|ch| ch.to_string().repeat(38));
         let mut block = TranscriptBlock::collapsible_text(rows.join(" "));
-        let render = |block: &TranscriptBlock| {
+        let render = |block: &TranscriptBlock, width| {
             render_block(
                 TranscriptBlockView {
                     role: BlockRole::User,
                     ..transcript_item(1, block)
                 },
-                40,
+                width,
                 Some("ctrl+o"),
                 usize::MAX,
             )
         };
 
         assert!(block.set_expanded(false));
-        let collapsed = render(&block);
+        let collapsed = render(&block, 40);
         let expected = rows[..5]
             .iter()
             .enumerate()
             .map(|(index, row)| format!("{}{row}", if index == 0 { "> " } else { "  " }))
             .collect::<Vec<_>>();
         assert_eq!(line_texts(&collapsed.lines[..5]), expected);
-        assert_eq!(collapsed.lines.len(), 6);
+        assert_eq!(collapsed.lines.len(), 5);
+        block = block
+            .with_detail_prefix("→ ")
+            .with_disclosure_summary(test_disclosure);
         assert_eq!(
-            collapsed.lines[5].text.trim_end(),
-            "  └╴ +1 line (ctrl+o to expand)"
+            render(&block, 40).lines[5].text.trim_end(),
+            "  → Hidden: 1 (ctrl+o to open)"
         );
+        let narrow = render(&block, 20);
+        let summary = &narrow.lines[5..];
+        assert!(summary.len() > 1);
+        assert!(summary.iter().all(|line| {
+            let content = &line.segments[0];
+            content.color() == ThemeColor::Accent && content.is_bold()
+        }));
+        let text = summary
+            .iter()
+            .map(|line| line.text.trim())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(text.starts_with("→ Hidden: "));
+        assert!(text.ends_with("(ctrl+o to open)"));
 
         assert!(block.set_expanded(true));
-        let expanded = render(&block);
+        let expanded = render(&block, 40);
         assert_eq!(line_texts(&expanded.lines[..5]), expected);
         assert_eq!(expanded.lines.len(), 6);
         assert_eq!(expanded.lines[5].text.trim_end(), format!("  {}", rows[5]));
@@ -1146,7 +1204,8 @@ mod tests {
 
     #[test]
     fn long_input_shares_expansion_with_output_even_before_output_arrives() {
-        let mut entry = TranscriptBlock::output("Codemode");
+        let mut entry =
+            TranscriptBlock::output("Codemode").with_disclosure_summary(test_disclosure);
         let input = format!("[{}return value;]", "const value = '第二行';\n".repeat(12));
         entry.input = Some(input.clone());
         for width in [16, 40, 80] {
@@ -1243,7 +1302,9 @@ mod tests {
 
     #[test]
     fn collapsed_tool_output_uses_wrapped_rows() {
-        let entry = TranscriptBlock::output("Read");
+        let entry = TranscriptBlock::output("Read")
+            .with_detail_prefix("-> ")
+            .with_disclosure_summary(test_disclosure);
         let output = "界".repeat(30);
         for (width, expected) in [(22, 4), (18, 5), (16, 6)] {
             let rendered = render_output(&entry, &output, false, width, None, usize::MAX);
@@ -1253,7 +1314,7 @@ mod tests {
                 assert_eq!(rendered.lines.len(), 1 + expected);
             } else {
                 let text = line_texts(&rendered.lines).join(" ");
-                assert!(text.contains(&format!("+{expected} lines")));
+                assert!(text.contains(&format!("Hidden: {expected}")));
                 assert!(!text.contains('界'));
             }
         }
@@ -1262,7 +1323,9 @@ mod tests {
     #[test]
     fn collapsed_tail_output_keeps_last_five_wrapped_rows() {
         let output = format!("{}{}", "界".repeat(30), "終".repeat(5));
-        let mut entry = TranscriptBlock::output("Command");
+        let mut entry = TranscriptBlock::output("Command")
+            .with_detail_prefix("-> ")
+            .with_disclosure_summary(test_disclosure);
         entry.output_preview = OutputPreview::Tail;
         for (width, expected) in [(26, 4), (20, 5), (16, 7)] {
             let expanded = render_output(&entry, &output, true, width, None, usize::MAX);
@@ -1278,7 +1341,7 @@ mod tests {
                 assert!(
                     line_texts(header)
                         .join(" ")
-                        .contains(&format!("+{hidden} lines"))
+                        .contains(&format!("Hidden: {hidden}"))
                 );
                 assert_eq!(preview, &result_rows[expected - 5..]);
             }
@@ -1312,12 +1375,44 @@ mod tests {
     }
 
     #[test]
+    fn output_excerpt_keeps_expected_tail() {
+        let excerpt = "第一行\r\nsecond\r\nthird";
+        let output = format!("{excerpt}\r\nlast");
+        let mut entry = TranscriptBlock::output("Example");
+        entry.output_preview =
+            OutputPreview::Excerpt(Some((excerpt.len(), "… 1 more line".into())));
+        for gap in [false, true] {
+            entry.output_gap = gap;
+            for (expanded, last_row) in [(false, "   … 1 more line (expand)"), (true, "   last")]
+            {
+                let full = render_output(&entry, &output, expanded, 40, None, 10);
+                let rows: Vec<_> = line_texts(&full.lines[1..])
+                    .into_iter()
+                    .map(str::trim_end)
+                    .collect();
+                let expected = ["", "   第一行", "   second", "   third", last_row];
+                assert_eq!(rows, expected[usize::from(!gap)..]);
+                assert_eq!(full.omitted_rows, 0);
+                for budget in 1..full.lines.len() {
+                    let tail = render_output(&entry, &output, expanded, 40, None, budget);
+                    let omitted = full.lines.len() - budget;
+                    assert_eq!(tail.lines, full.lines[omitted..]);
+                    assert_eq!(tail.omitted_rows, omitted);
+                }
+            }
+        }
+        let empty = render_output(&entry, "", false, 40, None, 10);
+        assert_eq!(empty.lines.len(), 1);
+    }
+
+    #[test]
     fn expanded_tool_output_keeps_wrapped_json_and_unicode_indented() {
-        let entry = TranscriptBlock::output("Agent");
+        let entry = TranscriptBlock::output("Agent").with_detail_prefix("輸出 ");
         let output = format!("{{\"taskId\":\"{}\"}}\n第二行", "x".repeat(100));
         let lines = render_output(&entry, &output, true, 32, None, usize::MAX).lines;
-        assert!(lines[1].text.starts_with(&output_prefix()));
-        let continuation = " ".repeat(display_width(&output_prefix()));
+        let prefix = "   輸出 ";
+        assert!(lines[1].text.starts_with(prefix));
+        let continuation = " ".repeat(display_width(prefix));
         assert!(
             lines
                 .iter()
@@ -1328,12 +1423,10 @@ mod tests {
         let reconstructed = lines
             .iter()
             .skip(1)
-            .map(|line| {
-                line.text
-                    .trim_end()
-                    .chars()
-                    .skip(continuation.len())
-                    .collect::<String>()
+            .enumerate()
+            .map(|(index, line)| {
+                let indent = if index == 0 { prefix } else { &continuation };
+                line.text.trim_end().strip_prefix(indent).unwrap()
             })
             .collect::<Vec<_>>()
             .join("");
@@ -1367,6 +1460,9 @@ mod tests {
             footer: None,
             expansion: BlockExpansion::Collapsed,
             output_preview: OutputPreview::Summary,
+            detail_prefix: None,
+            disclosure_summary: None,
+            output_gap: false,
             status: BlockStatus::Success,
             indent: 0,
         };
@@ -1401,7 +1497,7 @@ mod tests {
                 "∴ Thinking (ctrl+o to expand)",
                 "",
                 "⏺  Read {README.md}",
-                "   └╴ result",
+                "   result",
                 "   Took 1.2s",
             ]
         );

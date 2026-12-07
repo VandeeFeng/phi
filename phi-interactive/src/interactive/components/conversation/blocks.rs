@@ -21,8 +21,38 @@ use super::{
 
 use crate::interactive::state::SubagentStatus;
 
+const BLOCK_DETAIL_PREFIX: &str = "└╴ ";
+const WRITE_PREVIEW_LINES: usize = 10;
 const TOOL_BODY_INDENT: &str = "   ";
 const BYTES_PER_KILOBYTE: f64 = 1024.0;
+
+fn disclosure_summary(hidden_rows: usize, key: Option<&str>) -> StyledSegment {
+    let unit = if hidden_rows == 1 { "line" } else { "lines" };
+    let hint = key.map_or_else(|| "(expand)".to_owned(), |key| format!("({key} to expand)"));
+    StyledSegment::new(format!("+{hidden_rows} {unit} {hint}"), ThemeColor::Dim)
+}
+
+fn with_line_disclosure(block: TranscriptBlock) -> TranscriptBlock {
+    block
+        .with_detail_prefix(BLOCK_DETAIL_PREFIX)
+        .with_disclosure_summary(disclosure_summary)
+}
+
+fn write_preview(content: Option<&str>) -> (BlockBody, OutputPreview) {
+    let text = content.unwrap_or_default().trim_end_matches(['\r', '\n']);
+    let collapsed = text
+        .match_indices('\n')
+        .nth(WRITE_PREVIEW_LINES - 1)
+        .map(|(end, _)| {
+            let count = text[end + 1..].lines().count();
+            let unit = if count == 1 { "line" } else { "lines" };
+            (end, format!("… {count} more {unit}"))
+        });
+    (
+        BlockBody::Output(text.into()),
+        OutputPreview::Excerpt(collapsed),
+    )
+}
 
 fn dim_suffix(text: Option<&str>) -> Vec<StyledSegment> {
     text.into_iter()
@@ -315,7 +345,7 @@ impl ConversationView {
         text: impl Into<BlockText>,
     ) -> BlockId {
         let block = if role == BlockRole::User {
-            TranscriptBlock::collapsible_text(text)
+            with_line_disclosure(TranscriptBlock::collapsible_text(text))
         } else {
             TranscriptBlock::text(text)
         };
@@ -351,6 +381,9 @@ impl ConversationView {
                 title_suffix: Vec::new(),
                 input: None,
                 input_link: None,
+                detail_prefix: None,
+                disclosure_summary: None,
+                output_gap: false,
                 body: BlockBody::Prompt(text.into()),
                 output_notice: None,
                 footer: None,
@@ -391,6 +424,9 @@ impl ConversationView {
                 title_suffix: Vec::new(),
                 input: None,
                 input_link: None,
+                detail_prefix: None,
+                disclosure_summary: None,
+                output_gap: false,
                 body,
                 output_notice: None,
                 footer: None,
@@ -434,6 +470,9 @@ impl ConversationView {
                 title_suffix: Vec::new(),
                 input: None,
                 input_link: None,
+                detail_prefix: None,
+                disclosure_summary: None,
+                output_gap: false,
                 body: BlockBody::Thinking(text.into()),
                 output_notice: None,
                 footer: None,
@@ -451,22 +490,10 @@ impl ConversationView {
         output: impl Into<String>,
         status: BlockStatus,
     ) -> BlockId {
-        self.push_block(
-            BlockRole::Event,
-            TranscriptBlock {
-                title: title.into(),
-                title_suffix: Vec::new(),
-                input: None,
-                input_link: None,
-                body: BlockBody::Output(BlockText::from(output.into())),
-                output_notice: None,
-                footer: None,
-                expansion: BlockExpansion::Collapsed,
-                output_preview: OutputPreview::Summary,
-                status,
-                indent: 0,
-            },
-        )
+        let mut block = with_line_disclosure(TranscriptBlock::output(title));
+        block.body = BlockBody::Output(BlockText::from(output.into()));
+        block.status = status;
+        self.push_block(BlockRole::Event, block)
     }
 
     pub(in crate::interactive) fn subagent_status_target(
@@ -650,8 +677,14 @@ impl ConversationView {
             tool_timer: is_bash.then_some(ToolTimer::Pending),
         };
         let mut block = TranscriptBlock::output(title);
-        if is_bash {
-            block.output_preview = OutputPreview::Tail;
+        if name == "Write" {
+            block.output_gap = true;
+            (block.body, block.output_preview) = write_preview(view.display.content.as_deref());
+        } else {
+            block = with_line_disclosure(block);
+            if is_bash {
+                block.output_preview = OutputPreview::Tail;
+            }
         }
         block.input = input;
         block.input_link = input_link;
@@ -735,10 +768,20 @@ impl ConversationView {
                 usize::from(self.tool_block_meta[&id].display.title_suffix.is_some());
             suffix.extend(block.block.title_suffix.iter().skip(base_segments).cloned());
         }
+        let write_content = (name == "Write"
+            && self
+                .tool_block_meta
+                .get(&id)
+                .is_some_and(|meta| meta.display.content != display.content))
+        .then(|| write_preview(display.content.as_deref()));
         if let Some(block) = self.touch_block(id) {
             block.block.set_title(title);
             block.block.set_linked_input(input, input_link);
             block.block.set_title_suffix(suffix);
+            if let Some((body, preview)) = write_content {
+                block.block.set_body(body);
+                block.block.set_output_preview(preview);
+            }
         }
         if let Some(meta) = self.tool_block_meta.get_mut(&id) {
             meta.args = args.to_owned();
@@ -812,7 +855,7 @@ impl ConversationView {
         if let Some(diff) = details.and_then(|details| details.diff.as_ref()) {
             self.set_tool_diff_view_status(block_id, tool_diff_view(diff), status);
         } else {
-            self.set_tool_output(block_id, Some(output), status, output_details);
+            self.set_tool_output(block_id, output, status, output_details);
         }
         if let Some(calls) = details.and_then(|details| details.nested_calls.as_ref()) {
             for call in &calls.calls {
@@ -986,51 +1029,55 @@ impl ConversationView {
     pub(in crate::interactive) fn set_tool_output(
         &mut self,
         id: BlockId,
-        output: Option<&str>,
+        output: &str,
         status: BlockStatus,
         details: Option<&ToolOutputDetails>,
     ) {
         let view = self.tool_block_meta.get(&id);
-        let bash_details =
-            details.filter(|_| view.is_some_and(|meta| meta.name.eq_ignore_ascii_case("bash")));
-        let notice = bash_details.and_then(bash_output_notice);
-        let content = view.and_then(|view| view.display.content.as_deref());
-        let output = match (output, status, content) {
-            (None, BlockStatus::Running, Some(content))
-                if view.is_some_and(|view| view.name == "Write") =>
-            {
-                content.to_owned()
-            }
-            (None, _, _) => return,
-            (Some(output), BlockStatus::Success, content) => {
+        let (notice, replacement) = if view.is_some_and(|view| view.name == "Write") {
+            let notice = (status == BlockStatus::Error && !output.is_empty())
+                .then(|| (format!("Error: {output}"), ThemeColor::Error));
+            (notice, None)
+        } else {
+            let bash_details =
+                details.filter(|_| view.is_some_and(|meta| meta.name.eq_ignore_ascii_case("bash")));
+            let notice = bash_details
+                .and_then(bash_output_notice)
+                .map(|text| (text, ThemeColor::Warning));
+            let output = if status == BlockStatus::Success {
                 let output = bash_details
                     .and_then(|details| details.strip_truncation_notice(output))
                     .unwrap_or(output);
-                content.map_or_else(
-                    || output.to_owned(),
-                    |content| format!("{content}\n{output}"),
-                )
-            }
-            (Some(output), _, _) => output.to_owned(),
-        };
-        let is_codemode = view.is_some_and(|view| view.name == "Codemode");
-        let expand = self.blocks_expanded.unwrap_or_else(|| {
-            if is_codemode {
-                self.block_is_expanded(id)
+                view.and_then(|view| view.display.content.as_deref())
+                    .map_or_else(
+                        || output.to_owned(),
+                        |content| format!("{content}\n{output}"),
+                    )
             } else {
-                view.is_some_and(|view| view.display.expand)
-            }
-        });
-        self.stop_bash_timer(id);
-        if let Some(block) = self.touch_block(id) {
+                output.to_owned()
+            };
+            let is_codemode = view.is_some_and(|view| view.name == "Codemode");
+            let expanded = self.blocks_expanded.unwrap_or_else(|| {
+                if is_codemode {
+                    self.block_is_expanded(id)
+                } else {
+                    view.is_some_and(|view| view.display.expand)
+                }
+            });
+            self.stop_bash_timer(id);
             let body = if is_codemode {
                 codemode_output_body(&output)
             } else {
                 BlockBody::Output(output.into())
             };
-            block.block.set_body(body);
+            (notice, Some((body, expanded)))
+        };
+        if let Some(block) = self.touch_block(id) {
+            if let Some((body, expanded)) = replacement {
+                block.block.set_body(body);
+                block.block.set_expanded(expanded);
+            }
             block.block.set_output_notice(notice);
-            block.block.set_expanded(expand);
             block.block.set_status(status);
         }
     }
@@ -1623,7 +1670,7 @@ mod tests {
         let block = &view.block(id).unwrap().block;
         assert!(matches!(&block.body, BlockBody::Output(text) if text == "tail"));
         assert_eq!(
-            block.output_notice.as_deref(),
+            block.output_notice.as_ref().map(|(text, _)| text.as_str()),
             Some("[Full output: /tmp/bash-output.log. Truncated: 1 lines shown (50.0KB limit)]")
         );
 
@@ -1738,6 +1785,33 @@ mod tests {
             " new · [-] probe · running"
         );
         assert_eq!(suffix[2].color(), ThemeColor::Warning);
+    }
+
+    #[test]
+    fn write_preview_refreshes_from_live_display() {
+        let mut view = ConversationView::default();
+        let args = r#"{"path":"file.rs","content":"old content"}"#;
+        let id = view.project_tool_call_started("call", "Write", args, None);
+        assert_eq!(
+            view.block(id).unwrap().block.output_preview,
+            OutputPreview::Excerpt(None)
+        );
+
+        let content = "新内容\r\n".repeat(10) + "last\r\n";
+        let display = ToolDisplay {
+            content: Some(content),
+            ..ToolDisplay::default()
+        };
+        view.restore_tool_header(id, "Write", args, Some(&display));
+
+        let block = &view.block(id).unwrap().block;
+        let BlockBody::Output(text) = &block.body else {
+            panic!("missing Write output");
+        };
+        assert_eq!(&**text, "新内容\r\n".repeat(10) + "last");
+        assert!(
+            matches!(&block.output_preview, OutputPreview::Excerpt(Some((_, label))) if label == "… 1 more line")
+        );
     }
 
     #[test]
@@ -1964,7 +2038,7 @@ mod tests {
         state.buffer_first_block = Some(retained);
 
         assert!(state.toggle_all_collapsible_blocks());
-        state.set_tool_output(retained, Some("result"), BlockStatus::Success, None);
+        state.set_tool_output(retained, "result", BlockStatus::Success, None);
         let future = state.project_tool_block("Read", "{}");
         assert!(!state.block_is_expanded(retired));
         assert!(state.block_is_expanded(retained));

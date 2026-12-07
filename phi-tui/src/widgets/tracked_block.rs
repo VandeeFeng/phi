@@ -80,7 +80,14 @@ impl TrackedBlock {
         self.invalidate_layout();
     }
 
-    pub fn set_output_notice(&mut self, notice: Option<String>) {
+    pub fn set_output_preview(&mut self, preview: crate::OutputPreview) {
+        if self.block.output_preview != preview {
+            self.block.output_preview = preview;
+            self.invalidate_layout();
+        }
+    }
+
+    pub fn set_output_notice(&mut self, notice: Option<(String, crate::ThemeColor)>) {
         if self.block.output_notice != notice {
             self.block.output_notice = notice;
             self.invalidate_layout();
