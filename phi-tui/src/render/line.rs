@@ -188,6 +188,26 @@ impl StyledLine {
         }
     }
 
+    /// Apply reverse video to sorted, disjoint byte ranges within a row.
+    pub(crate) fn with_highlights(
+        text: &str,
+        color: ThemeColor,
+        highlights: impl Iterator<Item = Range<usize>>,
+    ) -> Self {
+        let mut highlights = highlights.peekable();
+        if highlights.peek().is_none() {
+            return Self::new(text, color);
+        }
+        let mut segments = Vec::new();
+        push_reversed_spans(
+            &mut segments,
+            text,
+            &StyledSegment::new("", color),
+            highlights,
+        );
+        Self::rich_segments(segments)
+    }
+
     /// Link destination at a terminal display column, if any.
     pub(crate) fn link_at_column(&self, column: usize) -> Option<&str> {
         let mut start = 0;
@@ -249,18 +269,14 @@ impl StyledLine {
                 self.segments.push(segment);
                 continue;
             }
-            for (part, selected) in [
-                (&segment.text[..start], false),
-                (&segment.text[start..end], true),
-                (&segment.text[end..], false),
-            ] {
-                if !part.is_empty() {
-                    let mut piece = segment.clone();
-                    piece.text = part.to_owned();
-                    piece.reversed |= selected;
-                    self.segments.push(piece);
-                }
-            }
+            let mut style = segment;
+            let text = std::mem::take(&mut style.text);
+            push_reversed_spans(
+                &mut self.segments,
+                &text,
+                &style,
+                std::iter::once(start..end),
+            );
         }
     }
 
@@ -332,6 +348,25 @@ impl StyledLine {
     }
 }
 
+fn push_reversed_spans(
+    segments: &mut Vec<StyledSegment>,
+    text: &str,
+    style: &StyledSegment,
+    spans: impl Iterator<Item = Range<usize>>,
+) {
+    let mut offset = 0;
+    for span in spans {
+        if offset < span.start {
+            segments.push(style.clone().with_text(&text[offset..span.start]));
+        }
+        segments.push(style.clone().with_text(&text[span.clone()]).reversed());
+        offset = span.end;
+    }
+    if offset < text.len() {
+        segments.push(style.clone().with_text(&text[offset..]));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -365,6 +400,31 @@ mod tests {
         assert_eq!(line.segments[1].link_uri(), Some(uri));
         assert!(line.segments[1].is_bold());
         assert_eq!(line.link_at_column(2), Some(uri));
+    }
+
+    #[test]
+    fn selection_preserves_overlapping_diff_highlights() {
+        let mut line = StyledLine::with_highlights(
+            "a中bcde   ",
+            ThemeColor::Success,
+            [1..4, 6..7].into_iter(),
+        );
+        line.reverse_columns(2..5);
+
+        assert_eq!(line.text, "a中bcde   ");
+        assert_eq!(
+            line.segments
+                .iter()
+                .map(|segment| (segment.text(), segment.is_reversed()))
+                .collect::<Vec<_>>(),
+            [
+                ("a", false),
+                ("中", true),
+                ("bc", true),
+                ("d", true),
+                ("e   ", false)
+            ]
+        );
     }
 
     #[test]

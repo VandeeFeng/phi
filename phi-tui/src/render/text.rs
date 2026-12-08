@@ -47,8 +47,12 @@ pub(crate) fn wrap_head_slices(text: &str, width: usize, max_rows: usize) -> (Ve
 }
 
 pub(crate) fn wrap_tail(text: &str, width: usize, max_rows: usize) -> (Vec<String>, usize) {
-    let (lines, total) = wrap_bounded(text, width, max_rows, RetainedRows::Tail);
+    let (lines, total) = wrap_tail_slices(text, width, max_rows);
     (lines.into_iter().map(str::to_owned).collect(), total)
+}
+
+pub(crate) fn wrap_tail_slices(text: &str, width: usize, max_rows: usize) -> (Vec<&str>, usize) {
+    wrap_bounded(text, width, max_rows, RetainedRows::Tail)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

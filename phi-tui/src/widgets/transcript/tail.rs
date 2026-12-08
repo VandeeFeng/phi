@@ -578,16 +578,19 @@ fn source_bytes(block: &TranscriptBlock) -> usize {
         BlockBody::Notify(message) => message.message.len(),
         BlockBody::Image(image) => image.fallback.len(),
         BlockBody::Styled(lines) => styled_lines_bytes(lines),
-        BlockBody::Diff(diff) => {
-            diff.lines
-                .iter()
-                .map(|line| match line {
-                    crate::DiffLine::Change { text, .. }
-                    | crate::DiffLine::Prefixed { text, .. } => text.len(),
-                    crate::DiffLine::Omitted => 0,
-                })
-                .fold(0usize, usize::saturating_add)
-        }
+        BlockBody::Diff(diff) => diff
+            .lines
+            .iter()
+            .map(|line| match line {
+                crate::DiffLine::Change {
+                    text, highlights, ..
+                } => text
+                    .len()
+                    .saturating_add(std::mem::size_of_val(highlights.as_slice())),
+                crate::DiffLine::Prefixed { text, .. } => text.len(),
+                crate::DiffLine::Omitted => 0,
+            })
+            .fold(0usize, usize::saturating_add),
     };
     body.saturating_add(block.title.len())
         .saturating_add(block.title_suffix.iter().fold(0usize, |bytes, segment| {

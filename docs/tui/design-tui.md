@@ -195,7 +195,7 @@ Code block bodies wrap within the available display columns without changing the
 
 `Choice` renders horizontal options within the supplied width. Left/Right/Tab wrap selection; Enter emits its index, Esc/Ctrl+C cancel, and empty choices cannot select. Compose it within a prompt; business mappings remain application-owned.
 
-Pickers, menus, dialogs, autocomplete, panels, footer, notifications, diff, and file completion expose app-neutral state and typed actions. `DiffView` renders supplied semantic lines and omission rows; it does not compute file differences, patches, or editor navigation metadata. A child should be mounted independently only when it needs independent focus, visibility, capture, or overlay lifecycle.
+Pickers, menus, dialogs, autocomplete, panels, footer, notifications, diff, and file completion expose app-neutral state and typed actions. `DiffView` renders supplied diff lines, omission rows, and optional grapheme-aligned highlight ranges. It owns gutters, tab expansion, wrapping, and reverse video, not which spans changed, patch generation, or editor navigation. A child should be mounted independently only when it needs independent focus, visibility, capture, or overlay lifecycle.
 
 ## Terminal behavior tests
 

@@ -382,7 +382,7 @@ See [retention and replacement](tui/design-tui-performance.md), [block rendering
 
 ## Event projection and persistence
 
-Public scoped events route started/finished tools by call ID, not latest block. Replay reconstructs the same identity. SDK supplies semantic diffs; the application maps them to TUI primitives without recomputing them.
+Public scoped events route started/finished tools by call ID, not latest block. Replay reconstructs the same identity. SDK supplies semantic diffs; the application maps them to TUI primitives without recomputing the patch. The application annotates isolated delete/insert pairs within each hunk for inline emphasis (skipped if either line exceeds 4 KiB). Magit-inspired tokens separate case-based word chunks, ASCII digit runs, and individual punctuation and whitespace graphemes. Leading indentation is not emphasized. Both sides keep their own text; the TUI renders the supplied ranges.
 
 ### Tool display projection
 
