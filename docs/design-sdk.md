@@ -2,7 +2,7 @@
 
 `phi-sdk` is the reusable Agent runtime and public domain layer. It owns execution, Transcript semantics, provider/tool integration, permissions, sandboxing, extensions, Memory/Tape, lifecycle and SDK orchestration.
 
-It is independent of `phi-tui` and `phi-interactive`. CLI precedence, application Session storage, terminal UX, RPC messages and application attachment policy stay outside SDK. [Global architecture](design.md) defines workspace ownership; [Agent runtime](agent/design-agent-runtime.md) and [parallel Agent design](agent/design-parallel-agent.md) define application runtime and delegation boundaries.
+It is independent of `phi-tui` and `phi-interactive`. The [application boundary](#application-and-protocol-boundary) and [global architecture](design.md) define what stays outside the SDK.
 
 ## Public API contract
 
@@ -20,7 +20,7 @@ Official application use is evidence of a required capability, not permission to
 
 A facade must narrow authority or stabilize semantics: translate intent, validate candidates, preserve ownership/ordering, return domain facts, or hide synchronization/framework details. A forwarding alias or duplicate DTO with identical semantics is not a useful abstraction.
 
-Define contracts once in their owning layer and curate them with explicit re-exports. Do not expose internals merely to avoid a wrapper, and do not add package/module abstractions without concrete installation, identity, dependency or validation needs.
+Define contracts once at their owner; do not expose internals to avoid a wrapper or add package/module abstractions without installation, identity, dependency or validation needs.
 
 ### Public and private boundaries
 
@@ -33,9 +33,9 @@ Define contracts once in their owning layer and curate them with explicit re-exp
 | Transcript and context | Durable schema, branch/query operations, submitted content | Provider history conversion, compaction execution, prompt assembly |
 | Extensions, MCP, Memory | Domain capabilities, immutable declarations/snapshots, typed outcomes | Lua state, connection leases, graph/store/gate internals |
 
-Contracts live beside their owning mechanisms: `factory.rs` owns construction/services, `harness/instance/` owns execution and observation, `harness/manager/` owns orchestration, `core/` owns foundational semantics, and `tools/` owns tool declarations and governance. `harness/agentic_loop/` owns the complete single-execution loop, including iteration, canonical reduction and completion gates. Public facades curate these definitions without duplicate DTOs or forwarding services.
+`factory.rs` owns construction/services, `harness/instance/` execution and observation, `harness/manager/` orchestration, `core/` foundational semantics, and `tools/` declarations and governance. The single-execution loop (iteration, reduction and completion gates) lives in `harness/agentic_loop/`.
 
-`agent`, `instance`, `manager`, `core` and provider implementation modules are not compatibility paths. Facades use explicit exports, not wholesale subtree exports. Each domain contract has one canonical public facade path; crate-root exports stay limited to primary factory/convenience APIs and do not duplicate every domain export. Runtime services accept application intent; they are not an escape hatch to mutable execution collaborators. Exact names and signatures belong to [SDK exports](../phi-sdk/src/lib.rs) and their owning modules, not a parallel inventory here.
+[SDK exports](../phi-sdk/src/lib.rs) curate one canonical facade path per contract via explicit re-exports, not wholesale subtrees. Crate-root exports cover primary factory/convenience APIs only; `agent`, `instance`, `manager`, `core` and provider implementation modules are not compatibility paths. Runtime services accept intent without exposing mutable execution collaborators.
 
 Claude Agent SDK informs boundary shape, not a feature checklist or a reason to copy its settings, subprocess or Session infrastructure.
 
@@ -53,8 +53,7 @@ Phi semantic API and execution policy
 
 | Rig capability | Phi boundary |
 | --- | --- |
-| Model clients, requests/responses, streaming | Private provider integration; project Phi's own content/events |
-| Provider wires and dialects | Rig encodes requests and decodes responses/streams; Phi supplies request projection and transient protocol items |
+| Clients, wires, dialects and streams | Phi projects requests and transient protocol items through private adapters that can reference Rig dialect constants and Codex caller identity. Rig encodes, decodes and assembles streams; Phi projects its own content/events. |
 | Dynamic tools and canonical tool result values | Phi's `PortableDynamicTool` narrows authoring to context-free callbacks; reuse Rig result values |
 | Contextual tool execution and schema adapters | Phi-owned private ToolSet dispatch under registry/governance |
 | AgentRun/AgentRunner/hooks/memory ownership | Not Phi's decision core, lifecycle stack or Session authority |
@@ -62,9 +61,7 @@ Phi semantic API and execution policy
 
 Rig types become public only when they are the intended safe authoring contract. Dependency availability alone justifies no Phi abstraction. Version declarations and concrete adapters belong to [Cargo.toml](../phi-sdk/Cargo.toml), [provider implementation](../phi-sdk/src/provider/mod.rs) and [tool subsystem](../phi-sdk/src/tools/mod.rs).
 
-Native provider models are erased to Rig's `DynModel<Completion>` at construction. Model/runtime dispatch distinguishes native execution from Codex's request-authorized execution, not each provider. `GenerationModel` remains the private boundary shared by both. Phi retains provider/API/model identity, catalog selection, pricing and output ceilings. Rig model facts own reasoning controls and compatibility rules, not Phi history or configuration recovery. Request preparation is model-independent and performs no authorization or provider IO.
-
-Provider integration uses Rig's wires through provider clients and directly references dialect constants and Codex caller identity where needed. Phi reconstructs supported native protocol items from its own replay facts; Rig performs final wire encoding and stream assembly. This is not a separate Phi wire stack or adoption of Rig history ownership.
+Private `GenerationModel` dispatches between native models erased to Rig's `DynModel<Completion>` and request-authorized Codex execution, not per provider. Phi owns provider/API/model identity, catalog selection, pricing and output ceilings; Rig model facts own reasoning controls and compatibility, not history or configuration recovery. Model-independent request preparation performs no authorization or provider I/O.
 
 `CompletionStream` has one drain owner. Agent execution consumes `StreamEvent` deltas and calls `finish()` for final response/error evidence; provisional deltas alone do not establish a completed reply. A terminal response carrying `error` or `aborted` is not success: Messages returns incomplete error evidence, Agent execution rejects completion, and compaction rejects the summary. Provider error classification retains status/body/header evidence, recognizes truncated/stalled streams and transient network, capacity, and throttling failures reported in stream error events, and supplies retry-delay facts; Phi's callers own retry policy.
 
@@ -74,17 +71,13 @@ See [Harness loop ownership](design-harnes.md#agent-loop-ownership-rule).
 
 ### Tool value preservation
 
-Keep typed tool output, failure and result metadata through governance/finalization. At the history boundary, project one consistent model-visible text result into provider history, Transcript and public events. Do not reduce everything to String early and reconstruct status later.
-
-The persisted ToolResult content is not accompanied by a competing model payload. Phi-specific semantic diffs remain typed metadata. Tool-call correlation identity is Phi-owned and distinct from optional provider call/item IDs; conversion must not fabricate IDs.
+Keep output, failure and metadata typed through governance and finalization. At reduction, project one model-visible text result to Transcript, provider history and public events; never stringify early and reconstruct status or persist a competing model payload. File tools compute one typed semantic diff for previews, event details and patch data, not a second application diff or terminal-string parsing. [Provider history projection](#provider-history-projection) governs tool-call identity.
 
 ## Error contracts
 
-Errors identify their owning operation and recovery context: factory, instance build/control, turn submission, query/stream observation and delegation remain distinct. Internal dynamic errors may retain their original source chain under a stable outer variant, but diagnostic text is never the control-flow contract.
+Factory, Instance build/control, submission, query/stream and delegation errors preserve operation and recovery context. Rust results can retain source chains under stable variants; events expose coarse kinds, available provider status and diagnostic text, never backend types. Provider integration classifies failures and context overflow without consuming source errors. Agent and Messages own mapping and recovery; applications decide presentation. The SDK does not turn every failure into a notification or terminal write, and diagnostic text is not control flow.
 
-`SubmissionDisposition` reports Started, Queued or Handled admission results, not eventual execution outcomes. Query conveniences can report typed NotStarted when no streamable turn exists. Tool failures stay tool results; terminal execution failures use serializable `PhiFailure` facts.
-
-Failure kinds are conservative and coarse, with available provider status preserved without exposing backend types. Provider integration classifies backend errors and context-overflow evidence without consuming the original error; Agent loop and Messages retain their own error mapping and recovery policies. Rust results retain source chains; events carry stable kind/status plus diagnostic text; applications decide presentation. SDK does not turn every internal failure into a notification or terminal write.
+`SubmissionDisposition` (Started, Queued, Handled) describes admission, not execution. Query can report typed NotStarted if no streamable turn exists. Tool failures remain results; terminal execution failures use serializable `PhiFailure`.
 
 Agent and Messages share provider diagnostics. For structured errors, prefer the provider message, then fall back to a diagnostic with the error code or HTTP status when available. For terminal responses carrying `error` or `aborted`, use nonblank `error` text or a fixed failure or abort message. Transport diagnostics append the deepest available cause from a bounded chain, preserving error codes present in its text without inferring them from the error kind. Premature stream termination has distinct diagnostics for OpenAI Responses and Codex, based on the selected API rather than the provider name. Diagnostics omit raw response bodies and request headers, redact endpoint URLs and recognized sensitive values, and limit provider detail length. Explicit plan exhaustion reported as HTTP 429 is terminal even in plain text; `usage_limit_reached` alone does not distinguish a resettable limit from an exhausted plan.
 
@@ -106,7 +99,9 @@ See [Harness design](design-harnes.md) for factory/Instance boundaries, loop exe
 
 `Phi` is reusable construction intent, not a live Agent. `PhiRuntimeServices` supplies policy, initial grant seeds and shared infrastructure such as catalogs or MCP connections. Its grant methods affect future candidates only; confirmed runtime grants never flow back into these seeds. `isolated_session()` clears initial grants while retaining policy/infrastructure; it is not required to prevent permission-routing collisions.
 
-`PhiBuilder::model(ModelDescriptor)` supplies the factory model, including provider identity. `AgentInstanceBuilder::model(ModelDescriptor)` can override it for one candidate under the same canonical provider. Agent preparation validates the descriptor against the provider backend and does not require its ID to be registered in a catalog. An injected catalog supplies model lookup for capabilities such as named specialization, discovery and [Messages](design-messages-api.md); it does not replace the explicit Agent descriptor.
+Ordinary `PhiBuilder::build()` requires an explicit `ModelDescriptor`, including provider identity. `AgentInstanceBuilder::model(...)` can override it for one candidate under the same canonical provider. Preparation validates against the provider backend, not catalog membership; injected catalogs supply lookup for named specialization, discovery and [Messages](design-messages-api.md).
+
+Explicit `build_model_unselected()` retains model-independent resources and lifecycle without a placeholder provider runtime. Model-bound submissions fail before queue or Transcript mutation.
 
 `AgentInstanceBuilder::definition(...)` applies an Agent definition to one candidate’s base prompt, tool availability and turn limit. It does not register the definition or select its model. Use `PhiBuilder::agent(...)` to register a definition for delegation without changing ordinary execution.
 
@@ -118,7 +113,7 @@ Transcript owns the canonical entry tree, selected leaf and cumulative usage. Or
 
 Assistant content has one canonical Phi representation. `AssistantExecution` records response/request IDs, reported model, configured/provider thinking levels, observed usage and output-estimation facts. Requested model attribution remains separate from the provider-reported model; response IDs remain separate from content item IDs. Block replay metadata retains supported item IDs, phases, signatures and reasoning payloads, not complete Rig messages, Origin or content/context fingerprints.
 
-Ordinary branch selection moves the in-memory leaf without appending an entry or configuration change. Continuation appends under that leaf, preserving other branches and recording actual assistant provider/model, source API when known, and an optional `switch` snapshot reference, including recorded partial/error/aborted responses. The reducer captures the accepted Switch name, thinking level, mode and effective mode prompt, together with the response’s provider/model. Identical snapshots reuse a Session-wide ID. The SDK does not resolve application Switch definitions; records without `switch` remain valid. Navigation itself adds neither configuration events nor snapshots. Application persistence owns disk recovery: Phi reopens at the last appended entry, not the transient navigation cursor, including after checkpoint/finalization. Extension `session_tree` notifications are not automatic history entries. See [navigation and recovery](agent/design-agent-runtime.md#navigation-and-recovery).
+Branch selection moves only the in-memory leaf: no entry, configuration event or snapshot. Continuation appends there, preserving other branches. Recorded responses, including partial/error/aborted replies, carry actual provider/model, known source API and optional `switch`. The reducer captures accepted Switch name, thinking, mode and effective mode prompt with response provider/model; identical snapshots reuse a Session-wide ID. SDK does not resolve application Switch definitions; entries without `switch` remain valid. Application persistence reopens at the last appended entry even after checkpoint/finalization, not the navigation cursor. `session_tree` notifications do not automatically append history. See [navigation and recovery](agent/design-agent-runtime.md#navigation-and-recovery).
 
 `effective_context()` validates selected-branch ancestry and applies Compaction/Reset markers through `TranscriptEntry.head`. Compaction retains the suffix beginning at its head and supplies a summary; Reset heads itself, excludes prior model context and supplies optional user-role handoff text. Requests, compaction and token estimates share this projection and canonical entry references. Invalid ancestry or boundaries return errors; context estimates remain separate from cumulative usage.
 
@@ -137,7 +132,7 @@ Preallocate entry ID -> execute -> finalize durable effect against that ID
   -> emit result -> reducer commits result using the same ID
 ```
 
-Finalization failure is the same tool error observed by the model, history and adapters. File tools compute one semantic diff; previews, event details and patch data derive from it rather than terminal-formatted strings or another application diff.
+Finalization failure becomes the same tool error seen by the model, history and adapters; see [tool value preservation](#tool-value-preservation).
 
 Branch traversal and representation mechanics belong to [Transcript](../phi-sdk/src/transcript/mod.rs), [history conversion](../phi-sdk/src/context.rs) and [Agentic Loop pipeline](../phi-sdk/src/harness/agentic_loop/pipeline.rs).
 
@@ -145,17 +140,15 @@ Branch traversal and representation mechanics belong to [Transcript](../phi-sdk/
 
 See [tool semantics and boundaries](design-tools.md) for the registration, availability, exposure and authorization layers and their internal/external terminology.
 
-One resolved ToolRegistry is the source for provider declarations, dynamic prompt sections, availability, scheduling metadata, authority, dispatch and durable-finalization entry. Its Phi-owned private ToolSet in `tools/catalog.rs` stores Rig dynamic tools and supplies execution/schema; there is no independent definition list. `tools/` owns this subsystem: `declaration.rs` defines Rust declarations and registration conversion, `policy.rs` owns settings parsing and availability, `catalog.rs` keeps registration through resolved projections/dispatch together, and `display.rs` owns structured display adapters. `tools/mod.rs` curates the existing public facade; implementation modules remain private. Built-in tool implementations stay in `agent/tools/`. Loop consumes the registry and owns scheduling/lifecycle; memory owns durable effect implementations.
+One resolved ToolRegistry supplies availability, provider declarations, dynamic guidance, scheduling metadata, authority, dispatch and the finalization entry point. Its private Rig-backed ToolSet supplies execution/schema, not a separate definition list. `tools/declaration.rs` owns Rust declarations and registration conversion; `policy.rs` settings grammar and availability; `catalog.rs` registration, projections and dispatch; `display.rs` structured adapters. `tools/mod.rs` curates public exports. Built-ins live in `agent/tools/`; the loop owns scheduling/lifecycle, Memory owns its durable effects.
 
 `ToolRule`/`ToolRules` are shared setting values, not executable declarations. The curated `tools` facade exposes their grammar from `tools/policy.rs`; parsing loads no resources and grants no permission. `into_names()` discards patterns for whole-tool selection/removal; `into_allowances()` retains pre-approval patterns. Resource loaders own schemas and source diagnostics, ToolRegistry owns availability, and PermissionRuntime owns invocation decisions. [Frontmatter field contracts](design-interactive.md#prompt-and-agent-tool-settings) use this grammar.
 
 Scalar-boundary validation preserves source locations. Immutable `McpToolContracts::validate_tool_rule` rejects candidate MCP tool names, including unprefixed aliases, without exposing schemas or registries. Application Prompt loading, captured Agent headers and Rust Agent settings use the same contracts; `ContextFiles` excludes invalid file definitions without rereading source files and rejects invalid Rust declarations during candidate preparation. SDK Instance preparation validates and builds from frozen MCP declarations. Resnapshotting retains those declarations; live catalog observation still detects replacement needs.
 
-Registration establishes the runtime's tool catalog; availability projects the tools usable in the current execution scope. A registered tool may remain in the catalog while unavailable. Unavailable tools are excluded from discovery, provider definitions, dynamic guidance and final dispatch—not merely hidden from the model. Invocation permission is a separate decision: registration or availability grants no approval, and permission denial does not itself remove a tool from model exposure.
+Registration establishes the catalog; [availability](design-tools.md#2-availability-the-execution-scope) filters discovery, declarations, guidance and dispatch without unregistering tools. Global disable, runtime selection/exclusion and mode restrictions cross owners; Agent selection/exclusion governs Phi tools, delegated tools also require owner availability, and outer-turn removals last until scope retirement. Registration and availability grant no invocation permission; denial does not itself change exposure.
 
-Global disable, runtime selection/exclusion and mode restrictions apply across tool owners. Agent selection/exclusion applies to Phi-governed tools. Delegated tools require owner availability. Outer-turn removals apply until the scope retires. Discovery, model exposure and dispatch use the resulting availability. See [availability rules](design-tools.md#2-availability-the-execution-scope).
-
-MCP tool contracts capture `exposure`/`toolExposure` as `ToolExposure::{Direct, Deferred, Hidden}`. Deferred contracts support indirect discovery and invocation; ToolSearch can load them for direct declarations on the selected history branch. Hidden withdraws all Agent access. See [tool exposure](design-tools.md#unified-mcp-policy).
+MCP shares `ToolExposure::{Direct, Deferred, Hidden}` with the registry; see [MCP](#mcp) for discovery and loading.
 
 Rust declarations use context-free portable tool contracts, with optional guidance/scheduling metadata. SDK wraps invocation in governance; authoring does not expose registry, permission runtime, finalizers or mutable Agent context. In-process Rust implementations must be trusted by the embedding application: invocation permission does not sandbox arbitrary Rust code.
 
@@ -166,9 +159,16 @@ Phi-owned tools use Phi policy/security. Delegated extension tools retain scoped
 ### Tool-call lifecycle
 
 ```text
-Provider tool call -> canonicalize name -> concurrent PreToolUse handlers -> merge outcomes
-  -> authorize final input -> execute -> durable finalization
-  -> typed PostToolUse / PostToolUseFailure -> history reduction
+Provider tool call -> validate arguments
+  ├─ invalid arguments ──────────────────────────> immediate error result
+  └─ concurrent PreToolUse -> ordered merge
+       ├─ hook denial ──────────────────────────> immediate error result
+       └─ proceed -> resolve tool and govern dispatch of final input
+            ├─ success -> finalize outer result if applicable
+            │    ├─ success ────────────────────> PostToolUse
+            │    └─ finalization failure ───────> PostToolUseFailure
+            └─ dispatch failure ────────────────> PostToolUseFailure
+  All outer results -> history reduction
 ```
 
 Each handler receives the same boundary input. Outcomes merge in registration order after handlers complete; denial blocks the tool invocation, not the other handlers. Allow/defer still passes normal authorization and sandbox enforcement. Lua converts dynamic values at its boundary, not inside the public Rust hook contract.
@@ -219,7 +219,15 @@ Managed Bash emits `PhiEvent::ToolExecutionTiming` after successful process spaw
 
 `LiveToolSnapshot.started_at` restores a live display clock. Timing events are transient and are not replayed from the Transcript. The handoff duration is not a full process lifetime.
 
-## HTTP status retries
+## Provider protocols and reasoning
+
+### Client construction
+
+Provider identity, adapter and wire protocol are distinct. Custom providers explicitly select a supported protocol through typed configuration, not injected Rig clients/runtimes. Agent preparation, standalone Messages and model discovery share `build_client` with independent HTTP retry budgets; discovery passes zero. Client construction resolves credentials without exposing values in catalog diagnostics or Session metadata. Missing static keys do not by themselves fail construction: Ollama accepts an optional key, and OpenAI-compatible endpoints determine whether a key is required.
+
+Catalog updates validate complete source candidates, atomically persist before publishing immutable snapshots, and keep last valid partitions on failure. [Models](../phi-sdk/src/models/) and [provider integration](../phi-sdk/src/provider/mod.rs) own source filters, schema versions, freshness and wire fields.
+
+### HTTP status retries
 
 Agent and standalone Messages share the SDK transport retry loop for streaming OpenAI Responses and Chat Completions, Anthropic Messages, and Codex SSE. Retries default to zero. Agent configuration uses `RuntimeConfig.max_provider_http_retries`; standalone Messages uses `MessagesOptions::with_max_http_retries`. Neither changes the [Agent recovery budget](design-harnes.md#provider-recovery).
 
@@ -227,13 +235,9 @@ Only an unsuccessful HTTP status can admit a replay. Codex SSE admits 429, 500, 
 
 Prefer a valid `retry-after-ms`, then `retry-after` (seconds or date). A provider wait over 60 seconds returns the original error without replay. Without a valid hint, wait 1 second and double per retry, capped at 60 seconds. These waits belong to transport; they do not emit Agent backoff events or create assistant/Transcript entries.
 
-## Provider protocols and reasoning
+### Codex Responses transport
 
-Provider identity, implementation adapter and wire protocol are distinct. Custom providers declare a supported protocol explicitly; typed configuration is the extension point, not arbitrary injected Rig clients/runtimes. Agent preparation, standalone Messages, and model discovery use the same `build_client` path with caller-owned HTTP retry budgets. Messages does not inherit the Agent budget; discovery passes zero. Credential resolution stays in typed client construction and never exposes credential values in catalog diagnostics or Session metadata. Adapters construct requests using the resolved credentials. A missing static key is not a client-build error by itself: Ollama accepts an optional key, and an OpenAI-compatible endpoint can accept requests without a key. The endpoint determines whether credentials are required.
-
-Codex subscription authentication has a Phi-owned 30×24-hour lease, independent of Rig token expiry. Each streaming/non-streaming model request (including compaction and specialized Agents) checks persisted authorization before Rig credential maintenance and checks again before publishing refreshed credentials. Rig retains token refresh and account resolution, with device-flow fallback disabled for ordinary requests. Explicit trusted local login uses an empty candidate to require fresh authentication; only successful publication establishes a new lease.
-
-**Codex Responses transport.** The authorized model owns a WebSocket cache and sticky SSE fallback; neither enters Transcript. Reuse requires the same endpoint and handshake headers, with a five-minute idle expiry and a 45-minute maximum age for reuse. Concurrent requests use temporary sockets when the cached socket is busy. Before sending on a cached socket, a nonblocking check replaces connections already known to be closed or unusable. A replacement starts with full context and does not itself activate SSE fallback.
+The authorized model owns a WebSocket cache and sticky SSE fallback; neither enters Transcript. Reuse requires the same endpoint and handshake headers, with a five-minute idle expiry and a 45-minute maximum age for reuse. Concurrent requests use temporary sockets when the cached socket is busy. Before sending on a cached socket, a nonblocking check replaces connections already known to be closed or unusable. A replacement starts with full context and does not itself activate SSE fallback.
 
 Phi adapts pi v1.7.0's [socket reuse and busy-cache handling](https://github.com/earendil-works/pi/blob/v1.7.0/packages/ai/src/api/openai-codex-responses.ts#L1173-L1268), [exact-prefix delta requests](https://github.com/earendil-works/pi/blob/v1.7.0/packages/ai/src/api/openai-codex-responses.ts#L1445-L1497), and [separate reconnect allowances, sticky fallback, and SSE compression](https://github.com/earendil-works/pi/blob/v1.7.0/packages/ai/src/api/openai-codex-responses.ts#L313-L403). Phi keeps cache ownership on the authorized model and restricts missing-continuation replay to before substantive output.
 
@@ -245,11 +249,17 @@ The handshake deadline is 15 seconds; writing `response.create` is bounded to 30
 
 Rig owns request encoding and response decoding. The Codex adapter maps `response.done` to `response.completed` on both transports and sends the full request on SSE, compressed with zstd when smaller. [Messages response budgeting](design-messages-api.md#resource-limits) applies only to explicitly bounded standalone Messages calls.
 
+### Codex authorization
+
+Phi owns a 30×24-hour subscription lease independent of Rig token expiry. Every streaming and non-streaming request (including compaction and specialized Agents) checks persisted authorization before Rig credential maintenance and again before publishing refreshed credentials. Rig owns refresh and account resolution; ordinary requests disable device-flow fallback. Explicit trusted local login starts with an empty candidate to force fresh authentication; only successful publication starts a new lease.
+
 Each provider auth file atomically stores a versioned lease and credentials together. Lease start/deadline survive refresh, runtime reconstruction, reload and reconnect; persisted last-check time rejects clock rollback until the clock recovers or a new local login succeeds. Missing, malformed, legacy or expired authorization fails closed, without migration to a new lease. Already issued requests may finish after expiry.
 
 [OAuth locking](../phi-sdk/src/provider/auth.rs) follows pi's `proper-lockfile` pattern: atomic `mkdir` acquires an empty provider-scoped `.json.lock/` directory, and its owner refreshes the directory mtime every 15 seconds. On acquisition, a directory whose mtime is more than 30 seconds old is rechecked before removal, so orphan locks can be recovered without manual cleanup. The acquisition wait is cancellable and independently bounded to 30 seconds. The heartbeat checks the recorded mtime and, on Unix, directory identity before updating the held directory. A missing or changed lock compromises ownership; transient heartbeat I/O failures retry every second up to the stale threshold.
 
 Both credential writes and lock release check that the lock is still owned and fresh. Rig writes only a private candidate; failure or cancellation discards it, and atomic rename commits complete credentials plus lease. A directory-sync failure after that commit is a durability warning, not a failed-login rollback. Ownership checks and subsequent filesystem operations are separate calls; this protocol does not guarantee protection against filesystem races or assume a trusted wall clock.
+
+### Model capabilities and accounting
 
 Input capability, usage/cost identity and output limit derive from the accepted model descriptor. See [construction and prepared resources](#construction-and-prepared-resources) for Agent model validation. Reasoning choices and named budgets come from Rig's model facts; unknown models use portable typed levels subject to wire validation. Explicit thinking selection overrides configured OpenAI effort. Subagent model selection repeats validation, not inherited backend guesses.
 
@@ -263,17 +273,13 @@ Reasoning requests use Rig `GenerationOptions::reasoning` and typed OpenAI Respo
 
 Requests use the canonical Transcript's selected branch after `effective_context()` applies Compaction/Reset boundaries. `convert_history_for_target()` projects it for the accepted provider/API/model, including compaction retries. `ProviderHistoryPolicy` handles provider-specific images afterward. Target-free `convert_history()` remains a generic view, not the request path.
 
-Assistant entries record source provider/model, API when known, and optional response/request IDs in `AssistantExecution`. Provider content item IDs remain in block replay metadata. Direct SDK assistant writes require an API argument; missing historical API remains unknown, never evidence of a match. Display/event IDs are separate and never substitute for absent provider IDs. Phi tool-call correlation IDs are separate from provider call/item IDs.
-
-At conversion, Phi translates accepted source provider/API/model facts to the actual Rig adapter's wire identity, including compatible-provider dialects. Rig Origin exists only in the request/response adaptation layer; Phi neither persists it nor recreates Rig content/context fingerprints.
+Direct SDK assistant writes require an API argument; missing historical API never counts as a match. Phi maps canonical replay facts to the actual Rig wire identity, including compatible-provider dialects. Rig Origin stays in request/response adaptation; Phi does not recreate Rig fingerprints. Display/event IDs never substitute for missing provider IDs, and Phi tool-call correlation IDs are distinct from provider call/item IDs.
 
 Complete responses with an exact provider/API/model match retain protocol identity and reasoning metadata. Mismatched and `error`/`aborted`/`unknown` responses retain visible content, render nonempty reasoning as text, and drop protocol identity and opaque reasoning data. Partial responses are not discarded. Rig may assign request-local IDs to rebuilt Responses assistant text; these are not persisted provider identity. Phi neither fabricates `msg_` IDs nor infers origin from prefixes.
 
 Request projection correlates tool results with their calls, including recurring IDs. Calls without native provider identity use target-specific ID rules owned by provider conversion; changed IDs use deterministic hash suffixes and request-local collision checks. Calls and results share the mapping. Native replay identities remain unchanged; optional wire IDs omitted by Rig are not fabricated.
 
 Unanswered calls receive request-only `No result provided` results before the next assistant/user message or request end. Intervening system messages follow the completed exchange; orphan or duplicate results are omitted from requests, including after context edits remove calls. These repairs neither mutate Transcript nor execute tools. Gateway history remains a display projection, not replay authority. See [history projection](../phi-sdk/src/context.rs), [provider conversion](../phi-sdk/src/provider/generation.rs), [streaming](../phi-sdk/src/harness/agentic_loop/runner.rs) and [reduction](../phi-sdk/src/core/reducer.rs).
-
-Catalog updates validate complete source candidates, atomically persist before publishing immutable snapshots, and preserve last valid partitions on failure. Bootstrap/source filters, schema versions, freshness limits and provider request fields belong to [models](../phi-sdk/src/models/), [provider integration](../phi-sdk/src/provider/mod.rs) and [history conversion](../phi-sdk/src/context.rs), not duplicated here.
 
 ## Lifecycle model
 
@@ -285,19 +291,14 @@ See [Hook design](design-hook.md) for architecture, handler contracts, `once` li
 
 ## Extensions
 
-MCP and Lua are always compiled. Runtime configuration controls MCP activation and extension loading.
+MCP and Lua are always compiled; runtime configuration controls activation/loading. `RuntimeConfig.extensions` holds typed `ExtensionConfig` (`disabled`, `memory: Option<MemoryConfig>`, `codemode: CodemodeConfig`); each extension owns its fields and defaults.
 
-`RuntimeConfig.extensions` holds the typed `extension::ExtensionConfig`: `disabled`, `memory: Option<MemoryConfig>` and `codemode: CodemodeConfig`. Each extension owns its configuration fields and defaults.
-
-`ExtensionConfig::is_enabled(BuiltinExtension)` resolves effective enablement without mutation: an entry in `disabled` always wins; otherwise Memory uses its configured flag (defaulting to enabled when absent), Codemode uses its flag (defaulting to disabled), and MCP is enabled. Enablement is not resource availability: MCP still requires a bound manager, and absent Memory configuration does not implicitly provide configured tools or Skills.
-
-`ExtensionConfig::resolve()` idempotently applies exclusions to typed settings before resource preparation. It disables Codemode and materializes a disabled Memory configuration when necessary, preserving other options. Application preparation and the SDK builder resolve after their overrides, so an override cannot bypass exclusion. MCP exclusion removes service bindings through the same enablement query. The application owns user configuration format, scoped merging and feature-block parsing; see [settings ownership](design-interactive.md#settings-ownership).
+- `is_enabled` is nonmutating: `disabled` wins; otherwise Memory uses its flag (enabled when absent), Codemode its flag (disabled by default), and MCP is enabled. Enablement alone supplies neither a bound MCP manager nor configured Memory tools or Skills.
+- `resolve` applies exclusions idempotently after application/SDK overrides and before resource preparation. It disables Codemode and materializes disabled Memory config as needed without discarding other options. MCP service binding uses the same enablement query. [Application settings](design-interactive.md#settings-ownership) own format, scoped merging and feature-block parsing.
 
 Each candidate creates an independent Lua VM from captured source content and canonical source paths, without rereading files or inheriting another VM's mutable state. Registrations and keybinding identities derive from that candidate VM. One prepared extension generation supplies tools, hooks, commands, keybindings and display handlers. Ordinary extension processes share the permission runtime of built-ins, Tape, MCP, Task and teammate operations; Hook activation and process authority follow the [host policy contract](design-hook.md#workspace-trust-and-process-authority). Application runtime retains the candidate's matching resource for application-boundary operations. Serializing declarations does not expose the VM or executable registry to clients.
 
 Builtin extensions aggregate delegated-tool restrictions through an internal extension policy entry point; execution hosts do not call Memory policy directly. Restrictions remain independent of capability activation. `extension::builtin_skills` returns bundled Skill names and availability from captured runtime configuration, including disabled declarations so applications can retire owned links. Each extension owns its Skill eligibility; applications own discovery, loading, priority, link reconciliation and diagnostics. Undeclared bundled Skills retain default availability, and user-owned resources remain untouched.
-
-Memory's private `runtime.rs` owns its service, Tape state, original-input eligibility and keyword evidence. Hosts retain opaque `MemorySession`, `MemorySubmission` and `MemoryDispatch` handles: prepare before input transformation, confirm accounting only after successful admission, activate queued evidence at actual dispatch and notify Memory when the turn ends or aborts. Agent options and Instance execution carry handles, not Memory services, Tape state or keyword DTOs. This is a Memory-local lifecycle contract for Tape keyword authorization, not a general extension session framework. Keyword admission accounting does not control automatic context injection; that uses the Hook handler's ordinary `once` state.
 
 Rust consumers compose focused builder methods. Applications inspect immutable adapter declarations and use explicit semantic boundary operations, not a generic lifecycle bus. Failed load/reload preserves active generation and bindings.
 
@@ -313,7 +314,7 @@ Only command contexts supply `getEntries()`. It reads live history on demand, an
 
 ## MCP
 
-MCP is an optional extension capability under the same registry. There is no `MCP` model tool. The Phi-governed ToolSearch loads deferred tools for direct calls; Codemode independently discovers and calls them. MCP activation, discovery-tool availability, exposure and invocation permission are independent. Removing ToolSearch does not stop connections or withdraw loaded declarations. Delegated capability availability fails closed when matching metadata/settings remove authority.
+MCP is an optional registry capability, not an `MCP` model tool. Contracts capture [`exposure`/`toolExposure`](design-tools.md#unified-mcp-policy): Hidden withdraws all Agent access; ToolSearch loads Deferred tools for direct declarations on the selected history branch. Its optional namespace scopes discovery before connecting to servers. Codemode discovers and calls deferred tools independently. Activation, discovery-tool availability, exposure and invocation permission are separate: removing ToolSearch neither stops connections nor withdraws loaded declarations. Delegated capability availability fails closed when matching metadata/settings remove authority.
 
 Connection pooling and reusable metadata stay private behind McpClientManager. Instance-specific permission grants, elicitation and replies cannot cross Session routing. Accepting elicitation answers server-requested input; it grants no invocation permission. Direct and Codemode calls share semantic MCP authorization and remain subject to dedicated capability/transport checks that Yolo cannot bypass. Transient metadata is valid only for its active connection generation. Cancellation closes pending elicitation so the broker can prune requests without a fabricated answer.
 
@@ -351,7 +352,11 @@ Anchor metadata owns workspace and Git checkpoint identity. See [hooks](../phi-s
 
 ### Tape mutation
 
-TapeMutationGate is the single authorization/staging boundary using configured policy, session-scoped state and PermissionRuntime. Keyword candidates derive from original user-authored text before prompt expansion or rewrites; `PromptContext` contributes their instructions. Only Started/Queued admission records their deduplication signatures; handled, rejected or cancelled preparation leaves retries eligible. Evidence activates at actual dispatch, authorizes only the exact generated anchor during that turn, and is consumed only after durable finalization. Manual mutation uses ordinary permission; read-only actions remain distinct.
+`TapeMutationGate` owns authorization and staging under configured policy, Session state and PermissionRuntime. Memory's private `runtime.rs` owns the service, Tape state and keyword evidence; Agent options and Instance execution carry only opaque `MemorySession`, `MemorySubmission` and `MemoryDispatch` handles. This contract is local to Memory, not a generic extension lifecycle or the Hook `once` counter.
+
+- **Prepare:** derive candidates from original user-authored input before expansion or rewrites; `PromptContext` contributes instructions.
+- **Admit:** only Started/Queued records deduplication signatures; handled, rejected or cancelled preparation leaves retries eligible.
+- **Dispatch and finalize:** activate evidence at actual dispatch, scoped to the exact generated anchor for that turn; consume it only after durable finalization. Manual mutation uses ordinary permission; read-only actions remain distinct.
 
 Turn completion/abort clears ephemeral keyword evidence. Model-composed tasks, definitions and role claims cannot create it. Original user-authored `@agent` input follows the master's normal preparation; child generated text does not. Delegated mutation/mixed-write tools remain denied.
 
@@ -359,9 +364,9 @@ Mutations finalize against the real preallocated Transcript entry ID, never Sess
 
 ## Agent orchestration API
 
-See [Harness orchestration API](design-harnes.md#agent-orchestration-api).
+[AgentManager](design-harnes.md#agent-orchestration-api) owns cross-instance membership, admission and coordination; direct SDK consumers and model tool adapters use the same semantic API without sharing authority. Execution and history remain in each registered Instance.
 
-## Subagents
+### Subagents
 
 AgentDefinition describes specialization, model intent, generic tool policy and turn limits, not instance authority, Team membership or UI metadata. Rust declarations and Markdown resources share validation, while Markdown loading reports per-file failures and retains valid definitions. Root/path ordering gives deterministic priority; direct declarations cannot silently override duplicates. Environment/model/tool availability validates at runtime, not declaration load.
 
@@ -379,4 +384,4 @@ Admission, cancellation and communication rules belong to [parallel Agent design
 
 ## Application and protocol boundary
 
-SDK exposes addressable instance/Manager capabilities and semantic facts, not application transports or mutable runtime access. Application runtime modules own preparation, Session associations and persistence; main owns process finalization. Mode adapters, wire messages, correlation and scoped attachments remain outside SDK. No universal application facade is required. See [application runtime design](agent/design-agent-runtime.md).
+SDK exposes addressable Instance/Manager capabilities and semantic facts, not application transports or mutable runtime access. [Application runtime](agent/design-agent-runtime.md) owns preparation, CLI precedence, Session associations and persistence; main owns process finalization. Terminal UX, mode adapters, RPC wire messages and correlation, and scoped attachment policy stay outside SDK. No universal application facade is required.

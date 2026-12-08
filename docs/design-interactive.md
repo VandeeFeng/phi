@@ -1,36 +1,28 @@
 # phi-interactive Design
 
-`phi-interactive` is the `phi` CLI application around independent `phi-sdk` and `phi-tui` libraries, with interactive, print, and RPC machine-control entry points. It resolves CLI/configuration and resources, hosts application Sessions, dispatches modes, presents interactions, and projects terminal UI.
-
-Agent behavior, task protocols and canonical history remain SDK-owned. Reusable terminal mechanics remain TUI-owned. [Global architecture](design.md), [Agent runtime design](agent/design-agent-runtime.md) and [SDK design](design-sdk.md) define those boundaries; this document focuses on application workflows.
+`phi-interactive` owns CLI/configuration resolution, resource preparation, application Sessions, mode adapters and terminal projection. The independent `phi-sdk` owns execution, task protocols and canonical history; `phi-tui` owns reusable terminal mechanics. See [workspace architecture](design.md), [Agent runtime](agent/design-agent-runtime.md) and [SDK design](design-sdk.md).
 
 ## Startup and mode selection
 
+`main.rs` is the imperative shell: parse CLI, capture `startup_dir`, initialize security and dispatch to a standalone command, Gateway client or local host mode.
+
 ```text
-capture startup_dir -> CLI/security -> saved Session selection and lock
-  -> target working directory -> settings/trust/catalog/resources
-  -> new or restored Session -> startup configuration resolution
-  -> compose runtime capabilities -> mode dispatch
-  -> complete runtime preparation -> SDK admission/application binding
+local host -> saved Session selection/open + lock -> target working directory
+           -> settings/trust/catalog/resources -> Session + runtime composition
+           -> mode-specific preparation -> SDK admission + application binding
 ```
 
-`main.rs` is the imperative shell. Configuration precedence is resolved before construction; a project switches array replaces the global list, while omission preserves it. Directory/project/Session scope follows [path terminology](design.md#path-terminology). Credentials use typed config/runtime paths and are never Session metadata.
+CLI Resume uses the same picker semantics as in-process Resume, before runtime construction. New embedded startup targets `startup_dir`; saved startup uses `Session.working_dir` without changing process cwd. Settings, Hook trust, sandbox, permissions and extension discovery follow that target and the [workspace scope rules](design.md#path-terminology). Resolve precedence before candidate construction; credentials stay in typed config/runtime paths, never Session metadata.
 
-Embedded new-Session startup prepares resources for `startup_dir`; saved startup uses `Session.working_dir` without changing process cwd. SettingsManager, Hook trust, sandbox, permissions and extension resource discovery use that target directory. Interactive and print startup resolve Switch/provider/model without constructing a temporary Session. RPC and Gateway resolve model selection during Session initialization and can launch without a default model. Configuration resolution does not admit an Agent; mode workflows own that step.
+For embedded interactive and print, `SessionActivation` resolves Switch/provider/model against the actual target, not a temporary Session. `LocalStartup` carries the target Session, resolved selection and any saved lock from diagnostics through startup. RPC and Gateway can launch without a default model but require a resolved model when initializing a Session. Configuration resolution itself does not admit an Agent.
 
-CLI resume selection happens before runtime construction, using the same picker semantics as in-process resume. First standalone runtime emits Startup whether new or restored; in-process New/Resume use their corresponding reasons. Loading/reconciling history is separate from lifecycle reason selection.
-
-Print, RPC and interactive workflows use concrete runtime preparation and Session associations over the same SDK instance path.
+First standalone startup emits `Startup` whether new or restored; in-process `New` and `Resume` use their own reasons. History loading/reconciliation does not choose the lifecycle reason.
 
 ### Local interactive startup without a model
 
-Local startup resolves settings, CLI, Switch and catalog selection before opening the TUI. `StartupSession` distinguishes fresh and restored Sessions; `--models` supplies an initial selection only for fresh Sessions. Interactive mode permits an unselected model; print mode requires one. Runtime preparation and assembly enforce the same model requirement. A selection that fails normal model resolution remains an error. RPC and Gateway validate models during Session initialization.
+Only embedded interactive permits an unselected model; print requires one. Preparation and assembly enforce the same requirement, and unresolved selections remain errors. `StartupSession` distinguishes fresh and restored Sessions; `--models` can seed selection only on fresh startup. With or without a model, `SessionActivation` prepares the Session and `SessionBindings` binds an AgentInstance before mounting the same TUI and attachment.
 
-With or without a selected model, SessionActivation prepares the Session and SessionBindings binds it to an AgentInstance before the TUI mounts. Both cases use the same attachment and UI.
-
-`/login` and `/model` are available without a selected model. `/new` and `/resume` inherit the outgoing effective model selection, including an unselected model; recovery does not select a model from saved history. `/reload` prepares resources through the same path with or without a model and can resolve a model from refreshed settings.
-
-A first model selected through `/model` or `/reload` is installed through candidate-first replacement on the same AgentInstance and Session. The controller installs the accepted Session and declarations without remounting input or repeating `SessionStart`. A failed replacement preserves the active runtime. Neither opening the picker nor selecting a session model writes default settings.
+`/login` and `/model` work without a model. `/new` and `/resume` carry the outgoing effective model selection, including no model; saved history does not choose one. `/reload` uses the same resource preparation path and can resolve a model from refreshed settings. Installing the first model uses ordinary candidate-first replacement on the same AgentInstance and Session, with no input remount or second `SessionStart`. Failure preserves the active runtime. Opening the picker or selecting a Session model does not write defaults.
 
 The local TUI shows an unselected model as a startup warning and routes local commands ahead of the model check. For an ordinary prompt without a model, it shows an error without admitting a turn or recording input history. Text already in the editor stays there. A rejected CLI first turn is neither copied into the editor nor retried, including when it contains attachments. Login and model selection do not submit a draft. With a model selected, [SDK providers own authentication](design-sdk.md#provider-protocols-and-reasoning).
 
@@ -55,44 +47,45 @@ TUI `@file` mentions add path references, not file contents. Relative paths are 
 ## Settings ownership
 
 ```text
-application preparation
+Application preparation
   -> SettingsManager (one shared instance per prepared scope)
-       +-- raw global settings
-       +-- raw project settings
-       `-- merged settings
-              |
-              +-- application configuration and runtime preparation
-              `-- resource policy -> loaded Skills/Prompts/extensions
-                                       -> SDK candidate
+       +-- Raw global + project settings
+       |     -> resource policy -> load Skills/Prompts/extensions --+
+       `-- Merged settings                                          |
+             -> application configuration/runtime preparation ------+
+                                                                    v
+                                                              SDK candidate
 ```
 
-`config::SettingsManager` is the only settings read/refresh owner. `config::settings` provides its file storage, paths and protected persistence primitives. Startup creates the manager; configuration copies retain a handle to the same mutable manager, not another settings reader. Resource loading queries its memory. Global/project sources remain separate so relative paths and selection precedence keep their original scope.
+`SettingsManager` alone reads and refreshes settings. Startup creates it; configuration copies and same-scope children share its mutable handle. Different scopes are prepared explicitly. The manager retains raw global/project sources for relative paths and selection precedence, and a merged view for preparation. `settings()` copies the stored merge; `resource_policy_for()` derives policy from the stored sources. Missing or mismatched managers are errors, never permission to reread settings. Resource discovery may still read resource files.
 
-Application parsing resolves [feature-block enablement](../README.md#settings-reference) before SettingsManager stores and merges typed settings. The SDK receives resolved values; it does not interpret block presence. SDK `CodemodeConfig::default()` is disabled.
+`config::settings` supplies paths, storage and protected persistence. Deliberate read-modify-write transactions through the manager preserve unrelated edits; they are not query-time refreshes or runtime acceptance.
 
-Most project fields replace the corresponding global field. `agent.background`, `agent.team`, and `agent.workflow` merge independently; `extensions` concatenates global and project entries; `hooks.enabled` can override the global value independently of global Hook declarations. `defaultTools` layers over the built-in selection in global-to-project order. A nonempty list of `+Name` and `-Name` entries modifies the inherited list. A list with bare names uses those names as its base and applies any modifiers in order. An empty list supplies an empty selection. Names match exact registered names, without aliases or wildcard expansion. Candidate preparation passes the resolved selection to `RuntimeConfig.default_tools`; [tool availability](design-tools.md#2-availability-the-execution-scope) applies the runtime and Agent policy.
+Application parsing resolves [feature-block enablement](../README.md#full-config-example) before SettingsManager stores and merges typed settings. The SDK receives resolved values; it does not interpret block presence. SDK `CodemodeConfig::default()` is disabled.
 
-Settings writes use an empty adjacent `settings.json.lock/` directory, following pi's `proper-lockfile` mechanism: atomic `mkdir`, directory mtime heartbeats every five seconds, and stale-lock reclamation after ten seconds on the next acquisition. Heartbeats verify the previous mtime; unchanged ownership can recover after a scheduling delay. Temporary I/O failures retry every second until the stale threshold; a missing directory or changed mtime immediately compromises the lock. Writes check lock health before replacement, and release stops the heartbeat and removes an uncompromised lock. RPC protects global and project lock paths even with `trust_remote`. Session file locks are unchanged. Stop old processes before upgrading: the former global `settings-locks/` protocol does not coordinate with directory locks; its unused directory can then be removed.
+Project fields generally replace global fields (including the Switch array); omission preserves inheritance. `agent.background`, `agent.team`, and `agent.workflow` merge independently; `extensions` concatenates global and project entries; `hooks.enabled` can override the global value independently of global Hook declarations. `defaultTools` layers over the built-in selection in global-to-project order. A nonempty list of `+Name` and `-Name` entries modifies the inherited list. A list with bare names uses those names as its base and applies any modifiers in order. An empty list supplies an empty selection. Names match exact registered names, without aliases or wildcard expansion. Candidate preparation passes the resolved selection to `RuntimeConfig.default_tools`; [tool availability](design-tools.md#2-availability-the-execution-scope) applies the runtime and Agent policy.
+
+**Settings locks.** Writes atomically create an empty adjacent `settings.json.lock/` (pi's `proper-lockfile` mechanism). Heartbeats verify and update mtime every five seconds; the next acquirer can reclaim a lock after ten seconds. Unchanged ownership can recover after a scheduling delay; transient I/O retries every second until the stale threshold. A missing directory or changed mtime immediately compromises the lock. Check health before replacement; on release, stop the heartbeat and remove only an uncompromised lock. RPC protects both scopes' lock paths even with `trust_remote`. Session locks use a separate protocol. Stop old processes before upgrading from the incompatible global `settings-locks/` protocol; the unused directory can then be removed.
 
 SDK `RuntimeConfig.extensions` contains builtin exclusions and typed Memory/Codemode options. After CLI/runtime overrides, preparation applies `ExtensionConfig::resolve()` before resource preparation; exclusions take precedence over extension flags and overrides. Consumers query effective enablement through `is_enabled()`. MCP configuration defines connections; the bound manager determines runtime availability. In `settings.json`, `extensions` is a resource-selection array, while `memory` and `codemode` are top-level feature blocks. SettingsManager owns their scoped merge rules. See [SDK extension configuration](design-sdk.md#extensions).
 
-The only image setting is the global `images.autoResize`. Per-model resize limits come from the model catalog. See [Read images](design-tools.md#read-images).
+| Setting | Scope and effect |
+| --- | --- |
+| `images.autoResize` | Global; the only image setting. Per-model limits come from the catalog. See [Read images](design-tools.md#read-images). |
+| `max_provider_http_retries` | Nonnegative, default `0`; enables [pre-stream HTTP status retries](design-sdk.md#http-status-retries). |
+| `max_provider_retry_delay_ms` | Nonnegative, default `60000`; caps provider-requested waits for [Agent recovery](design-harnes.md#provider-recovery). |
+| `scrollback-limit` | Global positive integer in estimated bytes, default `8000000`; captured at startup for main/child terminal history. Does not change emulator scrollback or Phi's separate resident/image budgets. |
+| `memory.tape.activityCacheMaxEntries` | Global process-wide cache budget, default 5,000 records; zero disables caching. Restart to apply. Normal `memory`/`memory.tape` activation rules still apply; Smart sampling/selection and `tape_read` are unchanged. |
 
-`settings.json` accepts two independent nonnegative retry settings: `max_provider_http_retries` (default `0`) enables [pre-stream HTTP status retries](design-sdk.md#http-status-retries); `max_provider_retry_delay_ms` (default `60000`) limits provider-requested waits for [Agent recovery](design-harnes.md#provider-recovery). Project values override global values per field, including explicit zero. Preparation passes both to `RuntimeConfig`; the SDK owns retry scheduling.
+Project values override the two retry fields independently, including explicit zero. Preparation passes them to `RuntimeConfig`; the SDK schedules retries.
 
-Global `settings.json` accepts `"scrollback-limit": 8000000` to set the TUI’s estimated terminal history budget in bytes. The value must be a positive integer and is captured at startup for both main and child views. The default is `8000000`; project values do not override it. It does not change the terminal emulator’s own scrollback limit or Phi’s separate resident and image budgets.
+**Refresh and selection.** Explicit reload calls `SettingsManager::reload()` once before loading resources. The manager validates both scopes and resource rules before updating memory; failure preserves prior settings. Reload applies persisted definitions/resources and reapplies the current Switch over any temporary model selection. MCP Save persists only; reload applies it. Resume prepares the target scope. Model/Switch selection, same-Session navigation and child preparation retain the accepted environment; selecting a Switch uses accepted definitions without refreshing settings or rediscovering resources.
 
-Global `memory.tape.activityCacheMaxEntries` sets the process-wide Tape activity cache budget at startup. It defaults to 5,000 records; zero disables caching. Project settings do not override the budget. The `memory` and `memory.tape` blocks still follow the usual activation rules. The budget does not change Smart sampling or selection, or affect `tape_read`. Restart Phi to apply a new budget.
-
-`settings()` returns a copy of the stored merged configuration. `resource_policy_for()` derives policy from the same manager's stored global/project settings; it never reads settings files. Missing managers and scope mismatches are errors at resource consumers, never permission to load a replacement. Target-directory preparation explicitly supplies a matching manager. Same-scope children share the parent's manager; a different scope is prepared separately.
-
-Refresh is an explicit application preparation operation through `SettingsManager::reload()`, not a getter or resource-loader side effect. Model/Switch selection, same-Session navigation and child preparation retain the accepted environment. Switch selection applies definitions from the Agent's accepted settings without refreshing settings or rediscovering resources. Local Switch field edits persist immediately without replacing the accepted runtime. Leaving a Switch configuration page validates and accepts the complete edited definitions; model-selection subpages remain part of the same edit. Changes to the current Switch then update its runtime parameters, while other edits retain the active selection. Failed acceptance preserves the active runtime and saved edits for correction. Explicit reload applies persisted definition/resource updates. Resume prepares the target scope. MCP Save only persists MCP settings; explicit reload applies them. Reload performs one refresh before loading resources and reapplies the current Switch, overriding temporary model selection. The manager validates both scopes and resource rules before replacing its in-memory state. A failed refresh preserves the previous settings.
+Local Switch field edits persist immediately, without runtime replacement. Leaving configuration validates and accepts the complete edited definitions; model-selection subpages are part of the edit. Current-Switch changes update runtime parameters; other edits retain the active selection. Failed acceptance preserves the active runtime and the saved edits for correction.
 
 SettingsManager validates and persists Hook workspace trust; startup obtains the local decision, and the assembler passes captured declarations and activation policy into SDK candidate preparation. The local startup prompt renders inline on the primary screen. Dismissal removes the prompt widget and repaints before closing the startup TUI. Modes do not execute hooks independently. Trust rules, mode behavior and process authority are defined in [Hook design](design-hook.md#workspace-trust-and-process-authority), with a [settings example](design-hook.md#registration).
 
-Loaded settings are not accepted execution configuration. Refreshing the shared manager does not change an Agent's accepted runtime, loaded resources or Session metadata. Runtime replacement still requires complete candidate validation and SDK acceptance. Other Agents retain their loaded generation resources. No separate immutable configuration-snapshot layer is introduced.
-
-Settings persistence remains separate from runtime acceptance. Protected read-modify-write operations run through the manager's storage boundary and preserve unrelated file edits; these deliberate transaction reads are not query-time refreshes. Resource content discovery/loading may read resource files, never settings files independently.
+**Acceptance.** Neither persistence nor manager refresh changes an Agent's accepted runtime, generation resources or Session metadata. Replacement requires a complete validated candidate and SDK acceptance; other Agents keep their loaded resources. There is no separate immutable settings-snapshot layer.
 
 Implementation: [manager](../phi-interactive/src/config/manager.rs), [storage](../phi-interactive/src/config/settings.rs), [resource policy](../phi-interactive/src/resources/policy.rs). See [runtime configuration authority](agent/design-agent-runtime.md#runtime-configuration-authority).
 
@@ -107,17 +100,21 @@ Implementation: [manager](../phi-interactive/src/config/manager.rs), [storage](.
 | Gateway TUI `phi --gateway` | Running Gateway service | Disconnect without stopping hosted Sessions |
 | Web `phi --web` | Running Gateway service | Open the browser or offer frontend setup; hosted Sessions stay active |
 
-Main selects the mode before composing the runtime. Gateway clients connect without preparing an embedded runtime. Modes call [concrete owning capabilities](agent/design-agent-runtime.md#client-contract-and-deployment-modes), not a universal client/service facade. Attachments are internal scoped access only. SDK owns execution/membership/delegation; runtime modules own preparation, Session association and storage policy. Main owns process finalization, including mode errors and startup MCP shutdown.
+Gateway clients do not compose an embedded runtime. Host adapters share the SDK instance and Session binding path through [concrete owning capabilities](agent/design-agent-runtime.md#client-contract-and-deployment-modes), not a universal facade. Attachments provide internal scoped access only. SDK owns execution, membership and delegation. Main finalizes process-owned Sessions on success or error and shuts down startup MCP.
 
 Human submissions, observations, scoped interactions and explicit controls preserve direction/intervention during autonomy without introducing an application planner or universal approval workflow. See [human agency](agent/design-parallel-agent.md#human-agency-and-delegated-autonomy).
 
 ## Session data and runtime orchestration
 
-`AgentRuntimeAssembler` uses shared defaults for startup and scoped preparation: sandbox, permissions, model catalog and extension paths. Startup runs extension resource discovery. Assembly returns an SDK candidate paired with a `SessionRuntime`; defaults provide policy and initial grants, never live permission state. `SessionBindings` binds accepted SDK instances to Session metadata and the matching `SessionRuntime`. Execution stays with `AgentInstance`.
+| Owner | Responsibility |
+| --- | --- |
+| `SessionManager` | Initialize Session data, find/open saved Sessions and write checkpoints from supplied data. |
+| `SessionActivation` | Resolve startup/replacement intent and prepare the target. Independent saved startup opens the journal; local replacement can recover an attachable binding. |
+| `AgentRuntimeAssembler` | Pair an SDK candidate with a `SessionRuntime`. Startup discovers extension resources; startup/scoped preparation share sandbox, permission, catalog and extension-path defaults. Defaults provide policy and initial grants, not live permissions. |
+| `SessionBindings` | Coordinate startup/replacement; associate accepted instances with matching Session metadata and `SessionRuntime`; retain bindings and locks through successful finalization. Trigger/retry checkpoints from SDK events, independently of mode observers. |
+| `AgentSession` / `AgentInstance` | The former captures canonical history for writes; the latter owns execution and canonical live history. |
 
-SessionManager initializes Session data, locates and opens saved Sessions, and writes checkpoints from supplied data. SessionActivation resolves startup and replacement intent and prepares the target. Independent saved startup opens the journal; local replacement can recover an attachable binding. SessionBindings coordinates startup and replacement and retains each binding and Session lock through successful finalization.
-
-A fresh target starts an instance; local replacement can reuse an attachable target. Same-ID runtime configuration changes replace the generation. Local replacement prepares and validates the target before stopping the source. Failures after source stop leave it stopped. Application/UI installs accepted target state; post-commit save failures surface as persistence warnings. SessionBindings triggers and retries checkpoints from SDK events, independently of mode observers. AgentSession captures canonical history for the write; main owns process finalization.
+A fresh target starts an instance; local replacement may reuse an attachable target. Same-ID configuration changes replace the generation. Local replacement validates the prepared target before stopping the source; failure after stop does not resurrect it. Application/UI installs accepted state, and post-commit save failures become persistence warnings.
 
 The authoritative chain, generation isolation, recovery and save/lock protocol are in [Agent runtime design](agent/design-agent-runtime.md). Implementation: [Assembly](../phi-interactive/src/runtime/assembly.rs), [preparation](../phi-interactive/src/runtime/preparation.rs), [Session lifecycle](../phi-interactive/src/runtime/session/lifecycle.rs), [SessionManager](../phi-interactive/src/runtime/session/manager.rs) and [AgentSession](../phi-interactive/src/runtime/session/binding.rs).
 
@@ -125,7 +122,9 @@ The authoritative chain, generation isolation, recovery and save/lock protocol a
 
 ### Print
 
-Print and embedded TUI process startup share [local startup preparation](agent/design-agent-runtime.md#creation-open-and-resume). Main starts the resolved Session, then passes its binding to the print adapter. Print submits one prompt and waits for SDK quiescence plus the matching ordered event boundary, including delegated continuation. It returns the final root response; main finalizes/persists before printing it. Errors also pass through cleanup. The adapter never runs a private Agent loop.
+Main starts the [prepared local Session](agent/design-agent-runtime.md#creation-open-and-resume) and passes its binding to Print. The adapter submits the prepared CLI prompt once and waits for SDK quiescence and the matching ordered event boundary, including delegated continuation. It returns the final root response without running a private Agent loop.
+
+Main cleans up on success or failure, and prints a successful response only after Session persistence and resource cleanup. Print teardown cancels unfinished background hooks for each associated generation before bounded `SessionEnd` handlers; those tasks report `cancelled`, not timeout or success. It does not wait for natural completion. See [hook task ownership](design-hook.md#session-boundaries-and-hook-tasks).
 
 ### RPC execution stream
 
@@ -141,9 +140,9 @@ Stdio inherits launcher authority; initialization is not authentication. See [ac
 
 ### Gateway
 
-Gateway hosts the application runtime. Embedded-local and Gateway TUI access use one interactive loop; Gateway TUI and Web address service-owned Sessions. Client disconnection does not stop execution; main in the service process owns finalization. `phi-remote` owns transport, Web assets, device authorization and protected Gateway storage. The application selects and explicitly passes the deployment directory, composes the host and coordinates shutdown; CLI retains terminal-only token disclosure and browser-opening policy. Session, Settings and provider-credential persistence remain application-owned. See [Remote and Gateway design](design-remote.md).
+Gateway is a service mode, not a builtin/plugin capability. Both client entries require a running service and address service-owned Sessions; disconnecting leaves execution with the service. Gateway TUI shares the embedded interactive loop, but embedded instances execute independently. CLI manages the service, opens the browser and discloses tokens only to the terminal; there is no builtin `/web` command.
 
-Gateway is a service mode, not a builtin/plugin capability. CLI owns service management and browser opening; there is no builtin `/web` command. `phi gateway` runs the foreground service. `phi --web` opens its Web page; `phi --gateway` attaches the ordinary TUI. Both client entries require a running service. Service startup and client Session selection follow the [Gateway entry semantics](design-remote.md#cli-and-web-entry-semantics). Embedded-local instances execute independently of the Gateway. Commands and setup: [phi-remote](../phi-remote/README.md).
+`phi-remote` owns transport, Web assets, device authorization and protected Gateway storage. The application supplies the deployment directory explicitly, composes the host, finalizes it in the service process and owns Session, settings and provider-credential persistence. See [Gateway design](design-remote.md), [service startup and client selection](design-remote.md#cli-and-web-entry-semantics) and [commands/setup](../phi-remote/README.md).
 
 ### Interactive
 
@@ -153,132 +152,43 @@ Pending interactions use the canonical lightweight read, shared by routing and d
 
 #### Capability composition
 
-UI modules define one shared capability model and the dependencies each capability requires. Assembly selects capabilities and supplies their dependencies for each component instance. Local and Gateway name current assembly configurations, not capability categories. A capability omitted from one assembly is not inherently exclusive to the other; neither mode defines the module's capability boundaries.
-
-This design applies to the whole interactive adapter, not only pickers. `assembly.rs` selects module-defined capabilities to build the components needed by each mode. It does not define another capability taxonomy, application service or execution owner.
-
-```text
-UI modules
-    |
-    +-- define capability boundaries
-    +-- implement capability behavior
-    `-- declare required data / operations
-                    |
-                    v
-          component assembly (assembly.rs)
-          choose capabilities + supply dependencies
-                    |
-           +--------+--------+
-           |                 |
-    Local components   Gateway components
-    selected abilities selected abilities
-           |                 |
-           +--------+--------+
-                    |
-                    v
-          shared interactive runtime
-          input / dispatch / projection / render
-
-Session transition and lifetime policies are supplied separately.
-```
+Throughout the interactive adapter, modules define capabilities, behavior and dependencies. `assembly.rs` selects them per component and injects collaborators for the shared input, dispatch, projection and render loop. Local and Gateway are current configurations, not capability categories or execution owners. Session transition and lifetime policy are supplied separately.
 
 ##### Component contracts
 
-Each UI module decides how to divide its responsibilities into selectable capabilities. The following families identify responsibilities to consider, not mandatory capability bundles or a requirement for a struct, trait or directory for every item:
+Module-defined boundaries apply to editor/completion/commands; Model, Switch and thinking selection; Session discovery, new/resume, deletion and branch navigation; conversation history/live display/disclosure; Activities observation/detail/control; permission/MCP prompts; Memory/MCP/auth administration; and extension/shell bindings, commands and results. These are responsibility families, not mandatory bundles, structs, traits, flags or directories.
 
-```text
-UI modules define selectable capabilities
-    |
-    +-- input / commands      editor, completion, command interaction
-    +-- runtime selection     Model, Switch, thinking; optional administration
-    +-- Session / navigation  discovery, selection, new, deletion, branch navigation
-    +-- conversation          history, live projection, expansion
-    +-- Activities            observations, details, explicit control intents
-    +-- interactions          permission and MCP elicitation presentation
-    +-- administration        Memory, MCP configuration, authentication
-    `-- extensions / shell    bindings, commands, operation results
-```
-
-A module owns capability definitions, behavior and component interaction. Assembly chooses the capabilities enabled on a component instance and supplies compatible data sources and operation collaborators. The instance consumes only the dependencies its selected capabilities require. Components emit semantic actions and present results, while existing application/SDK owners retain authorization, execution, acceptance and persistence.
-
-Capabilities must be selectable at the module's defined boundaries, rather than forced into `Local`/`Gateway` or `Management`/`Selection` bundles. Selection is free within explicit dependency constraints; capabilities that require another capability must declare that requirement. A data source does not implicitly enable administrative operations. Disabled capabilities must not expose their interaction paths or require placeholder settings, fabricated collaborators or fallback configuration loading.
-
-No particular construction mechanism is required: concrete collaborators and constructors/builders are sufficient. Separate structs, traits or runtime flags are not mandatory. Assembly must not become a universal facade, and the controller must not receive one catch-all administration dependency bag.
+Compose at the module's boundaries, not in fixed `Local`/`Gateway` or `Management`/`Selection` bundles. Declare capability dependencies explicitly; a data source does not enable administration. Disabled capabilities expose no interaction path and need no placeholder settings, fabricated collaborators or fallback reads. Components own interaction state, emit semantic actions and present results; application/SDK owners retain authorization, execution, acceptance and persistence. Concrete collaborators and constructors/builders suffice; no universal assembly facade or catch-all controller administration bag.
 
 ##### Example: ModelPicker
 
-The Model module separates candidate display/search/selection from optional catalog updates. Opening the picker does not change settings:
-
-```text
-Model module defines capabilities; assembly selects them
-    |
-    +-- candidate source: catalog + safe draft, or attachment runtime catalog
-    |                         |
-    |                         v
-    |                 +------------------------------+
-    |                 | ModelPicker                  |
-    |                 | display / search / selection |
-    |                 +------------------------------+
-    |
-    `-- optional CatalogUpdates
-          update / discovery tasks, results and notices
-
-Assembly selections:
-Local:   selection + catalog updates
-Gateway: selection with runtime catalog; no updates
-```
-
-Candidate selection does not write configuration. Local Model and Switch components share the safe picker draft; it is neither application Settings nor accepted runtime configuration.
+`ModelPicker` separates display/search/selection from optional `CatalogUpdates` (update/discovery tasks, results and notices). Local supplies a catalog and a safe draft shared with the Switch component; Gateway supplies the attachment's runtime catalog without updates. The draft is neither Settings nor accepted runtime configuration. Opening the picker and selecting a candidate do not write settings.
 
 ##### Mode policy
 
-Local and Gateway consume the same module-defined capabilities. The table records their assembly selections, not two sets of capability definitions or the only valid combinations. Changing a selection changes component assembly, not module capability boundaries. Available collaborators and application/transport authorization constrain valid assembly choices; capability selection does not bypass them. Execution ownership and Session lifetime remain separate policies.
+These are implemented combinations, not the only valid ones. Collaborator availability and application/transport authorization still constrain assembly.
 
 | Assembly | Local (embedded) | Gateway client |
 | --- | --- | --- |
 | Application access | In-process attachment | Gateway attachment to service-owned Sessions |
-| Module capability selection | Enable shared interaction, administration, Activities, extension handlers, shell, Agent mentions and Workflow observation | Enable shared interaction and runtime/Session selection; omit the administrative, activity-control, extension-handler, shell, Agent-mention and Workflow-observation capabilities |
-| Picker capability selection | Inject catalog updates, Switch editing and Session deletion separately | Omit those capabilities; inject runtime catalog and saved-Session discovery without placeholder configuration |
-| Session choices | Saved Session discovery | Gateway-side saved Session discovery; excludes unsaved hosted Sessions |
+| Shared capabilities | Session/runtime selection, reload and Prompt/Skill expansion using accepted resources; permission and MCP prompt presentation | Same; transport allows MCP elicitation decline/cancel, not approval |
+| Optional capabilities | MCP configuration, Memory administration, authentication, Activities, extension handlers, shell, Agent mentions, Workflow observation and queue editing | Omitted |
+| Picker capabilities | Catalog updates, Switch editing and Session deletion are injected separately | Runtime catalog and saved-Session discovery without those operations or placeholder configuration |
+| Resume choices | Local saved Session discovery | Service-side saved histories only; unsaved hosted Sessions remain absent after switching away |
 | New/resume | SessionActivation prepares the target; SessionBindings stops and finalizes the outgoing root on replacement | Selects another attachment; outgoing Session keeps running |
 | Exit | Cleans up owned execution | Disconnects; service retains execution ownership |
 
+The saved-only Gateway Resume list is intentional. Newly hosted Sessions without an accepted first user submission expire after five minutes; see [Gateway lifecycle](design-remote.md#lifecycle-and-process-supervision).
+
+<a id="commands-storage-and-resources"></a>
+
 ##### Interaction and acceptance
 
-Editor, command parsing, component interaction, permission prompts, accepted-result installation, history projection and rendering use the shared runtime. Each component reports the capabilities enabled during its assembly. `InteractiveFeatures` projects those selections for command discovery, dispatch, shortcuts and recovered declarations; it neither defines the module's capabilities nor enables behavior by itself. Component-specific action support belongs to the owning module. Recovery and Session selection retain the assembly's UI capability limits rather than enabling unsupported operations from recovered declarations. UI availability never substitutes for application authorization or runtime acceptance.
+Both assemblies share editor, parsing, prompts, accepted-result installation, history projection and rendering. Components report their enabled capabilities; `InteractiveFeatures` projects them for discovery, dispatch, shortcuts and declaration filtering, including after recovery or Session selection. It neither defines capabilities nor enables behavior. Module-owned action support and application authorization still apply.
 
-```text
-assembled component
-    |
-    +-- capability facts -> InteractiveFeatures -> discovery / input filtering
-    |
-    +-- display / search / editing -> component-owned interaction state
-    |
-    +-- administrative operation -> injected collaborator -> result / notice
-    |                              (not runtime selection acceptance)
-    |
-    `-- runtime selection intent -> controller -> application acceptance
-                                                     |
-                                                     v
-                                               accepted result
-                                                     |
-                                                     v
-                                         controller installs projection
-```
+Administrative operations use injected collaborators and return results/notices, not runtime acceptance. Runtime selection emits an intent for the controller to submit to the application and [install only on acceptance](#transactional-transitions). Switch editing saves before selection; on request the controller reopens configuration after the attempt. `SessionSelection` owns sources and transition policy independently of deletion. Scoped attachments carry execution/runtime intents, not UI availability policy.
 
-Switch editing preserves its existing save-before-selection behavior and returns selection intents rather than receiving the whole controller. Controller performs runtime selection and, when requested, reopens configuration after the selection attempt. `SessionSelection` owns Session candidate sources and transition policy independently of deletion support. Scoped attachment operations carry execution/runtime intents; they do not decide UI availability.
-
-Gateway `/resume` intentionally lists only saved histories, not all hosted Sessions. Unsaved hosted Sessions remain absent after switching away; this is not a discovery failure. Newly hosted Sessions without an accepted first user submission expire after five minutes; see [Gateway lifecycle](design-remote.md#lifecycle-and-process-supervision).
-
-Implementation: [UI assembly](../phi-interactive/src/interactive/assembly.rs), [shared loop](../phi-interactive/src/interactive/mod.rs), [ModelPicker](../phi-interactive/src/interactive/components/picker/model.rs), [SwitchPicker](../phi-interactive/src/interactive/components/picker/switch.rs), [SessionPicker](../phi-interactive/src/interactive/components/picker/session.rs), [availability rules](../phi-interactive/src/interactive/assembly.rs), [controller](../phi-interactive/src/interactive/controller.rs) and [Session selection policy](../phi-interactive/src/runtime/selection.rs).
-
-#### Commands, storage and resources
-
-Both current assemblies enable Session/runtime selection, reload and Prompt/Skill expansion through accepted runtime resources. The Gateway assembly omits MCP configuration, Memory administration, extension handlers, authentication and shell execution; these remain module-defined capabilities, not a separate category of Local capabilities. MCP elicitation decline/cancel remains available independently of MCP administration; Gateway transport does not permit elicitation approval. When MCP reads/reconnects/selections are enabled, they use Session-scoped runtime resources and candidate-first replacement. RPC controls remain responsive during asynchronous operations.
-
-Controller installs the [coherent accepted result](agent/design-agent-runtime.md#candidate-first-runtime-replacement) synchronously through a one-shot declaration handoff, not a second resource store. Recovery uses the same projection path; failure preserves the existing view and remains pending. Declaration installation preserves editor/overlay state; persistence warnings do not undo acceptance.
-
-Persistent or saved Session associations hold shared storage leases. Independent processes can resume the same disk history; short journal locks serialize reads and branch-preserving appends. Deletion requires exclusive ownership of the Session journal and its ordinary subagent sidechain tree before removing any journal. Teammate journals are independent. Stale-lock cleanup removes only locks proven unheld. Acquisition validates descriptor/path identity, obsolete openers retry, and the final lease release obtains exclusive ownership before removing its lock path. Process death releases OS ownership; residual files are recoverable without manual deletion. Exact file-lock rules and DTO fields belong to [file ownership](../phi-interactive/src/session/file_lock.rs), [storage](../phi-interactive/src/session/storage.rs) and [RPC messages](../phi-interactive/src/rpc/messages.rs).
+Implementation: [UI assembly](../phi-interactive/src/interactive/assembly.rs), [shared loop](../phi-interactive/src/interactive/mod.rs), [ModelPicker](../phi-interactive/src/interactive/components/picker/model.rs), [SwitchPicker](../phi-interactive/src/interactive/components/picker/switch.rs), [SessionPicker](../phi-interactive/src/interactive/components/picker/session.rs), [controller](../phi-interactive/src/interactive/controller.rs) and [Session selection policy](../phi-interactive/src/runtime/selection.rs).
 
 ### Resource configuration
 
@@ -306,11 +216,11 @@ TUI retains Session metadata, not a second full history alongside ConversationVi
 
 Journals preserve Failure entries and their structured payloads, including failures without assistant output or turn identity. These entries qualify for saving under the empty-root policy. See [SDK failure semantics](design-sdk.md#durable-execution-failures).
 
+**Storage leases.** Persistent or saved Session associations hold shared storage leases. Independent processes can resume the same disk history; short journal locks serialize reads and branch-preserving appends. Deletion requires exclusive ownership of the Session journal and its ordinary subagent sidechain tree before removing any journal. Teammate journals are independent. Stale-lock cleanup removes only locks proven unheld. Acquisition validates descriptor/path identity, obsolete openers retry, and the final lease release obtains exclusive ownership before removing its lock path. Process death releases OS ownership; residual files are recoverable without manual deletion. Exact file-lock rules and DTO fields belong to [file ownership](../phi-interactive/src/session/file_lock.rs), [storage](../phi-interactive/src/session/storage.rs) and [RPC messages](../phi-interactive/src/rpc/messages.rs).
+
 Runtime checkpoint/finalization policy and retry obligations are defined in [application persistence](agent/design-agent-runtime.md#application-session-and-persistence). UI never writes parent/child files. Saved projections do not restore execution, authority or mailbox replay.
 
 Application delegation, discovery and messaging validate Session associations and use SDK admission, not an application scheduler. Human additions normally enter as Session prompt submissions; the Agent decides whether to execute or delegate. Admission, completion, message delivery and persistence remain distinct. See [parallel Agent design](agent/design-parallel-agent.md) and [application associations](../phi-interactive/src/runtime/session/lifecycle.rs).
-
-Print (`-p`) finalization cancels unfinished background hooks for each associated generation before running its bounded SessionEnd handlers. Cancelled tasks report `cancelled`, not timeout or success. It does not wait for background work to finish naturally; Session persistence and resource cleanup still complete before successful output. See [hook task ownership](design-hook.md#session-boundaries-and-hook-tasks).
 
 ## Interactive event loop
 
@@ -420,7 +330,7 @@ Editor/command routing -> original TurnPrompt submission
   -> policy validation/admission -> canonical commit -> projected history
 ```
 
-The standalone TUI consumes the optional CLI startup turn once, ahead of terminal input. It routes the turn through the interactive submission path without an editor history entry or editor dispatch. Only editor submissions interpret a leading `!` as a Shell command. Print submits the prepared CLI turn through its Session binding.
+The standalone TUI consumes the optional CLI startup turn once, ahead of terminal input. It routes the turn through the interactive submission path without an editor history entry or editor dispatch. Only editor submissions interpret a leading `!` as a Shell command.
 
 While a run is active, `chat:submit` requests Steer and `chat:followUp` requests ordinary Follow-up (Enter and Alt+Enter by [default](#keybinding-design)). Idle requests start immediately through SDK dispatch. Queue ownership, safe points and drain policy remain SDK-owned. Commit/discard events correlate queue projection by submission ID, even for identical text; cancellation restores original expanded editor content rather than transformed execution text.
 
@@ -596,7 +506,7 @@ Candidate discovery, ranking and default selection are separate UI decisions. No
 
 ## Transactional transitions
 
-Controller sends selection/navigation/reload intent to the owning workflow or scoped attachment, then installs the accepted Session and declarations. Rewind also restores editor text from the returned Session. Preparation, branch resolution, commit and failure semantics belong to [runtime replacement](agent/design-agent-runtime.md#candidate-first-runtime-replacement) and [Session transitions](agent/design-agent-runtime.md#tui-transition-behavior), not UI runtime construction.
+The controller sends selection/navigation/reload intent to the owning workflow or scoped attachment and synchronously installs the accepted Session and declarations through a one-shot handoff, not a second resource store. Recovery uses the same path; on failure it preserves the existing view and stays pending. Declaration installation preserves editor/overlay state; Rewind restores the returned editor text. Persistence warnings do not undo acceptance. Preparation, branch resolution, commit and failure semantics belong to [runtime replacement](agent/design-agent-runtime.md#candidate-first-runtime-replacement) and [Session transitions](agent/design-agent-runtime.md#tui-transition-behavior), not UI runtime construction.
 
 ## Extensions and MCP application boundary
 
@@ -608,7 +518,7 @@ Application-bound commands can submit complete prompts through the SDK's scoped 
 
 AgentSession binds [Lua Session readers](design-sdk.md#lua-session-access) to the matching generation. It supplies the Session name and storage paths alongside the canonical live entry count from AgentInstance. Command history reads hold the transition gate and reject closed Sessions or replaced generations. These are in-process extension capabilities, not client or RPC history APIs.
 
-MCP UI owns drafts, dirty baselines, expansion, forms and notifications; subscriptions follow accepted runtime replacements. Catalog-driven acceptance and save/reconnect semantics belong to [application MCP contracts](agent/design-agent-runtime.md#mcp-runtime-contracts); transport restrictions belong to [application security policy](agent/design-agent-runtime.md#configuration-write-access). See [extension projection](../phi-interactive/src/interactive/extensions.rs) and [MCP UI](../phi-interactive/src/interactive/components/panel/mcp.rs).
+MCP UI owns drafts, dirty baselines, expansion, forms and notifications; subscriptions follow accepted runtime replacements. Enabled reads, reconnects and selections use Session-scoped resources; runtime changes use candidate-first replacement. Elicitation decline/cancel is independent of MCP administration. Catalog-driven acceptance and save/reconnect semantics belong to [application MCP contracts](agent/design-agent-runtime.md#mcp-runtime-contracts); transport restrictions belong to [application security policy](agent/design-agent-runtime.md#configuration-write-access). See [extension projection](../phi-interactive/src/interactive/extensions.rs) and [MCP UI](../phi-interactive/src/interactive/components/panel/mcp.rs).
 
 ## TUI integration
 
