@@ -559,10 +559,6 @@ impl InteractiveController<'_> {
         &mut self,
         selection: crate::runtime::preparation::RuntimeSelection,
     ) {
-        let thinking_selection = matches!(
-            selection,
-            crate::runtime::preparation::RuntimeSelection::ThinkingLevel { .. }
-        );
         match Box::pin(self.agent_instance.configure_runtime(selection)).await {
             Ok(accepted) => {
                 install_runtime_update(
@@ -575,9 +571,6 @@ impl InteractiveController<'_> {
                 self.models
                     .refresh_completions(self.agent_instance, self.state, self.session)
                     .await;
-                if !thinking_selection {
-                    self.state.editor.clear();
-                }
             }
             Err(error) => self.state.notify(
                 phi_tui::NotifyKind::Error,

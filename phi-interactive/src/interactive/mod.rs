@@ -1823,8 +1823,13 @@ mod tests {
             extension_tasks: Some(&tasks),
             state: &mut state,
         };
+        controller.state.editor.set_text("unsent draft");
+        controller.state.editor.move_left();
+        let cursor = controller.state.editor.cursor();
         Box::pin(controller.cycle_switch(1)).await;
         assert_eq!(controller.session.current_switch, "host-only");
+        assert_eq!(controller.state.editor.text(), "unsent draft");
+        assert_eq!(controller.state.editor.cursor(), cursor);
         assert_eq!(controller.session.model, "test");
         assert!(controller.session.entries.is_empty());
         assert_eq!(std::fs::read_to_string(settings).unwrap(), content);
@@ -2110,7 +2115,7 @@ mod tests {
         Box::pin(controller.select_picker_value("switch:project".into())).await;
         assert_eq!(controller.session.current_switch, "project");
         assert_eq!(controller.session.model, "test");
-        assert_eq!(controller.state.editor.text(), "");
+        assert_eq!(controller.state.editor.text(), "selection draft");
         let accepted = agent.current_runtime_view().await;
         assert_eq!(
             serde_json::to_value(&*controller.capabilities).unwrap(),
@@ -2208,7 +2213,7 @@ mod tests {
         std::fs::remove_file(project).unwrap();
         controller.state.editor.set_text("preserved draft");
         Box::pin(controller.select_picker_value("switch:project".into())).await;
-        assert_eq!(controller.state.editor.text(), "");
+        assert_eq!(controller.state.editor.text(), "preserved draft");
         assert_eq!(controller.session.current_switch, "project");
         assert_eq!(controller.session.model, "test");
         assert_ne!(
