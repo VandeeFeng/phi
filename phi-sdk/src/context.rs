@@ -1910,6 +1910,94 @@ mod tests {
             }
         }
 
+        #[test]
+        fn anthropic_wire_prefix_with_dynamic_context() {
+            use crate::provider::ProviderHistoryPolicy;
+            use crate::provider::generation::request_builder;
+            use rig::completion::CacheRetention;
+
+            let encode = |model: &str, mut history: Vec<Message>, dynamic: Option<&str>| {
+                let prompt = history.pop().unwrap();
+                let mut messages = append_dynamic_context(
+                    history,
+                    dynamic.into_iter().map(str::to_owned).collect(),
+                );
+                messages.push(prompt);
+                let request = request_builder(messages, ProviderHistoryPolicy::Native)
+                    .unwrap()
+                    .preamble("Stable system instructions.")
+                    .max_tokens(1024)
+                    .cache(CacheRetention::Short);
+                encode_anthropic_history(request, model)
+            };
+            let initial_user = Message::user("First question");
+            let next_turn = vec![
+                initial_user.clone(),
+                Message::assistant("First answer"),
+                Message::user("Second question"),
+            ];
+            for model in ["claude-sonnet-4-5", "claude-opus-4-8"] {
+                let first = encode(model, vec![initial_user.clone()], None);
+                let next = encode(model, next_turn.clone(), None);
+                assert!(first["tools"].is_array());
+                assert_eq!(first["cache_control"]["type"], "ephemeral");
+                assert_eq!(first["tools"], next["tools"], "{model}");
+                assert_eq!(first["system"], next["system"], "{model}");
+                assert!(
+                    next["messages"]
+                        .as_array()
+                        .unwrap()
+                        .starts_with(first["messages"].as_array().unwrap()),
+                    "{model}"
+                );
+
+                let before = encode(model, next_turn.clone(), Some("context A"));
+                let after = encode(model, next_turn.clone(), Some("context B"));
+                assert_eq!(before["tools"], after["tools"], "{model}");
+                assert_eq!(before["tools"], next["tools"], "{model}");
+                for (body, dynamic) in [(before, "context A"), (after, "context B")] {
+                    let text = format!("[Dynamic context]\n{dynamic}");
+                    let block = serde_json::json!({"type": "text", "text": text});
+                    let messages = body["messages"].as_array().unwrap();
+                    let stable_messages = next["messages"].as_array().unwrap();
+                    match model {
+                        "claude-sonnet-4-5" => {
+                            assert_eq!(messages, stable_messages);
+                            assert_eq!(
+                                body["system"][0]["text"],
+                                format!("Stable system instructions.\n\n{text}")
+                            );
+                        }
+                        "claude-opus-4-8" => {
+                            assert_eq!(body["system"], next["system"]);
+                            let (last, prefix) = messages.split_last().unwrap();
+                            assert_eq!(prefix, stable_messages);
+                            assert_eq!(
+                                *last,
+                                serde_json::json!({"role": "system", "content": [block]})
+                            );
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+            }
+        }
+
+        fn encode_anthropic_history(request: CompletionRequest, model: &str) -> serde_json::Value {
+            use rig::operation::Completion;
+            use rig::wire::Operation;
+
+            let wire =
+                rig::providers::anthropic::wire::AnthropicConfig::new("test-key").completion(model);
+            let request = request.tools(vec![rig::completion::ToolDefinition::new(
+                rig::message::ToolName::new("Read").unwrap(),
+                "Read a file",
+                serde_json::json!({"type": "object"}),
+            )]);
+            let request = Completion::prepare(request, &wire.describe()).unwrap();
+            encoded_json(wire.encode(request, Mode::Streaming).unwrap())
+        }
+
         fn serialize_target_history(
             messages: Vec<Message>,
             api: crate::provider::ProviderApi,
@@ -1919,18 +2007,7 @@ mod tests {
             let config = rig::providers::openai::wire::OpenAIConfig::new("test-key");
             let encoded = match api {
                 ProviderApi::AnthropicMessages => {
-                    use rig::operation::Completion;
-                    use rig::wire::Operation;
-
-                    let wire = rig::providers::anthropic::wire::AnthropicConfig::new("test-key")
-                        .completion("claude-sonnet-4-5");
-                    let request = request.tools(vec![rig::completion::ToolDefinition::new(
-                        rig::message::ToolName::new("Read").unwrap(),
-                        "Read a file",
-                        serde_json::json!({"type": "object"}),
-                    )]);
-                    let request = Completion::prepare(request, &wire.describe()).unwrap();
-                    wire.encode(request, Mode::Streaming)
+                    return encode_anthropic_history(request, "claude-sonnet-4-5").to_string();
                 }
                 ProviderApi::OpenAiCompletions => {
                     rig::providers::openai::wire::Chat::new(config, "gpt-one")

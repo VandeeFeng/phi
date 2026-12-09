@@ -52,8 +52,11 @@ impl ProviderApi {
         retention: Option<PromptCacheRetention>,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
-            retention.is_none() || self == Self::AnthropicMessages,
-            "provider {provider}: promptCache requires anthropic-messages"
+            retention.is_none()
+                || self == Self::AnthropicMessages
+                || (self == Self::OpenAiCompletions
+                    && parse_provider_adapter(provider) == Some(ProviderAdapter::OpenRouter)),
+            "provider {provider}: promptCache requires anthropic-messages or OpenRouter"
         );
         Ok(())
     }

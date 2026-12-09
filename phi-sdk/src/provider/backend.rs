@@ -105,7 +105,7 @@ impl ProviderHistoryPolicy {
 pub(crate) struct AnyClient {
     provider_id: String,
     backend: ClientBackend,
-    prompt_cache: Option<CacheRetention>,
+    prompt_cache: Option<PromptCacheRetention>,
 }
 
 #[derive(Clone)]
@@ -168,6 +168,14 @@ impl AnyClient {
 
     fn completion_model(&self, name: impl Into<String>) -> AnyModel {
         let name = name.into();
+        let supports_cache = matches!(&self.backend, ClientBackend::Anthropic(_))
+            || (matches!(&self.backend, ClientBackend::OpenRouter(_))
+                && name.starts_with("anthropic/"));
+        let cache = supports_cache.then(|| match self.prompt_cache.unwrap_or_default() {
+            PromptCacheRetention::None => CacheRetention::None,
+            PromptCacheRetention::Short => CacheRetention::Short,
+            PromptCacheRetention::Long => CacheRetention::Long,
+        });
         let model = match &self.backend {
             ClientBackend::OpenRouter(client) | ClientBackend::OpenAICompletions(client) => {
                 client.chat(name).erase()
@@ -184,7 +192,7 @@ impl AnyClient {
         AnyModel::Native {
             model,
             api: self.backend.api(),
-            cache: self.prompt_cache,
+            cache,
         }
     }
 
@@ -476,13 +484,6 @@ pub(crate) fn build_client(
     provider
         .api
         .validate_prompt_cache(provider_name, provider.prompt_cache)?;
-    let prompt_cache = (provider.api == ProviderApi::AnthropicMessages).then(|| {
-        match provider.prompt_cache.unwrap_or_default() {
-            PromptCacheRetention::None => CacheRetention::None,
-            PromptCacheRetention::Short => CacheRetention::Short,
-            PromptCacheRetention::Long => CacheRetention::Long,
-        }
-    });
 
     let key = if provider.adapter == ProviderAdapter::ChatGPT {
         String::new()
@@ -544,7 +545,7 @@ pub(crate) fn build_client(
     Ok(AnyClient {
         provider_id: provider.id,
         backend,
-        prompt_cache,
+        prompt_cache: provider.prompt_cache,
     })
 }
 
@@ -777,6 +778,73 @@ mod tests {
             };
             let body: Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(body.get("cache_control"), expected.as_ref());
+        }
+    }
+
+    #[test]
+    fn openrouter_cache_applies_only_to_anthropic_models() {
+        use rig::completion::CompletionRequest;
+        use rig::wire::{Body, Mode, Operation, Wire};
+        use serde_json::{Value, json};
+
+        for (retention, expected) in [
+            (None, Some(json!({"type": "ephemeral"}))),
+            (
+                Some(PromptCacheRetention::Short),
+                Some(json!({"type": "ephemeral"})),
+            ),
+            (
+                Some(PromptCacheRetention::Long),
+                Some(json!({"type": "ephemeral", "ttl": "1h"})),
+            ),
+            (Some(PromptCacheRetention::None), None),
+        ] {
+            let providers = HashMap::from([(
+                "openrouter".into(),
+                CustomProviderConfig {
+                    api: ProviderApi::OpenAiCompletions,
+                    base_url: None,
+                    api_key: None,
+                    prompt_cache: retention,
+                },
+            )]);
+            let client = build_client("openrouter", Some("test-key"), &providers, 0).unwrap();
+            let ClientBackend::OpenRouter(router) = &client.backend else {
+                panic!("expected OpenRouter client");
+            };
+            for model in [
+                "anthropic/claude-sonnet-4.5",
+                "openai/gpt-5",
+                "deepseek/deepseek-chat",
+                "google/gemini-2.5-pro",
+                "openrouter/auto",
+                "~anthropic/claude-sonnet-latest",
+            ] {
+                let mut descriptor = test_descriptor("openrouter", ProviderApi::OpenAiCompletions);
+                descriptor.id = model.into();
+                let AnyModel::Native { cache, .. } =
+                    client.resolve_model(&descriptor).unwrap().backend
+                else {
+                    panic!("expected native model");
+                };
+                let request = generation::apply_prompt_cache(
+                    CompletionRequest::new("Continue.").max_tokens(1024),
+                    cache,
+                );
+                let wire = router.chat(model).wire;
+                let request = Completion::prepare(request, &wire.describe()).unwrap();
+                let encoded = wire.encode(request, Mode::Streaming).unwrap();
+                let Body::Bytes(bytes) = encoded.request.into_body() else {
+                    panic!("expected JSON request");
+                };
+                let body: Value = serde_json::from_slice(&bytes).unwrap();
+                let marker = if model.starts_with("anthropic/") {
+                    expected.as_ref()
+                } else {
+                    None
+                };
+                assert_eq!(body.get("cache_control"), marker, "{model}: {retention:?}");
+            }
         }
     }
 

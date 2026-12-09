@@ -1048,6 +1048,27 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[test]
+    fn openrouter_accepts_prompt_cache_without_model_overrides() {
+        use crate::config::PromptCacheRetention;
+
+        let mut model = descriptor();
+        model.provider = "openrouter".into();
+        model.id = "anthropic/claude-sonnet-4.5".into();
+        model.api = ProviderApi::OpenAiCompletions;
+        let mut providers = BTreeMap::from([(
+            model.provider.clone(),
+            BTreeMap::from([(model.id.clone(), model)]),
+        )]);
+        let mut runtime_providers = BTreeMap::new();
+        let config = serde_json::from_str(r#"{"promptCache":"long"}"#).unwrap();
+        apply_user_provider(&mut providers, &mut runtime_providers, "openrouter", config).unwrap();
+        assert_eq!(
+            runtime_providers["openrouter"].prompt_cache,
+            Some(PromptCacheRetention::Long)
+        );
+    }
+
     fn catalog_with_context_override(context_window: u64) -> (ModelCatalog, PathBuf) {
         let root = std::env::temp_dir().join(format!("phi-catalog-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
