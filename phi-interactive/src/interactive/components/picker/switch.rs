@@ -295,13 +295,23 @@ fn open_switch_model_picker(
         .as_deref()
         .unwrap_or(session.provider.as_str());
     let current_model = mode.model.as_deref().unwrap_or(session.model.as_str());
-    let models = models.switch_model_choices(provider, current_model, settings.default_model());
+    let explicit_model = settings
+        .switches
+        .iter()
+        .flatten()
+        .find(|switch| switch.name == name)
+        .and_then(|switch| switch.model.as_deref());
     let items = models
+        .switch_model_choices(
+            provider,
+            explicit_model
+                .or_else(|| {
+                    (provider == session.provider.as_str()).then_some(session.model.as_str())
+                })
+                .unwrap_or_default(),
+            settings,
+        )
         .into_iter()
-        .filter(|model| {
-            settings.default_provider() == Some(provider)
-                || settings.default_model() != Some(model.as_str())
-        })
         .map(|model| {
             let marker = if model == current_model { " ✔" } else { "" };
             phi_tui::SelectItem::with_label(
@@ -346,24 +356,30 @@ fn update_switch_field(
 
     let current_provider = session.provider.as_str();
     let current_model = session.model.as_str();
-    let Some(switch) = settings
-        .custom_switches()
-        .into_iter()
-        .find(|switch| switch.name == name)
-        .or_else(|| settings.switch_by_name(name))
-    else {
+    let Some(switch) = settings.switch_by_name(name) else {
         state.notify(NotifyKind::Error, format!("switch not found: {name}"));
         return;
     };
     let choices = match field {
         "provider" => models.switch_provider_choices(current_provider),
-        "model" => models.switch_model_choices(
-            switch.provider.as_deref().unwrap_or(current_provider),
-            current_model,
-            settings.default_model(),
-        ),
+        "model" => {
+            let provider = switch.provider.as_deref().unwrap_or(current_provider);
+            models.switch_model_choices(
+                provider,
+                if provider == current_provider {
+                    current_model
+                } else {
+                    ""
+                },
+                settings,
+            )
+        }
         _ => Vec::new(),
     };
+    if field == "model" && choices.is_empty() {
+        return;
+    }
+    let effective_model = switch.model;
     let edited = settings.edit_switch(name, |settings, switch| match field {
         "provider" => {
             switch.provider = Some(next_choice(
@@ -377,7 +393,7 @@ fn update_switch_field(
             switch.model = Some(next_choice(
                 &choices,
                 current_model,
-                switch.model.as_deref(),
+                switch.model.as_deref().or(effective_model.as_deref()),
                 direction,
             ));
         }
@@ -814,20 +830,18 @@ mod tests {
         );
         settings.default_provider = Some("local".into());
         settings.switches.as_mut().unwrap()[0].provider = None;
-        for direction in [1, 1] {
-            update_switch_field(
-                &models,
-                "review",
-                "model",
-                direction,
-                &mut state,
-                &session,
-                &mut settings,
-            );
-        }
+        update_switch_field(
+            &models,
+            "review",
+            "model",
+            1,
+            &mut state,
+            &session,
+            &mut settings,
+        );
         let raw = &settings.switches.as_ref().unwrap()[0];
         assert_eq!(raw.provider, None);
-        assert_eq!(raw.model.as_deref(), Some("other-model"));
+        assert_eq!(raw.model.as_deref(), Some("test"));
         update_switch_field(
             &models,
             "review",
@@ -868,7 +882,7 @@ mod tests {
         );
         assert_eq!(
             settings.switches.as_ref().unwrap()[0].model.as_deref(),
-            Some("default-missing")
+            Some("unknown")
         );
         update_switch_field(
             &models,

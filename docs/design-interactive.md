@@ -164,6 +164,8 @@ Compose at the module's boundaries, not in fixed `Local`/`Gateway` or `Managemen
 
 `ModelPicker` separates display/search/selection from optional `CatalogUpdates` (update/discovery tasks, results and notices). Local supplies a catalog and a safe draft shared with the Switch component; Gateway supplies the attachment's runtime catalog without updates. The draft is neither Settings nor accepted runtime configuration. Opening the picker and selecting a candidate do not write settings.
 
+`ModelChoices` pairs the default provider and model from the caller's current `SwitchSettings` (the local draft or the runtime catalog's settings snapshot), not from its initial picker seed. Outside a nonempty `--models` scope, `/model` adds the configured default as a candidate only when both fields are set; it never substitutes the Session provider. Switch model editing adds that default only when its provider matches the provider being edited. RPC `RuntimeInfo` does not add a configured default candidate.
+
 ##### Mode policy
 
 These are implemented combinations, not the only valid ones. Collaborator availability and application/transport authorization still constrain assembly.

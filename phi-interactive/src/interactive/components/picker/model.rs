@@ -154,7 +154,7 @@ impl ModelPicker {
             ChoiceSource::Catalog { models, draft } => models.model_choices(
                 session.provider.as_str(),
                 session.model.as_str(),
-                draft.borrow().default_model(),
+                Some(&draft.borrow()),
             ),
             ChoiceSource::Runtime => match attachment.runtime_catalog().await {
                 Ok(catalog) => catalog.models,
@@ -217,8 +217,7 @@ impl ModelPicker {
         }
         if changed && let ChoiceSource::Catalog { models, draft } = &self.choices {
             let settings = draft.borrow();
-            let choices =
-                models.model_choices(&session.provider, &session.model, settings.default_model());
+            let choices = models.model_choices(&session.provider, &session.model, Some(&settings));
             update_model_completions(state, &choices);
             refresh_open_model_picker(models, state, session, &settings);
         }
@@ -364,11 +363,7 @@ fn read_model_items(
     settings: &SwitchSettings,
 ) -> Vec<SelectItem> {
     models
-        .model_choices(
-            session.provider.as_str(),
-            session.model.as_str(),
-            settings.default_model(),
-        )
+        .model_choices(&session.provider, &session.model, Some(settings))
         .into_iter()
         .map(|choice| model_item(session, choice))
         .collect()
@@ -517,6 +512,7 @@ mod tests {
                 .unwrap();
         }
         let mut settings = Settings::default();
+        settings.default_provider = Some("local".into());
         settings.default_model = Some("default-missing".into());
         let cli = Arc::new(crate::cli::Cli::parse_from(["phi"]));
         let catalog = Arc::new(catalog);
@@ -570,6 +566,22 @@ mod tests {
             items[0].description,
             "[local] incomplete — add to models.json"
         );
+        settings.default_provider = None;
+        let items = read_model_items(&models, &session, &settings);
+        assert!(items.iter().all(|item| item.label != "default-missing"));
+
+        settings.default_provider = Some("other".into());
+        settings.default_model = Some("other-model".into());
+        let items = read_model_items(&models, &session, &settings);
+        assert_eq!(items[1].value, "model:other:other-model");
+        assert_eq!(
+            items
+                .iter()
+                .filter(|item| item.label == "other-model")
+                .count(),
+            1
+        );
+        settings.default_provider = Some("local".into());
         session.model = "test".into();
         settings.default_model = Some("test".into());
         let items = read_model_items(&models, &session, &settings);

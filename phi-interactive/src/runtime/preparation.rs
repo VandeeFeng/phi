@@ -16,7 +16,7 @@ use phi_sdk::models::{ModelCatalog, ModelDescriptor, ThinkingLevel};
 use serde::{Deserialize, Serialize};
 
 use crate::cli::Cli;
-use crate::config::Settings;
+use crate::config::{Settings, SwitchSettings};
 use crate::runtime::SessionManager;
 use crate::runtime::session::{AgentSession, RuntimeView};
 use crate::runtime::{
@@ -108,7 +108,7 @@ pub(crate) struct RuntimeCatalog {
 
 #[derive(Clone)]
 pub(crate) struct ModelChoices {
-    picker_seed: Arc<crate::config::SwitchSettings>,
+    picker_seed: Arc<SwitchSettings>,
     model_picker_config: Arc<phi_sdk::config::RuntimeConfig>,
     configuration: Arc<RuntimeConfiguration>,
 }
@@ -569,7 +569,7 @@ impl ConfigurationGeneration {
 impl ModelChoices {
     fn new(settings: &Settings, configuration: Arc<RuntimeConfiguration>) -> Self {
         Self {
-            picker_seed: Arc::new(crate::config::SwitchSettings::from(settings)),
+            picker_seed: Arc::new(SwitchSettings::from(settings)),
             model_picker_config: Arc::new(phi_sdk::config::RuntimeConfig {
                 custom_providers: configuration
                     .snapshot()
@@ -583,15 +583,19 @@ impl ModelChoices {
         }
     }
 
-    pub(crate) fn picker_seed(&self) -> crate::config::SwitchSettings {
+    pub(crate) fn picker_seed(&self) -> SwitchSettings {
         (*self.picker_seed).clone()
+    }
+
+    fn default_model_pair(settings: &SwitchSettings) -> Option<(&str, &str)> {
+        settings.default_provider().zip(settings.default_model())
     }
 
     pub(crate) fn model_choices(
         &self,
         provider: &str,
         current_model: &str,
-        default_model: Option<&str>,
+        settings: Option<&SwitchSettings>,
     ) -> Vec<ModelChoice> {
         let snapshot = self.configuration.snapshot();
         let catalog = snapshot.model_catalog;
@@ -603,10 +607,13 @@ impl ModelChoices {
                 return unique_model_choices(&catalog, scope);
             }
         }
-        let mut models = prioritized_model_ids(&catalog, provider, current_model, default_model)
-            .into_iter()
-            .map(|model| (provider.to_string(), model))
-            .collect::<Vec<_>>();
+        let mut models = Vec::new();
+        if !current_model.is_empty() {
+            models.push((provider.to_owned(), current_model.to_owned()));
+        }
+        if let Some((provider, model)) = settings.and_then(Self::default_model_pair) {
+            models.push((provider.to_owned(), model.to_owned()));
+        }
         let providers = phi_sdk::models::available_providers(&catalog, config, provider);
         models.extend(phi_sdk::models::available_provider_model_ids(
             &catalog, config, provider,
@@ -626,8 +633,11 @@ impl ModelChoices {
         &self,
         provider: &str,
         current_model: &str,
-        default_model: Option<&str>,
+        settings: &SwitchSettings,
     ) -> Vec<String> {
+        let default_model = Self::default_model_pair(settings)
+            .filter(|(owner, _)| *owner == provider)
+            .map(|(_, model)| model);
         prioritized_model_ids(
             &self.configuration.snapshot().model_catalog,
             provider,
@@ -1098,7 +1108,7 @@ impl RuntimePreparation {
             models: choices.model_choices(
                 &seed.session.provider,
                 &seed.session.model,
-                picker.default_model(),
+                Some(&picker),
             ),
         })
     }
@@ -2191,17 +2201,18 @@ pub(crate) mod tests {
         assert_eq!(after.model_catalog.model_ids("local"), vec!["test"]);
         assert!(!root.join("store.json").exists());
         assert!(test_runtime.sessions.list().await.unwrap().is_empty());
-        assert_eq!(models.switch_model_choices("local", "", None), ["test"]);
+        let picker = SwitchSettings::default();
+        assert_eq!(models.switch_model_choices("local", "", &picker), ["test"]);
         let mut generation = after;
         generation.model_catalog = Arc::new(ModelCatalog::empty());
         models.configuration.publish_configuration(generation);
-        assert!(models.switch_model_choices("local", "", None).is_empty());
+        assert!(models.switch_model_choices("local", "", &picker).is_empty());
         let weak_runtime = Arc::downgrade(&test_runtime);
         drop(test_runtime);
         drop(policy);
         assert!(weak_runtime.upgrade().is_none());
         assert_eq!(models.picker_seed().default_model(), Some("test"));
-        assert!(models.switch_model_choices("local", "", None).is_empty());
+        assert!(models.switch_model_choices("local", "", &picker).is_empty());
         std::fs::remove_dir_all(root).unwrap();
     }
 
