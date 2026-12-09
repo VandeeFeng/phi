@@ -251,17 +251,17 @@ Pi v1.6.0 references: [`edit.ts`](https://github.com/earendil-works/pi/blob/v1.6
 
 ## File tool output
 
-`Write` requires write authorization. It creates or overwrites the file with the supplied content without reading the old file or generating a diff. `Edit` supplies a permission diff preview and a structured result diff. See [tool display projection](design-interactive.md#tool-display-projection) for the separate Write preview policy.
+`Write` requires write authorization. It creates or overwrites the file with the supplied content without reading the old file or generating a diff. `Edit` supplies a permission diff preview and a structured result diff. Success receipts use the supplied path: `Wrote to <path>` and `Replaced N block(s) in <path>.` The result diff is separate from the receipt. See [tool display projection](design-interactive.md#tool-display-projection) for the separate Write preview policy.
 
 `Read`, `Grep`, `Glob`, `Edit`, and `Write` publish actionable execution errors as failed tool results. The model, Transcript, and UI receive the same diagnostic, capped at 4 KiB. Other tools retain their own error presentation policy; arbitrary internal errors are not unwrapped globally.
 
-- `Read` scans UTF-8 text in chunks, keeping only the current page while counting lines through EOF. There is no text input size cap. Pages contain at most 2,000 lines or 50 KiB of raw text, excluding line numbers and notices. `offset` is 1-based. Read never splits a line: if the first requested line exceeds the byte budget, it reports the omission and gives the following line's offset when one exists.
-- `Grep` applies the same 50 KiB result-body budget to ripgrep and the built-in backend, in addition to `head_limit`. `head_limit: 0` removes only the row limit. A first row that exceeds the byte budget is clipped at a UTF-8 boundary and marked. A continuation `offset` advances by the number of rows returned, including a clipped row.
+- `Read` returns numbered text without a file header, and `[File is empty.]` for empty files. It scans UTF-8 text in chunks, keeping only the current page while counting lines through EOF. There is no text input size cap. Pages contain at most 2,000 lines or 50 KiB of raw text, excluding line numbers and notices. `offset` is 1-based. Read never splits a line: if the first requested line exceeds the byte budget, it reports the omission, suggests a Bash preview limited to 50 KiB, and gives the following line's offset when one exists.
+- `Grep` returns result rows without a count or backend header. It applies the same 50 KiB result-body budget to ripgrep and the built-in backend, in addition to `head_limit`. `head_limit: 0` removes only the row limit. A first row that exceeds the byte budget is clipped at a UTF-8 boundary and marked. A continuation `offset` advances by the number of rows returned, including a clipped row.
 - `Glob` returns at most 100 paths or 50 KiB of path text, with no offset. The 100-path cap follows Claude Code's documented Glob behavior; narrow the search when truncated.
 
 Pi v1.6.0 references:
 
-- [`read.ts`](https://github.com/earendil-works/pi/blob/v1.6.0/packages/coding-agent/src/core/tools/read.ts): scan text in chunks and retain only page content. Phi provides the next line's offset instead of suggesting Bash when the first line is too large.
+- [`read.ts`](https://github.com/earendil-works/pi/blob/v1.6.0/packages/coding-agent/src/core/tools/read.ts): scan text in chunks and retain only page content. Phi also provides the next line's offset when the first requested line is too large.
 - [`grep.ts`](https://github.com/earendil-works/pi/blob/v1.6.0/packages/coding-agent/src/core/tools/grep.ts) and [`truncate.ts`](https://github.com/earendil-works/pi/blob/v1.6.0/packages/coding-agent/src/core/tools/truncate.ts): document and enforce a 50 KiB body budget. Phi keeps its own output modes and offset pagination.
 - [`find.ts`](https://github.com/earendil-works/pi/blob/v1.6.0/packages/coding-agent/src/core/tools/find.ts): return paths relative to the search root and cap output by both result count and bytes. Pi defaults to 1,000 results; Phi retains Claude Code's 100-path cap.
 

@@ -38,7 +38,7 @@ impl GrepTool {
         }
     }
 
-    fn format_page(items: impl Iterator<Item = String>, args: &GrepArgs, source: &str) -> String {
+    fn format_page(items: impl Iterator<Item = String>, args: &GrepArgs) -> String {
         const CLIPPED_LINE: &str = "... [truncated]";
         let offset = args.offset.unwrap_or(0);
         let limit = Self::page_limit(args);
@@ -65,14 +65,13 @@ impl GrepTool {
         if count == 0 {
             return "No matches found.".to_string();
         }
-        let mut output = format!("{count} results ({source}):\n{body}");
         if truncated {
-            output.push_str(&format!(
+            body.push_str(&format!(
                 "\n\n... output truncated; use offset={} to continue",
                 offset.saturating_add(count)
             ));
         }
-        output
+        body
     }
 
     async fn run_rg(
@@ -135,7 +134,6 @@ impl GrepTool {
         Ok(Some(Self::format_page(
             stdout.lines().map(str::to_owned),
             args,
-            "ripgrep",
         )))
     }
 
@@ -183,7 +181,6 @@ impl GrepTool {
             })
             .build();
 
-        let mut file_count = 0;
         let mut visited = 0usize;
         let mut all_results: Vec<String> = Vec::new();
         let result_cap = args
@@ -218,7 +215,6 @@ impl GrepTool {
                     if Self::is_binary(&data) {
                         continue;
                     }
-                    file_count += 1;
                     let content = String::from_utf8_lossy(&data);
                     let lines: Vec<&str> = content.lines().collect();
                     let total = lines.len();
@@ -296,11 +292,7 @@ impl GrepTool {
             }
         }
 
-        Ok(Self::format_page(
-            all_results.into_iter(),
-            args,
-            &format!("searched {file_count} files"),
-        ))
+        Ok(Self::format_page(all_results.into_iter(), args))
     }
 }
 
@@ -417,22 +409,21 @@ mod tests {
         .unwrap();
         for (offset, next) in [(1, 3), (3, 4)] {
             args.offset = Some(offset);
-            let output = GrepTool::format_page(rows.iter().cloned(), &args, "test");
-            let (_, body) = output.split_once('\n').unwrap();
-            let (body, notice) = body.split_once("\n\n").unwrap();
+            let output = GrepTool::format_page(rows.iter().cloned(), &args);
+            let (body, notice) = output.split_once("\n\n").unwrap();
             assert_eq!(body.lines().count(), next - offset);
-            assert!(body.len() <= MAX_PAGE_BYTES);
             assert!(notice.ends_with(&format!("offset={next} to continue")));
             if offset == 1 {
                 assert_eq!(body.len(), MAX_PAGE_BYTES);
                 assert!(body.ends_with("\nsecond"));
             } else {
+                assert!(body.len() <= MAX_PAGE_BYTES);
                 assert!(body.starts_with('界') && body.ends_with("[truncated]"));
             }
         }
         args.offset = Some(4);
-        let output = GrepTool::format_page(rows.into_iter(), &args, "test");
-        assert_eq!(output.split_once('\n').unwrap().1, "last");
+        let output = GrepTool::format_page(rows.into_iter(), &args);
+        assert_eq!(output, "last");
     }
 
     #[tokio::test]
@@ -461,14 +452,16 @@ mod tests {
         }
         std::fs::remove_dir_all(root).unwrap();
         let path = search_path.join("src/main.rs");
-        for (results, (line, truncated)) in observations
-            .into_iter()
-            .zip([("1:needle first", true), ("3:needle last", false)])
-        {
-            let expected = format!("{}:{line}", path.display());
-            for output in results.map(Result::unwrap) {
-                assert_eq!(output.lines().nth(1), Some(expected.as_str()));
-                assert_eq!(output.contains("output truncated"), truncated);
+        let expected = [
+            format!(
+                "{}:1:needle first\n\n... output truncated; use offset=1 to continue",
+                path.display()
+            ),
+            format!("{}:3:needle last", path.display()),
+        ];
+        for (results, expected) in observations.into_iter().zip(expected) {
+            for output in results {
+                assert_eq!(output.unwrap(), expected);
             }
         }
     }

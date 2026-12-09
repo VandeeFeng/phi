@@ -105,7 +105,7 @@ impl Tool for EditTool {
                     ..Default::default()
                 })
                 .map_err(|error| ToolError::Msg(error.to_string()))?;
-            Ok(format!("Applied edit to {path} ({count} replacements)"))
+            Ok(format!("Replaced {count} block(s) in {}.", args.path))
         })
         .await
     }
@@ -233,7 +233,7 @@ mod tests {
             .await;
         let changed = std::fs::read_to_string(&path).unwrap();
         std::fs::remove_dir_all(directory).unwrap();
-        assert!(result.unwrap().contains("2 replacements"));
+        assert_eq!(result.unwrap(), "Replaced 2 block(s) in file.txt.");
         assert_eq!(changed, "beta\r\nextra\r\ngamma\naaa");
         let details = context.result::<ToolResultDetails>().unwrap().unwrap();
         let diff = details.diff.as_ref().unwrap();

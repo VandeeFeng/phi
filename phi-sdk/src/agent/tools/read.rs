@@ -172,28 +172,34 @@ impl Tool for ReadTool {
             .clamp(1, MAX_READ_LINES);
         let page = TextPage::scan(text, offset, limit).await?;
         let total_lines = page.total_lines;
+        let start_line = offset + 1;
         if offset >= total_lines && total_lines > 0 {
             return Err(ToolError::Msg(format!(
-                "Offset {} is beyond end of file ({} lines total).",
-                offset + 1,
-                total_lines
+                "Offset {start_line} is beyond end of file ({total_lines} lines total)."
             )));
         }
         if let Some(bytes) = page.oversized_first_line {
-            let continuation = if offset + 1 < total_lines {
-                format!(" Use offset={} to continue after this line.", offset + 2)
+            let preview = shlex::try_quote(&args.path).map_or_else(
+                |_| String::new(),
+                |path| {
+                    format!(" Preview with Bash: `sed -n '{start_line}p;{start_line}q' {path} | head -c {MAX_READ_BYTES}`.")
+                },
+            );
+            let continuation = if start_line < total_lines {
+                format!(
+                    " Use offset={} to continue after this line.",
+                    start_line + 1
+                )
             } else {
                 String::new()
             };
             return Ok(format!(
-                "File: {} ({total_lines} lines total)\n\n[Line {} is {bytes} bytes and exceeds the {} KiB page limit. It was not returned.{continuation}]",
-                args.path,
-                offset + 1,
+                "[Line {start_line} is {bytes} bytes and exceeds the {} KiB page limit. It was not returned.{preview}{continuation}]",
                 MAX_READ_BYTES / 1024
             ));
         }
         if page.lines.is_empty() {
-            return Ok(format!("File: {} (empty)", args.path));
+            return Ok("[File is empty.]".to_owned());
         }
         let end = offset + page.lines.len();
 
@@ -205,7 +211,7 @@ impl Tool for ReadTool {
             .map(|(index, line)| {
                 format!(
                     "{:>width$}  {}",
-                    offset + index + 1,
+                    start_line + index,
                     line,
                     width = number_width
                 )
@@ -219,15 +225,7 @@ impl Tool for ReadTool {
                 end + 1
             ));
         }
-        let info = format!(
-            "File: {} ({} lines total, showing lines {}-{})\n\n{}",
-            args.path,
-            total_lines,
-            offset + 1,
-            end,
-            excerpt
-        );
-        Ok(info)
+        Ok(excerpt)
     }
 }
 
@@ -333,8 +331,10 @@ mod tests {
         let prefix = "x".repeat(IMAGE_PROBE_BYTES as usize + TEXT_CHUNK_BYTES - 1);
         let suffix = "y".repeat(TEXT_CHUNK_BYTES - '界'.len_utf8());
         let first_line = format!("{prefix}界{suffix}");
+        let filename = "lines with 'quotes'.txt";
+        let path = directory.join(filename);
         std::fs::write(
-            directory.join("lines.txt"),
+            &path,
             format!(
                 "{first_line}\r\n{}\r\nlast",
                 "x".repeat(MAX_IMAGE_BYTES as usize)
@@ -342,13 +342,14 @@ mod tests {
         )
         .unwrap();
         let tool = ReadTool::new(None, directory.clone(), None);
+        let preview_path = path.canonicalize().unwrap();
         let mut pages = Vec::new();
         for offset in [None, Some(2), Some(3)] {
             pages.push(
                 tool.call(
                     &mut rig::tool::ToolContext::new(),
                     ReadArgs {
-                        path: "lines.txt".into(),
+                        path: filename.into(),
                         offset,
                         limit: None,
                     },
@@ -359,19 +360,23 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
         let [first, oversized, last] = pages.try_into().unwrap();
         let (first, oversized, last) = (first.unwrap(), oversized.unwrap(), last.unwrap());
-        assert!(
-            first.contains(&format!("\n1  {first_line}\n")) && first.contains("offset=2"),
-            "{first}"
+        assert_eq!(
+            first,
+            format!("1  {first_line}\n\n[2 more lines in file. Use offset=2 to continue.]")
         );
         assert!(
             oversized.contains(&format!("Line 2 is {MAX_IMAGE_BYTES} bytes"))
                 && oversized.contains("offset=3"),
             "{oversized}"
         );
-        assert!(
-            last.ends_with("3  last") && !last.contains("offset="),
-            "{last}"
+        let (_, preview) = oversized.split_once("Preview with Bash: `").unwrap();
+        let (sed, tail) = preview.split_once(" | ").unwrap();
+        assert_eq!(
+            shlex::split(sed).unwrap(),
+            ["sed", "-n", "2p;2q", preview_path.to_str().unwrap()]
         );
+        assert!(tail.starts_with(&format!("head -c {MAX_READ_BYTES}`.")));
+        assert_eq!(last, "3  last");
     }
 
     #[tokio::test]

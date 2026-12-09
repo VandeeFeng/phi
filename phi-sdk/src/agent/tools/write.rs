@@ -57,24 +57,22 @@ impl Tool for WriteTool {
     async fn call(
         &self,
         _context: &mut rig::tool::ToolContext,
-        mut args: WriteArgs,
+        args: WriteArgs,
     ) -> Result<String, ToolError> {
-        args.path = resolve_tool_path(&self.working_dir, Some(&args.path))
+        let path = resolve_tool_path(&self.working_dir, Some(&args.path))
             .to_string_lossy()
             .into_owned();
-        check_perm_path(&self.permission, "write", &args.path).await?;
+        check_perm_path(&self.permission, "write", &path).await?;
 
-        with_file_mutation_queue(args.path.clone(), async {
+        with_file_mutation_queue(path.clone(), async {
             let content = args.content.replace("\r\n", "\n").replace('\r', "\n");
             #[cfg(windows)]
             let content = content.replace('\n', "\r\n");
             self.sandbox
-                .write_file(Path::new(&args.path), content.as_bytes(), true)
+                .write_file(Path::new(&path), content.as_bytes(), true)
                 .await
-                .map_err(|error| {
-                    ToolError::Msg(format!("Could not write '{}': {error}", args.path))
-                })?;
-            Ok(format!("Written {} bytes to {}", content.len(), args.path))
+                .map_err(|error| ToolError::Msg(format!("Could not write '{path}': {error}")))?;
+            Ok(format!("Wrote to {}", args.path))
         })
         .await
     }
