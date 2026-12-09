@@ -552,6 +552,7 @@ async fn request_compaction_uses_selected_model_and_commits_only_complete_summar
         api: crate::provider::ProviderApi::OpenAiCompletions,
         base_url: Some(format!("http://{}/v1", listener.local_addr().unwrap())),
         api_key: None,
+        prompt_cache: None,
     };
     let client = crate::provider::build_client(
         "local",

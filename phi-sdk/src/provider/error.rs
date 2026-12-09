@@ -30,6 +30,41 @@ fn detail_message(detail: &Value) -> Option<&str> {
     detail.get("message").unwrap_or(detail).as_str()
 }
 
+pub(super) fn rejects_cache_control(error: &CompletionError) -> bool {
+    if error.provider_response_status() != Some(StatusCode::BAD_REQUEST) {
+        return false;
+    }
+    let Some(body) = error
+        .provider_response_body()
+        .filter(|body| body.len() <= 16 * 1024)
+    else {
+        return false;
+    };
+    if let Ok(payload) = serde_json::from_str::<Value>(body) {
+        // Validation errors that identify a nested block are not about our top-level option.
+        if let Some(details) = payload.get("detail").and_then(Value::as_array) {
+            return !details.is_empty()
+                && details.iter().all(|detail| {
+                    detail
+                        .get("loc")
+                        .is_some_and(|path| path == &serde_json::json!(["body", "cache_control"]))
+                        && detail.get("type").and_then(Value::as_str) == Some("extra_forbidden")
+                });
+        }
+        return detail_message(payload.get("error").unwrap_or(&payload))
+            .is_some_and(|message| CACHE_FIELD_REJECTION.is_match(message.trim()));
+    }
+    CACHE_FIELD_REJECTION.is_match(body.trim())
+}
+
+static CACHE_FIELD_REJECTION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?ix) ^(?:
+        ["'`]?cache_control["'`]?\s*:\s*(?:extra\ inputs\ are\ not\ permitted|unknown\ field|not\ supported)
+        | (?:unexpected|unknown|unrecognized|unsupported)\s+(?:request\s+)?(?:field|parameter)\s*[:=]?\s*["'`]?cache_control["'`]?
+        | ["'`]?cache_control["'`]?\s+is\s+not\s+supported
+    )[.!]?$"#).expect("valid cache field rejection regex")
+});
+
 pub(crate) fn error_facts(error: &CompletionError) -> ProviderErrorFacts {
     use ProviderErrorKind::*;
 
@@ -746,6 +781,49 @@ mod tests {
                 failure_message(&error, &error_facts(&error), "openai-codex", None),
                 expected
             );
+        }
+    }
+
+    #[test]
+    fn cache_rejection_requires_top_level_field() {
+        for (body, expected) in [
+            ("Unknown field: cache_control", true),
+            (
+                r#"{"error":{"message":"cache_control is not supported"}}"#,
+                true,
+            ),
+            (
+                r#"{"detail":[{"loc":["body","cache_control"],"type":"extra_forbidden"}]}"#,
+                true,
+            ),
+            (r#"{"error":{"message":"max_tokens is invalid"}}"#, false),
+            (
+                r#"{"error":{"message":"tools.0.cache_control: Extra inputs are not permitted"}}"#,
+                false,
+            ),
+            (
+                r#"{"detail":[{"loc":["body","messages",0,"cache_control"],"type":"extra_forbidden"}]}"#,
+                false,
+            ),
+            (
+                r#"{"detail":[{"loc":["body","cache_control"],"type":"extra_forbidden"},{"loc":["body","model"],"type":"missing"}]}"#,
+                false,
+            ),
+            (r#"{"detail":[]}"#, false),
+        ] {
+            let error = CompletionError::from_http_response(StatusCode::BAD_REQUEST, body);
+            assert_eq!(rejects_cache_control(&error), expected, "{body}");
+        }
+        let body = "Unknown field: cache_control";
+        for error in [
+            CompletionError::from_http_response(StatusCode::UNPROCESSABLE_ENTITY, body),
+            CompletionError::from_provider_body(body),
+            CompletionError::from_http_response(
+                StatusCode::BAD_REQUEST,
+                format!("{body}{:16384}", ""),
+            ),
+        ] {
+            assert!(!rejects_cache_control(&error));
         }
     }
 

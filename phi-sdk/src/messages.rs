@@ -2,14 +2,15 @@
 
 use crate::models::{ModelDescriptor, ThinkingLevel};
 pub use crate::provider::generation::GenerationFinish;
-use crate::provider::generation::{self, GenerationCore};
+use crate::provider::generation::{self, GenerationCore, GenerationStream};
 use crate::transcript::{ContentBlock, SharedText};
+#[cfg(test)]
 use futures::StreamExt;
 use rig::completion::{CompletionResponse, FinishReason};
 use rig::error::ProviderError as CompletionError;
-use rig::streaming::{
-    CompletionStream as StreamingCompletionResponse, Item, Part, PartKind, StreamEvent,
-};
+#[cfg(test)]
+use rig::streaming::CompletionStream as StreamingCompletionResponse;
+use rig::streaming::{Item, Part, PartKind, StreamEvent};
 use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -846,7 +847,7 @@ async fn execute(
 }
 
 async fn collect_generation(
-    mut stream: StreamingCompletionResponse,
+    mut stream: GenerationStream,
     mut report: GenerationReport,
     limits: &MessageLimits,
     descriptor: &ModelDescriptor,
@@ -1181,7 +1182,7 @@ fn metadata_bytes(values: [Option<&str>; 5], limit: usize) -> Result<usize, Mess
 }
 
 async fn collect(
-    stream: &mut StreamingCompletionResponse,
+    stream: &mut GenerationStream,
     limits: &MessageLimits,
     cancellation: &CancellationToken,
     deadline: Instant,
@@ -1633,6 +1634,7 @@ mod tests {
                 api: ProviderApi::OpenAiResponses,
                 base_url: None,
                 api_key: None,
+                prompt_cache: None,
             },
         );
         assert_eq!(
@@ -1650,6 +1652,7 @@ mod tests {
                 api: ProviderApi::OllamaChat,
                 base_url: None,
                 api_key: Some("${".into()),
+                prompt_cache: None,
             },
         );
         let error = factory
@@ -1760,7 +1763,10 @@ mod tests {
         limits: MessageLimits,
     ) -> Result<GenerationReport, MessageError> {
         collect_generation(
-            StreamingCompletionResponse::relay("ollama", Box::pin(futures::stream::iter(events))),
+            GenerationStream::new(StreamingCompletionResponse::relay(
+                "ollama",
+                Box::pin(futures::stream::iter(events)),
+            )),
             empty_report(),
             &limits,
             &descriptor(),
@@ -1970,7 +1976,10 @@ mod tests {
                 }))
                 .chain(futures::stream::pending());
             let error = collect_generation(
-                StreamingCompletionResponse::relay("ollama", Box::pin(events)),
+                GenerationStream::new(StreamingCompletionResponse::relay(
+                    "ollama",
+                    Box::pin(events),
+                )),
                 empty_report(),
                 &limits(),
                 &descriptor(),
@@ -2170,6 +2179,7 @@ mod tests {
                     api: descriptor.api,
                     base_url: Some(self.url.clone()),
                     api_key: Some(String::new()),
+                    prompt_cache: None,
                 },
             );
             let options = MessagesOptions::new(vec![selection.clone()], limits)

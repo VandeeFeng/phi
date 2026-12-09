@@ -7,7 +7,10 @@ use crate::transcript::{
 };
 use base64::Engine;
 use compact_str::CompactString;
-use rig::completion::{AssistantContent, CompletionRequest, CompletionResponse, Message};
+use futures::StreamExt;
+use rig::completion::{
+    AssistantContent, CacheRetention, CompletionRequest, CompletionResponse, Message,
+};
 use rig::driver::DynModel;
 use rig::error::ProviderError as CompletionError;
 use rig::message::{
@@ -15,7 +18,7 @@ use rig::message::{
     ToolCall, ToolFunction, ToolName,
 };
 use rig::operation::Completion;
-use rig::streaming::CompletionStream as StreamingCompletionResponse;
+use rig::streaming::{CompletionStream as StreamingCompletionResponse, Item, StreamEvent};
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::Arc;
@@ -283,7 +286,7 @@ impl GenerationCore {
         request: &crate::messages::MessageRequest,
         settings: &GenerationSettings,
     ) -> Result<
-        futures::future::BoxFuture<'static, Result<StreamingCompletionResponse, CompletionError>>,
+        futures::future::BoxFuture<'static, Result<GenerationStream, CompletionError>>,
         MessageError,
     > {
         let descriptor = self.descriptor(selection)?;
@@ -339,6 +342,16 @@ pub(crate) fn request_builder(
     Ok(CompletionRequest::new(prompt).messages(messages))
 }
 
+pub(crate) fn apply_prompt_cache(
+    request: CompletionRequest,
+    cache: Option<CacheRetention>,
+) -> CompletionRequest {
+    match cache {
+        Some(cache) => request.cache(cache),
+        None => request,
+    }
+}
+
 pub(crate) struct PreparedGeneration<M: GenerationModel> {
     model: M,
     request: CompletionRequest,
@@ -354,11 +367,70 @@ impl<M: GenerationModel> PreparedGeneration<M> {
         self.model.completion(self.request).await
     }
 
-    pub(crate) async fn start_attempt(
+    pub(crate) async fn start_with_cache_fallback(
         self,
-    ) -> Result<StreamingCompletionResponse, CompletionError> {
-        self.model.stream(self.request).await
+        api: Option<ProviderApi>,
+        on_fallback: impl FnOnce(),
+    ) -> Result<GenerationStream, CompletionError> {
+        if api != Some(ProviderApi::AnthropicMessages)
+            || !matches!(
+                self.request.options.cache,
+                Some(CacheRetention::Short | CacheRetention::Long)
+            )
+        {
+            return self
+                .model
+                .stream(self.request)
+                .await
+                .map(GenerationStream::new);
+        }
+
+        let mut stream = self.model.stream(self.request.clone()).await?;
+        // Rig opens HTTP on the first poll. Never replay after receiving any item.
+        let first = stream.next().await;
+        if matches!(&first, Some(Err(error)) if super::error::rejects_cache_control(error)) {
+            drop(stream);
+            on_fallback();
+            let request = self.request.cache(CacheRetention::None);
+            return self.model.stream(request).await.map(GenerationStream::new);
+        }
+        Ok(GenerationStream { stream, first })
     }
+}
+
+pub(crate) struct GenerationStream {
+    stream: StreamingCompletionResponse,
+    first: Option<Result<Item<StreamEvent>, CompletionError>>,
+}
+
+impl GenerationStream {
+    pub(crate) fn new(stream: StreamingCompletionResponse) -> Self {
+        Self {
+            stream,
+            first: None,
+        }
+    }
+
+    pub(crate) async fn next(&mut self) -> Option<Result<Item<StreamEvent>, CompletionError>> {
+        match self.first.take() {
+            Some(item) => Some(item),
+            None => self.stream.next().await,
+        }
+    }
+
+    pub(crate) fn partial(&self) -> CompletionResponse {
+        self.stream.partial()
+    }
+
+    pub(crate) async fn finish(self) -> Result<CompletionResponse, CompletionError> {
+        self.stream.finish().await
+    }
+}
+
+pub(crate) fn cache_fallback_warning(provider: &str) -> String {
+    format!(
+        r#"Provider {provider} rejected cache_control; retrying without prompt caching. Set promptCache to "none" for this provider in models.json."#
+    )
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -503,6 +575,7 @@ fn reasoning_metadata(content: &AssistantContent) -> Option<ReasoningMetadata> {
 pub(crate) enum ProtocolReplay {
     Preserve,
     Strip,
+    StripThinking,
 }
 
 pub(crate) fn history_assistant(message: &AgentMessage, replay: ProtocolReplay) -> Option<Message> {
@@ -537,8 +610,8 @@ fn replay_assistant(
                 }
             },
             ContentBlock::Image { source } => AssistantContent::Image(image_from_source(source)),
-            ContentBlock::Thinking { text, .. } if replay == ProtocolReplay::Strip => {
-                if text.trim().is_empty() {
+            ContentBlock::Thinking { text, .. } if replay != ProtocolReplay::Preserve => {
+                if replay == ProtocolReplay::StripThinking || text.trim().is_empty() {
                     return None;
                 }
                 AssistantContent::text(text.to_string())
@@ -549,10 +622,14 @@ fn replay_assistant(
                     metadata.content.iter().any(|part| matches!(part, ReasoningMetadataContent::Redacted { .. }))
                 });
                 let reasoning = AssistantContent::Reasoning(reasoning);
-                match metadata {
+                let reasoning = match metadata {
                     Some(metadata) => replay_reasoning(reasoning, text, metadata, api),
                     None => reasoning,
+                };
+                if api == Some(ProviderApi::AnthropicMessages) && reasoning.native_item().is_none() {
+                    return None;
                 }
+                reasoning
             }
             ContentBlock::ToolCall { id, provider_call_id, provider_item_id, name, args, metadata, invalid_arguments } => {
                 let call_id = if replay == ProtocolReplay::Preserve {
@@ -717,10 +794,13 @@ fn replay_reasoning(
             Some(item)
         }
         Some(ProviderApi::AnthropicMessages) => metadata.content.iter().find_map(|part| match part {
-            ReasoningMetadataContent::Text { text, signature } => Some(serde_json::json!({
-                "type": "thinking", "thinking": text, "signature": signature,
-            })),
-            ReasoningMetadataContent::Redacted { data } => Some(serde_json::json!({"type": "redacted_thinking", "data": data})),
+            ReasoningMetadataContent::Text { text, signature: Some(signature) }
+                if !signature.trim().is_empty() => Some(serde_json::json!({
+                    "type": "thinking", "thinking": text, "signature": signature,
+                })),
+            ReasoningMetadataContent::Redacted { data } if !data.trim().is_empty() => {
+                Some(serde_json::json!({"type": "redacted_thinking", "data": data}))
+            },
             _ => None,
         }),
         Some(ProviderApi::GeminiGenerateContent) => metadata.content.iter().find_map(|part| match part {
@@ -986,6 +1066,192 @@ mod tests {
     use proptest::prelude::*;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn anthropic_cache_resend_changes_only_cache() {
+        use rig::providers::anthropic::AnthropicConfig;
+        use serde_json::{Value, json};
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut bodies = Vec::new();
+            for message in [
+                "cache_control: Extra inputs are not permitted",
+                "Unknown field: cache_control",
+            ] {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = BufReader::new(socket);
+                let mut headers = String::new();
+                while !headers.ends_with("\r\n\r\n") {
+                    assert_ne!(socket.read_line(&mut headers).await.unwrap(), 0);
+                }
+                let size = headers
+                    .to_ascii_lowercase()
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length: "))
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let mut body = vec![0; size];
+                socket.read_exact(&mut body).await.unwrap();
+                bodies.push(serde_json::from_slice::<Value>(&body).unwrap());
+                let error =
+                    json!({"error":{"type":"invalid_request_error","message":message}}).to_string();
+                let response = format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{error}",
+                    error.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+            bodies
+        });
+        let model = AnthropicConfig::new("test-key")
+            .with_base_url(url)
+            .connect(crate::provider::transport::ProviderTransport::default())
+            .completion("claude-sonnet-4-5")
+            .erase();
+        let request = CompletionRequest::new("Continue.")
+            .max_tokens(1024)
+            .cache(CacheRetention::Long);
+        let notices = AtomicUsize::new(0);
+        let (error, mut bodies) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut stream = PreparedGeneration::new(model, request)
+                .unwrap()
+                .start_with_cache_fallback(Some(ProviderApi::AnthropicMessages), || {
+                    notices.fetch_add(1, Ordering::Relaxed);
+                })
+                .await
+                .unwrap();
+            (
+                stream.next().await.unwrap().unwrap_err(),
+                server.await.unwrap(),
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            error.provider_response_status(),
+            Some(http::StatusCode::BAD_REQUEST)
+        );
+        assert!(
+            error
+                .provider_response_body()
+                .unwrap()
+                .contains("Unknown field: cache_control")
+        );
+        assert_eq!(notices.load(Ordering::Relaxed), 1);
+        let mut first = bodies.remove(0);
+        assert_eq!(
+            first.as_object_mut().unwrap().remove("cache_control"),
+            Some(json!({"type":"ephemeral","ttl":"1h"}))
+        );
+        assert_eq!(bodies, [first]);
+    }
+
+    #[tokio::test]
+    async fn cache_resend_respects_stream_boundary() {
+        use rig::streaming::{Part, Relayed};
+
+        struct RejectedStream {
+            first: Option<Relayed>,
+            body: &'static str,
+            attempts: Arc<AtomicUsize>,
+        }
+
+        impl GenerationModel for RejectedStream {
+            async fn completion(
+                &self,
+                _: CompletionRequest,
+            ) -> Result<CompletionResponse, CompletionError> {
+                unreachable!()
+            }
+
+            async fn stream(
+                &self,
+                _: CompletionRequest,
+            ) -> Result<StreamingCompletionResponse, CompletionError> {
+                self.attempts.fetch_add(1, Ordering::Relaxed);
+                let error =
+                    CompletionError::from_http_response(http::StatusCode::BAD_REQUEST, self.body);
+                let events = self
+                    .first
+                    .clone()
+                    .into_iter()
+                    .map(Ok)
+                    .chain([Err(error.report())]);
+                Ok(StreamingCompletionResponse::relay(
+                    "test",
+                    Box::pin(futures::stream::iter(events)),
+                ))
+            }
+        }
+
+        let rejection = "Unknown field: cache_control";
+        let text = Item::Event(StreamEvent::Text {
+            part: Part::new(0),
+            text: "first".into(),
+        });
+        for (api, cache, first, body) in [
+            (
+                ProviderApi::AnthropicMessages,
+                CacheRetention::None,
+                None,
+                rejection,
+            ),
+            (
+                ProviderApi::OpenAiResponses,
+                CacheRetention::Short,
+                None,
+                rejection,
+            ),
+            (
+                ProviderApi::AnthropicMessages,
+                CacheRetention::Short,
+                Some(text.clone()),
+                rejection,
+            ),
+            (
+                ProviderApi::AnthropicMessages,
+                CacheRetention::Short,
+                None,
+                "max_tokens is invalid",
+            ),
+            (
+                ProviderApi::AnthropicMessages,
+                CacheRetention::Short,
+                None,
+                "tools.0.cache_control: Extra inputs are not permitted",
+            ),
+        ] {
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let model = RejectedStream {
+                first: first.clone().map(Relayed::Item),
+                body,
+                attempts: attempts.clone(),
+            };
+            let request = CompletionRequest::new("Continue.").cache(cache);
+            let mut stream = PreparedGeneration::new(model, request)
+                .unwrap()
+                .start_with_cache_fallback(Some(api), || {
+                    panic!("unexpected resend: {api:?}, {cache:?}, {body}")
+                })
+                .await
+                .unwrap();
+            if let Some(first) = first {
+                assert_eq!(stream.next().await.unwrap().unwrap(), first);
+            }
+            let error = stream.next().await.unwrap().unwrap_err();
+            assert_eq!(
+                error.provider_response_status(),
+                Some(http::StatusCode::BAD_REQUEST)
+            );
+            assert_eq!(error.provider_response_body(), Some(body));
+            assert!(stream.next().await.is_none());
+            assert_eq!(attempts.load(Ordering::Relaxed), 1);
+        }
+    }
 
     #[test]
     fn finish_mapping_preserves_termination_and_wire_spelling() {
@@ -1336,7 +1602,9 @@ mod tests {
         ));
         assert_eq!(model.attempts.load(Ordering::SeqCst), 1);
         assert!(matches!(
-            stream.start_attempt().await,
+            stream
+                .start_with_cache_fallback(None, || unreachable!())
+                .await,
             Err(CompletionError::Provider(_))
         ));
         assert_eq!(model.attempts.load(Ordering::SeqCst), 2);

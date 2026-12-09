@@ -1,4 +1,4 @@
-use crate::config::{CustomProviderConfig, RuntimeConfig};
+use crate::config::{CustomProviderConfig, PromptCacheRetention, RuntimeConfig};
 use std::collections::HashMap;
 
 mod auth;
@@ -46,6 +46,18 @@ pub enum ProviderApi {
 }
 
 impl ProviderApi {
+    pub(crate) fn validate_prompt_cache(
+        self,
+        provider: &str,
+        retention: Option<PromptCacheRetention>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            retention.is_none() || self == Self::AnthropicMessages,
+            "provider {provider}: promptCache requires anthropic-messages"
+        );
+        Ok(())
+    }
+
     pub(crate) fn supports_openai_reasoning(self) -> bool {
         matches!(self, Self::OpenAiResponses | Self::OpenAiCodexResponses)
     }
@@ -70,6 +82,7 @@ pub struct Provider {
     api: ProviderApi,
     base_url: Option<String>,
     api_key: Option<String>,
+    prompt_cache: Option<PromptCacheRetention>,
 }
 
 impl Provider {
@@ -111,6 +124,7 @@ pub fn resolve_provider(
         api,
         base_url: custom.and_then(|provider| provider.base_url.clone()),
         api_key: custom.and_then(|provider| provider.api_key.clone()),
+        prompt_cache: custom.and_then(|provider| provider.prompt_cache),
     })
 }
 
@@ -337,6 +351,7 @@ mod tests {
                     api: ProviderApi::OpenAiCompletions,
                     base_url: Some("http://localhost".to_string()),
                     api_key: None,
+                    prompt_cache: None,
                 },
             ),
             (
@@ -345,6 +360,7 @@ mod tests {
                     api: ProviderApi::OpenAiResponses,
                     base_url: Some("http://localhost".to_string()),
                     api_key: None,
+                    prompt_cache: None,
                 },
             ),
             (
@@ -353,6 +369,7 @@ mod tests {
                     api: ProviderApi::OpenAiCompletions,
                     base_url: None,
                     api_key: Some("$OPENROUTER_API_KEY".to_string()),
+                    prompt_cache: None,
                 },
             ),
         ]);
@@ -415,6 +432,7 @@ mod tests {
                 api: ProviderApi::OpenAiResponses,
                 base_url: None,
                 api_key: Some("literal-key".to_string()),
+                prompt_cache: None,
             },
         );
         cfg.custom_providers.insert(
@@ -423,6 +441,7 @@ mod tests {
                 api: ProviderApi::AnthropicMessages,
                 base_url: None,
                 api_key: Some("$PHI_TEST_MISSING_API_KEY".to_string()),
+                prompt_cache: None,
             },
         );
 

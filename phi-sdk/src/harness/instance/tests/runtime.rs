@@ -541,10 +541,14 @@ async fn filesystem_tools_use_instance_workspace_for_paths_effects_and_search_de
         results.iter().map(|(name, _, _)| *name).collect::<Vec<_>>(),
         ["Read", "Write", "Edit", "Grep", "Glob"]
     );
-    assert!(results.iter().all(|(_, is_error, _)| !is_error));
-    assert!(
-        results
-            .iter()
-            .all(|(_, _, output)| output.contains("phi-workspace-scope.txt"))
-    );
+    for ((name, is_error, output), expected) in results.iter().zip([
+        "workspace-before",
+        "phi-workspace-scope.txt",
+        "phi-workspace-scope.txt",
+        "phi-workspace-scope.txt",
+        "phi-workspace-scope.txt",
+    ]) {
+        assert!(!is_error, "{name} failed: {output}");
+        assert!(output.contains(expected), "{name}: {output}");
+    }
 }

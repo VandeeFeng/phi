@@ -19,7 +19,7 @@ Related: [global architecture](design.md), [SDK](design-sdk.md), [harness](desig
 | --- | --- |
 | Messages API | Phi SDK capability for explicit-context model generation; not an HTTP server |
 | Generation | One logical request for the next model response, not a complete Agent task |
-| Provider attempt | One dispatch through the provider adapter. Agent retries are distinct attempts; HTTP status retries and Codex reconnect/fallback are internal transport operations |
+| Provider attempt | One dispatch through the provider adapter. Agent retries are distinct attempts; HTTP status retries, Codex reconnect/fallback, and Anthropic cache rejection fallback stay within the attempt |
 | Message | Ordered model input or output content, not an Agent mailbox message |
 | Generation result | Completed model response with content, finish reason and usage facts |
 | Agent turn | Phi's outer execution from dispatched prompt to completion, potentially containing several generations and tool batches |
@@ -550,7 +550,7 @@ Response conversion and metadata rules are shared across collected and streamed 
 
 Separate invalid input, unsupported capability, authorization failure, provider failure, output validation, limits, cancellation and coordination failure. Preserve provider status and source chains internally; expose bounded, redacted domain diagnostics.
 
-A standalone call has one provider attempt and never enters Agent recovery or writes Transcript. Opt-in [HTTP status retries](design-sdk.md#http-status-retries) may resend before a stream is delivered, within the same deadline, permit, and response byte budget. Report only the final outcome. A retry after stream delivery, if desired, is a new caller-managed generation. Do not claim network exactly-once execution.
+A standalone call has one provider attempt and never enters Agent recovery or writes Transcript. Opt-in [HTTP status retries](design-sdk.md#http-status-retries) may resend before a stream is delivered, within the same deadline, permit, and response byte budget. [Anthropic cache rejection fallback](design-sdk.md#anthropic-prompt-caching) shares those limits independently of `max_http_retries`. It logs a warning without adding a public attempt. Report only the final outcome. A retry after stream delivery, if desired, is a new caller-managed generation. Do not claim network exactly-once execution.
 
 Agent execution owns [transient retry and context-overflow recovery](design-harnes.md#provider-recovery) above the shared generation core. Compaction accepts only nonempty, nontruncated summaries without provider `error`/`aborted`. Do not move Transcript mutation or automatic compaction into a generic retry helper. Never invisibly restart a partially consumed stream and splice attempts into one answer.
 

@@ -534,6 +534,10 @@ pub(crate) fn convert_history_for_target(
                             });
                     let replay = if same_model {
                         ProtocolReplay::Preserve
+                    } else if target.and_then(|target| target.api)
+                        == Some(crate::provider::ProviderApi::AnthropicMessages)
+                    {
+                        ProtocolReplay::StripThinking
                     } else {
                         ProtocolReplay::Strip
                     };
@@ -1789,6 +1793,123 @@ mod tests {
             encoded_json(wire.encode(history_request(messages), Mode::Unary).unwrap())
         }
 
+        #[test]
+        fn anthropic_replay_rebuilds_the_tool_exchange() {
+            use crate::provider::ProviderApi::AnthropicMessages;
+            use serde_json::json;
+
+            let model = "claude-sonnet-4-5";
+            let target = HistoryTarget {
+                provider: "anthropic".into(),
+                api: Some(AnthropicMessages),
+                model: model.into(),
+            };
+            let signed = |signature: Option<&str>| ReasoningMetadataContent::Text {
+                text: "private reasoning".into(),
+                signature: signature.map(Into::into),
+            };
+            let redacted = |data: &str| ReasoningMetadataContent::Redacted { data: data.into() };
+            for (source_model, stop_reason, reasoning, expected) in [
+                (
+                    "claude-haiku-4-5",
+                    "tool_use",
+                    signed(Some("signed-data")),
+                    json!(null),
+                ),
+                (model, "aborted", signed(Some("signed-data")), json!(null)),
+                (model, "tool_use", signed(None), json!(null)),
+                (model, "tool_use", signed(Some("")), json!(null)),
+                (
+                    model,
+                    "tool_use",
+                    signed(Some("signed-data")),
+                    json!({
+                        "type": "thinking", "thinking": "private reasoning", "signature": "signed-data"
+                    }),
+                ),
+                (model, "tool_use", redacted(""), json!(null)),
+                (
+                    model,
+                    "tool_use",
+                    redacted("opaque-data"),
+                    json!({
+                        "type": "redacted_thinking", "data": "opaque-data"
+                    }),
+                ),
+            ] {
+                let mut transcript = Transcript::new();
+                transcript.append_user_message("Read both files");
+                transcript.append_assistant_message(
+                    Default::default(),
+                    None,
+                    vec![
+                        ContentBlock::Thinking {
+                            text: "private reasoning".into(),
+                            metadata: Some(ReasoningMetadata {
+                                id: None,
+                                content: vec![reasoning],
+                            }),
+                        },
+                        ContentBlock::Text {
+                            text: "visible reply".into(),
+                            metadata: None,
+                        },
+                        ContentBlock::ToolCall {
+                            metadata: None,
+                            invalid_arguments: None,
+                            id: "read:a".into(),
+                            provider_call_id: Some("toolu_a".into()),
+                            provider_item_id: None,
+                            name: "Read".into(),
+                            args: json!({"path":"a"}),
+                        },
+                        ContentBlock::ToolCall {
+                            metadata: None,
+                            invalid_arguments: None,
+                            id: "read:b".into(),
+                            provider_call_id: Some("toolu_b".into()),
+                            provider_item_id: None,
+                            name: "Read".into(),
+                            args: json!({"path":"b"}),
+                        },
+                    ],
+                    "anthropic".into(),
+                    AnthropicMessages,
+                    source_model.into(),
+                    Default::default(),
+                    stop_reason.into(),
+                );
+                transcript.append_tool_result("read:a", "file content", false, None);
+                let before = serde_json::to_value(&transcript).unwrap();
+                let history = convert_history_for_target(&transcript, Some(&target)).unwrap();
+                let body = serialize_target_history(history, AnthropicMessages);
+                let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+                let messages = body["messages"].as_array().unwrap();
+                let mut calls = messages[1]["content"].as_array().unwrap().as_slice();
+                if !expected.is_null() {
+                    assert_eq!(calls[0], expected);
+                    calls = &calls[1..];
+                }
+                assert_eq!(calls[0], json!({"type": "text", "text": "visible reply"}));
+                assert_eq!(calls.len(), 3);
+                let results = messages[2]["content"].as_array().unwrap();
+                assert_eq!(messages[2]["role"], "user");
+                assert_eq!(results.len(), 2);
+                for (call, result) in calls[1..].iter().zip(results) {
+                    assert_eq!(call["type"], "tool_use");
+                    assert_eq!(result["type"], "tool_result");
+                    assert_eq!(call["id"], result["tool_use_id"]);
+                }
+                assert!(results[0]["content"].to_string().contains("file content"));
+                assert!(
+                    results[1]["content"]
+                        .to_string()
+                        .contains("No result provided")
+                );
+                assert_eq!(serde_json::to_value(&transcript).unwrap(), before);
+            }
+        }
+
         fn serialize_target_history(
             messages: Vec<Message>,
             api: crate::provider::ProviderApi,
@@ -1798,9 +1919,18 @@ mod tests {
             let config = rig::providers::openai::wire::OpenAIConfig::new("test-key");
             let encoded = match api {
                 ProviderApi::AnthropicMessages => {
-                    rig::providers::anthropic::wire::AnthropicConfig::new("test-key")
-                        .completion("claude-sonnet-4-5")
-                        .encode(request, Mode::Unary)
+                    use rig::operation::Completion;
+                    use rig::wire::Operation;
+
+                    let wire = rig::providers::anthropic::wire::AnthropicConfig::new("test-key")
+                        .completion("claude-sonnet-4-5");
+                    let request = request.tools(vec![rig::completion::ToolDefinition::new(
+                        rig::message::ToolName::new("Read").unwrap(),
+                        "Read a file",
+                        serde_json::json!({"type": "object"}),
+                    )]);
+                    let request = Completion::prepare(request, &wire.describe()).unwrap();
+                    wire.encode(request, Mode::Streaming)
                 }
                 ProviderApi::OpenAiCompletions => {
                     rig::providers::openai::wire::Chat::new(config, "gpt-one")

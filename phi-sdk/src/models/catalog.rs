@@ -475,13 +475,19 @@ fn apply_user_provider(
     if config.api_key.as_deref().is_some_and(str::is_empty) {
         anyhow::bail!("provider {provider} has an empty apiKey");
     }
-    if is_custom || config.base_url.is_some() || config.api_key.is_some() {
+    api.validate_prompt_cache(&provider, config.prompt_cache)?;
+    if is_custom
+        || config.base_url.is_some()
+        || config.api_key.is_some()
+        || config.prompt_cache.is_some()
+    {
         runtime_providers.insert(
             provider.clone(),
             CustomProviderConfig {
                 api,
                 base_url: config.base_url,
                 api_key: config.api_key,
+                prompt_cache: config.prompt_cache,
             },
         );
     }
@@ -1007,6 +1013,38 @@ mod tests {
         );
         assert_eq!(provider.api_key.as_deref(), Some("$COMPANY_API_KEY"));
 
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn prompt_cache_override_reaches_runtime_config() {
+        use crate::config::PromptCacheRetention;
+
+        let root = std::env::temp_dir().join(format!("phi-catalog-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let store_path = root.join("models-store.json");
+        write_models_dev_store(&store_path, 200_000);
+        let override_path = root.join("models.json");
+        std::fs::write(
+            &override_path,
+            br#"{"providers":{"anthropic":{"promptCache":"none"},"gateway":{"api":"anthropic-messages","baseUrl":"https://gateway.example","promptCache":"long","models":{"claude":{}}}}}"#,
+        )
+        .unwrap();
+        let catalog = ModelCatalog::load(ModelCatalogOptions {
+            store_path,
+            user_paths: vec![override_path],
+            offline: false,
+        })
+        .unwrap();
+        let providers = catalog.custom_providers();
+        assert_eq!(
+            providers["anthropic"].prompt_cache,
+            Some(PromptCacheRetention::None)
+        );
+        assert_eq!(
+            providers["gateway"].prompt_cache,
+            Some(PromptCacheRetention::Long)
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 

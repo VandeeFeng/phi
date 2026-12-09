@@ -1258,6 +1258,7 @@ mod tests {
                         api: crate::provider::ProviderApi::OpenAiCompletions,
                         base_url: Some(format!("http://{address}/v1")),
                         api_key: None,
+                        prompt_cache: None,
                     },
                 )]),
                 ..Default::default()

@@ -1,4 +1,4 @@
-use super::generation::GenerationModel as CompletionModel;
+use super::generation::{GenerationModel as CompletionModel, GenerationStream};
 use super::transport::ProviderTransport;
 use super::{
     ProviderAdapter, ProviderApi, auth, create_chatgpt_client, generation, resolve_api_key,
@@ -6,16 +6,17 @@ use super::{
 };
 use crate::agent::options::AgentOptions;
 use crate::agent::{builder, options as prompt};
-use crate::config::{CustomProviderConfig, RuntimeConfig};
+use crate::config::{CustomProviderConfig, PromptCacheRetention, RuntimeConfig};
 use crate::harness::agentic_loop::AgentRuntime;
 use crate::messages::{GenerationSettings, MessageError, MessageErrorKind, MessageRequest};
 use crate::models::{ModelDescriptor, ModelInput};
-use rig::completion::Message;
+use rig::completion::{CacheRetention, Message};
 use rig::driver::DynModel;
 use rig::error::ProviderError as CompletionError;
 use rig::message::{ToolResultContent, UserContent};
 use rig::operation::Completion;
 use rig::providers::{anthropic, gemini, ollama, openai};
+#[cfg(test)]
 use rig::streaming::CompletionStream as StreamingCompletionResponse;
 use std::collections::HashMap;
 
@@ -104,6 +105,7 @@ impl ProviderHistoryPolicy {
 pub(crate) struct AnyClient {
     provider_id: String,
     backend: ClientBackend,
+    prompt_cache: Option<CacheRetention>,
 }
 
 #[derive(Clone)]
@@ -182,6 +184,7 @@ impl AnyClient {
         AnyModel::Native {
             model,
             api: self.backend.api(),
+            cache: self.prompt_cache,
         }
     }
 
@@ -270,13 +273,15 @@ impl ResolvedModel {
         request: &MessageRequest,
         settings: &GenerationSettings,
     ) -> Result<
-        futures::future::BoxFuture<'static, Result<StreamingCompletionResponse, CompletionError>>,
+        futures::future::BoxFuture<'static, Result<GenerationStream, CompletionError>>,
         MessageError,
     > {
         let descriptor = &self.descriptor;
         match self.backend {
-            AnyModel::Native { model, .. } => prepare_message(model, descriptor, request, settings),
-            AnyModel::ChatGPT(model) => prepare_message(model, descriptor, request, settings),
+            AnyModel::Native { model, cache, .. } => {
+                prepare_message(model, descriptor, request, settings, cache)
+            }
+            AnyModel::ChatGPT(model) => prepare_message(model, descriptor, request, settings, None),
         }
     }
 }
@@ -286,8 +291,9 @@ fn prepare_message<M: CompletionModel + Clone + Send + 'static>(
     descriptor: &ModelDescriptor,
     request: &MessageRequest,
     settings: &GenerationSettings,
+    cache: Option<CacheRetention>,
 ) -> Result<
-    futures::future::BoxFuture<'static, Result<StreamingCompletionResponse, CompletionError>>,
+    futures::future::BoxFuture<'static, Result<GenerationStream, CompletionError>>,
     MessageError,
 > {
     use crate::messages::{MessageOutput, MessageRole};
@@ -335,6 +341,7 @@ fn prepare_message<M: CompletionModel + Clone + Send + 'static>(
         .with_source(error.into())
     })?
     .apply(builder);
+    builder = generation::apply_prompt_cache(builder, cache);
     if let MessageOutput::JsonSchema { schema } = request.output() {
         let schema =
             serde_json::from_value::<rig::schemars::Schema>(schema.clone()).map_err(|error| {
@@ -353,13 +360,21 @@ fn prepare_message<M: CompletionModel + Clone + Send + 'static>(
         )
         .with_source(error.into())
     })?;
-    Ok(Box::pin(prepared.start_attempt()))
+    let api = descriptor.api;
+    let provider = descriptor.provider.clone();
+    Ok(Box::pin(prepared.start_with_cache_fallback(
+        Some(api),
+        move || {
+            tracing::warn!("{}", generation::cache_fallback_warning(&provider));
+        },
+    )))
 }
 
 enum AnyModel {
     Native {
         model: DynModel<Completion>,
         api: ProviderApi,
+        cache: Option<CacheRetention>,
     },
     ChatGPT(auth::ChatGPTModel),
 }
@@ -431,10 +446,12 @@ impl AnyRuntime {
             };
         }
         Ok(match (self, candidate) {
-            (Self::Native { api, runtime }, AnyModel::Native { model, .. }) => Self::Native {
-                api,
-                runtime: configure_runtime!(runtime, model),
-            },
+            (Self::Native { api, runtime }, AnyModel::Native { model, cache, .. }) => {
+                Self::Native {
+                    api,
+                    runtime: configure_runtime!(runtime, model).prompt_cache(cache),
+                }
+            }
             (Self::ChatGPT(runtime), AnyModel::ChatGPT(model)) => {
                 Self::ChatGPT(configure_runtime!(runtime, model))
             }
@@ -455,6 +472,17 @@ pub(crate) fn build_client(
             provider_name
         )
     })?;
+
+    provider
+        .api
+        .validate_prompt_cache(provider_name, provider.prompt_cache)?;
+    let prompt_cache = (provider.api == ProviderApi::AnthropicMessages).then(|| {
+        match provider.prompt_cache.unwrap_or_default() {
+            PromptCacheRetention::None => CacheRetention::None,
+            PromptCacheRetention::Short => CacheRetention::Short,
+            PromptCacheRetention::Long => CacheRetention::Long,
+        }
+    });
 
     let key = if provider.adapter == ProviderAdapter::ChatGPT {
         String::new()
@@ -516,6 +544,7 @@ pub(crate) fn build_client(
     Ok(AnyClient {
         provider_id: provider.id,
         backend,
+        prompt_cache,
     })
 }
 
@@ -530,7 +559,7 @@ pub(crate) async fn build_runtime(
     let provider_api = backend.api();
     // Bound preparation frames across heterogeneous runtime construction branches.
     Ok(match backend {
-        AnyModel::Native { model, .. } => AnyRuntime::Native {
+        AnyModel::Native { model, cache, .. } => AnyRuntime::Native {
             api: provider_api,
             runtime: Box::pin(builder::build_runtime_inner(
                 model,
@@ -538,7 +567,8 @@ pub(crate) async fn build_runtime(
                 descriptor,
                 build,
             ))
-            .await?,
+            .await?
+            .prompt_cache(cache),
         },
         AnyModel::ChatGPT(model) => AnyRuntime::ChatGPT(
             Box::pin(builder::build_runtime_inner(
@@ -689,6 +719,67 @@ mod tests {
         }
     }
 
+    #[test]
+    fn anthropic_cache_respects_provider_retention() {
+        use rig::completion::CompletionRequest;
+        use rig::wire::{Body, Mode, Operation, Wire};
+        use serde_json::{Value, json};
+
+        for (base_url, retention, expected) in [
+            (None, None, Some(json!({"type": "ephemeral"}))),
+            (
+                Some("https://gateway.example/v1"),
+                None,
+                Some(json!({"type": "ephemeral"})),
+            ),
+            (
+                Some("https://gateway.example/v1"),
+                Some(PromptCacheRetention::Short),
+                Some(json!({"type": "ephemeral"})),
+            ),
+            (
+                Some("https://gateway.example/v1"),
+                Some(PromptCacheRetention::None),
+                None,
+            ),
+            (
+                Some("https://gateway.example/v1"),
+                Some(PromptCacheRetention::Long),
+                Some(json!({"type": "ephemeral", "ttl": "1h"})),
+            ),
+        ] {
+            let providers = HashMap::from([(
+                "anthropic".into(),
+                CustomProviderConfig {
+                    api: ProviderApi::AnthropicMessages,
+                    base_url: base_url.map(str::to_owned),
+                    api_key: None,
+                    prompt_cache: retention,
+                },
+            )]);
+            let client = build_client("anthropic", Some("test-key"), &providers, 0).unwrap();
+            let model = "claude-sonnet-4-5";
+            let AnyModel::Native { cache, .. } = client.completion_model(model) else {
+                panic!("expected Anthropic model");
+            };
+            let ClientBackend::Anthropic(client) = client.backend else {
+                panic!("expected Anthropic client");
+            };
+            let wire = client.completion(model).wire;
+            let request = generation::apply_prompt_cache(
+                CompletionRequest::new("Continue.").max_tokens(1024),
+                cache,
+            );
+            let request = Completion::prepare(request, &wire.describe()).unwrap();
+            let encoded = wire.encode(request, Mode::Streaming).unwrap();
+            let Body::Bytes(bytes) = encoded.request.into_body() else {
+                panic!("expected JSON request");
+            };
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body.get("cache_control"), expected.as_ref());
+        }
+    }
+
     #[tokio::test]
     async fn responses_sends_explicit_agent_strict_false() {
         use rig::completion::ToolDefinition;
@@ -702,6 +793,7 @@ mod tests {
                 api: ProviderApi::OpenAiResponses,
                 base_url: Some(format!("http://{}/v1", listener.local_addr().unwrap())),
                 api_key: None,
+                prompt_cache: None,
             },
         )]);
         let client = build_client("openai", Some("test-key"), &providers, 0).unwrap();
@@ -813,7 +905,8 @@ mod tests {
     fn erased_runtime_replacement_preserves_protocol_validation() {
         let client = build_client("openai", Some("test-key"), &HashMap::new(), 0).unwrap();
         let descriptor = test_descriptor("openai", ProviderApi::OpenAiResponses);
-        let AnyModel::Native { model, api } = client.resolve_model(&descriptor).unwrap().backend
+        let AnyModel::Native { model, api, .. } =
+            client.resolve_model(&descriptor).unwrap().backend
         else {
             panic!("expected native model");
         };
@@ -881,6 +974,7 @@ mod tests {
                 api: ProviderApi::OpenAiCompletions,
                 base_url: Some("http://localhost".to_string()),
                 api_key: None,
+                prompt_cache: None,
             },
         )]);
         let completions = build_client("openai", Some("test-key"), &providers, 0).unwrap();

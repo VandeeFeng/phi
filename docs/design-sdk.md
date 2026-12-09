@@ -235,6 +235,12 @@ Only an unsuccessful HTTP status can admit a replay. Codex SSE admits 429, 500, 
 
 Prefer a valid `retry-after-ms`, then `retry-after` (seconds or date). A provider wait over 60 seconds returns the original error without replay. Without a valid hint, wait 1 second and double per retry, capped at 60 seconds. These waits belong to transport; they do not emit Agent backoff events or create assistant/Transcript entries.
 
+### Anthropic prompt caching
+
+Agent generation and standalone Messages default to short prompt caching for all `anthropic-messages` providers, including custom gateways. The provider-level `promptCache` setting in `models.json` accepts `none`, `short`, and `long`; other protocols reject this setting. Rig encodes these modes as no cache field, top-level ephemeral `cache_control` with the provider's default TTL, or the same field with `ttl: "1h"`, respectively. Phi does not add explicit block-level cache breakpoints or use Message Threads. Cache reads and writes still count toward the context window.
+
+If a cache-enabled streaming request gets an HTTP 400 that explicitly rejects top-level `cache_control` before any stream item, the shared generation path resends once with Rig retention set to `None`. Unrelated 400s, nested cache-field errors, and errors after a stream item do not trigger this fallback. The Agent records an interactive warning; standalone Messages logs it. Both suggest setting `promptCache` to `none` for that provider. The fallback does not change configuration or consume an Agent retry. The resend outcome follows normal success or failure handling.
+
 ### Codex Responses transport
 
 The authorized model owns a WebSocket cache and sticky SSE fallback; neither enters Transcript. Reuse requires the same endpoint and handshake headers, with a five-minute idle expiry and a 45-minute maximum age for reuse. Concurrent requests use temporary sockets when the cached socket is busy. Before sending on a cached socket, a nonblocking check replaces connections already known to be closed or unusable. A replacement starts with full context and does not itself activate SSE fallback.
@@ -275,7 +281,7 @@ Requests use the canonical Transcript's selected branch after `effective_context
 
 Direct SDK assistant writes require an API argument; missing historical API never counts as a match. Phi maps canonical replay facts to the actual Rig wire identity, including compatible-provider dialects. Rig Origin stays in request/response adaptation; Phi does not recreate Rig fingerprints. Display/event IDs never substitute for missing provider IDs, and Phi tool-call correlation IDs are distinct from provider call/item IDs.
 
-Complete responses with an exact provider/API/model match retain protocol identity and reasoning metadata. Mismatched and `error`/`aborted`/`unknown` responses retain visible content, render nonempty reasoning as text, and drop protocol identity and opaque reasoning data. Partial responses are not discarded. Rig may assign request-local IDs to rebuilt Responses assistant text; these are not persisted provider identity. Phi neither fabricates `msg_` IDs nor infers origin from prefixes.
+Complete responses with an exact provider/API/model match retain protocol identity and eligible reasoning metadata. Mismatched and `error`/`aborted`/`unknown` responses retain visible content and drop protocol identity and opaque reasoning data. When stripping protocol identity, Anthropic requests omit reasoning instead of rendering it as text; other targets still render nonempty reasoning as text. For a matching complete Anthropic response, only thinking with a nonempty signature or redacted thinking with a nonempty payload is eligible for replay. Partial responses are not discarded. Rig may assign request-local IDs to rebuilt Responses assistant text; these are not persisted provider identity. Phi neither fabricates `msg_` IDs nor infers origin from prefixes.
 
 Request projection correlates tool results with their calls, including recurring IDs. Calls without native provider identity use target-specific ID rules owned by provider conversion; changed IDs use deterministic hash suffixes and request-local collision checks. Calls and results share the mapping. Native replay identities remain unchanged; optional wire IDs omitted by Rig are not fabricated.
 

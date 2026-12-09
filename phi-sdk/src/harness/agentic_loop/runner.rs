@@ -18,7 +18,6 @@ use crate::hooks::{
 use crate::provider::generation::{self, GenerationFinish, GenerationModel};
 use crate::transcript::{Transcript, Usage};
 use compact_str::CompactString;
-use futures::StreamExt;
 use rig::completion::{AssistantContent, CompletionRequest, Message};
 use rig::error::ProviderError;
 use rig::streaming::{Item, StreamEvent};
@@ -665,7 +664,17 @@ where
                 let request = self.runtime.prepare_generation(request)?;
                 emit_before_provider_request(&self.hooks, &turn.id).await;
                 let attempt = 'attempt: {
-                    let mut stream = match request.start_attempt().await {
+                    let mut stream = match request
+                        .start_with_cache_fallback(self.runtime.provider_api(), || {
+                            self.hooks
+                                .record_notices([crate::hooks::HookNotice::Warning {
+                                    message: generation::cache_fallback_warning(
+                                        self.runtime.provider_id(),
+                                    ),
+                                }]);
+                        })
+                        .await
+                    {
                         Ok(stream) => stream,
                         Err(error) => {
                             break 'attempt Err(FailedAttempt::Provider {
@@ -1296,6 +1305,7 @@ fn completion_failure_kind(kind: crate::provider::ProviderErrorKind) -> PhiFailu
 
 #[cfg(test)]
 mod tests {
+    use futures::StreamExt;
     use std::sync::{
         Arc,
         atomic::{AtomicBool, Ordering},

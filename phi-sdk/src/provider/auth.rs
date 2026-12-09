@@ -865,7 +865,11 @@ mod tests {
         scope
             .run(async {
                 let completion_error = completion.complete().await.unwrap_err();
-                let stream_error = stream.start_attempt().await.err().unwrap();
+                let stream_error = stream
+                    .start_with_cache_fallback(None, || unreachable!())
+                    .await
+                    .err()
+                    .unwrap();
                 for error in [completion_error, stream_error] {
                     assert!(error.to_string().contains("expired"));
                     assert!(is_authorization_error(&error));

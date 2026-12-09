@@ -264,6 +264,7 @@ mod tests {
                             api: ProviderApi::OpenAiCodexResponses,
                             base_url: None,
                             api_key: None,
+                            prompt_cache: None,
                         },
                     )
                 })

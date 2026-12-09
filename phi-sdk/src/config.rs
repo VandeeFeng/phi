@@ -84,11 +84,21 @@ pub struct OpenAiReasoningConfig {
     pub summary: Option<OpenAiReasoningSummary>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PromptCacheRetention {
+    None,
+    #[default]
+    Short,
+    Long,
+}
+
 #[derive(Debug, Clone)]
 pub struct CustomProviderConfig {
     pub api: ProviderApi,
     pub base_url: Option<String>,
     pub api_key: Option<String>,
+    pub prompt_cache: Option<PromptCacheRetention>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]

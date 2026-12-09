@@ -2,11 +2,11 @@ use super::{AgentRunner, AgenticLoop};
 use crate::harness::manager::preparation::DelegationMode;
 use crate::hooks::{HookRegistry, SystemPromptPreparation};
 use crate::provider::AnyRuntime;
-use crate::provider::generation::{PreparedGeneration, ReasoningSettings, request_builder};
-
-use crate::provider::generation::GenerationModel;
+use crate::provider::generation::{
+    GenerationModel, PreparedGeneration, ReasoningSettings, apply_prompt_cache, request_builder,
+};
 use crate::tools::ToolRegistry;
-use rig::completion::{Document, Message};
+use rig::completion::{CacheRetention, Document, Message};
 use rig::message::ToolChoice;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -34,6 +34,7 @@ where
     turn_limit: Option<usize>,
     provider_retry_limit: Duration,
     reasoning: ReasoningSettings,
+    prompt_cache: Option<CacheRetention>,
     thinking_level: Option<String>,
     tool_choice: Option<ToolChoice>,
     directed_delegation: Option<Arc<OnceLock<DelegationMode>>>,
@@ -61,6 +62,7 @@ where
             turn_limit: None,
             provider_retry_limit: DEFAULT_PROVIDER_RETRY_LIMIT,
             reasoning: ReasoningSettings::default(),
+            prompt_cache: None,
             thinking_level: None,
             tool_choice: None,
             directed_delegation: None,
@@ -167,6 +169,11 @@ where
         self
     }
 
+    pub(crate) fn prompt_cache(mut self, cache: Option<CacheRetention>) -> Self {
+        self.prompt_cache = cache;
+        self
+    }
+
     pub fn tool_choice(mut self, choice: Option<ToolChoice>) -> Self {
         self.tool_choice = choice;
         self
@@ -258,7 +265,10 @@ where
             request = request.tool_choice(tool_choice.clone());
         }
 
-        Ok(self.reasoning.apply(request))
+        Ok(apply_prompt_cache(
+            self.reasoning.apply(request),
+            self.prompt_cache,
+        ))
     }
 
     pub(super) fn prepare_generation(
