@@ -258,7 +258,7 @@ impl ConversationView {
         if let Some(block_id) = run.tool_blocks.get(id) {
             return *block_id;
         }
-        let block_id = self.project_tool_block_with_display(name, args, display);
+        let block_id = self.project_direct_tool_block(name, args, display);
         if let Some(block) = self.touch_block(block_id) {
             block.tool_call_id = Some(id.to_string());
         }
@@ -309,7 +309,8 @@ impl ConversationView {
                 .as_ref()
                 .map(ToString::to_string)
                 .unwrap_or_default();
-            let id = self.project_tool_block(&call.name, args);
+            let (block, meta) = self.build_tool_block(call.name.clone(), args, None);
+            let id = self.push_tool_block(with_line_disclosure(block), meta);
             if let Some(block) = self.touch_block(id) {
                 block.tool_call_id = Some(call.id.clone());
                 if call.arguments.is_none() {
@@ -681,17 +682,31 @@ impl ConversationView {
         name: impl Into<String>,
         args: impl Into<String>,
     ) -> BlockId {
-        self.project_tool_block_with_display(name, args, None)
+        self.project_direct_tool_block(name, args, None)
     }
 
-    fn project_tool_block_with_display(
+    fn project_direct_tool_block(
         &mut self,
         name: impl Into<String>,
         args: impl Into<String>,
         display: Option<ToolDisplay>,
     ) -> BlockId {
-        let name = name.into();
-        let args = args.into();
+        let (mut block, meta) = self.build_tool_block(name.into(), args.into(), display);
+        if meta.name == "Write" {
+            block.output_gap = true;
+            (block.body, block.output_preview) = write_preview(meta.display.content.as_deref());
+        } else {
+            block = with_line_disclosure(block);
+        }
+        self.push_tool_block(block, meta)
+    }
+
+    fn build_tool_block(
+        &self,
+        name: String,
+        args: String,
+        display: Option<ToolDisplay>,
+    ) -> (TranscriptBlock, ToolBlockMeta) {
         let ToolHeader {
             display,
             source,
@@ -701,29 +716,27 @@ impl ConversationView {
         } = self.resolve_tool_header(&name, &args, display);
         let title_suffix = dim_suffix(display.title_suffix.as_deref());
         let is_bash = name.eq_ignore_ascii_case("bash");
-        let view = ToolBlockMeta {
-            name: name.clone(),
+        let mut block = TranscriptBlock::output(title);
+        if is_bash {
+            block.output_preview = OutputPreview::Tail;
+        }
+        block.input = input;
+        block.input_link = input_link;
+        block.title_suffix = title_suffix;
+        block.set_expanded(display.expand || name == "Edit");
+        let meta = ToolBlockMeta {
+            name,
             args,
             display,
             display_source: source,
             tool_timer: is_bash.then_some(ToolTimer::Pending),
         };
-        let mut block = TranscriptBlock::output(title);
-        if name == "Write" {
-            block.output_gap = true;
-            (block.body, block.output_preview) = write_preview(view.display.content.as_deref());
-        } else {
-            block = with_line_disclosure(block);
-            if is_bash {
-                block.output_preview = OutputPreview::Tail;
-            }
-        }
-        block.input = input;
-        block.input_link = input_link;
-        block.title_suffix = title_suffix;
-        block.set_expanded(view.display.expand || name == "Edit");
+        (block, meta)
+    }
+
+    fn push_tool_block(&mut self, block: TranscriptBlock, meta: ToolBlockMeta) -> BlockId {
         let id = self.push_block(BlockRole::Event, block);
-        self.tool_block_meta.insert(id, view);
+        self.tool_block_meta.insert(id, meta);
         id
     }
 
@@ -1555,6 +1568,62 @@ mod tests {
                 .any(|line| line.text.contains("+4 lines"))
         );
         assert!(!rendered.lines.iter().any(|line| line.text.contains("boom")));
+    }
+
+    #[test]
+    fn nested_write_renders_header_without_content() {
+        let call = NestedToolCall {
+            id: "script/1".into(),
+            parent_tool_call_id: "script".into(),
+            name: "Write".into(),
+            status: NestedCallStatus::Running,
+            arguments: Some(serde_json::json!({"path": "notes.txt", "content": "file body"})),
+            duration_ms: 0,
+            error: None,
+            details: None,
+        };
+        for replay in [false, true] {
+            let mut view = ConversationView::default();
+            view.project_tool_call_started("script", "Codemode", "{}", None);
+            if replay {
+                let mut completed = call.clone();
+                completed.status = NestedCallStatus::Ok;
+                view.project_tool_call_finished(
+                    "script",
+                    "",
+                    false,
+                    Some(&ToolResultDetails {
+                        nested_calls: Some(phi_sdk::tools::NestedCalls {
+                            calls: vec![completed],
+                            complete: true,
+                        }),
+                        ..ToolResultDetails::default()
+                    }),
+                );
+            } else {
+                assert!(view.project_nested_tool_call(&call));
+            }
+            let rendered = view.materialize(phi_tui::TranscriptRenderRequest {
+                width: 80,
+                row_budget: 128,
+                projection_revision: view.projection_revision,
+                theme_revision: 0,
+                expansion_key_hint: Some("ctrl+o"),
+                text_expansion_row_limit: None,
+            });
+            assert!(
+                rendered
+                    .lines
+                    .iter()
+                    .any(|line| line.text.contains("Write [notes.txt]"))
+            );
+            assert!(
+                !rendered
+                    .lines
+                    .iter()
+                    .any(|line| line.text.contains("file body"))
+            );
+        }
     }
 
     #[test]
