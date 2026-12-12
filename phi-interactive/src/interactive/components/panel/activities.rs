@@ -502,15 +502,11 @@ impl TaskProgress {
                 .fit(width),
             );
             if self.expanded {
-                for task in [
-                    TaskStatusView::InProgress,
-                    TaskStatusView::Pending,
-                    TaskStatusView::Completed,
-                ]
-                .into_iter()
-                .flat_map(|status| items.iter().filter(move |task| task.status == status))
-                .take(MAX_PROGRESS_ROWS)
-                {
+                let tasks_with = |status| items.iter().filter(move |task| task.status == status);
+                let ordered = tasks_with(TaskStatusView::InProgress)
+                    .chain(tasks_with(TaskStatusView::Pending))
+                    .chain(tasks_with(TaskStatusView::Completed).rev());
+                for task in ordered.take(MAX_PROGRESS_ROWS) {
                     lines.push(snapshot.task_row(task, TaskRowMode::Progress, width));
                     if !task.unresolved.is_empty() {
                         lines.push(
@@ -2685,8 +2681,8 @@ mod tests {
         let lines = state.tasks.progress_lines(100);
         assert!(lines[1].text.contains("3/3 completed"));
         assert_eq!(lines.len(), 2 + 3);
-        for (index, line) in lines[2..].iter().enumerate() {
-            assert!(line.text.starts_with(&format!("  [x] #{} ", index + 1)));
+        for (line, id) in lines[2..].iter().zip([3, 2, 1]) {
+            assert!(line.text.starts_with(&format!("  [x] #{id} ")));
         }
     }
 
@@ -2706,7 +2702,7 @@ mod tests {
 
         let lines = state.tasks.progress_lines(100);
         assert!(lines[1].text.contains("2/6 completed · 2 in progress"));
-        let expected = ["[-] #2", "[-] #5", "[ ] #1", "[ ] #4", "[x] #3"];
+        let expected = ["[-] #2", "[-] #5", "[ ] #1", "[ ] #4", "[x] #6"];
         assert_eq!(lines[2..].len(), expected.len());
         for (line, prefix) in lines[2..].iter().zip(expected) {
             assert!(line.text.trim_start().starts_with(prefix));
