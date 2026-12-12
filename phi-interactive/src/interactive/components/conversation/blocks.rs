@@ -130,13 +130,10 @@ impl ConversationView {
                 summary_tokens(usage.output_tokens),
             ));
         }
-        self.push_block(
-            BlockRole::Event,
-            TranscriptBlock {
-                body: BlockBody::Styled(vec![StyledLine::new(line, ThemeColor::Dim)]),
-                ..TranscriptBlock::text("")
-            },
-        );
+        self.push_notify_body(BlockBody::Styled(vec![StyledLine::new(
+            line,
+            ThemeColor::Dim,
+        )]));
     }
 
     pub(in crate::interactive) fn start_live_run(&mut self) {
@@ -469,7 +466,7 @@ impl ConversationView {
                 indent: 0,
             },
         );
-        self.blocks.last_mut().unwrap().local_notification = true;
+        self.blocks.last_mut().unwrap().view_notice = true;
     }
 
     pub(in crate::interactive) fn push_thinking_block(
@@ -576,7 +573,7 @@ impl ConversationView {
         }
         if let Some(notice) = self.blocks[..position]
             .iter()
-            .position(|block| block.local_notification)
+            .position(|block| block.view_notice)
         {
             let block = self.blocks.remove(position);
             self.blocks.insert(notice, block);
@@ -1190,7 +1187,7 @@ impl ConversationView {
         self.retired_history_blocks = self.retired_history_blocks.saturating_add(
             self.blocks[..drain_end]
                 .iter()
-                .filter(|block| !block.local_notification)
+                .filter(|block| !block.view_notice)
                 .count(),
         );
         let retired = self
@@ -1273,7 +1270,7 @@ impl ConversationView {
             group_id: id,
             parent_id: None,
             agent_container: false,
-            local_notification: false,
+            view_notice: false,
             tool_call_id: None,
             role,
             block: block.into(),

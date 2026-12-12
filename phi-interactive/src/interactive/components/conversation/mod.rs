@@ -53,7 +53,7 @@ pub(in crate::interactive) struct UiBlock {
     pub(in crate::interactive) group_id: BlockId,
     pub(in crate::interactive) parent_id: Option<BlockId>,
     pub(in crate::interactive) agent_container: bool,
-    pub(in crate::interactive) local_notification: bool,
+    pub(in crate::interactive) view_notice: bool,
     pub(in crate::interactive) tool_call_id: Option<String>,
     pub(in crate::interactive) role: BlockRole,
     pub(in crate::interactive) block: phi_tui::TrackedBlock,
@@ -741,7 +741,7 @@ impl ConversationView {
             .blocks
             .drain(..)
             .enumerate()
-            .filter(|(_, block)| block.local_notification)
+            .filter(|(_, block)| block.view_notice)
             .collect::<Vec<_>>();
         self.rebuild_history(session);
         for (position, block) in notices {
@@ -1284,7 +1284,7 @@ mod tests {
             view.recover_history(&session);
             view.restore_live_run(&snapshot);
             assert_eq!(view.blocks.len(), 2);
-            assert!(view.blocks[0].local_notification);
+            assert!(view.blocks[0].view_notice);
             let BlockBody::Notify(actual) = &view.blocks[1].block.body else {
                 panic!("expected failure notification");
             };
@@ -1304,7 +1304,7 @@ mod tests {
 
         view.rebuild_history(&session);
         assert_eq!(view.blocks.len(), 1);
-        assert!(!view.blocks[0].local_notification);
+        assert!(!view.blocks[0].view_notice);
         assert!(matches!(
             &view.blocks[0].block.body,
             BlockBody::Notify(actual) if actual.kind == NotifyKind::Error

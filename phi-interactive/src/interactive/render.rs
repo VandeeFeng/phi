@@ -782,13 +782,13 @@ mod tests {
             .unwrap();
             assert!(state.conversation.blocks.len() < 100);
             state.recover_history(&session);
-            assert!(state.conversation.blocks.last().unwrap().local_notification);
+            assert!(state.conversation.blocks.last().unwrap().view_notice);
         }
         session.transcript.append_user_message("next prompt");
         state.recover_history(&session);
         let blocks = &state.conversation.blocks;
-        assert!(blocks[blocks.len() - 2].local_notification);
-        assert!(!blocks.last().unwrap().local_notification);
+        assert!(blocks[blocks.len() - 2].view_notice);
+        assert!(!blocks.last().unwrap().view_notice);
     }
 
     #[test]

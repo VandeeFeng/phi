@@ -917,7 +917,7 @@ mod tests {
                         .conversation
                         .blocks
                         .iter()
-                        .all(|block| block.local_notification)
+                        .all(|block| block.view_notice)
                 );
                 assert!(
                     matches!(&state.conversation.blocks.last().unwrap().block.body,
@@ -1260,7 +1260,7 @@ mod tests {
         assert!(
             matches!(&blocks[3].block.body, phi_tui::BlockBody::Text(text) if text == "parent continuation")
         );
-        assert!(blocks[4].local_notification);
+        assert!(blocks[4].view_notice);
     }
 
     #[test]
@@ -1372,7 +1372,7 @@ mod tests {
                 .conversation
                 .blocks
                 .iter()
-                .all(|block| !block.local_notification)
+                .all(|block| !block.view_notice)
         );
     }
 
@@ -1408,7 +1408,7 @@ mod tests {
                 .conversation
                 .blocks
                 .iter()
-                .all(|block| !block.local_notification)
+                .all(|block| !block.view_notice)
         );
     }
 
@@ -1470,8 +1470,8 @@ mod tests {
         let [notice, call, row, later_notice] = state.conversation.blocks.as_slice() else {
             panic!("expected the status row between the call and later notice");
         };
-        assert!(later_notice.local_notification);
-        assert!(notice.local_notification);
+        assert!(later_notice.view_notice);
+        assert!(notice.view_notice);
         assert_eq!(call.id, tool);
         assert!(call.block.title_suffix.is_empty());
         assert_eq!(row.block.title, "[agent] probe");

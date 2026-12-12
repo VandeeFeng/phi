@@ -163,7 +163,7 @@ mod tests {
             }
         }
         assert_eq!(state.queued_submissions.len(), 2);
-        assert!(state.conversation.blocks.last().unwrap().local_notification);
+        assert!(state.conversation.blocks.last().unwrap().view_notice);
         state.queued_submissions.clear();
         let lines = render(&state, &RenderContext::width(80, &theme));
         assert_eq!(lines.len(), 1);

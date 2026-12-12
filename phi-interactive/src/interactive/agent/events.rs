@@ -560,7 +560,7 @@ mod tests {
                     .conversation
                     .blocks
                     .iter()
-                    .all(|block| !block.local_notification)
+                    .all(|block| !block.view_notice)
             );
         }
         runtime
@@ -609,7 +609,7 @@ mod tests {
                 .conversation
                 .blocks
                 .iter()
-                .all(|block| !block.local_notification)
+                .all(|block| !block.view_notice)
         );
         server.abort();
         runtime
@@ -858,7 +858,7 @@ mod tests {
     }
 
     #[test]
-    fn event_recovery_preserves_local_notifications_without_duplicates() {
+    fn recovery_preserves_view_notices() {
         let mut session =
             crate::session::new("test", "model", 1_000, &std::env::current_dir().unwrap());
         session.transcript.append_user_message("committed prompt");
@@ -908,7 +908,7 @@ mod tests {
                 .conversation
                 .blocks
                 .iter()
-                .all(|block| block.local_notification)
+                .all(|block| block.view_notice)
         );
         assert_eq!(state.conversation.blocks[0].id, notice_ids[0]);
         assert_eq!(state.conversation.blocks[1].id, notice_ids[1]);

@@ -2777,15 +2777,24 @@ mod tests {
         let answer = entries.find("all results handled").expect("final answer");
         assert!(feedback < answer);
         assert!(!entries.contains("cooked for"));
-        let frame = ui.paint().frame;
-        assert_eq!(
-            frame
+        let summary_count = |ui: &mut CancellationUi| {
+            ui.paint()
+                .frame
                 .lines
                 .iter()
                 .filter(|line| line.text.contains("cooked for"))
-                .count(),
-            1
-        );
+                .count()
+        };
+        assert_eq!(summary_count(&mut ui), 1, "first paint");
+        assert_eq!(summary_count(&mut ui), 1, "ordinary repaint");
+
+        ui.state.agent_recovery_pending = true;
+        ui.drain_until(|ui| !ui.state.agent_recovery_pending).await;
+        assert_eq!(summary_count(&mut ui), 1, "repaint after event recovery");
+
+        materialize_transcript_snapshot(&mut ui.session, transcript);
+        ui.state.rebuild_history(&ui.session);
+        assert_eq!(summary_count(&mut ui), 0, "fresh history projection");
 
         ui.sessions
             .shutdown(phi_sdk::lifecycle::SessionEndReason::Quit)
