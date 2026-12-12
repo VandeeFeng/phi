@@ -27,7 +27,13 @@ pub(in crate::interactive) async fn drain_agent_events(
                 ) {
                     sync_metadata = true;
                 }
-                changed |= apply_phi_event(envelope.event, state);
+                let turn = envelope
+                    .turn_id
+                    .as_deref()
+                    .filter(|_| !recover_transcript && !state.agent_recovery_pending)
+                    .map(|id| (id, envelope.emitted_at, &*session));
+                observe_phi_event(&envelope.event, state);
+                changed |= state.conversation.project_main_event(envelope.event, turn);
             }
             Ok(AgentEvent::RuntimeReplaced | AgentEvent::PumpFailed) => {
                 recover_transcript = true;
@@ -139,8 +145,8 @@ fn project_committed_submission(
     }
 }
 
-fn apply_phi_event(event: PhiEvent, state: &mut UiState) -> bool {
-    match &event {
+fn observe_phi_event(event: &PhiEvent, state: &mut UiState) {
+    match event {
         PhiEvent::SubmissionDiscarded {
             submission_id,
             reason:
@@ -164,7 +170,6 @@ fn apply_phi_event(event: PhiEvent, state: &mut UiState) -> bool {
         PhiEvent::TurnFailed { .. } => state.agent_recovery_pending = true,
         _ => {}
     }
-    state.conversation.project_event(event)
 }
 
 #[cfg(test)]
@@ -174,6 +179,12 @@ mod tests {
         AgentInstanceId, AgentInstanceSnapshot, AgentInstanceStatus, LiveRunSnapshot,
     };
     use phi_tui::BlockRole;
+
+    fn apply_phi_event(event: PhiEvent, state: &mut UiState) {
+        observe_phi_event(&event, state);
+        state.conversation.project_event(event);
+    }
+
     #[test]
     fn external_inputs_project_on_commit_without_a_local_queue() {
         use phi_sdk::lifecycle::UserPromptSubmitSource;

@@ -386,6 +386,10 @@ See [retention and replacement](tui/design-tui-performance.md), [block rendering
 
 Public scoped events route started/finished tools by call ID, not latest block. Replay reconstructs the same identity. SDK supplies semantic diffs; the application maps them to TUI primitives without recomputing the patch. The application annotates isolated delete/insert pairs within each hunk for inline emphasis (skipped if either line exceeds 4 KiB). Magit-inspired tokens separate case-based word chunks, ASCII digit runs, and individual punctuation and whitespace graphemes. Leading indentation is not emphasized. Both sides keep their own text; the TUI renders the supplied ranges.
 
+### Turn completion summary
+
+The TUI displays a summary after a successful main Agent turn with at least five distinct tool calls. The line is display-only: it is not written to the Session JSONL, does not enter model context, and is not replayed on resume. A future design may persist structured turn metadata and render the line from it on resume, rather than storing the formatted text.
+
 ### Tool display projection
 
 Interactive derives tool titles and input summaries from the invocation for live calls, history and child views. Unknown tools show the original invocation. A live `ToolDisplay` from the start event or snapshot replaces the defaults: the tool name is the fallback title, but omitted input, suffix and content stay absent. Replay uses invocation and result facts without an Agent runtime or extension callbacks.

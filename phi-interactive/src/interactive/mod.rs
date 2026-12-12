@@ -2694,6 +2694,107 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn turn_summary_with_background_bash() {
+        use phi_sdk::agent_instance::{BashMode, BashStatus};
+        use serde_json::json;
+
+        const BACKGROUND: &str = "deadline=$((SECONDS + 10)); while ! test -f release_background; do (( SECONDS < deadline )) || exit 124; sleep 0.01; done; printf background-result";
+        const FOREGROUND: &str = "deadline=$((SECONDS + 10)); while ! test -f release_foreground; do (( SECONDS < deadline )) || exit 124; sleep 0.01; done; printf foreground-result";
+        let root = std::env::temp_dir().join(format!("phi-bash-summary-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut ui =
+            create_test_ui(&root, listener.local_addr().unwrap(), 0, Default::default()).await;
+        let call = |index, id, command, mode| {
+            json!({"index": index, "id": id, "type": "function", "function": {
+                "name": "Bash", "arguments": json!({
+                    "command": command, "background": mode == BashMode::Background, "completion": "resume"
+                }).to_string()
+            }})
+        };
+        let provider = tokio::spawn(async move {
+            for (delta, reason) in [
+                (
+                    json!({"tool_calls": [call(0, "background", BACKGROUND, BashMode::Background)]}),
+                    "tool_calls",
+                ),
+                (
+                    json!({"tool_calls": [
+                        call(0, "foreground", FOREGROUND, BashMode::Foreground),
+                        call(1, "one", "printf one", BashMode::Foreground),
+                        call(2, "two", "printf two", BashMode::Foreground),
+                        call(3, "three", "printf three", BashMode::Foreground)
+                    ]}),
+                    "tool_calls",
+                ),
+                (json!({"content": "all results handled"}), "stop"),
+            ] {
+                let mut stream = read_provider_request(&listener).await;
+                let chunk = json!({"id":"completion", "model":"test", "choices":[{
+                    "delta": delta, "finish_reason": reason
+                }]});
+                let body = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+                stream.write_all(format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()
+                ).as_bytes()).await.unwrap();
+            }
+        });
+
+        ui.submit("run the checks").await;
+        ui.drain_until(|ui| {
+            ui.attachment
+                .snapshot()
+                .bash_executions
+                .iter()
+                .any(|execution| {
+                    execution.command == FOREGROUND && execution.status == BashStatus::Running
+                })
+        })
+        .await;
+        std::fs::write(root.join("release_background"), "").unwrap();
+        ui.drain_until(|ui| {
+            ui.attachment
+                .snapshot()
+                .bash_executions
+                .iter()
+                .any(|execution| {
+                    execution.mode == BashMode::Background
+                        && execution.status == BashStatus::Completed
+                })
+        })
+        .await;
+        assert!(ui.state.conversation.run_active_projection());
+        std::fs::write(root.join("release_foreground"), "").unwrap();
+        ui.drain_until(|ui| !ui.state.conversation.run_active_projection())
+            .await;
+        provider.await.unwrap();
+
+        let transcript = ui.attachment.transcript().await.unwrap();
+        let entries = serde_json::to_string(&transcript.entries).unwrap();
+        let feedback = entries
+            .find("phi_sdk.bash_feedback")
+            .expect("Bash feedback");
+        let answer = entries.find("all results handled").expect("final answer");
+        assert!(feedback < answer);
+        assert!(!entries.contains("cooked for"));
+        let frame = ui.paint().frame;
+        assert_eq!(
+            frame
+                .lines
+                .iter()
+                .filter(|line| line.text.contains("cooked for"))
+                .count(),
+            1
+        );
+
+        ui.sessions
+            .shutdown(phi_sdk::lifecycle::SessionEndReason::Quit)
+            .await
+            .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
     async fn parallel_bash_panel_handoff() {
         use phi_sdk::agent_instance::{BashCompletion, BashMode, BashStatus};
 

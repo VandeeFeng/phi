@@ -1,5 +1,6 @@
 use std::time::{Duration, Instant};
 
+use phi_sdk::PhiUsage;
 use phi_sdk::tools::{
     NestedCallStatus, NestedToolCall, ToolDisplay, ToolOutputDetails, ToolOutputTruncation,
     ToolResultDetails,
@@ -16,7 +17,7 @@ use super::super::format::{
 };
 use super::{
     BlockId, ConversationView, LiveRunView, TOOL_TIMER_INTERVAL, ToolBlockMeta, ToolDisplaySource,
-    ToolTimer, UiBlock,
+    ToolTimer, TurnSummary, UiBlock,
 };
 
 use crate::interactive::state::SubagentStatus;
@@ -106,7 +107,38 @@ struct ToolHeader {
     input_link: Option<InputLink>,
 }
 
+fn summary_tokens(count: u64) -> String {
+    match count {
+        0..1_000 => count.to_string(),
+        1_000..1_000_000 => format!("{:.1}k", count as f64 / 1_000.0),
+        _ => format!("{:.1}M", count as f64 / 1_000_000.0),
+    }
+}
+
 impl ConversationView {
+    pub(super) fn push_turn_summary(&mut self, turn: TurnSummary, seconds: u64, usage: PhiUsage) {
+        let duration = if seconds < 60 {
+            format!("{seconds}s")
+        } else {
+            format!("{}m {}s", seconds / 60, seconds % 60)
+        };
+        let mut line = format!("({}) {} cooked for {duration}", turn.provider, turn.model);
+        if usage.input_tokens != 0 || usage.output_tokens != 0 {
+            line.push_str(&format!(
+                " · ↑{} ↓{}",
+                summary_tokens(usage.input_tokens),
+                summary_tokens(usage.output_tokens),
+            ));
+        }
+        self.push_block(
+            BlockRole::Event,
+            TranscriptBlock {
+                body: BlockBody::Styled(vec![StyledLine::new(line, ThemeColor::Dim)]),
+                ..TranscriptBlock::text("")
+            },
+        );
+    }
+
     pub(in crate::interactive) fn start_live_run(&mut self) {
         self.live_run = Some(LiveRunView::default());
     }
@@ -1264,6 +1296,102 @@ mod tests {
     use crate::interactive::components::format::{
         format_default_tool_display, format_tool_display,
     };
+
+    #[test]
+    fn turn_summary_boundaries() {
+        use phi_sdk::PhiEvent;
+
+        let mut session = crate::session::new(
+            "test-provider",
+            "claude-sonnet-4.6",
+            128_000,
+            &std::env::temp_dir(),
+        );
+        let started_at = chrono::Utc::now();
+        for (calls, seconds, cancelled, scoped_finish, expected) in [
+            (4, 103, false, true, None),
+            (5, 103, true, true, None),
+            (5, 103, false, false, None),
+            (5, 4, false, true, Some("4s")),
+            (5, 103, false, true, Some("1m 43s")),
+        ] {
+            let mut view = ConversationView::default();
+            session.model = "claude-sonnet-4.6".into();
+            view.project_main_event(
+                PhiEvent::TurnStarted {
+                    submission_id: None,
+                    prompt: "inspect".into(),
+                    source: "interactive".into(),
+                },
+                Some(("turn", started_at, &session)),
+            );
+            session.model = "claude-sonnet-4-6".into();
+            for (id, turn) in (0..calls)
+                .map(|id| (id, "turn"))
+                .chain([(0, "turn"), (99, "other-turn")])
+            {
+                let scope = Some((turn, started_at, &session));
+                view.project_main_event(
+                    PhiEvent::ToolCallStarted {
+                        id: id.to_string(),
+                        provider_call_id: None,
+                        provider_item_id: None,
+                        name: "Read".into(),
+                        args: serde_json::json!({}),
+                        display: None,
+                    },
+                    scope,
+                );
+                view.project_main_event(
+                    PhiEvent::ToolCallFinished {
+                        id: id.to_string(),
+                        output: "done".into(),
+                        is_error: false,
+                        details: None,
+                    },
+                    scope,
+                );
+            }
+            if cancelled {
+                view.project_run_cancelled();
+            }
+            let finished_at = started_at + chrono::TimeDelta::seconds(seconds);
+            let finished = PhiEvent::TurnFinished {
+                response: String::new(),
+                display: String::new(),
+                usage: phi_sdk::PhiUsage {
+                    input_tokens: 24_800,
+                    output_tokens: 1_200,
+                    cache_read: 10_000,
+                    ..Default::default()
+                },
+                compacted: false,
+            };
+            let scope = scoped_finish.then_some(("turn", finished_at, &session));
+            let before_finish = view.blocks.len();
+            view.project_main_event(finished.clone(), scope);
+            view.project_main_event(finished, scope);
+            let summaries = &view.blocks[before_finish..];
+            assert_eq!(summaries.len(), usize::from(expected.is_some()));
+            if let Some(duration) = expected {
+                let summary = &summaries[0];
+                assert_eq!(summary.role, BlockRole::Event);
+                let BlockBody::Styled(lines) = &summary.block.body else {
+                    panic!("expected a styled summary");
+                };
+                let [line] = lines.as_slice() else {
+                    panic!("expected a single summary line");
+                };
+                assert_eq!(line.fg, ThemeColor::Dim);
+                assert_eq!(
+                    line.text,
+                    format!(
+                        "(test-provider) claude-sonnet-4.6 cooked for {duration} · ↑24.8k ↓1.2k"
+                    ),
+                );
+            }
+        }
+    }
 
     #[test]
     fn codemode_source_is_verbatim_in_tool_headers() {
