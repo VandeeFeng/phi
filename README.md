@@ -79,6 +79,7 @@ Phi initializes its model catalog on first run. Set `PHI_OFFLINE=1` to disable o
 |---|---|
 | `phi` / `phi "prompt"` | Open an interactive CLI session in the current directory, optionally with an initial prompt. |
 | `phi -p "prompt"` | Print one response and exit. |
+| `phi --switch review` / `phi --no-switch` | Select a startup Switch by name or alias, or skip the default Switch. |
 | `phi -c` / `phi -r` | Continue the latest Session or pick one to resume. |
 | `phi --rpc` | Run machine control over stdin/stdout JSONL. |
 | `phi list` | List recent saved Sessions in the current working directory. |

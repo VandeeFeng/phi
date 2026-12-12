@@ -82,6 +82,22 @@ pub struct Cli {
     pub model: Option<String>,
 
     #[arg(
+        long = "switch",
+        value_name = "name|alias",
+        value_parser = clap::builder::NonEmptyStringValueParser::new(),
+        conflicts_with_all = ["no_switch", "rpc", "web", "gateway"],
+        help = "Select a startup switch by name or alias (default: default)"
+    )]
+    switch: Option<String>,
+
+    #[arg(
+        long,
+        conflicts_with_all = ["rpc", "web", "gateway"],
+        help = "Skip the startup switch and use settings defaults"
+    )]
+    no_switch: bool,
+
+    #[arg(
         long = "api-key",
         value_name = "key",
         help = "API key for the provider (WARNING: visible to other users via ps/htop; prefer env vars)"
@@ -500,7 +516,21 @@ fn screen_input_timeout<A>(runtime: &TuiRuntime<A>) -> std::time::Duration {
         .min(SCREEN_POLL_INTERVAL)
 }
 
+pub(crate) enum StartupSwitch<'a> {
+    Default,
+    Named(&'a str),
+    Skip,
+}
+
 impl Cli {
+    pub(crate) fn startup_switch(&self) -> StartupSwitch<'_> {
+        match self.switch.as_deref() {
+            Some(name) => StartupSwitch::Named(name),
+            None if self.no_switch => StartupSwitch::Skip,
+            None => StartupSwitch::Default,
+        }
+    }
+
     pub(crate) fn thinking_level(&self) -> Option<phi_sdk::models::ThinkingLevel> {
         self.thinking
             .as_deref()
@@ -697,6 +727,19 @@ mod tests {
         command_with_help, parse_cli, prepare_cli_turn,
     };
     use crate::config::SandboxConfig;
+
+    #[test]
+    fn startup_switch_flags_reject_conflicts() {
+        for args in [
+            &["--switch", "review", "--no-switch"][..],
+            &["--switch", "review", "--rpc"],
+            &["--no-switch", "--gateway"],
+        ] {
+            let error =
+                Cli::try_parse_from(["phi"].into_iter().chain(args.iter().copied())).unwrap_err();
+            assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
+    }
 
     #[test]
     fn agent_requires_new_session() {

@@ -15,7 +15,7 @@ use super::{ModelRequirement, ensure_master_session};
 use phi_sdk::models::{ModelCatalog, ModelDescriptor, ThinkingLevel};
 use serde::{Deserialize, Serialize};
 
-use crate::cli::Cli;
+use crate::cli::{Cli, StartupSwitch};
 use crate::config::{Settings, SwitchSettings};
 use crate::runtime::SessionManager;
 use crate::runtime::session::{AgentSession, RuntimeView};
@@ -69,7 +69,7 @@ pub(crate) struct McpToolSelection {
 
 #[derive(Clone, PartialEq)]
 struct EffectiveSwitch {
-    switch: String,
+    switch: Option<String>,
     provider: String,
     model: String,
     thinking_level: Option<String>,
@@ -132,8 +132,8 @@ fn resolve_startup(
     startup_session: StartupSession,
     requirement: ModelRequirement,
 ) -> anyhow::Result<(StartupSelection, Option<String>)> {
-    let (mut runtime, warning) =
-        EffectiveSwitch::startup(settings, cli).with_cli_model(cli, settings, catalog, None)?;
+    let (mut runtime, warning) = EffectiveSwitch::startup(settings, cli, cli.startup_switch())?
+        .with_cli_model(cli, settings, catalog, None)?;
     let (agent, context) = if let Some(name) = cli.agent.as_deref() {
         let context = load_context(cli, settings, session.working_dir.as_ref());
         let definition = super::assembly::require_agent(&context, name)?;
@@ -179,7 +179,8 @@ impl EffectiveSwitch {
         descriptor: Option<&ModelDescriptor>,
     ) -> Self {
         Self {
-            switch: session.current_switch.to_string(),
+            switch: (!session.current_switch.is_empty())
+                .then(|| session.current_switch.to_string()),
             provider: session.provider.to_string(),
             model: session.model.to_string(),
             thinking_level: runtime.default_thinking_level.clone(),
@@ -189,16 +190,51 @@ impl EffectiveSwitch {
         }
     }
 
-    fn startup(settings: &Settings, cli: &Cli) -> Self {
-        let selected = settings
-            .switch_by_name(&crate::session::default_switch())
-            .unwrap_or_else(|| settings.default_switch_config());
-        Self::from_switch(
-            selected,
-            &cli.resolve_provider(settings),
-            &cli.resolve_model(settings),
-            settings,
-        )
+    fn startup(
+        settings: &Settings,
+        cli: &Cli,
+        requested: StartupSwitch<'_>,
+    ) -> anyhow::Result<Self> {
+        let selected = match requested {
+            StartupSwitch::Default => Some(
+                settings
+                    .switch_by_name(&crate::session::default_switch())
+                    .unwrap_or_else(|| settings.default_switch_config()),
+            ),
+            StartupSwitch::Named(name) => {
+                Some(settings.switch_by_name_or_alias(name).ok_or_else(|| {
+                    let available = settings
+                        .switch_list()
+                        .into_iter()
+                        .map(|switch| match switch.alias {
+                            Some(alias) => format!("{} ({alias})", switch.name),
+                            None => switch.name,
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    anyhow::anyhow!("Unknown switch `{name}`. Available switches: {available}.")
+                })?)
+            }
+            StartupSwitch::Skip => None,
+        };
+        let provider = cli.resolve_provider(settings);
+        let model = cli.resolve_model(settings);
+        Ok(match selected {
+            Some(selected) => Self::from_switch(selected, &provider, &model, settings),
+            None => Self::without_switch(&provider, &model, settings),
+        })
+    }
+
+    fn without_switch(provider: &str, model: &str, settings: &Settings) -> Self {
+        Self {
+            switch: None,
+            provider: provider.into(),
+            model: model.into(),
+            thinking_level: settings.default_thinking_level.clone(),
+            mode: None,
+            prompt: None,
+            descriptor: None,
+        }
     }
 
     fn with_cli_model(
@@ -260,6 +296,9 @@ impl EffectiveSwitch {
     }
 
     fn for_session_switch(session: &Session, settings: &Settings) -> Self {
+        if session.current_switch.is_empty() {
+            return Self::without_switch(&session.provider, &session.model, settings);
+        }
         let selected = settings
             .switch_by_name(&session.current_switch)
             .unwrap_or_else(|| settings.default_switch_config());
@@ -273,7 +312,7 @@ impl EffectiveSwitch {
         settings: &Settings,
     ) -> Self {
         Self {
-            switch: selected.name,
+            switch: Some(selected.name),
             provider: selected.provider.unwrap_or_else(|| {
                 settings
                     .default_provider()
@@ -341,14 +380,14 @@ impl EffectiveSwitch {
     }
 
     fn apply_to_runtime(&self, runtime: &mut phi_sdk::config::RuntimeConfig) {
-        runtime.switch = Some(self.switch.clone());
+        runtime.switch.clone_from(&self.switch);
         runtime.default_thinking_level = self.thinking_level.clone();
         runtime.agent_mode = phi_sdk::config::AgentMode::from_name(self.mode.as_deref());
         runtime.mode_prompt_override = self.prompt.clone();
     }
 
     fn apply_to_session(&self, session: &mut Session) {
-        session.current_switch = self.switch.as_str().into();
+        session.current_switch = self.switch.as_deref().unwrap_or_default().into();
         session.provider = self.provider.as_str().into();
         session.model = self.model.as_str().into();
     }
@@ -1420,7 +1459,11 @@ impl RuntimeConfiguration {
                 &policy.settings,
             )?,
             None => {
-                let mut runtime = EffectiveSwitch::startup(&policy.settings, &policy.cli);
+                let mut runtime = EffectiveSwitch::startup(
+                    &policy.settings,
+                    &policy.cli,
+                    StartupSwitch::Default,
+                )?;
                 if params.model.is_some() {
                     if let Some(provider) = &policy.cli.provider {
                         runtime.provider.clone_from(provider);
@@ -1800,7 +1843,8 @@ pub(crate) mod tests {
                     .into_iter()
                     .chain(flags.iter().copied()),
             );
-            let (runtime, _) = EffectiveSwitch::startup(settings, &cli)
+            let (runtime, _) = EffectiveSwitch::startup(settings, &cli, StartupSwitch::Default)
+                .unwrap()
                 .with_cli_model(&cli, settings, &catalog, None)
                 .unwrap();
             assert_eq!(runtime.descriptor.unwrap().reasoning, reasoning, "{model}");
@@ -2635,7 +2679,7 @@ Inspect.",
                         let original = serde_json::to_value(&session).unwrap();
                         let mut runtime =
                             EffectiveSwitch::for_session_switch(&session, &configuration.settings);
-                        runtime.switch = "selected".into();
+                        runtime.switch = Some("selected".into());
                         runtime.provider = provider.into();
                         runtime.model = model.into();
                         let result = runtime.apply_validated(
@@ -2655,6 +2699,114 @@ Inspect.",
                     }
                 }
             }
+            std::fs::remove_dir_all(root).unwrap();
+        }
+
+        #[test]
+        fn startup_switch_selection_resolves_aliases_and_overrides() {
+            let (root, policy, _) = session_test_runtime();
+            let mut configuration = policy.configuration.snapshot();
+            let settings = &mut configuration.settings;
+            settings.default_thinking_level = Some("medium".into());
+            settings.switches = Some(vec![
+                crate::config::SwitchConfig {
+                    name: "default".into(),
+                    alias: Some("review".into()),
+                    thinking_level: Some("low".into()),
+                    prompt: Some("default prompt".into()),
+                    ..Default::default()
+                },
+                crate::config::SwitchConfig {
+                    name: "review".into(),
+                    alias: Some("r".into()),
+                    model: Some("unavailable".into()),
+                    thinking_level: Some("high".into()),
+                    mode: Some("plan".into()),
+                    prompt: Some("review prompt".into()),
+                    ..Default::default()
+                },
+            ]);
+            let catalog = &configuration.model_catalog;
+            let resolve = |args: &[&str], session: &mut Session, startup_session| {
+                let cli = Cli::parse_from(["phi"].into_iter().chain(args.iter().copied()));
+                resolve_startup(
+                    &cli,
+                    settings,
+                    session,
+                    catalog,
+                    startup_session,
+                    ModelRequirement::Required,
+                )
+            };
+            use phi_sdk::config::AgentMode;
+            for (args, name, thinking, mode, prompt) in [
+                (
+                    &[][..],
+                    Some("default"),
+                    "low",
+                    AgentMode::Default,
+                    Some("default prompt"),
+                ),
+                (
+                    &["--switch", "review", "--model", "local/test"],
+                    Some("review"),
+                    "high",
+                    AgentMode::Plan,
+                    Some("review prompt"),
+                ),
+                (
+                    &[
+                        "--switch",
+                        "r",
+                        "--model",
+                        "local/test",
+                        "--thinking",
+                        "off",
+                    ],
+                    Some("review"),
+                    "off",
+                    AgentMode::Plan,
+                    Some("review prompt"),
+                ),
+                (&["--no-switch"], None, "medium", AgentMode::Default, None),
+            ] {
+                let mut session = crate::session::new("", "", 128_000, &root);
+                let (startup, _) = resolve(args, &mut session, StartupSession::New).unwrap();
+                let config = startup.runtime.runtime_config(settings, catalog);
+                assert_eq!(session.current_switch, name.unwrap_or_default());
+                assert_eq!(
+                    (session.provider.as_str(), session.model.as_str()),
+                    ("local", "test")
+                );
+                assert_eq!(config.switch.as_deref(), name);
+                assert_eq!(config.default_thinking_level.as_deref(), Some(thinking));
+                assert_eq!(config.agent_mode, mode);
+                assert_eq!(config.mode_prompt_override.as_deref(), prompt);
+                if name.is_none() {
+                    let next = EffectiveSwitch::from_runtime(&session, &config, None)
+                        .select(
+                            RuntimeSelection::Switch {
+                                name: "plan".into(),
+                            },
+                            &session,
+                            settings,
+                        )
+                        .unwrap();
+                    assert_eq!(next.switch.as_deref(), Some("plan"));
+                }
+            }
+            let mut restored = crate::session::new("", "", 128_000, &root);
+            let Err(error) = resolve(
+                &["--switch", "1234"],
+                &mut restored,
+                StartupSession::Restored,
+            ) else {
+                panic!("unknown switch must stop startup");
+            };
+            assert_eq!(
+                error.to_string(),
+                "Unknown switch `1234`. Available switches: default (review), plan, review (r)."
+            );
             std::fs::remove_dir_all(root).unwrap();
         }
 

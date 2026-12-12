@@ -9,8 +9,8 @@ use phi_sdk::extension::mcp::config::{McpServerConfig, McpSettings};
 use phi_sdk::extension::memory::MemoryConfig;
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(default)]
 pub struct SwitchConfig {
+    #[serde(deserialize_with = "deserialize_switch_name")]
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub alias: Option<String>,
@@ -24,6 +24,16 @@ pub struct SwitchConfig {
     pub mode: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
+}
+
+fn deserialize_switch_name<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    let name = String::deserialize(deserializer)?;
+    if name.trim().is_empty() {
+        return Err(serde::de::Error::custom("switch name must not be blank"));
+    }
+    Ok(name)
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -926,6 +936,26 @@ mod tests {
         assert_eq!(
             settings.switch_mode_names(),
             ["none", "default", "plan", "custom"]
+        );
+    }
+
+    #[test]
+    fn switch_name_is_required() {
+        for config in [
+            r#"{"switches":[{"alias":"review"}]}"#,
+            r#"{"switches":[{"name":"","alias":"review"}]}"#,
+            r#"{"switches":[{"name":" \t","alias":"review"}]}"#,
+        ] {
+            let error = serde_json::from_str::<Settings>(config)
+                .err()
+                .unwrap_or_else(|| panic!("accepted switch without a name: {config}"));
+            assert!(error.to_string().contains("name"), "{error}");
+        }
+        let settings: Settings =
+            serde_json::from_str(r#"{"switches":[{"name":"code review","alias":"r"}]}"#).unwrap();
+        assert_eq!(
+            settings.switch_by_name_or_alias("r").unwrap().name,
+            "code review"
         );
     }
 
