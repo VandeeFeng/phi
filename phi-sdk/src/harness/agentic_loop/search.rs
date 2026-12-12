@@ -1,7 +1,7 @@
 use super::runner::RoundControl;
 use crate::tools::{
-    DEFAULT_TOOL_SEARCH_LIMIT, ToolAuthorization, ToolMetadata, ToolOwner, ToolPromptMetadata,
-    ToolRegistration, ToolRegistry,
+    DEFAULT_TOOL_SEARCH_LIMIT, McpDiscovery, ToolAuthorization, ToolMetadata, ToolOwner,
+    ToolPromptMetadata, ToolRegistration, ToolRegistry,
 };
 use crate::transcript::{Transcript, TranscriptEntryKind};
 use rig::tool::{DynamicTool, ToolExecutionError, ToolOutput};
@@ -34,7 +34,7 @@ pub(crate) fn registration() -> ToolRegistration {
             "properties":{
                 "query":{"type":"string","description":"Capabilities to search for"},
                 "limit":{"type":"integer","minimum":1,"description":"Maximum matches; defaults to 8"},
-                "namespace":{"type":"string","description":"Optional namespace, such as an MCP server"}
+                "namespace":{"type":"string","description":"Optional namespace. Specify an MCP server to discover tools not yet cached."}
             },
             "required":["query"],
             "additionalProperties":false
@@ -57,7 +57,12 @@ pub(crate) fn registration() -> ToolRegistration {
                 }
                 let tools = host
                     .tools
-                    .discovery_registry(input.namespace.as_deref())
+                    .discovery_registry(
+                        input
+                            .namespace
+                            .as_deref()
+                            .map_or(McpDiscovery::Cached, McpDiscovery::Namespace),
+                    )
                     .await
                     .map_err(|error| ToolExecutionError::other(error.to_string()))?;
                 let matches = tools.search_tools(
@@ -67,12 +72,18 @@ pub(crate) fn registration() -> ToolRegistration {
                     limit,
                 );
                 if matches.is_empty() {
-                    return Ok(ToolOutput::text("No matching deferred tools found."));
+                    return Ok(ToolOutput::text(if input.namespace.is_none() {
+                        "No matching deferred tools found in available metadata. Specify an MCP server namespace to discover uncached tools."
+                    } else {
+                        "No matching deferred tools found."
+                    }));
                 }
                 host.control
                     .load_tools(
-                        matches.iter().map(|tool| tool.name.clone()).collect(),
-                        input.namespace,
+                        matches
+                            .iter()
+                            .map(|tool| (tool.name.clone(), tools.tool_load_scope(&tool.name)))
+                            .collect(),
                     )
                     .await
                     .map_err(ToolExecutionError::other)?;

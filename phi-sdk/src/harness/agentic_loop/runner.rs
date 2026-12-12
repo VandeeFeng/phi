@@ -69,7 +69,10 @@ pub(crate) enum CompletionBudget {
 }
 
 pub(crate) enum RoundRequest {
-    LoadTools(Vec<String>, Option<String>, oneshot::Sender<()>),
+    LoadTools(
+        std::collections::BTreeMap<String, Option<String>>,
+        oneshot::Sender<()>,
+    ),
     CodemodeStore(oneshot::Sender<std::collections::BTreeMap<String, serde_json::Value>>),
     CommitCodemodeStore(phi_codemode::StoreWrites, oneshot::Sender<()>),
     Context(
@@ -135,12 +138,11 @@ impl RoundControl {
 
     pub(super) async fn load_tools(
         &self,
-        names: Vec<String>,
-        namespace: Option<String>,
+        tools: std::collections::BTreeMap<String, Option<String>>,
     ) -> Result<(), String> {
         let (reply, result) = oneshot::channel();
         self.0
-            .send(RoundRequest::LoadTools(names, namespace, reply))
+            .send(RoundRequest::LoadTools(tools, reply))
             .await
             .map_err(|_| unavailable().to_string())?;
         result.await.map_err(|_| unavailable().to_string())

@@ -559,6 +559,7 @@ for line in sys.stdin:
         seed_reload_files(&fixture);
         let agent = fixture.start_with_persistence(true, true).await;
         let initial = agent.snapshot().await.runtime_generation_id;
+        fixture.manager.refresh_metadata("fixture").await.unwrap();
         changed_generation(&agent, &initial).await;
         let access = fixture
             .test_runtime
@@ -641,6 +642,7 @@ for line in sys.stdin:
         seed_reload_files(&fixture);
         let agent = fixture.start_with_persistence(true, true).await;
         let initial = agent.snapshot().await.runtime_generation_id;
+        fixture.manager.refresh_metadata("fixture").await.unwrap();
         changed_generation(&agent, &initial).await;
         let other = fixture.start(false).await;
         let other_generation = other.snapshot().await.runtime_generation_id;
@@ -983,6 +985,10 @@ for line in sys.stdin:
         let agent = fixture.start(false).await;
         let initial = agent.snapshot().await.runtime_generation_id;
         let manager = agent.mcp_manager().unwrap();
+        let refresh = tokio::spawn({
+            let manager = manager.clone();
+            async move { manager.refresh_metadata("fixture").await }
+        });
         tokio::time::timeout(Duration::from_secs(10), async {
             while !fixture.root.join("schema.json.requested").exists() {
                 tokio::task::yield_now().await;
@@ -1020,7 +1026,7 @@ for line in sys.stdin:
         assert_eq!(std::fs::read(&path).unwrap(), original);
         assert_eq!(agent.snapshot().await.runtime_generation_id, initial);
         std::fs::remove_file(hold_path).unwrap();
-        manager.refresh_metadata("fixture").await.unwrap();
+        refresh.await.unwrap().unwrap();
         changed_generation(&agent, &initial).await;
         let observed = agent.mcp_servers().await;
         assert!(observed[0].metadata_source.is_some());
@@ -1185,8 +1191,6 @@ for line in sys.stdin:
         seed_reload_files(&fixture);
         crate::security::initialize(&cli).unwrap();
         let agent = fixture.start(true).await;
-        let initial = agent.snapshot().await.runtime_generation_id;
-        changed_generation(&agent, &initial).await;
         let attachment = crate::runtime::attachment::AgentAttachment::new(
             &agent,
             fixture
@@ -1236,6 +1240,7 @@ for line in sys.stdin:
         seed_reload_files(&fixture);
         let agent = fixture.start(true).await;
         let initial = agent.snapshot().await.runtime_generation_id;
+        fixture.manager.refresh_metadata("fixture").await.unwrap();
         changed_generation(&agent, &initial).await;
         let factory = fixture
             .test_runtime
@@ -1466,10 +1471,7 @@ for line in sys.stdin:
             );
             assert!(agent.mcp_servers().await[0].tools[0].exposure != ToolExposure::Direct);
             fixture.change_schema().await;
-            super::reconcile(&Arc::downgrade(&agent), &runtime)
-                .await
-                .unwrap();
-            assert_ne!(agent.snapshot().await.runtime_generation_id, initial);
+            changed_generation(&agent, &initial).await;
             fixture.finish().await;
         }
     }
@@ -1479,6 +1481,7 @@ for line in sys.stdin:
         let fixture = Fixture::new();
         let agent = fixture.start(true).await;
         let initial = agent.snapshot().await.runtime_generation_id;
+        fixture.manager.refresh_metadata("fixture").await.unwrap();
         let accepted = changed_generation(&agent, &initial).await;
         fixture.manager.refresh_metadata("fixture").await.unwrap();
         let runtime = agent.runtime().clone();
@@ -1514,6 +1517,7 @@ for line in sys.stdin:
         seed_reload_files(&fixture);
         let agent = fixture.start(true).await;
         let initial = agent.snapshot().await.runtime_generation_id;
+        fixture.manager.refresh_metadata("fixture").await.unwrap();
         let accepted = changed_generation(&agent, &initial).await;
         let extension = fixture.root.join(".phi/extensions/probe.lua");
         std::fs::write(&extension, "this is not valid lua").unwrap();
@@ -1563,6 +1567,7 @@ for line in sys.stdin:
         })]);
         let agent = fixture.start(false).await;
         let initial = agent.snapshot().await.runtime_generation_id;
+        fixture.manager.refresh_metadata("fixture").await.unwrap();
         let accepted = changed_generation(&agent, &initial).await;
         let instance = agent.instance();
         let submit = tokio::spawn(async move {
@@ -1617,6 +1622,10 @@ for line in sys.stdin:
             super::McpReconnectResult::Refreshed { tool_count: 1 }
         ));
         assert_eq!(agent.snapshot().await.runtime_generation_id, accepted);
+        assert_eq!(
+            agent.mcp_servers().await[0].tools[0].exposure,
+            ToolExposure::Direct
+        );
         std::fs::write(fixture.root.join("schema.json"), CHANGED_SCHEMA).unwrap();
         let reconnecting = tokio::spawn({
             let attachment = attachment.clone();

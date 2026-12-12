@@ -814,6 +814,13 @@ pub struct ToolRegistry {
     search_cache: Arc<Mutex<Option<ToolSearchIndex>>>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum McpDiscovery<'a> {
+    Cached,
+    Namespace(&'a str),
+    All,
+}
+
 impl ToolRegistry {
     fn from_entries(
         tools: Arc<ToolSet>,
@@ -887,22 +894,46 @@ impl ToolRegistry {
         self
     }
 
-    pub(crate) async fn discovery_registry(&self, namespace: Option<&str>) -> anyhow::Result<Self> {
-        let Some(manager) = self
-            .mcp_manager
+    fn discovery_manager(&self) -> Option<&crate::extension::mcp::McpClientManager> {
+        self.mcp_manager
             .as_ref()
             .filter(|_| !self.availability.globally_disabled)
-        else {
+    }
+
+    pub(crate) async fn discovery_registry(
+        &self,
+        discovery: McpDiscovery<'_>,
+    ) -> anyhow::Result<Self> {
+        let matches_namespace = |server: &str| match discovery {
+            McpDiscovery::Namespace(namespace) => namespace_matches(server, namespace),
+            McpDiscovery::Cached | McpDiscovery::All => true,
+        };
+        let Some(manager) = self.discovery_manager() else {
             return Ok(self.clone());
         };
+        let registrations = manager
+            .deferred_registrations(self.permission.clone(), matches_namespace, |server| {
+                !matches!(discovery, McpDiscovery::Cached) && matches_namespace(server)
+            })
+            .await;
+        self.with_discovered_tools(registrations)
+    }
+
+    pub(crate) async fn direct_registry(&self) -> anyhow::Result<Self> {
+        let Some(manager) = self.discovery_manager() else {
+            return Ok(self.clone());
+        };
+        let registrations = manager.direct_registrations(self.permission.clone()).await;
+        self.with_discovered_tools(registrations)
+    }
+
+    fn with_discovered_tools(
+        &self,
+        registrations: Vec<crate::extension::ExtensionToolRegistration>,
+    ) -> anyhow::Result<Self> {
         let mut catalog = ToolCatalogBuilder::new(false);
         catalog.permission(Some(self.permission.clone()));
-        for registration in manager
-            .deferred_registrations(self.permission.clone(), |server| {
-                namespace.is_none_or(|namespace| namespace_matches(server, namespace))
-            })
-            .await
-        {
+        for registration in registrations {
             if self.entry(registration.tool.name()).is_none() {
                 catalog.register(registration.into());
             }
@@ -927,19 +958,21 @@ impl ToolRegistry {
         tools: BTreeMap<String, Option<String>>,
     ) -> anyhow::Result<Self> {
         let mut projected = self.clone();
+        if tools
+            .iter()
+            .any(|(name, _)| projected.entry(name).is_none())
+        {
+            projected = projected.discovery_registry(McpDiscovery::Cached).await?;
+        }
         let namespaces = tools
             .iter()
-            .filter(|(name, _)| self.entry(name).is_none())
+            .filter(|(name, _)| projected.entry(name).is_none())
             .filter_map(|(_, namespace)| namespace.as_deref())
             .collect::<BTreeSet<_>>();
         for namespace in namespaces {
-            projected = projected.discovery_registry(Some(namespace)).await?;
-        }
-        if tools
-            .iter()
-            .any(|(name, namespace)| namespace.is_none() && projected.entry(name).is_none())
-        {
-            projected = projected.discovery_registry(None).await?;
+            projected = projected
+                .discovery_registry(McpDiscovery::Namespace(namespace))
+                .await?;
         }
         projected.loaded_tools = tools.into_keys().collect();
         Ok(projected)
@@ -1119,6 +1152,16 @@ impl ToolRegistry {
 
     fn tool_namespace(&self, name: &str) -> Option<&str> {
         self.entry(name)?.namespace.as_deref()
+    }
+
+    pub(crate) fn tool_load_scope(&self, name: &str) -> Option<String> {
+        let entry = self.entry(name)?;
+        match &entry.governance {
+            ResolvedToolGovernance::Delegated { owner, .. } if owner.0.as_ref() == "mcp" => {
+                entry.namespace.clone()
+            }
+            _ => None,
+        }
     }
 
     pub(crate) fn tool_in_namespace(&self, tool: &str, namespace: &str) -> bool {

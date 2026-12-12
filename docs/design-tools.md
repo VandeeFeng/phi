@@ -130,7 +130,7 @@ Exposure describes supported access paths. Declaration is the concrete schema se
 | `Deferred` | Omitted until loaded by ToolSearch; always omitted from Codemode's inline catalog | Supported when available and eligible for that entry point |
 | `Hidden` | Omitted | Omitted and rejected, even when the caller knows the name |
 
-Ordinary tools default to `Direct`. `Deferred` does not mean disabled or permission-approved. `ToolSearch` searches deferred metadata and loads matches for direct calls from the next model request without changing their exposure. Loaded names and their optional search namespace persist as branch-local Transcript events, survive compaction and restore from the selected branch; current availability and permission still apply. Codemode discovery does not load direct declarations.
+Ordinary tools default to `Direct`. `Deferred` does not mean disabled or permission-approved. `ToolSearch` searches deferred metadata and loads matches for direct calls from the next model request without changing their exposure. Branch-local Transcript events record loaded names and the originating server namespace for MCP tools. Loads survive compaction and restore from the selected branch; availability and permission still apply. Codemode discovery does not load direct declarations.
 
 Tool discovery ranks positive lexical matches by exact tool name (full name or `__` suffix), distinct query-term coverage, then field-weighted BM25. Name matches weigh more than description and parameter text; the namespace name weighs less. `limit` caps the results rather than setting a relevance threshold. ToolSearch loads every returned match; Codemode uses the same ranking without loading direct declarations.
 
@@ -184,18 +184,18 @@ Required effects:
 
 There is no `MCP` model tool. Agent and Prompt tool settings reject `MCP`/`mcp` names and individual MCP tool identities. Registry dispatch rechecks current owner availability; a captured or loaded declaration is not permanent authority.
 
-Exposure or metadata changes follow validated runtime-generation replacement, including deferred-only changes. A failed candidate preserves the active generation. Do not mutate accepted declarations in place or create separate direct-only and deferred-inclusive policy stores. Connection status, metadata freshness and exposure remain distinct.
+Accepted contracts change through validated runtime-generation replacement, including deferred-only changes. A failed candidate preserves the active generation. Request-local discovery can add validated contracts without mutating accepted declarations. Connection status, metadata freshness and exposure remain distinct.
 
 ### MCP connection policy
 
 `Deferred` has the same access meaning for ordinary and MCP tools. Only MCP has a connection lifecycle; exposure itself is not connection state.
 
-- Under the default `lazy` lifecycle, direct-tool metadata may trigger background connection because schemas are needed for direct declarations. A deferred-only server is not connected at startup merely to discover tools.
-- ToolSearch, Codemode and restored loading prepare deferred metadata on demand. A usable metadata cache avoids a discovery connection; invoking a tool still connects as needed.
-- ToolSearch applies an explicit `namespace` before MCP metadata discovery, using the same matching rule as ranking: the server name or its Codemode identifier. It does not connect to or wait for nonmatching servers. Without `namespace`, cold discovery may inspect multiple eligible deferred servers concurrently. Codemode discovery remains independent.
-- When a loaded tool's contract is missing from the registry, request preparation and session resume use the recorded namespace to rediscover it. Unscoped loads, including older events without a namespace, retain global lookup.
-- `eager` and `keep-alive` remain explicit lifecycle overrides and may connect without a tool call, regardless of exposure.
-- Cold deferred contracts are validated through `ToolCatalogBuilder` into a scoped registry. It inherits the existing availability/permission policy and outer-turn ToolSet identity. Each resolved entry retains its dispatch set. Codemode discovery leaves provider declarations and prompt guidance unchanged; ToolSearch loading projects them on the next request. Ordinary generation replacement observes metadata changes separately.
+- With the default `lazy` lifecycle, startup discovers tools only for servers with Direct exposure and no usable tool metadata. An active metadata snapshot or reusable cached tools list suffices; cached resources and prompts are not required. `eager` and `keep-alive` can connect regardless of exposure. The pool schedules Direct discovery ahead of lifecycle-only work, with up to 10 concurrent startup connections.
+- The first model request that prepares MCP tool declarations starts a ten-second wait budget for Direct startup work. The deadline belongs to the pool and carries across runtime replacements that reuse it. Timeout does not cancel discovery; subsequent requests can include completed contracts without renewing the budget.
+- Without a `namespace`, ToolSearch searches available metadata from active connections or reusable local cache without connecting to discover missing contracts. With a namespace, it matches the server name or its Codemode identifier and can discover missing metadata only for matching servers. If a matching server with missing metadata is queued for startup, discovery waits for its scheduled work without changing its priority.
+- Request preparation, including after Session resume, uses available metadata to restore missing loaded contracts. If a contract is still missing and its load records a server namespace, restoration can discover it within that namespace. Loads without a namespace never trigger cold discovery.
+- Codemode can discover missing metadata across eligible Deferred servers without loading provider declarations. Usable metadata avoids a discovery connection; invoking a tool still connects as needed.
+- Direct discovery and ToolSearch loads project into a request-local registry that inherits availability, permission and outer-turn ToolSet identity. Provider declarations, prompt guidance and dispatch use that projection; accepted runtime-generation contracts remain immutable.
 
 ### Reference: pi
 
@@ -312,7 +312,7 @@ Verify the business boundary across ToolSearch loading, direct model calls and C
 - Exposure retains global inheritance and server default/per-tool overrides; unsupported configuration fields fail validation.
 - Disabled targets never appear in Agent-facing projections or execute, including when also selected as direct.
 - Deferred targets remain indirectly discoverable and callable; ToolSearch loading declares them on the next request. Cold deferred-only servers do not preconnect under `lazy`; discovery and calls connect as needed.
-- A namespaced ToolSearch does not start an unrelated lazy MCP server, including when preparing the next request or restoring the load from history.
+- Unscoped ToolSearch and restoration of loads without a namespace do not initiate cold discovery. Namespaced discovery and replay initiate it only for matching servers.
 - `no_tools`, owner availability, transport restrictions and invocation permissions hold on every path.
 - Codemode enabled/disabled, ToolSearch selected/removed, replacement failure and resumed history do not bypass these rules.
 - Property tests vary exposure and availability: hiding or excluding a target can only remove reachability; loading cannot expand availability or grant permission.

@@ -262,9 +262,8 @@ fn toggle_expand_or_tool(panel: &mut McpPanelState, item: Option<VisibleItem>) {
     let Some((server_index, tool_index)) = item else {
         return;
     };
-    if let Some(tool_index) = tool_index {
-        toggle_tool_direct(&mut panel.servers[server_index].tools[tool_index]);
-        update_dirty(panel);
+    if tool_index.is_some() {
+        toggle_direct(panel, item);
     } else if panel.servers[server_index].status == "needs-auth" {
         panel.auth_notice = Some(format!(
             "OAuth required — run /{MCP_AUTH_COMMAND_NAME} {} after closing this panel",
@@ -279,21 +278,24 @@ fn toggle_direct(panel: &mut McpPanelState, item: Option<VisibleItem>) {
     let Some((server_index, tool_index)) = item else {
         return;
     };
-    if let Some(tool_index) = tool_index {
-        toggle_tool_direct(&mut panel.servers[server_index].tools[tool_index]);
-        update_dirty(panel);
-        return;
-    }
-    let all_direct = panel.servers[server_index]
-        .tools
+    let tools = &mut panel.servers[server_index].tools;
+    let tools = match tool_index {
+        Some(index) => &mut tools[index..=index],
+        None => tools.as_mut_slice(),
+    };
+    let exposure = if tools
         .iter()
-        .all(|tool| tool.exposure == ToolExposure::Direct);
-    for tool in &mut panel.servers[server_index].tools {
-        tool.exposure = if all_direct {
-            ToolExposure::Deferred
-        } else {
-            ToolExposure::Direct
-        };
+        .any(|tool| tool.exposure == ToolExposure::Deferred)
+    {
+        ToolExposure::Direct
+    } else {
+        ToolExposure::Deferred
+    };
+    for tool in tools
+        .iter_mut()
+        .filter(|tool| tool.exposure != ToolExposure::Hidden)
+    {
+        tool.exposure = exposure;
     }
     update_dirty(panel);
 }
@@ -308,14 +310,6 @@ fn toggle_disabled(panel: &mut McpPanelState, item: Option<VisibleItem>) {
         };
         update_dirty(panel);
     }
-}
-
-fn toggle_tool_direct(tool: &mut McpPanelTool) {
-    tool.exposure = if tool.exposure == ToolExposure::Direct {
-        ToolExposure::Deferred
-    } else {
-        ToolExposure::Direct
-    };
 }
 
 fn stats(panel: &McpPanelState) -> String {
@@ -1533,7 +1527,18 @@ mod tests {
     }
 
     #[test]
-    fn editable_panel_keeps_changes_until_save() {
+    fn editable_panel_preserves_exposure() {
+        use ToolExposure::{Deferred, Direct, Hidden};
+        let tools = [("search", Deferred), ("blocked", Hidden)]
+            .into_iter()
+            .map(|(name, exposure)| McpPanelTool {
+                name: name.into(),
+                description: String::new(),
+                exposure,
+                was_exposure: exposure,
+                tokens: 0,
+            })
+            .collect::<Vec<_>>();
         let mut panel = McpPanelState {
             servers: vec![McpPanelServer {
                 name: "remote".into(),
@@ -1542,17 +1547,24 @@ mod tests {
                 cached: true,
                 expanded: true,
                 notice: None,
-                tools: vec![McpPanelTool {
-                    name: "search".into(),
-                    description: String::new(),
-                    exposure: ToolExposure::Deferred,
-                    was_exposure: ToolExposure::Deferred,
-                    tokens: 0,
-                }],
+                tools: tools.clone(),
             }],
-            cursor: 1,
             ..Default::default()
         };
+        for expected in [Direct, Deferred] {
+            panel.handle_key(KeyInput::Char(' '));
+            assert_eq!(panel.servers[0].tools[0].exposure, expected);
+            assert_eq!(panel.servers[0].tools[1].exposure, Hidden);
+        }
+        panel.cursor = 2;
+        for key in [KeyInput::Char(' '), KeyInput::Enter] {
+            panel.handle_key(key);
+            assert_eq!(panel.servers[0].tools[1].exposure, Hidden);
+        }
+        panel.handle_key(KeyInput::Char('d'));
+        assert_eq!(panel.servers[0].tools[1].exposure, Deferred);
+        panel.handle_key(KeyInput::Char('d'));
+        panel.cursor = 1;
         assert!(matches!(
             panel.handle_key(KeyInput::Char(' ')),
             UiAction::None
@@ -1563,17 +1575,13 @@ mod tests {
         );
         let updates = super::tool_selections(&panel);
         assert_eq!(updates.len(), 1);
-        assert!(updates[0].tools[0].exposure == ToolExposure::Direct);
-        assert!(updates[0].tools[0].was_exposure != ToolExposure::Direct);
+        assert_eq!(updates[0].tools[0].exposure, Direct);
+        assert_eq!(updates[0].tools[0].was_exposure, Deferred);
         panel.servers[0].notice = Some("retry pending".into());
         panel.refresh_servers(vec![McpPanelServer {
             status: "failed".into(),
             connected: false,
-            tools: vec![McpPanelTool {
-                exposure: ToolExposure::Deferred,
-                was_exposure: ToolExposure::Deferred,
-                ..panel.servers[0].tools[0].clone()
-            }],
+            tools,
             ..panel.servers[0].clone()
         }]);
         assert!(panel.servers[0].expanded);

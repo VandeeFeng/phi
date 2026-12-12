@@ -387,16 +387,18 @@ impl EventPipeline {
                     .push_back(CoreEvent::ProviderRecovery { recovery });
                 let _ = reply.send(Ok(decision));
             }
-            RoundRequest::LoadTools(names, namespace, reply) => {
+            RoundRequest::LoadTools(tools, reply) => {
                 if reply.is_closed() {
                     return;
                 }
                 let loaded = super::search::read_loaded_tools(transcript);
-                let additions = names
-                    .into_iter()
-                    .filter(|name| !loaded.contains_key(name))
-                    .collect::<std::collections::BTreeSet<_>>();
-                if !additions.is_empty() {
+                let mut by_namespace = std::collections::BTreeMap::<_, Vec<_>>::new();
+                for (name, namespace) in tools {
+                    if loaded.get(&name) != Some(&namespace) {
+                        by_namespace.entry(namespace).or_default().push(name);
+                    }
+                }
+                for (namespace, additions) in by_namespace {
                     transcript.append_entry(crate::transcript::TranscriptEntryKind::Event {
                         name: super::search::LOAD_EVENT.into(),
                         data: serde_json::json!({"tools": additions, "namespace": namespace}),

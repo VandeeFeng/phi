@@ -458,7 +458,7 @@ for line in sys.stdin:
     if method == 'initialize':
         result = {'protocolVersion':'2024-11-05','capabilities':{'tools':{}},'serverInfo':{'name':'search-fixture','version':'1'}}
     elif method == 'tools/list':
-        result = {'tools':[{'name':name,'description':'deferred fixture','inputSchema':{'type':'object','properties':{'needle':{'type':'string','description':'schemaonlykeyword'}}}} for name in ['probe','blocked']]}
+        result = {'tools':[{'name':name,'description':'deferred fixture','inputSchema':{'type':'object','properties':{'needle':{'type':'string','description':'schemaonlykeyword'}}}} for name in ['probe','direct','blocked']], 'ttlMs':0, 'cacheScope':'private'}
     elif method in ['resources/list','prompts/list']:
         result = {method.split('/')[0]:[]}
     elif method == 'tools/call':
@@ -471,7 +471,7 @@ for line in sys.stdin:
     print(json.dumps({'jsonrpc':'2.0','id':request['id'],'result':result}), flush=True)
 "#).unwrap();
     let configs = serde_json::from_value(json!({
-        "fixture": {"command":"python3","args":[script,effects],"exposure":"deferred","toolExposure":{"blocked":"hidden"}},
+        "fixture": {"command":"python3","args":[script,effects],"exposure":"deferred","toolExposure":{"direct":"direct","blocked":"hidden"}},
         "unrelated": {"command":"python3","args":[script,effects,unrelated_started],"exposure":"deferred"}
     })).unwrap();
     let mcp = McpClientManager::load_with_settings(&configs, Default::default());
@@ -506,6 +506,7 @@ for line in sys.stdin:
     let executed = requests.try_recv().unwrap();
     assert!(declares(&initial, "ToolSearch"));
     assert!(!declares(&initial, "fixture_probe"));
+    assert!(declares(&initial, "fixture_direct"));
     assert!(!declares(&initial, "Codemode"));
     assert!(declares(&loaded, "fixture_probe"));
     assert!(executed["messages"].to_string().contains("probe-result"));
@@ -517,6 +518,10 @@ for line in sys.stdin:
     base.manager.shutdown().await.unwrap();
     mcp.shutdown().await;
     let resumed_mcp = McpClientManager::load_with_settings(&configs, Default::default());
+    let snapshots = resumed_mcp.server_snapshots().await;
+    assert_eq!(snapshots[0].name, "fixture");
+    assert!(snapshots[0].status.cached);
+    assert!(!snapshots[0].status.connected);
     phi.runtime_services = phi.runtime_services.mcp_manager(resumed_mcp.clone());
     let manager = crate::harness::manager::AgentManager::new();
     let restored: Transcript =

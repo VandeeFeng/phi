@@ -5635,6 +5635,7 @@ dependencies = [
  "rig",
  "rig-tungstenite",
  "rmcp",
+ "same-file",
  "serde",
  "serde_json",
  "serde_yaml",

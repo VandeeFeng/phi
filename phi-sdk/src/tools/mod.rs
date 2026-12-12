@@ -4,7 +4,7 @@ mod display;
 mod policy;
 
 pub(crate) use catalog::{
-    DEFAULT_TOOL_SEARCH_LIMIT, ScriptToolResult, ToolAuthority, ToolAuthorization,
+    DEFAULT_TOOL_SEARCH_LIMIT, McpDiscovery, ScriptToolResult, ToolAuthority, ToolAuthorization,
     ToolCatalogBuilder, ToolExecutionMode, ToolMetadata, ToolOwner, ToolPromptMetadata,
     ToolRegistration, ToolRegistry, ToolResultFinalizeContext, ToolResultFinalizer, ToolSet,
     ToolTurnEnd,

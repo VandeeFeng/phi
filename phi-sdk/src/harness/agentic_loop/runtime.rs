@@ -28,6 +28,7 @@ where
     prompt_preparation: Option<Arc<SystemPromptPreparation>>,
     turn_instruction: Option<String>,
     tools: ToolRegistry,
+    request_tools: Option<ToolRegistry>,
     static_context: Vec<Document>,
     temperature: Option<f64>,
     max_tokens: Option<u64>,
@@ -56,6 +57,7 @@ where
             prompt_preparation: None,
             turn_instruction: None,
             tools,
+            request_tools: None,
             static_context: Vec::new(),
             temperature: None,
             max_tokens: None,
@@ -246,7 +248,7 @@ where
         let mut messages = history;
         messages.push(prompt);
         let tools =
-            (self.directed_mode() != Some(DelegationMode::Foreground)).then_some(&self.tools);
+            (self.directed_mode() != Some(DelegationMode::Foreground)).then(|| self.tools());
         let declarations = tools
             .map(ToolRegistry::provider_declarations)
             .unwrap_or_default();
@@ -301,14 +303,23 @@ impl<M: GenerationModel> AgentRuntime<M> {
     }
 
     pub(super) fn tools(&self) -> &ToolRegistry {
-        &self.tools
+        self.request_tools.as_ref().unwrap_or(&self.tools)
     }
 
     pub(super) async fn restore_loaded_tools(
         &mut self,
         tools: std::collections::BTreeMap<String, Option<String>>,
     ) -> anyhow::Result<()> {
-        self.tools = self.tools.loaded_registry(tools).await?;
+        if self.directed_mode() == Some(DelegationMode::Foreground) {
+            return Ok(());
+        }
+        self.request_tools = Some(
+            self.tools
+                .direct_registry()
+                .await?
+                .loaded_registry(tools)
+                .await?,
+        );
         Ok(())
     }
 

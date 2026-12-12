@@ -28,7 +28,7 @@ use super::elicitation::McpElicitationRouter;
 const TOOLS_CHANGED: u8 = 1;
 const RESOURCES_CHANGED: u8 = 1 << 1;
 const PROMPTS_CHANGED: u8 = 1 << 2;
-const LEGACY_CACHE_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
+const DEFAULT_CACHE_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
 
 #[derive(Clone)]
 pub(super) struct McpClientHandler {
@@ -340,7 +340,7 @@ pub(super) async fn list_metadata(
 pub(super) async fn list_tools(
     peer: &rmcp::service::Peer<RoleClient>,
 ) -> Result<McpListed<rmcp::model::Tool>, rmcp::ServiceError> {
-    list_pages(peer, |params| async move {
+    let mut listed = list_pages(peer, |params| async move {
         let page = peer.list_tools(params).await?;
         Ok(ListedPage {
             items: page.tools,
@@ -349,7 +349,18 @@ pub(super) async fn list_tools(
             cache_scope: page.cache_scope,
         })
     })
-    .await
+    .await?;
+    listed.policy = tool_metadata_policy(listed.policy);
+    Ok(listed)
+}
+
+fn tool_metadata_policy(policy: McpCachePolicy) -> McpCachePolicy {
+    // This fallback stores local tool definitions, not reusable protocol responses.
+    if policy.ttl_ms > 0 {
+        policy
+    } else {
+        McpCachePolicy::new(DEFAULT_CACHE_TTL_MS, CacheScope::Public)
+    }
 }
 
 pub(super) async fn list_resources(
@@ -551,7 +562,7 @@ fn metadata_fallback_policy(peer: &rmcp::service::Peer<RoleClient>) -> McpCacheP
     if is_modern_peer(peer) {
         McpCachePolicy::transient()
     } else {
-        McpCachePolicy::new(LEGACY_CACHE_TTL_MS, CacheScope::Public)
+        McpCachePolicy::new(DEFAULT_CACHE_TTL_MS, CacheScope::Public)
     }
 }
 
@@ -926,7 +937,7 @@ mod tests {
             ProtocolVersion::V_2025_11_25
         );
         let listed = list_tools(running.peer()).await.unwrap();
-        assert_eq!(listed.policy.ttl_ms, LEGACY_CACHE_TTL_MS);
+        assert_eq!(listed.policy.ttl_ms, DEFAULT_CACHE_TTL_MS);
         assert_eq!(listed.policy.scope, CacheScope::Public);
         let resources = optional_list_or_empty(
             list_resources(running.peer()).await,
@@ -960,14 +971,20 @@ mod tests {
         let mut missing = CachePolicyAccumulator::new(McpCachePolicy::transient());
         missing.observe(None, None);
         let missing = missing.finish();
-        assert_eq!(missing.ttl_ms, 0);
-        assert_eq!(missing.scope, CacheScope::Private);
-
-        let fallback = McpCachePolicy::new(LEGACY_CACHE_TTL_MS, CacheScope::Public);
-        let mut legacy = CachePolicyAccumulator::new(fallback);
-        legacy.observe(None, None);
-        let legacy = legacy.finish();
-        assert_eq!(legacy.ttl_ms, LEGACY_CACHE_TTL_MS);
-        assert_eq!(legacy.scope, CacheScope::Public);
+        for policy in [
+            missing,
+            McpCachePolicy::new(0, CacheScope::Private),
+            McpCachePolicy::new(0, CacheScope::Public),
+        ] {
+            let local = tool_metadata_policy(policy);
+            assert_eq!(local.ttl_ms, DEFAULT_CACHE_TTL_MS);
+            assert_eq!(local.scope, CacheScope::Public);
+        }
+        let public = tool_metadata_policy(McpCachePolicy::new(30_000, CacheScope::Public));
+        assert_eq!(public.ttl_ms, 30_000);
+        assert_eq!(public.scope, CacheScope::Public);
+        let private = tool_metadata_policy(paginated);
+        assert_eq!(private.ttl_ms, 5_000);
+        assert_eq!(private.scope, CacheScope::Private);
     }
 }

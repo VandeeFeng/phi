@@ -1087,12 +1087,39 @@ for line in sys.stdin:
         assert!(!manager.server_snapshots().await[0].status.connected);
         let mut catalog = ToolCatalogBuilder::new(false);
         catalog.register(crate::extension::codemode::registration());
+        catalog.register(super::super::search::registration());
         for registration in snapshot.tool_registrations(None).await {
             catalog.register(registration.into());
         }
-        let registry = catalog.build().unwrap().with_mcp_manager(Some(snapshot));
+        let registry = catalog
+            .build()
+            .unwrap()
+            .with_mcp_manager(Some(snapshot))
+            .with_policy(
+                Some(vec!["ToolSearch".into(), "Codemode".into()]),
+                Vec::new(),
+            );
         let declarations = serde_json::to_value(registry.provider_declarations()).unwrap();
         assert!(!registry.is_script_callable("fixture_probe"));
+        let (control, mut requests) = RoundControl::channel();
+        let context = rig::tool::ToolContext::new().with_scope(Arc::new(
+            super::super::search::ToolSearchHost {
+                tools: registry.clone(),
+                control,
+            },
+        ));
+        let search = registry.call("ToolSearch", r#"{"query":"fixture"}"#, context);
+        tokio::pin!(search);
+        tokio::select! {
+            result = &mut search => assert!(result.unwrap().result.is_success()),
+            Some(_) = requests.recv() => panic!("unscoped search loaded an uncached tool"),
+        }
+        let replay = registry
+            .loaded_registry([("fixture_probe".into(), None)].into())
+            .await
+            .unwrap();
+        assert!(!replay.is_declared("fixture_probe"));
+        assert!(!manager.server_snapshots().await[0].status.connected);
         let (mut pipeline, mut result) = script_pipeline(
             registry.clone(),
             HookRegistry::default(),
@@ -1121,13 +1148,36 @@ for line in sys.stdin:
         );
         assert!(!registry.is_script_callable("fixture_probe"));
         assert!(manager.server_snapshots().await[0].status.connected);
+        let (control, mut requests) = RoundControl::channel();
+        let context = rig::tool::ToolContext::new().with_scope(Arc::new(
+            super::super::search::ToolSearchHost {
+                tools: registry.clone(),
+                control,
+            },
+        ));
+        let search = registry.call("ToolSearch", r#"{"query":"fixture"}"#, context);
+        tokio::pin!(search);
+        tokio::select! {
+            _ = &mut search => panic!("cached search returned without loading"),
+            request = requests.recv() => match request {
+                Some(super::super::runner::RoundRequest::LoadTools(tools, reply)) => {
+                    assert_eq!(tools, [("fixture_probe".into(), Some("fixture".into()))].into());
+                    reply.send(()).unwrap();
+                }
+                _ => panic!("expected a tool load"),
+            },
+        }
+        assert!(search.await.unwrap().result.is_success());
         registry
             .outer_turn_policy(crate::core::turn::TurnToolPolicy {
                 removals: vec!["fixture_probe".into()],
                 ..Default::default()
             })
             .run(async {
-                let scoped = registry.discovery_registry(None).await.unwrap();
+                let scoped = registry
+                    .discovery_registry(crate::tools::McpDiscovery::All)
+                    .await
+                    .unwrap();
                 assert!(!scoped.is_script_callable("fixture_probe"));
                 assert!(
                     scoped

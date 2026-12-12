@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::hash::{Hash, Hasher};
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rmcp::model::CacheScope;
@@ -67,7 +69,15 @@ impl McpCachePolicy {
 
 impl McpMetadataCache {
     pub fn load(configs: &HashMap<String, McpServerConfig>) -> Self {
-        let Ok(content) = std::fs::read_to_string(cache_path()) else {
+        Self::load_at(&cache_path(), configs)
+    }
+
+    fn load_at(path: &Path, configs: &HashMap<String, McpServerConfig>) -> Self {
+        let lock_path = path.with_extension("lock");
+        if let Err(error) = CacheWriteLock::clean_idle(&lock_path) {
+            tracing::warn!(%error, path = %lock_path.display(), "Failed to clean MCP cache lock");
+        }
+        let Ok(content) = fs::read_to_string(path) else {
             return Self::default();
         };
         let mut cache = decode_cache(&content);
@@ -80,28 +90,48 @@ impl McpMetadataCache {
         configs: &HashMap<String, McpServerConfig>,
         server_name: &str,
     ) -> anyhow::Result<()> {
-        let path = cache_path();
+        self.save_server_at(&cache_path(), configs, server_name)
+    }
+
+    fn save_server_at(
+        &self,
+        path: &Path,
+        configs: &HashMap<String, McpServerConfig>,
+        server_name: &str,
+    ) -> anyhow::Result<()> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+            fs::create_dir_all(parent)?;
         }
-        let mut persisted = self.persistable(configs);
-        let updated = persisted.servers.remove(server_name);
-        let existing = std::fs::read_to_string(&path)
+        let updated = configs
+            .get(server_name)
+            .filter(|config| config.metadata_cache_persistable())
+            .and_then(|_| self.servers.get(server_name))
+            .cloned();
+        let lock_path = path.with_extension("lock");
+        let _lock = CacheWriteLock::acquire(&lock_path)?;
+        let mut merged = fs::read_to_string(path)
             .ok()
             .map(|content| decode_cache(&content))
             .unwrap_or_default();
-        let merged = merge_server_cache(existing, updated, configs, server_name);
+        if let Some(updated) = updated {
+            merged.servers.insert(server_name.to_string(), updated);
+        } else {
+            merged.servers.remove(server_name);
+        }
+        merged
+            .servers
+            .retain(|_, metadata| metadata.retain_reusable());
         let tmp_path = path.with_extension(format!(
             "tmp-{}-{}",
             std::process::id(),
             uuid::Uuid::new_v4()
         ));
-        std::fs::write(&tmp_path, serde_json::to_vec_pretty(&merged)?)?;
+        fs::write(&tmp_path, serde_json::to_vec_pretty(&merged)?)?;
         #[cfg(windows)]
         if path.exists() {
-            std::fs::remove_file(&path)?;
+            fs::remove_file(path)?;
         }
-        std::fs::rename(tmp_path, path)?;
+        fs::rename(tmp_path, path)?;
         Ok(())
     }
 
@@ -137,10 +167,7 @@ impl McpMetadataCache {
         config: &McpServerConfig,
     ) -> bool {
         self.metadata_for(server_name, config)
-            .is_some_and(|metadata| {
-                reusable_items(&metadata.tools).is_some()
-                    && (!config.expose_resources() || reusable_items(&metadata.resources).is_some())
-            })
+            .is_some_and(|metadata| reusable_entry(&metadata.tools).is_some())
     }
 
     pub(crate) fn protocol_hint(
@@ -149,9 +176,9 @@ impl McpMetadataCache {
         config: &McpServerConfig,
     ) -> Option<McpProtocolHint> {
         let metadata = self.metadata_for(server_name, config)?;
-        let reusable = reusable_items(&metadata.tools).is_some()
-            || reusable_items(&metadata.resources).is_some()
-            || reusable_items(&metadata.prompts).is_some();
+        let reusable = reusable_entry(&metadata.tools).is_some()
+            || reusable_entry(&metadata.resources).is_some()
+            || reusable_entry(&metadata.prompts).is_some();
         reusable.then_some(metadata.protocol).flatten()
     }
 
@@ -249,25 +276,6 @@ impl McpMetadataCache {
             })
         });
     }
-
-    fn persistable(&self, configs: &HashMap<String, McpServerConfig>) -> Self {
-        let servers = self
-            .servers
-            .iter()
-            .filter_map(|(name, metadata)| {
-                let config = configs.get(name)?;
-                if !config.metadata_cache_persistable() {
-                    return None;
-                }
-                let metadata = metadata.persistable();
-                metadata.has_entries().then(|| (name.clone(), metadata))
-            })
-            .collect();
-        Self {
-            version: CACHE_SCHEMA_VERSION,
-            servers,
-        }
-    }
 }
 
 impl<T> McpCachedList<T> {
@@ -279,36 +287,104 @@ impl<T> McpCachedList<T> {
         }
     }
 
-    fn is_fresh(&self) -> bool {
-        self.expires_at_ms > now_ms()
+    fn is_reusable(&self) -> bool {
+        self.scope == CacheScope::Public && self.expires_at_ms > now_ms()
     }
 }
 
 impl McpServerMetadata {
-    fn persistable(&self) -> Self {
-        Self {
-            config_hash: self.config_hash,
-            protocol: self.protocol,
-            tools: persistable_entry(&self.tools),
-            resources: persistable_entry(&self.resources),
-            prompts: persistable_entry(&self.prompts),
-        }
-    }
-
-    fn has_entries(&self) -> bool {
+    fn retain_reusable(&mut self) -> bool {
+        self.tools = self.tools.take().filter(McpCachedList::is_reusable);
+        self.resources = self.resources.take().filter(McpCachedList::is_reusable);
+        self.prompts = self.prompts.take().filter(McpCachedList::is_reusable);
         self.tools.is_some() || self.resources.is_some() || self.prompts.is_some()
     }
 }
 
-fn persistable_entry<T: Clone>(entry: &Option<McpCachedList<T>>) -> Option<McpCachedList<T>> {
-    entry
-        .as_ref()
-        .filter(|entry| entry.scope == CacheScope::Public && entry.is_fresh())
-        .cloned()
+fn reusable_entry<T>(entry: &Option<McpCachedList<T>>) -> Option<&McpCachedList<T>> {
+    entry.as_ref().filter(|entry| entry.is_reusable())
 }
 
 fn reusable_items<T: Clone>(entry: &Option<McpCachedList<T>>) -> Option<Vec<T>> {
-    persistable_entry(entry).map(|entry| entry.items)
+    reusable_entry(entry).map(|entry| entry.items.clone())
+}
+
+struct CacheWriteLock<'a> {
+    file: File,
+    path: &'a Path,
+}
+
+impl<'a> CacheWriteLock<'a> {
+    fn acquire(path: &'a Path) -> io::Result<Self> {
+        loop {
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path)?;
+            file.lock()?;
+            if let Some(lock) = Self::current(file, path)? {
+                return Ok(lock);
+            }
+        }
+    }
+
+    fn clean_idle(path: &'a Path) -> io::Result<()> {
+        let file = match OpenOptions::new().read(true).write(true).open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        match file.try_lock() {
+            Ok(()) => drop(Self::current(file, path)?),
+            Err(TryLockError::WouldBlock) => (),
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
+        Ok(())
+    }
+
+    fn current(file: File, path: &'a Path) -> io::Result<Option<Self>> {
+        // A waiting writer may have opened a lock file that has since been unlinked.
+        Ok(lock_matches_path(&file, path)?.then(|| Self { file, path }))
+    }
+}
+
+impl Drop for CacheWriteLock<'_> {
+    fn drop(&mut self) {
+        let result = lock_matches_path(&self.file, self.path).and_then(|matches| {
+            if matches {
+                fs::remove_file(self.path)?;
+            }
+            Ok(())
+        });
+        if let Err(error) = result {
+            tracing::warn!(%error, path = %self.path.display(), "Failed to remove MCP cache lock");
+        }
+    }
+}
+
+#[cfg(unix)]
+fn lock_matches_path(file: &File, path: &Path) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    match fs::metadata(path) {
+        Ok(current) => {
+            let opened = file.metadata()?;
+            Ok(opened.dev() == current.dev() && opened.ino() == current.ino())
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(not(unix))]
+fn lock_matches_path(file: &File, path: &Path) -> io::Result<bool> {
+    let opened = same_file::Handle::from_file(file.try_clone()?)?;
+    match same_file::Handle::from_path(path) {
+        Ok(current) => Ok(opened == current),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 fn cache_path() -> PathBuf {
@@ -358,20 +434,6 @@ fn sorted_keys(map: &HashMap<String, String>) -> Vec<&String> {
     keys
 }
 
-fn merge_server_cache(
-    mut existing: McpMetadataCache,
-    updated: Option<McpServerMetadata>,
-    configs: &HashMap<String, McpServerConfig>,
-    server_name: &str,
-) -> McpMetadataCache {
-    existing.retain_compatible(configs);
-    existing.servers.remove(server_name);
-    if let Some(updated) = updated {
-        existing.servers.insert(server_name.to_string(), updated);
-    }
-    existing.persistable(configs)
-}
-
 fn decode_cache(content: &str) -> McpMetadataCache {
     serde_json::from_str::<McpMetadataCache>(content)
         .ok()
@@ -389,6 +451,51 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mcp_cache_cleans_idle_locks_without_disturbing_writers() {
+        let dir = std::env::temp_dir().join(format!("phi-mcp-cache-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("mcp-cache.json");
+        let lock_path = path.with_extension("lock");
+        let config = test_config();
+        let configs = HashMap::from([("server".into(), config.clone())]);
+        let cache = cache_with(&config);
+
+        let writer = std::fs::File::create(&lock_path).unwrap();
+        writer.lock().unwrap();
+        McpMetadataCache::load_at(&path, &configs);
+        assert!(lock_path.exists());
+        drop(writer);
+        McpMetadataCache::load_at(&path, &configs);
+        assert!(!lock_path.exists());
+        assert!(!path.exists());
+
+        cache.save_server_at(&path, &configs, "server").unwrap();
+        assert!(!lock_path.exists());
+        assert!(
+            McpMetadataCache::load_at(&path, &configs)
+                .has_reusable_direct_metadata("server", &config)
+        );
+        assert!(!lock_path.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mcp_cache_rejects_an_obsolete_lock_handle() {
+        let path = std::env::temp_dir().join(format!("phi-mcp-lock-{}", uuid::Uuid::new_v4()));
+        let first = CacheWriteLock::acquire(&path).unwrap();
+        let obsolete = File::open(&path).unwrap();
+        drop(first);
+
+        let replacement = CacheWriteLock::acquire(&path).unwrap();
+        obsolete.lock().unwrap();
+        assert!(CacheWriteLock::current(obsolete, &path).unwrap().is_none());
+        assert!(path.exists());
+        drop(replacement);
+        assert!(!path.exists());
+    }
 
     #[test]
     fn persisted_snapshot_filters_private_metadata_per_category() {
@@ -421,7 +528,7 @@ mod tests {
     }
 
     #[test]
-    fn reusable_direct_metadata_requires_exposed_resource_cache() {
+    fn reusable_direct_tool_metadata_does_not_require_resources() {
         let config = test_config();
         let mut cache = McpMetadataCache::default();
         cache.update_metadata(
@@ -432,8 +539,6 @@ mod tests {
             (Vec::new(), McpCachePolicy::transient()),
         );
 
-        assert!(!cache.has_reusable_direct_metadata("server", &config));
-        cache.update_resources("server", Vec::new(), public_policy());
         assert!(cache.has_reusable_direct_metadata("server", &config));
     }
 
@@ -466,10 +571,7 @@ mod tests {
     #[test]
     fn server_cache_merge_preserves_other_server_updates() {
         let config = test_config();
-        let configs = HashMap::from([
-            ("first".to_string(), config.clone()),
-            ("second".to_string(), config.clone()),
-        ]);
+        let configs = HashMap::from([("first".to_string(), config.clone())]);
         let mut existing = McpMetadataCache::default();
         for (server, tool) in [("first", "old-first"), ("second", "newer-second")] {
             existing.update_metadata(
@@ -489,8 +591,13 @@ mod tests {
             (Vec::new(), public_policy()),
         );
 
-        let merged =
-            merge_server_cache(existing, current.servers.remove("first"), &configs, "first");
+        let dir = Path::new("/tmp").join(format!("phi-mcp-cache-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("mcp-cache.json");
+        fs::write(&path, serde_json::to_vec(&existing).unwrap()).unwrap();
+        current.save_server_at(&path, &configs, "first").unwrap();
+        let merged = decode_cache(&fs::read_to_string(&path).unwrap());
+        fs::remove_dir_all(dir).unwrap();
 
         assert_eq!(
             merged.servers["first"].tools.as_ref().unwrap().items[0].name,
@@ -504,6 +611,9 @@ mod tests {
 
     #[test]
     fn persisted_cache_enforces_identity_scope_and_freshness() {
+        let dir = Path::new("/tmp").join(format!("phi-mcp-cache-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("mcp-cache.json");
         for value in [
             serde_json::json!({ "command": "test", "env": { "PROFILE": "prod" } }),
             serde_json::json!({ "url": "https://example.com", "headers": { "X-Tenant": "prod" } }),
@@ -513,15 +623,28 @@ mod tests {
         ] {
             let config: McpServerConfig = serde_json::from_value(value).unwrap();
             let configs = HashMap::from([("server".to_string(), config.clone())]);
-            let mut cache = cache_with(&config);
-            assert!(cache.persistable(&configs).servers.is_empty());
-            cache.retain_compatible(&configs);
-            assert!(cache.servers.is_empty());
+            let cache = cache_with(&config);
+            fs::write(&path, serde_json::to_vec(&cache).unwrap()).unwrap();
+            assert!(
+                McpMetadataCache::load_at(&path, &configs)
+                    .servers
+                    .is_empty()
+            );
+            cache.save_server_at(&path, &configs, "server").unwrap();
+            assert!(
+                decode_cache(&fs::read_to_string(&path).unwrap())
+                    .servers
+                    .is_empty()
+            );
         }
 
         let config = test_config();
         let configs = HashMap::from([("server".to_string(), config.clone())]);
-        let persisted = cache_with(&config).persistable(&configs);
+        cache_with(&config)
+            .save_server_at(&path, &configs, "server")
+            .unwrap();
+        let persisted = decode_cache(&fs::read_to_string(&path).unwrap());
+        fs::remove_dir_all(dir).unwrap();
         let metadata = &persisted.servers["server"];
         assert!(metadata.tools.is_some());
         assert!(metadata.resources.is_none());

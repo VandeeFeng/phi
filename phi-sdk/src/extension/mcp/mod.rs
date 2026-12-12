@@ -16,8 +16,8 @@ use metadata::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, broadcast, watch};
 use tokio::task::JoinHandle;
@@ -83,6 +83,14 @@ struct McpRuntimeInner {
     elicitation: elicitation::McpElicitationRouter,
     maintenance_started: AtomicBool,
     background_started: AtomicBool,
+    startup_pending: watch::Sender<Option<HashMap<String, StartupWork>>>,
+    direct_deadline: OnceLock<tokio::time::Instant>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StartupWork {
+    Direct,
+    Lifecycle,
 }
 
 struct PreparedConnection {
@@ -208,6 +216,7 @@ struct McpCapabilityContract {
 
 const MCP_CAPABILITY_SEPARATOR: char = '\0';
 const STARTUP_CONNECTION_CONCURRENCY: usize = 10;
+const DIRECT_STARTUP_WAIT: Duration = Duration::from_secs(10);
 
 fn mcp_tool_capability(server_name: &str, tool_name: &str) -> String {
     format!("{server_name}{MCP_CAPABILITY_SEPARATOR}{tool_name}")
@@ -420,6 +429,8 @@ impl McpClientManager {
                 elicitation: elicitation::McpElicitationRouter::default(),
                 maintenance_started: AtomicBool::new(false),
                 background_started: AtomicBool::new(false),
+                startup_pending: watch::Sender::new(None),
+                direct_deadline: OnceLock::new(),
             }),
             interaction_tx: None,
             tool_specs: None,
@@ -433,25 +444,80 @@ impl McpClientManager {
         }
         let manager = self.clone();
         tokio::spawn(async move {
-            let mut servers = manager.tool_refresh_candidates().await;
-            servers.extend(manager.startup_connection_candidates());
-            servers.sort();
-            servers.dedup();
-            let mut tasks = tokio::task::JoinSet::new();
-            let concurrency = Arc::new(tokio::sync::Semaphore::new(STARTUP_CONNECTION_CONCURRENCY));
-            for server in servers {
-                let manager = manager.clone();
-                let concurrency = concurrency.clone();
-                tasks.spawn(async move {
-                    let Ok(_permit) = concurrency.acquire_owned().await else {
-                        return;
-                    };
-                    let _ = manager.connect(&server).await;
-                });
+            let direct = manager.tool_refresh_candidates().await;
+            let lifecycle = manager.startup_connection_candidates();
+            let mut pending = HashMap::new();
+            for server in &lifecycle {
+                pending.insert(server.clone(), StartupWork::Lifecycle);
             }
-            while tasks.join_next().await.is_some() {}
+            for server in &direct {
+                pending.insert(server.clone(), StartupWork::Direct);
+            }
+            let servers = direct
+                .into_iter()
+                .chain(
+                    lifecycle
+                        .into_iter()
+                        .filter(|server| pending[server] == StartupWork::Lifecycle),
+                )
+                .collect::<Vec<_>>();
+            manager.inner.startup_pending.send_replace(Some(pending));
+            futures::stream::iter(servers)
+                .for_each_concurrent(STARTUP_CONNECTION_CONCURRENCY, |server| {
+                    let manager = &manager;
+                    async move {
+                        let _ = manager.connect(&server).await;
+                        manager.inner.startup_pending.send_modify(|pending| {
+                            if let Some(pending) = pending {
+                                pending.remove(&server);
+                            }
+                        });
+                    }
+                })
+                .await;
         });
         self.start_maintenance();
+    }
+
+    pub(crate) async fn direct_registrations(
+        &self,
+        permission: PermissionRuntime,
+    ) -> Vec<ExtensionToolRegistration> {
+        self.start_background();
+        // Retain the first request's budget across runtime replacements sharing this pool.
+        let deadline = *self
+            .inner
+            .direct_deadline
+            .get_or_init(|| tokio::time::Instant::now() + DIRECT_STARTUP_WAIT);
+        if deadline > tokio::time::Instant::now() {
+            let _ = tokio::time::timeout_at(
+                deadline,
+                self.wait_for_startup(|_, work| work == StartupWork::Direct),
+            )
+            .await;
+        }
+        let mut live = self.clone();
+        live.tool_specs = None;
+        live.tool_registrations(Some(permission))
+            .await
+            .into_iter()
+            .filter(|registration| registration.metadata.runtime.exposure == ToolExposure::Direct)
+            .collect()
+    }
+
+    async fn wait_for_startup(&self, matches: impl Fn(&str, StartupWork) -> bool) {
+        if self.inner.background_started.load(Ordering::Acquire) {
+            let _ = self
+                .inner
+                .startup_pending
+                .subscribe()
+                .wait_for(|pending| {
+                    pending.as_ref().is_some_and(|pending| {
+                        !pending.iter().any(|(server, work)| matches(server, *work))
+                    })
+                })
+                .await;
+        }
     }
 
     /// Freezes candidate declarations without freezing pooled connection state or tool authority.
@@ -641,17 +707,27 @@ impl McpClientManager {
         &self,
         permission: PermissionRuntime,
         matches_namespace: impl Fn(&str) -> bool,
+        refresh_namespace: impl Fn(&str) -> bool,
     ) -> Vec<ExtensionToolRegistration> {
         let mut live = self.clone();
         live.tool_specs = None;
         futures::stream::iter(self.inner.configs.iter().filter(|(server, config)| {
-            matches_namespace(server)
+            refresh_namespace(server)
                 && self.inner.transport_policy.allows(config)
                 && config.has_exposure(&self.inner.settings, ToolExposure::Deferred)
         }))
         .for_each_concurrent(STARTUP_CONNECTION_CONCURRENCY, |(server, _)| {
             let manager = &live;
             async move {
+                if manager
+                    .current_metadata_for_server(server)
+                    .await
+                    .is_ok_and(|snapshot| snapshot.is_none())
+                {
+                    manager
+                        .wait_for_startup(|pending, _| pending == server)
+                        .await;
+                }
                 if let Err(error) = manager.metadata_for_server(server).await {
                     tracing::warn!(target: "mcp", "{server} deferred discovery failed: {error}");
                 }
@@ -1405,7 +1481,16 @@ impl McpClientManager {
 
     async fn save_metadata(&self, server_name: &str) {
         let persisted = self.inner.metadata.lock().await.persisted_clone();
-        if let Err(error) = persisted.save_server(&self.inner.configs, server_name) {
+        let inner = self.inner.clone();
+        let server_name = server_name.to_string();
+        let result = tokio::task::spawn_blocking(move || {
+            persisted.save_server(&inner.configs, &server_name)
+        })
+        .await;
+        if let Err(error) = result
+            .map_err(anyhow::Error::from)
+            .and_then(|result| result)
+        {
             tracing::warn!(target: "mcp", "Failed to save MCP metadata cache: {error}");
         }
     }
@@ -1742,6 +1827,56 @@ mod tests {
             let cached_manager = test_manager(configs, cache, McpSettings::default());
             assert!(cached_manager.tool_refresh_candidates().await.is_empty());
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn direct_discovery_timeout_leaves_late_contracts_available() {
+        let config: McpServerConfig = serde_json::from_value(serde_json::json!({
+            "command": "unused", "exposure": "direct"
+        }))
+        .unwrap();
+        let manager = test_manager(
+            HashMap::from([("server".into(), config.clone())]),
+            McpMetadataCache::default(),
+            McpSettings::default(),
+        );
+        manager
+            .inner
+            .background_started
+            .store(true, Ordering::Release);
+        manager
+            .inner
+            .startup_pending
+            .send_replace(Some(HashMap::from([
+                ("server".into(), StartupWork::Direct),
+                ("unrelated".into(), StartupWork::Lifecycle),
+            ])));
+        let start = tokio::time::Instant::now();
+        let tools = manager
+            .direct_registrations(PermissionRuntime::open())
+            .await;
+        assert!(tools.is_empty());
+        let finished = tokio::time::Instant::now();
+        assert_eq!(finished - start, DIRECT_STARTUP_WAIT);
+
+        let mut cache = McpMetadataCache::default();
+        cache.update_metadata(
+            "server",
+            &config,
+            cached(vec![test_tool("late")]),
+            cached(Vec::new()),
+            cached(Vec::new()),
+        );
+        *manager.inner.metadata.lock().await = McpMetadataCatalog::new(cache);
+        manager.inner.startup_pending.send_modify(|pending| {
+            pending.as_mut().unwrap().remove("server");
+        });
+        let tools = manager
+            .direct_registrations(PermissionRuntime::open())
+            .await;
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].tool.name(), "server_late");
+        assert_eq!(tokio::time::Instant::now(), finished);
     }
 
     #[tokio::test]
@@ -2188,6 +2323,8 @@ mod tests {
                 elicitation: elicitation::McpElicitationRouter::default(),
                 maintenance_started: AtomicBool::new(false),
                 background_started: AtomicBool::new(false),
+                startup_pending: watch::Sender::new(None),
+                direct_deadline: OnceLock::new(),
             }),
             interaction_tx: None,
             tool_specs: None,

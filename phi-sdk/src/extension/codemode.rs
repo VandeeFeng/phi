@@ -210,7 +210,7 @@ impl CodemodeHost {
             let mut host = self.clone();
             host.tools = self
                 .tools
-                .discovery_registry(None)
+                .discovery_registry(crate::tools::McpDiscovery::All)
                 .await
                 .map_err(|error| error.to_string())?;
             let declarations = host.tools.script_declarations();
