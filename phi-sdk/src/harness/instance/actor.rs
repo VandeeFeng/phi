@@ -1249,6 +1249,7 @@ impl AgentInstanceActor {
             .collect::<Vec<_>>();
         if let Some(run) = &mut self.live_run {
             run.provider_retry = self.state.provider_retry().cloned();
+            run.compacting = self.state.is_compacting();
         }
         let current = self.snapshot_tx.borrow();
         if current.definition.as_deref() == self.state.definition_name()

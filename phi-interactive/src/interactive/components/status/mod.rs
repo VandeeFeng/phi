@@ -24,9 +24,6 @@ pub(in crate::interactive) fn render(
         lines.extend(selector);
     }
     lines.extend(render_queued_submissions(state, width));
-    if state.compacting {
-        lines.push(StyledLine::new("Compacting... (esc to cancel)", ThemeColor::Accent).fit(width));
-    }
     lines.push(StyledLine::new(String::new(), ThemeColor::Default).fit(width));
     lines
 }

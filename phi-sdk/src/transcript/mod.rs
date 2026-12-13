@@ -7,7 +7,7 @@ use uuid::Uuid;
 mod context;
 mod types;
 
-pub use context::TranscriptContext;
+pub use context::{ContextUsage, TranscriptContext};
 pub use types::{
     AgentMessage, AssistantExecution, ContentBlock, ContextContent, ContextKey, ContextReplacement,
     ContextScope, ContextSource, ImageSource, ReasoningMetadata, ReasoningMetadataContent,

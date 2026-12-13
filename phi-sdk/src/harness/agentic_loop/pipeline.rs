@@ -3,8 +3,9 @@ use super::runner::{
     RetryBackoff, RoundRequest,
 };
 use crate::config::RuntimeConfig;
-use crate::context::PromptPreparation;
-use crate::context::{PreparedCompaction, prepare_compaction};
+use crate::context::{
+    CompactionTrigger, PreparedCompaction, PromptPreparation, prepare_compaction,
+};
 use crate::core::event::{
     AgentEvent, CoreEvent, CoreEventEnvelope, CoreEventScope, PhiFailure, PhiFailureKind,
 };
@@ -32,6 +33,7 @@ enum RoundWork {
     Context {
         reply: oneshot::Sender<Result<RequestContext, PhiFailure>>,
         target: crate::context::HistoryTarget,
+        compacting: bool,
         worker: tokio::task::JoinHandle<anyhow::Result<Option<PreparedCompaction>>>,
     },
     EndTurn {
@@ -128,11 +130,27 @@ impl EventPipeline {
         self
     }
 
+    fn enabled_compaction(&self) -> Option<&CompactionStage> {
+        self.compaction
+            .as_ref()
+            .filter(|stage| stage.cfg.resolve_compact_enabled())
+    }
+
     pub(crate) fn cancel_retry(&mut self) -> bool {
         self.retry_wait
             .take()
             .filter(RetryWait::is_active)
             .is_some_and(|wait| wait.cancel.send(()).is_ok())
+    }
+
+    pub(in crate::harness) fn is_compacting(&self) -> bool {
+        matches!(
+            self.round_work,
+            Some(RoundWork::Context {
+                compacting: true,
+                ..
+            })
+        )
     }
 
     pub(crate) fn provider_retry(&self) -> Option<&ProviderRetrySnapshot> {
@@ -345,10 +363,7 @@ impl EventPipeline {
                     return;
                 }
                 if recovery.reason == crate::RecoveryReason::ContextOverflow
-                    && !self
-                        .compaction
-                        .as_ref()
-                        .is_some_and(|stage| stage.cfg.resolve_compact_enabled())
+                    && self.enabled_compaction().is_none()
                 {
                     let _ = reply.send(Ok(RecoveryDecision::Disabled));
                     return;
@@ -454,6 +469,11 @@ impl EventPipeline {
                 self.round_work = Some(RoundWork::Context {
                     reply,
                     target,
+                    compacting: self.enabled_compaction().is_some()
+                        && matches!(
+                            trigger,
+                            CompactionTrigger::Budget(_) | CompactionTrigger::Overflow(_)
+                        ),
                     worker: tokio::spawn(async move {
                         match compaction {
                             Some(stage) => {
@@ -549,6 +569,7 @@ impl EventPipeline {
                 reply,
                 target,
                 worker,
+                ..
             } => {
                 let result = worker
                     .now_or_never()
@@ -566,13 +587,9 @@ impl EventPipeline {
                                 Some(&target),
                             )?,
                             loaded_tools: super::search::read_loaded_tools(transcript),
-                            budget: self
-                                .compaction
-                                .as_ref()
-                                .filter(|stage| stage.cfg.resolve_compact_enabled())
-                                .map(|stage| {
-                                    crate::context::RequestBudget::from_config(&stage.cfg)
-                                }),
+                            budget: self.enabled_compaction().map(|stage| {
+                                crate::context::RequestBudget::from_config(&stage.cfg)
+                            }),
                             compaction,
                         })
                     })

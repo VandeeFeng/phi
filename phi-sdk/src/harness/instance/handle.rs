@@ -982,6 +982,9 @@ pub struct LiveRunSnapshot {
     pub tool: Option<LiveToolSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_retry: Option<ProviderRetrySnapshot>,
+    /// Automatic compaction is preparing the next request.
+    #[serde(default)]
+    pub compacting: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

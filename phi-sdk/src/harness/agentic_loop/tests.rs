@@ -634,6 +634,7 @@ async fn request_compaction_uses_selected_model_and_commits_only_complete_summar
             },
             Default::default(),
         );
+        let mut saw_compaction = false;
         tokio::time::timeout(Duration::from_secs(2), async {
             while !context.is_finished() {
                 pipeline.progress_round(
@@ -642,12 +643,15 @@ async fn request_compaction_uses_selected_model_and_commits_only_complete_summar
                     |_| Some(Box::pin(async { Ok(super::CompletionDecision::Finish) })),
                     |_| {},
                 );
+                saw_compaction |= pipeline.is_compacting();
                 pipeline.drain(&mut transcript).await;
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
         })
         .await
         .unwrap();
+        assert!(saw_compaction);
+        assert!(!pipeline.is_compacting());
         let context = context.await.unwrap();
         let request = tokio::time::timeout(Duration::from_secs(2), received.recv())
             .await

@@ -13,7 +13,9 @@ use chrono::{DateTime, Utc};
 use phi_sdk::agent_instance::LiveRunSnapshot;
 
 use phi_sdk::tools::ToolDisplay;
-use phi_sdk::transcript::{ImageSource, Transcript, TranscriptEntry, UserContentBlock};
+use phi_sdk::transcript::{
+    ContextUsage, ImageSource, Transcript, TranscriptEntry, UserContentBlock,
+};
 use phi_sdk::{PhiEvent, PhiFailure, PhiFailureKind};
 use phi_tui::{
     BlockBody, BlockRole, BlockStatus, ImageBlock, NotifyKind, NotifyMessage, TerminalImage,
@@ -106,6 +108,7 @@ pub(in crate::interactive) struct UsageStats {
     pub(in crate::interactive) cache_read: u64,
     pub(in crate::interactive) cost: f64,
     pub(in crate::interactive) context_tokens: u64,
+    pub(super) context_usage: ContextUsage,
     pub(in crate::interactive) context_window: u64,
 }
 
@@ -135,10 +138,11 @@ impl UsageStatsKey {
 impl UsageStats {
     fn from_transcript(session: &Session, transcript: &Transcript) -> Self {
         let mut usage = Self {
-            context_tokens: transcript.estimated_context_tokens(),
             context_window: session.context_window,
             ..Self::default()
         };
+        (usage.context_tokens, usage.context_usage) =
+            transcript.context_token_counts(&session.provider, &session.model);
         for entry in &transcript.entries {
             let TranscriptEntryKind::Message {
                 message: AgentMessage::Assistant { usage: value, .. },
@@ -191,6 +195,7 @@ pub(in crate::interactive) struct ConversationView {
     pub(in crate::interactive) usage: UsageStats,
     usage_key: Option<UsageStatsKey>,
     run_active: bool,
+    compacting: bool,
     provider_recovery: Option<(phi_sdk::ProviderRecovery, Instant)>,
     // Image segmentation clears the live text block without clearing text observation.
     assistant_visible: bool,
@@ -223,6 +228,7 @@ impl Default for ConversationView {
             usage: UsageStats::default(),
             usage_key: None,
             run_active: false,
+            compacting: false,
             provider_recovery: None,
             assistant_visible: false,
             status_frame: 0,
@@ -522,6 +528,7 @@ impl ConversationView {
                 self.restore_live_tool(tool);
             }
         }
+        self.observe_compaction(live);
         self.replay_tool_calls.clear();
     }
 
@@ -581,14 +588,37 @@ impl ConversationView {
             .filter(|recovery| recovery.reason == phi_sdk::RecoveryReason::ProviderRetry)
     }
 
+    pub(in crate::interactive) fn start_compaction(&mut self) {
+        self.compacting = true;
+    }
+
+    pub(in crate::interactive) fn finish_compaction(&mut self) {
+        self.compacting = false;
+    }
+
+    pub(in crate::interactive) fn observe_compaction(
+        &mut self,
+        live: Option<&LiveRunSnapshot>,
+    ) -> bool {
+        let compacting = live.is_some_and(|run| run.compacting);
+        std::mem::replace(&mut self.compacting, compacting) != compacting
+    }
+
+    fn status_active(&self) -> bool {
+        self.run_active || self.compacting
+    }
+
     pub(in crate::interactive) fn run_status_view(&self) -> RunStatusView {
         let mut view = RunStatusView {
-            active: self.run_active_projection(),
+            active: self.status_active(),
             frame: self.status_frame,
             label: None,
             compact_label: None,
         };
-        if let Some((recovery, deadline)) = &self.provider_recovery {
+        if self.compacting {
+            view.label = Some("Compacting... (esc to cancel)".into());
+            view.compact_label = Some("Compacting · Esc".into());
+        } else if let Some((recovery, deadline)) = &self.provider_recovery {
             match recovery.reason {
                 phi_sdk::RecoveryReason::ContextOverflow => {
                     view.label = Some("Recovering context...".into());
@@ -613,7 +643,7 @@ impl ConversationView {
 
     pub(in crate::interactive) fn next_clock_deadline(&self) -> Option<Instant> {
         let spinner = self
-            .run_active
+            .status_active()
             .then_some(self.last_status_frame + STATUS_FRAME_INTERVAL);
         self.tool_block_meta
             .values()
@@ -629,7 +659,7 @@ impl ConversationView {
 
     pub(in crate::interactive) fn advance_clocks(&mut self, now: Instant) -> bool {
         let mut changed = self.refresh_tool_timing(now);
-        if self.run_active
+        if self.status_active()
             && now.saturating_duration_since(self.last_status_frame) >= STATUS_FRAME_INTERVAL
         {
             self.status_frame = self.status_frame.wrapping_add(1);
@@ -646,6 +676,7 @@ impl ConversationView {
     }
 
     pub(in crate::interactive) fn project_main_run_finished(&mut self) {
+        self.finish_compaction();
         self.clear_live_run();
         self.provider_recovery = None;
         self.run_active = false;
@@ -1147,6 +1178,7 @@ impl ConversationView {
         if !self.run_active {
             self.project_main_run_started();
         }
+        self.observe_compaction(live);
         let Some(live) = live else { return };
         if !live.assistant_text.is_empty() {
             self.refresh_child_text(&live.assistant_text);

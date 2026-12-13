@@ -1,3 +1,4 @@
+use phi_sdk::transcript::ContextUsage;
 use phi_tui::{
     RenderContext, StyledLine, StyledSegment, ThemeColor, Widget, home_to_tilde,
     text::{display_width, truncate},
@@ -105,8 +106,8 @@ fn footer_metrics(
     };
     let context = if usage.context_window == 0 {
         format!("?/?{auto}")
-    } else {
-        let percent = usage.context_tokens as f64 * 100.0 / usage.context_window as f64;
+    } else if let ContextUsage::Known(tokens) = usage.context_usage {
+        let percent = tokens as f64 * 100.0 / usage.context_window as f64;
         context_color = if percent > CONTEXT_ERROR_PERCENT {
             ThemeColor::Error
         } else if percent > CONTEXT_WARNING_PERCENT {
@@ -118,6 +119,8 @@ fn footer_metrics(
             "{percent:.1}%/{}{auto}",
             format_tokens(usage.context_window)
         )
+    } else {
+        format!("?/{}{auto}", format_tokens(usage.context_window))
     };
     let tokens = if usage.input > 0 || usage.output > 0 {
         format!(
@@ -211,7 +214,7 @@ mod tests {
             (90_001, ThemeColor::Error),
             (110_000, ThemeColor::Error),
         ] {
-            usage.context_tokens = tokens;
+            usage.context_usage = ContextUsage::Known(tokens);
             let footer = SessionFooter {
                 session: &session,
                 git_branch: None,
@@ -308,6 +311,7 @@ mod tests {
             cache_read: 200,
             cost: 0.125,
             context_window: 128_000,
+            context_usage: ContextUsage::Known(0),
             ..UsageStats::default()
         };
         let theme = Theme::default();

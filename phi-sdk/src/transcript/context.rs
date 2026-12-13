@@ -8,6 +8,18 @@ use super::{
 
 const ESTIMATED_IMAGE_TOKENS: u64 = 1_200;
 
+/// Context usage for the selected branch and model, independent of the request budget.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ContextUsage {
+    /// Provider usage plus estimated trailing content, or a content-only estimate.
+    Known(u64),
+    /// No valid provider usage has been observed after the latest compaction.
+    AwaitingPostCompactionUsage,
+    /// Effective context could not be resolved.
+    #[default]
+    Unavailable,
+}
+
 /// Branch-local model context; entry references retain canonical identity.
 #[derive(Debug)]
 pub struct TranscriptContext<'a> {
@@ -50,22 +62,20 @@ impl<'a> TranscriptContext<'a> {
     }
 
     pub fn estimated_tokens(&self) -> u64 {
-        let preamble_tokens = self
-            .preamble_text()
-            .map(Transcript::estimate_tokens)
-            .unwrap_or(0);
-        self.project_entries()
-            .flatten()
-            .fold(preamble_tokens, |total, entry| {
-                total.saturating_add(entry.estimated_tokens())
-            })
+        self.removed_tokens(self.entries.len())
     }
 
     pub(crate) fn removed_tokens(&self, boundary: usize) -> u64 {
-        self.project_entries().take(boundary).flatten().fold(
-            self.preamble_text().map_or(0, Transcript::estimate_tokens),
-            |sum, entry| sum.saturating_add(entry.estimated_tokens()),
-        )
+        self.project_entries()
+            .take(boundary)
+            .flatten()
+            .fold(self.preamble_tokens(), |sum, entry| {
+                sum.saturating_add(entry.estimated_tokens())
+            })
+    }
+
+    fn preamble_tokens(&self) -> u64 {
+        self.preamble_text().map_or(0, Transcript::estimate_tokens)
     }
 
     fn retained_boundary(&self, entry_id: &str) -> Option<usize> {
@@ -333,7 +343,13 @@ impl Transcript {
     }
 
     pub fn effective_context(&self) -> anyhow::Result<TranscriptContext<'_>> {
-        let branch = self.current_branch();
+        self.context_from_branch(&self.current_branch())
+    }
+
+    fn context_from_branch<'a>(
+        &self,
+        branch: &[&'a TranscriptEntry],
+    ) -> anyhow::Result<TranscriptContext<'a>> {
         anyhow::ensure!(
             branch.last().map(|entry| &entry.id) == self.leaf_id.as_ref()
                 && branch.first().is_none_or(|entry| entry.parent_id.is_none()),
@@ -391,6 +407,47 @@ impl Transcript {
         self.effective_context()
             .map(|context| context.estimated_tokens())
             .unwrap_or(0)
+    }
+
+    /// Returns the content-only estimate and the context usage state for this target.
+    pub fn context_token_counts(&self, provider: &str, model: &str) -> (u64, ContextUsage) {
+        let branch = self.current_branch();
+        let Ok(context) = self.context_from_branch(&branch) else {
+            return (0, ContextUsage::Unavailable);
+        };
+        let compaction = context
+            .marker
+            .filter(|marker| matches!(marker.kind, TranscriptEntryKind::Compaction { .. }))
+            .and_then(|marker| branch.iter().position(|entry| entry.id == marker.id));
+        let last_edit = branch
+            .iter()
+            .rposition(|entry| matches!(entry.kind, TranscriptEntryKind::ContextEdit { .. }));
+        // Projection can omit or replace entries but preserves their IDs and order.
+        let mut positions = branch.iter().enumerate();
+        let mut estimate = context.preamble_tokens();
+        let mut observed = None::<(usize, u64)>;
+        for entry in context.project_entries().flatten() {
+            let tokens = entry.estimated_tokens();
+            estimate = estimate.saturating_add(tokens);
+            let (position, _) = positions
+                .find(|(_, source)| source.id == entry.id)
+                .expect("projected entry belongs to the selected branch");
+            if compaction.is_none_or(|index| position > index)
+                && let Some(tokens) = observed_context_tokens(&entry, provider, model)
+            {
+                observed = Some((position, tokens));
+            } else if let Some((_, total)) = &mut observed {
+                *total = total.saturating_add(tokens);
+            }
+        }
+        let usage = match observed {
+            Some((position, tokens)) if last_edit.is_none_or(|index| position > index) => {
+                ContextUsage::Known(tokens)
+            }
+            None if compaction.is_some() => ContextUsage::AwaitingPostCompactionUsage,
+            _ => ContextUsage::Known(estimate),
+        };
+        (estimate, usage)
     }
 
     /// Token count recorded by the most recent compaction entry, if any.
@@ -610,6 +667,35 @@ impl TranscriptEntry {
     }
 }
 
+fn observed_context_tokens(entry: &TranscriptEntry, provider: &str, model: &str) -> Option<u64> {
+    let TranscriptEntryKind::Message {
+        message:
+            AgentMessage::Assistant {
+                execution,
+                provider: source_provider,
+                api,
+                model: source_model,
+                stop_reason,
+                error_message: None,
+                ..
+            },
+    } = &entry.kind
+    else {
+        return None;
+    };
+    if source_provider.as_str() != provider
+        || source_model.as_str() != model
+        || matches!(stop_reason.as_str(), "error" | "aborted")
+    {
+        return None;
+    }
+    let usage = &execution.observed_usage;
+    usage.total_tokens.filter(|&tokens| tokens > 0).or_else(|| {
+        let (input, output) = usage.context_tokens((*api)?)?;
+        input.checked_add(output).filter(|&tokens| tokens > 0)
+    })
+}
+
 impl ContentBlock {
     fn estimated_tokens(&self) -> u64 {
         match self {
@@ -632,6 +718,129 @@ mod tests {
         Some(ContextReplacement {
             content: ContextContent::Text(text.into()),
         })
+    }
+
+    #[test]
+    fn context_usage_normalizes_provider_counters() {
+        use crate::provider::ProviderApi;
+        use crate::transcript::{AssistantExecution, UsageObservation};
+
+        for (api, reasoning_tokens, expected) in [
+            (ProviderApi::AnthropicMessages, None, 1_260),
+            (ProviderApi::OpenAiCompletions, None, 1_020),
+            (ProviderApi::GeminiGenerateContent, Some(30), 1_050),
+        ] {
+            let mut transcript = Transcript::new();
+            transcript.append_user_message("before");
+            transcript.append_assistant_message(
+                AssistantExecution {
+                    observed_usage: UsageObservation {
+                        input_tokens: Some(1_000),
+                        output_tokens: Some(20),
+                        cache_read_tokens: Some(200),
+                        cache_write_tokens: Some(40),
+                        reasoning_tokens,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                None,
+                Vec::new(),
+                "provider".into(),
+                api,
+                "model".into(),
+                Usage::default(),
+                "stop".into(),
+            );
+            let content = transcript.estimated_context_tokens();
+            assert_eq!(
+                transcript.context_token_counts("provider", "model"),
+                (content, ContextUsage::Known(expected))
+            );
+            assert_eq!(
+                transcript.context_token_counts("provider", "other"),
+                (content, ContextUsage::Known(content))
+            );
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config { failure_persistence: None, ..Default::default() })]
+        #[test]
+        fn context_usage_respects_history_boundaries(
+            old_usage in 1_000_u64..10_000,
+            new_usage in 1_u64..1_000,
+            trailing_tokens in 1_usize..256,
+        ) {
+            use crate::provider::ProviderApi;
+            use crate::transcript::{AssistantExecution, UsageObservation};
+
+            let mut transcript = Transcript::new();
+            let append_reply = |transcript: &mut Transcript, model: &str, stop: &str, total| {
+                transcript.append_assistant_message(
+                    AssistantExecution {
+                        observed_usage: UsageObservation { total_tokens: total, ..Default::default() },
+                        ..Default::default()
+                    },
+                    None,
+                    Vec::new(),
+                    "provider".into(),
+                    ProviderApi::OpenAiCompletions,
+                    model.into(),
+                    Usage::default(),
+                    stop.into(),
+                );
+            };
+            let counts = |transcript: &Transcript| transcript.context_token_counts("provider", "model");
+            let check = |transcript: &Transcript, expected| {
+                let (estimate, usage) = counts(transcript);
+                proptest::prop_assert_eq!(estimate, transcript.estimated_context_tokens());
+                proptest::prop_assert_eq!(usage, expected);
+                Ok(())
+            };
+
+            transcript.append_user_message("older context");
+            transcript.append_user_message("retained context");
+            let head = transcript.leaf_id.clone().unwrap();
+            append_reply(&mut transcript, "model", "stop", Some(old_usage));
+            let original = transcript.leaf_id.clone();
+            proptest::prop_assert_eq!(counts(&transcript).1, ContextUsage::Known(old_usage));
+
+            transcript.compress("summary".into(), &head).unwrap();
+            let compacted = transcript.leaf_id.clone();
+            check(&transcript, ContextUsage::AwaitingPostCompactionUsage)?;
+            for (model, stop, total) in [
+                ("model", "aborted", Some(old_usage)),
+                ("model", "stop", None),
+                ("model", "stop", Some(0)),
+                ("other", "stop", Some(old_usage)),
+            ] {
+                transcript.append_user_message("next input");
+                append_reply(&mut transcript, model, stop, total);
+                check(&transcript, ContextUsage::AwaitingPostCompactionUsage)?;
+            }
+
+            append_reply(&mut transcript, "model", "stop", Some(new_usage));
+            transcript.append_user_message(&"x".repeat(trailing_tokens * 4));
+            check(&transcript, ContextUsage::Known(new_usage + trailing_tokens as u64))?;
+            transcript.append_context_edit(&head, None).unwrap();
+            check(&transcript, ContextUsage::Known(transcript.estimated_context_tokens()))?;
+
+            transcript.append_user_message("retained next input");
+            let next_head = transcript.leaf_id.clone().unwrap();
+            transcript.compress("updated summary".into(), &next_head).unwrap();
+            check(&transcript, ContextUsage::AwaitingPostCompactionUsage)?;
+
+            for (leaf, expected) in [
+                (original, ContextUsage::Known(old_usage)),
+                (compacted, ContextUsage::AwaitingPostCompactionUsage),
+            ] {
+                transcript.select_branch(leaf.as_deref()).unwrap();
+                check(&transcript, expected)?;
+            }
+            transcript.leaf_id = Some("missing".into());
+            proptest::prop_assert_eq!(counts(&transcript), (0, ContextUsage::Unavailable));
+        }
     }
 
     #[test]

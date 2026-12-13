@@ -376,6 +376,10 @@ async fn run(
         }
         needs_render |=
             drain_agent_events(&agent_instance, &mut agent_events, &mut state, session).await;
+        needs_render |= state
+            .conversation
+            .observe_compaction(agent_instance.snapshot().live_run.as_ref())
+            && subagents.active_subagent().is_none();
         if let Some(sessions) = &owned_sessions {
             needs_render |= agent::project_session_notices(
                 &mut state,
@@ -1257,9 +1261,10 @@ async fn run_compaction(
     let compact = attachment.compact(instructions, cancelled);
     tokio::pin!(compact);
     subagents.switch_to_main();
-    state.compacting = true;
+    state.conversation.start_compaction();
     let mut repaint = true;
     let result = loop {
+        repaint |= state.conversation.advance_clocks(Instant::now());
         if repaint {
             state.runtime.request_immediate_render();
             if let Some(view) = fullscreen.as_deref_mut() {
@@ -1269,9 +1274,15 @@ async fn run_compaction(
             }
             repaint = false;
         }
+        let wait = state
+            .conversation
+            .next_clock_deadline()
+            .map_or(SAVE_STATUS_INTERVAL, |deadline| {
+                deadline.saturating_duration_since(Instant::now())
+            });
         tokio::select! {
             result = &mut compact => break result,
-            event = next_terminal_event(terminal_events, SAVE_STATUS_INTERVAL) => {
+            event = next_terminal_event(terminal_events, wait) => {
                 let event = event?;
                 state.runtime.accept_event(&event);
                 match event {
@@ -1289,7 +1300,7 @@ async fn run_compaction(
             }
         }
     };
-    state.compacting = false;
+    state.conversation.finish_compaction();
     state.runtime.request_immediate_render();
     match result {
         Ok(Some(updated)) => {
@@ -2618,8 +2629,8 @@ mod tests {
         let preparation =
             crate::runtime::RuntimePreparation::new(AgentRuntimeAssembler::new(resources));
         let cli = Cli::parse_from(["phi"]);
-        let config =
-            serde_json::from_str::<Settings>(r#"{"memory":false,"compact":{"enabled":false}}"#)
+        let config: Settings =
+            serde_json::from_str(r#"{"memory":{"enabled":false},"compact":{"enabled":false}}"#)
                 .unwrap();
         let mut session =
             crate::session::new("local", "test", 128_000, &std::env::current_dir().unwrap());

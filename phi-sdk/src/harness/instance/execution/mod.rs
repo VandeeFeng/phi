@@ -716,6 +716,12 @@ impl AgentInstanceState {
             .is_some_and(EventPipeline::cancel_retry)
     }
 
+    pub(super) fn is_compacting(&self) -> bool {
+        self.main_run
+            .as_ref()
+            .is_some_and(EventPipeline::is_compacting)
+    }
+
     pub(super) fn provider_retry(&self) -> Option<&super::handle::ProviderRetrySnapshot> {
         self.main_run
             .as_ref()

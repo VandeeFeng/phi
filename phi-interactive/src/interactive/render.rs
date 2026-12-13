@@ -925,8 +925,30 @@ mod tests {
         let session = crate::session::new("test", "test", 0, &std::env::current_dir().unwrap());
         let mut state = UiState::default();
         state.editor.set_text("draft");
-        for compacting in [false, true, false] {
-            state.compacting = compacting;
+        let mut idle_cursor = None;
+        let mut spinner = None;
+        let start = std::time::Instant::now();
+        for (tick, compacting) in [false, true, true, false].into_iter().enumerate() {
+            match tick {
+                1 => state.conversation.start_compaction(),
+                2 => {
+                    let live = phi_sdk::agent_instance::LiveRunSnapshot {
+                        compacting: true,
+                        ..Default::default()
+                    };
+                    state.conversation.observe_compaction(Some(&live));
+                }
+                _ => {
+                    state.conversation.observe_compaction(None);
+                }
+            }
+            assert_eq!(
+                state.conversation.next_clock_deadline().is_some(),
+                compacting
+            );
+            state
+                .conversation
+                .advance_clocks(start + std::time::Duration::from_secs(tick as u64));
             let frame = build_main_ui_frame(
                 &mut state,
                 &session,
@@ -934,17 +956,92 @@ mod tests {
                 &Theme::default(),
             )
             .frame;
+            let cursor = frame.cursor.unwrap();
+            assert_eq!(cursor, *idle_cursor.get_or_insert(cursor));
             assert_eq!(
-                frame
-                    .lines
-                    .iter()
-                    .any(|line| line.text.contains("Compacting... (esc to cancel)")),
+                frame.lines[cursor.row - 1]
+                    .text
+                    .contains("Compacting... (esc to cancel)"),
                 compacting
             );
-            assert_eq!(
-                frame.lines[frame.cursor.unwrap().row].text.trim_end(),
-                "draft"
+            if compacting {
+                let frame = frame.lines[cursor.row - 1].text.chars().nth(3);
+                assert_ne!(frame, spinner);
+                spinner = frame;
+            }
+            assert_eq!(frame.lines[cursor.row].text.trim_end(), "draft");
+        }
+    }
+
+    #[test]
+    fn compaction_footer_uses_new_observed_usage() {
+        use phi_sdk::transcript::{AssistantExecution, ContentBlock, Usage, UsageObservation};
+
+        let mut session =
+            crate::session::new("test", "test", 200_000, &std::env::current_dir().unwrap());
+        let mut transcript = session.transcript.clone();
+        let mut state = UiState::default();
+        let footer = |state: &mut UiState, session: &mut Session, transcript: &_| {
+            super::super::sync_transcript_projection(session, &mut state.conversation, transcript);
+            build_main_ui_frame(state, session, RenderArea::width(100), &Theme::default())
+                .frame
+                .lines
+                .pop()
+                .unwrap()
+                .text
+        };
+        let append_reply = |transcript: &mut phi_sdk::transcript::Transcript, total| {
+            transcript.append_assistant_message(
+                AssistantExecution {
+                    observed_usage: UsageObservation {
+                        total_tokens: Some(total),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                None,
+                vec![ContentBlock::Text {
+                    metadata: None,
+                    text: "reply".into(),
+                }],
+                "test".into(),
+                phi_sdk::providers::ProviderApi::OpenAiCompletions,
+                "test".into(),
+                Usage {
+                    input: 1_000,
+                    output: 20,
+                    ..Default::default()
+                },
+                "stop".into(),
             );
+        };
+
+        transcript.append_user_message("older input");
+        transcript.append_user_message("retained input");
+        let head = transcript.leaf_id.clone().unwrap();
+        append_reply(&mut transcript, 160_000);
+        let old_leaf = transcript.leaf_id.clone().unwrap();
+        let before = footer(&mut state, &mut session, &transcript);
+        assert!(before.contains("80.0%/200k"), "{before}");
+
+        transcript.compress("summary".into(), &head).unwrap();
+        let compacted_leaf = transcript.leaf_id.clone().unwrap();
+        let pending = footer(&mut state, &mut session, &transcript);
+        assert!(pending.contains("?/200k"), "{pending}");
+        assert!(pending.contains("↑1.0k ↓20"), "{pending}");
+        assert_eq!(
+            session.total_estimated_tokens,
+            transcript.estimated_context_tokens()
+        );
+
+        append_reply(&mut transcript, 20_000);
+        let after = footer(&mut state, &mut session, &transcript);
+        assert!(after.contains("10.0%/200k"), "{after}");
+        assert!(after.contains("↑2.0k ↓40"), "{after}");
+
+        for (leaf, expected) in [(old_leaf, "80.0%/200k"), (compacted_leaf, "?/200k")] {
+            transcript.select_branch(Some(&leaf)).unwrap();
+            assert!(footer(&mut state, &mut session, &transcript).contains(expected));
         }
     }
 

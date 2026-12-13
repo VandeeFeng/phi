@@ -35,6 +35,7 @@ pub(in crate::interactive) async fn drain_agent_events(
                 observe_phi_event(&envelope.event, state);
                 changed |= state.conversation.project_main_event(envelope.event, turn);
             }
+            Ok(AgentEvent::HistoryChanged) => sync_metadata = true,
             Ok(AgentEvent::RuntimeReplaced | AgentEvent::PumpFailed) => {
                 recover_transcript = true;
                 changed = true;

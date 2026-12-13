@@ -102,6 +102,7 @@ pub(crate) enum AgentEvent {
     PumpFailed,
     ObservationFailed { message: String },
     RuntimeReplaced,
+    HistoryChanged,
     RecoveryBoundary { id: String },
     Other,
     Lagged(u64),
@@ -233,6 +234,7 @@ fn project_event(event: AgentInstanceEvent) -> AgentEvent {
         }
         AgentInstanceEvent::PumpFailed { .. } => AgentEvent::PumpFailed,
         AgentInstanceEvent::RuntimeReplaced => AgentEvent::RuntimeReplaced,
+        AgentInstanceEvent::HistoryChanged => AgentEvent::HistoryChanged,
         AgentInstanceEvent::ViewBoundary { id } => AgentEvent::RecoveryBoundary { id },
         AgentInstanceEvent::Stopped => AgentEvent::Stopped,
         _ => AgentEvent::Other,
