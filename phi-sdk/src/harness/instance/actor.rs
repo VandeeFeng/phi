@@ -168,6 +168,9 @@ pub(crate) enum AgentInstanceCommand {
         event_boundary: Option<String>,
         reply: oneshot::Sender<AgentInstanceView>,
     },
+    GetAllTools {
+        reply: oneshot::Sender<Result<Vec<crate::tools::ToolInfo>, AgentInstanceError>>,
+    },
     HistoryEntryCount {
         reply: oneshot::Sender<usize>,
     },
@@ -436,6 +439,9 @@ impl AgentInstanceActor {
                     let _ = self.event_tx.send(AgentInstanceEvent::ViewBoundary { id });
                 }
                 let _ = reply.send(view);
+            }
+            AgentInstanceCommand::GetAllTools { reply } => {
+                let _ = reply.send(self.state.get_all_tools().await);
             }
             AgentInstanceCommand::HistoryEntryCount { reply } => {
                 let _ = reply.send(self.state.transcript().entries.len());

@@ -711,7 +711,8 @@ mod tests {
     #[tokio::test]
     async fn builtin_exclusions_block_overrides_hooks_and_service_rebinding() {
         use crate::extension::{BuiltinExtension, mcp::McpClientManager};
-        let manager = McpClientManager::load_with_settings(&Default::default(), Default::default());
+        let manager =
+            McpClientManager::load_with_settings(&Default::default(), Default::default()).unwrap();
         let services = PhiRuntimeServices::new().mcp_manager(manager);
         let phi = Phi::builder()
             .model(crate::models::test_model("openai", "test"))

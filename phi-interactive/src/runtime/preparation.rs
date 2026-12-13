@@ -482,7 +482,7 @@ impl RuntimeConfiguration {
         if catalog.requires_bootstrap() {
             catalog.bootstrap_default().await?;
         }
-        let resources = resources.with_started_mcp(&current.cli, &settings).await;
+        let resources = resources.with_started_mcp(&current.cli, &settings).await?;
         let hooks = Vec::new();
         let policy = ConfigurationGeneration {
             cli: current.cli,
@@ -538,7 +538,9 @@ impl ConfigurationGeneration {
             working_dir,
             self.settings_manager.resource_policy_for(working_dir)?,
         )?;
-        let resources = resources.with_started_mcp(&self.cli, &self.settings).await;
+        let resources = resources
+            .with_started_mcp(&self.cli, &self.settings)
+            .await?;
         preparation
             .prepare_scoped_candidate(
                 self,

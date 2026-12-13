@@ -238,6 +238,7 @@ for line in sys.stdin:
             let mut settings = crate::config::Settings::default();
             let sandbox = crate::security::execution_sandbox(&cli, &settings, &root).unwrap();
             let manager = McpClientManager::load_with_settings(&configs, Default::default())
+                .unwrap()
                 .with_sandbox(sandbox.clone());
             let catalog = Arc::new(
                 phi_sdk::models::ModelCatalog::load(phi_sdk::models::ModelCatalogOptions {

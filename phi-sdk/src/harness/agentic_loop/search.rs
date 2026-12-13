@@ -28,7 +28,7 @@ struct SearchInput {
 pub(crate) fn registration() -> ToolRegistration {
     let tool = DynamicTool::new_with_context(
         rig::message::ToolName::new("ToolSearch").expect("valid tool name"),
-        "Search deferred tool metadata with BM25 and load matching tools for the next model request. Use this to discover MCP tools. Loaded tools remain declared on this history branch; loading grants no invocation permission.",
+        "Search deferred and Codemode tool metadata with BM25 and load matching tools for the next model request. Use this to discover MCP tools. Loaded tools remain declared on this history branch; loading grants no invocation permission.",
         json!({
             "type":"object",
             "properties":{
@@ -66,7 +66,7 @@ pub(crate) fn registration() -> ToolRegistration {
                     .await
                     .map_err(|error| ToolExecutionError::other(error.to_string()))?;
                 let matches = tools.search_tools(
-                    &tools.deferred_declarations(),
+                    &tools.searchable_declarations(),
                     &input.query,
                     input.namespace.as_deref(),
                     limit,

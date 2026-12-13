@@ -387,9 +387,15 @@ impl ToolExecutor {
             && self.tools.is_available(&tool_name)
             && !self.tools.is_declared(&tool_name)
         {
-            Err(format!(
-                "Tool {tool_name} is deferred; load it with ToolSearch or call it through Codemode"
-            ))
+            if !self.tools.has_declarable_schema(&tool_name) {
+                Err(format!(
+                    "Tool {tool_name} has an input schema that cannot be declared; call it through Codemode"
+                ))
+            } else {
+                Err(format!(
+                    "Tool {tool_name} is deferred; load it with ToolSearch or call it through Codemode"
+                ))
+            }
         } else {
             crate::core::interaction::with_tool_call_scope(
                 tool_item_id(&call).to_string(),
@@ -1081,7 +1087,7 @@ for line in sys.stdin:
             "toolExposure":{"blocked":"hidden"}
         }}))
         .unwrap();
-        let manager = McpClientManager::load_with_settings(&configs, Default::default());
+        let manager = McpClientManager::load_with_settings(&configs, Default::default()).unwrap();
         let (snapshot, _) = manager.snapshot_tool_contracts().await;
         assert!(manager.tool_refresh_candidates().await.is_empty());
         assert!(!manager.server_snapshots().await[0].status.connected);
@@ -1101,6 +1107,14 @@ for line in sys.stdin:
             );
         let declarations = serde_json::to_value(registry.provider_declarations()).unwrap();
         assert!(!registry.is_script_callable("fixture_probe"));
+        assert!(
+            !registry
+                .get_all_tools()
+                .await
+                .unwrap()
+                .iter()
+                .any(|tool| tool.name == "fixture_probe")
+        );
         let (control, mut requests) = RoundControl::channel();
         let context = rig::tool::ToolContext::new().with_scope(Arc::new(
             super::super::search::ToolSearchHost {
@@ -1124,7 +1138,17 @@ for line in sys.stdin:
             registry.clone(),
             HookRegistry::default(),
             r#"
-            if (ALL_TOOLS.some(tool => tool.name === 'fixture_blocked') || await describeTool('fixture_blocked')) {
+            if (ALL_TOOLS.some(tool => tool.name === 'fixture_probe') || (await searchTools('deferred fixture')).some(tool => tool.name === 'fixture_probe')) {
+                throw new Error('cold metadata was loaded before a scoped call');
+            }
+            const passive = await api({query:'deferred fixture'});
+            if (passive.includes('tools.fixture_probe')) throw new Error('unscoped api loaded cold metadata');
+            const result = await tools.fixture_probe({});
+            const lookup = await api('fixture.probe', 'mcp__fixture__probe', {namespace:'fixture'}, {query:'probe', namespace:'fixture'});
+            if (lookup.split('tools.fixture_probe(args:').length !== 5 || !lookup.includes('structuredContent') || lookup.includes('tools.fixture_blocked')) {
+                throw new Error(`unexpected API lookup: ${lookup}`);
+            }
+            if (await describeTool('fixture_blocked')) {
                 throw new Error('hidden target exposed');
             }
             const found = (await searchTools('deferred fixture')).find(tool => tool.name === 'fixture_probe');
@@ -1133,7 +1157,6 @@ for line in sys.stdin:
             if (!declaration?.includes('structuredContent?: { record?: { count?: number; }; }')) {
                 throw new Error(`missing typed structured result in ${declaration}`);
             }
-            const result = await tools[found.name]({});
             if (result.structuredContent.record.count !== 1) throw new Error('structured result lost');
             return result.content[0].text;
             "#,
@@ -1148,6 +1171,15 @@ for line in sys.stdin:
         );
         assert!(!registry.is_script_callable("fixture_probe"));
         assert!(manager.server_snapshots().await[0].status.connected);
+        let catalog = registry.get_all_tools().await.unwrap();
+        let probe = catalog
+            .iter()
+            .find(|tool| tool.name == "fixture_probe")
+            .unwrap();
+        assert_eq!(probe.namespace.as_deref(), Some("fixture"));
+        assert_eq!(probe.exposure, crate::tools::ToolExposure::Deferred);
+        assert!(probe.output_schema.is_some());
+        assert!(!catalog.iter().any(|tool| tool.name == "fixture_blocked"));
         let (control, mut requests) = RoundControl::channel();
         let context = rig::tool::ToolContext::new().with_scope(Arc::new(
             super::super::search::ToolSearchHost {
@@ -1175,7 +1207,7 @@ for line in sys.stdin:
             })
             .run(async {
                 let scoped = registry
-                    .discovery_registry(crate::tools::McpDiscovery::All)
+                    .discovery_registry(crate::tools::McpDiscovery::Namespace("fixture"))
                     .await
                     .unwrap();
                 assert!(!scoped.is_script_callable("fixture_probe"));

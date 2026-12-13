@@ -674,7 +674,7 @@ mod tests {
             let config = RuntimeConfig::from(&settings).extensions.codemode;
             assert_eq!(
                 config.inline_budget,
-                options["inlineBudget"].as_u64().unwrap_or(3000) as usize
+                options["inlineBudget"].as_u64().unwrap_or(0) as usize
             );
             assert_eq!(
                 serde_json::to_value(config.cache).unwrap(),

@@ -11,7 +11,7 @@ Tool design separates four questions:
 
 Execution follows admission and authorization. These are responsibility layers, not a sequence of persistent tool states. Exposure projects capabilities for model access; final dispatch independently checks availability, entry-point eligibility and invocation authority.
 
-This document defines the shared tool model. Ordinary and MCP tools use `Direct`, `Deferred` and `Hidden` exposure. MCP configuration uses `exposure` and `toolExposure`. See [SDK tool registry](design-sdk.md#tool-registry), [permission and sandbox](design-sdk.md#permission-and-sandbox-model), and [Prompt and Agent tool settings](design-interactive.md#prompt-and-agent-tool-settings).
+This document defines the shared tool model. The runtime uses `Direct`, `Deferred`, `Codemode` and `Hidden` exposure. MCP configuration uses `exposure` and `toolExposure`. See [SDK tool registry](design-sdk.md#tool-registry), [permission and sandbox](design-sdk.md#permission-and-sandbox-model), and [Prompt and Agent tool settings](design-interactive.md#prompt-and-agent-tool-settings).
 
 ## Design principles
 
@@ -127,10 +127,11 @@ Exposure describes supported access paths. Declaration is the concrete schema se
 | Exposure | Direct declaration and prompt guidance | Indirect discovery and calls |
 | --- | --- | --- |
 | `Direct` | Included when available | Supported when available and eligible for that entry point |
-| `Deferred` | Omitted until loaded by ToolSearch; always omitted from Codemode's inline catalog | Supported when available and eligible for that entry point |
+| `Deferred` | Omitted from direct declarations until loaded by ToolSearch; Codemode may advertise the namespace, not individual tools | Supported when available and eligible for that entry point |
+| `Codemode` | Eligible for inline declarations in the Codemode prompt; omitted from direct declarations until loaded by ToolSearch | Script-callable when eligible; ToolSearch can load it only if its input schema can be declared to the provider |
 | `Hidden` | Omitted | Omitted and rejected, even when the caller knows the name |
 
-Ordinary tools default to `Direct`. `Deferred` does not mean disabled or permission-approved. `ToolSearch` searches deferred metadata and loads matches for direct calls from the next model request without changing their exposure. Branch-local Transcript events record loaded names and the originating server namespace for MCP tools. Loads survive compaction and restore from the selected branch; availability and permission still apply. Codemode discovery does not load direct declarations.
+Ordinary tools default to `Direct`. `Deferred` does not mean disabled or permission-approved. `ToolSearch` searches `Deferred` and `Codemode` tools whose input schemas can be declared to the provider. It loads matches for direct calls from the next model request without changing their exposure. Branch-local Transcript events record loaded names and the originating server namespace for MCP tools. Loads survive compaction and restore from the selected branch; availability and permission still apply. Codemode discovery does not load direct declarations.
 
 Tool discovery ranks positive lexical matches by exact tool name (full name or `__` suffix), distinct query-term coverage, then field-weighted BM25. Name matches weigh more than description and parameter text; the namespace name weighs less. `limit` caps the results rather than setting a relevance threshold. ToolSearch loads every returned match; Codemode uses the same ranking without loading direct declarations.
 
@@ -151,7 +152,7 @@ An available deferred tool may be called indirectly, or directly after ToolSearc
 
 MCP tools use the same resolved exposure metadata as other tools. MCP owns server identity, transport, metadata and target availability; it must not own a parallel direct/deferred access model. Build registration, provider declarations, prompt guidance, ToolSearch and Codemode discovery from the captured contract and shared policy.
 
-MCP uses the shared exposure values, serialized as `direct`, `deferred` and `hidden`:
+MCP accepts `direct`, `deferred`, `codemode` and `hidden` in configuration:
 
 ```json
 {
@@ -168,14 +169,16 @@ MCP uses the shared exposure values, serialized as `direct`, `deferred` and `hid
 
 `exposure` is a default for that server's tools, not server activation or connection status. `toolExposure` overrides individual tools by exact original server-tool name, not formatted Agent alias. Wildcards are unsupported; loading does not change exposure configuration.
 
-Resolution precedence is server `toolExposure[name]`, server `exposure`, global `settings.toolExposure[name]`, then global `settings.exposure`. The global default is `Deferred`; ordinary non-MCP tools default to `Direct`. A hidden default may expose a whitelist through per-tool overrides. Once resolved, `Hidden` cannot be bypassed by an invocation path or permission answer.
+Resolution precedence is server `toolExposure[name]`, server `exposure`, global `settings.toolExposure[name]`, then global `settings.exposure`. The global MCP configuration defaults to `codemode`, which resolves to `Deferred` at runtime. Ordinary non-MCP tools default to `Direct`. A hidden default may expose a whitelist through per-tool overrides. Once resolved, `Hidden` cannot be bypassed by an invocation path or permission answer.
+
+At registration, MCP normalizes configured `codemode` to `Deferred`. A configured `direct` tool whose input schema cannot be declared to the provider falls back to runtime `Codemode`: scripts can still discover and call it, but ToolSearch cannot load it as a direct tool. Management views retain the configured exposure.
 
 Resolve once for each captured tool contract. There are no separate direct/disabled lists, catalog modes, or Codemode-dependent exposure policies. Configuration changes prepare a replacement contract rather than mutating a second runtime switch.
 
 Required effects:
 
 - A direct MCP tool is declared like any other available direct tool. It also remains reachable through eligible indirect entry points.
-- A deferred MCP tool is initially absent from direct declarations and guidance. ToolSearch can load it for direct calls; Codemode can independently discover and call it.
+- A deferred MCP tool is initially absent from direct declarations and direct-tool guidance. ToolSearch can load it for direct calls; Codemode can advertise its namespace and independently discover and call it.
 - A hidden MCP tool is absent from provider declarations, prompt tool lists/guidelines, Codemode's inline catalog, `ALL_TOOLS`, search and descriptions. Direct and nested calls reject it before effects, including calls through aliases or remembered names.
 - `Hidden` is capability withdrawal, not a permission `Deny` rule. Approval, Yolo, hooks, discovery and loading cannot restore it.
 - Management views may show disabled tools as disabled. They are not Agent-facing discovery.
@@ -192,16 +195,16 @@ Accepted contracts change through validated runtime-generation replacement, incl
 
 - With the default `lazy` lifecycle, startup discovers tools only for servers with Direct exposure and no usable tool metadata. An active metadata snapshot or reusable cached tools list suffices; cached resources and prompts are not required. `eager` and `keep-alive` can connect regardless of exposure. The pool schedules Direct discovery ahead of lifecycle-only work, with up to 10 concurrent startup connections.
 - The first model request that prepares MCP tool declarations starts a ten-second wait budget for Direct startup work. The deadline belongs to the pool and carries across runtime replacements that reuse it. Timeout does not cancel discovery; subsequent requests can include completed contracts without renewing the budget.
-- Without a `namespace`, ToolSearch searches available metadata from active connections or reusable local cache without connecting to discover missing contracts. With a namespace, it matches the server name or its Codemode identifier and can discover missing metadata only for matching servers. If a matching server with missing metadata is queued for startup, discovery waits for its scheduled work without changing its priority.
+- Without a `namespace`, ToolSearch searches available metadata from active connections or reusable local cache without connecting. Scoped discovery selects the exact eligible server name or a unique Codemode identifier. It reuses available metadata; when missing, it uses the per-server connection lock rather than waiting for a slot in the background startup queue.
 - Request preparation, including after Session resume, uses available metadata to restore missing loaded contracts. If a contract is still missing and its load records a server namespace, restoration can discover it within that namespace. Loads without a namespace never trigger cold discovery.
-- Codemode can discover missing metadata across eligible Deferred servers without loading provider declarations. Usable metadata avoids a discovery connection; invoking a tool still connects as needed.
+- Codemode starts with existing declarations and reusable metadata, without waiting for cold MCP servers. Unscoped lookup reads available metadata; explicit namespace lookup and calls or lookups with an unambiguous configured tool prefix can discover only their target. For a cold unprefixed tool, discover its namespace first. Discovery does not load provider declarations; actual invocation still connects as needed.
 - Direct discovery and ToolSearch loads project into a request-local registry that inherits availability, permission and outer-turn ToolSet identity. Provider declarations, prompt guidance and dispatch use that projection; accepted runtime-generation contracts remain immutable.
 
 ### Reference: pi
 
-[Pi tool exposure](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/extensions.md#tool-exposure) and [MCP exposure](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/mcp.md#control-tool-exposure) separate registered, active and callable tools, and share exposure between ordinary and MCP tools. Its `hidden` value is unreachable, not hidden-but-callable.
+[Pi v1.10.0 tool exposure](https://github.com/earendil-works/pi/blob/v1.10.0/packages/coding-agent/docs/extensions.md#tool-exposure) and [v1.10.0 MCP exposure](https://github.com/earendil-works/pi/blob/v1.10.0/packages/coding-agent/docs/mcp.md#control-tool-exposure) separate registered, active and callable tools, and share exposure between ordinary and MCP tools. Its `hidden` value is unreachable, not hidden-but-callable.
 
-Phi adopts shared exposure and withdrawal semantics, not pi's complete enum or active-set machinery. Phi's `Deferred` supports ToolSearch loading and independent Codemode discovery, without Codemode inline listing. Do not infer identical behavior from the shared name.
+Phi adopts shared exposure and withdrawal semantics, not pi's complete enum or active-set machinery. Phi's `Deferred` supports ToolSearch loading and independent Codemode discovery. Unlike [pi v1.10.0 `tool_search`](https://github.com/earendil-works/pi/blob/v1.10.0/packages/coding-agent/src/extensions/tool-search/tool.ts), Phi's unscoped ToolSearch does not wait for MCP startup.
 
 ## 4. Authorization: the invocation
 
@@ -279,7 +282,22 @@ Codemode uses the ordinary governed tool pipeline for validation, hooks, permiss
 
 Nested calls carry parent-call identity and separate audit records; raw nested results do not become provider ToolResults. Only the parent script's output enters provider tool history. Cancellation stops unfinished calls but cannot undo applied effects. Successful store writes follow the current Transcript branch.
 
-Shared MCP exposure preserves these contracts. A general extension-facing nested-call API, pi's `model-only`/`codemode` variants and wildcard exposure configuration are outside its scope.
+### Discovery and prompt
+
+`api(...)` is the preferred script lookup. In one call it accepts tool names, namespace names, qualified names such as `github.get_me`, and `{ query, namespace?, limit? }` or `{ namespace }`. It returns TypeScript-style signatures with input and result types, or a tool-name index for large namespaces. Signatures show the identifiers to use in `tools`. The legacy `describeTool`, `describeNamespace` and `searchTools` helpers remain supported. `ALL_TOOLS` is a startup snapshot; lookup can see declarations that become available later. See [MCP connection policy](#mcp-connection-policy) for when lookup can connect.
+
+The Codemode declaration follows Pi's wording, with JavaScript supplied in the JSON `code` field. The request-level `<codemode>` section follows Pi's normal mode: list eligible namespaces, omit individual `Deferred` tools, and do not repeat `Direct` tools. Connecting MCP namespaces with no available script-tool metadata get a connecting note. Use `api(...)` to discover tools that are not shown, including those without a namespace. Script-callable provider declarations with structured result schemas get a return-value hint when Codemode is declared; plain text tools do not.
+
+`inlineBudget` limits the estimated tokens spent on full declarations for tools with **runtime `Codemode` exposure**. It defaults to `0`, which disables full inlining without changing discovery or calls. An eligible tool that does not fit is represented by its namespace, or by its name if ungrouped. These listings do not count against the budget. Increasing the budget does not inline `Deferred` tools, including MCP tools configured as `codemode`.
+
+Each declaration costs its rendered title, description and TypeScript signature length in UTF-16 code units, divided by four and rounded up. Each round takes the cheapest remaining declaration per group, starting with ungrouped tools, then namespaces in name order. A group drops out when its next declaration does not fit; other groups continue.
+
+### Upstream implementation references
+
+- [Pi v1.10.0 API discovery and prompt rendering](https://github.com/earendil-works/pi/blob/v1.10.0/packages/codemode/src/discovery.ts) and [Codemode tool projection](https://github.com/earendil-works/pi/blob/v1.10.0/packages/coding-agent/src/extensions/codemode/tool.ts) inform the unified lookup, namespace index, separate prompt section, and structured-result hints. Phi keeps its own tool names, exposure values and request registry.
+- [Pi v1.10.0 pending calls and lookups](https://github.com/earendil-works/pi/blob/v1.10.0/packages/coding-agent/src/extensions/codemode/execute.ts) and [MCP namespace readiness](https://github.com/earendil-works/pi/blob/v1.10.0/packages/coding-agent/src/extensions/mcp/index.ts) inform the decision to wait at the call or lookup, not before a script starts. Phi uses cached declarations and the MCP manager's per-server connection path rather than an extension-facing `registerPendingNamespace()` API. The sandbox receives a host dispatch fallback; it does not know about MCP.
+
+A general extension-facing nested-call API, Pi's `model-only` exposure and Codemode `only` mode, and wildcard exposure configuration remain outside scope.
 
 ## Execution admission
 
@@ -312,7 +330,7 @@ Verify the business boundary across ToolSearch loading, direct model calls and C
 - Exposure retains global inheritance and server default/per-tool overrides; unsupported configuration fields fail validation.
 - Disabled targets never appear in Agent-facing projections or execute, including when also selected as direct.
 - Deferred targets remain indirectly discoverable and callable; ToolSearch loading declares them on the next request. Cold deferred-only servers do not preconnect under `lazy`; discovery and calls connect as needed.
-- Unscoped ToolSearch and restoration of loads without a namespace do not initiate cold discovery. Namespaced discovery and replay initiate it only for matching servers.
+- Codemode startup, unscoped searches and restoration of loads without a namespace do not initiate cold discovery. Scoped lookup, late dispatch and replay only initiate discovery for their target; unrelated slow connections do not gate script startup or scoped discovery.
 - `no_tools`, owner availability, transport restrictions and invocation permissions hold on every path.
 - Codemode enabled/disabled, ToolSearch selected/removed, replacement failure and resumed history do not bypass these rules.
 - Property tests vary exposure and availability: hiding or excluding a target can only remove reachability; loading cannot expand availability or grant permission.

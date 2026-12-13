@@ -217,7 +217,7 @@ where
         self
     }
 
-    fn request_system_prompt(&self, tools: Option<&ToolRegistry>) -> Option<String> {
+    async fn request_system_prompt(&self, tools: Option<&ToolRegistry>) -> Option<String> {
         let mut prompt = self.system_prompt.clone()?;
         crate::context::replace_prompt_section(
             &mut prompt,
@@ -233,6 +233,13 @@ where
                 .map(ToolRegistry::prompt_guidelines)
                 .unwrap_or_default(),
         );
+        if let Some(tools) = tools
+            && let Some(section) = tools.codemode_prompt().await
+        {
+            prompt.push_str("\n\n<codemode>\n");
+            prompt.push_str(&section);
+            prompt.push_str("\n</codemode>");
+        }
         if let Some(instruction) = &self.turn_instruction {
             prompt.push_str("\n\n");
             prompt.push_str(instruction);
@@ -240,7 +247,7 @@ where
         Some(prompt)
     }
 
-    pub(super) fn request(
+    pub(super) async fn request(
         &self,
         prompt: Message,
         history: Vec<Message>,
@@ -258,7 +265,7 @@ where
             .documents(self.static_context.clone())
             .tools(declarations);
 
-        if let Some(system_prompt) = self.request_system_prompt(tools) {
+        if let Some(system_prompt) = self.request_system_prompt(tools).await {
             request = request.preamble(system_prompt);
         }
         if tools.is_none() {
@@ -368,6 +375,10 @@ impl AnyRuntime {
     ) -> Self {
         map_runtime!(self, |runtime| runtime
             .defer_system_prompt(hooks, working_dir))
+    }
+
+    pub(crate) async fn get_all_tools(&self) -> anyhow::Result<Vec<crate::tools::ToolInfo>> {
+        dispatch_runtime!(self, |runtime| runtime.tools().get_all_tools().await)
     }
 
     pub(crate) fn is_tool_available(&self, name: &str) -> bool {

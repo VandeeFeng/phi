@@ -298,7 +298,7 @@ Switch 将服务商、模型、思考级别、模式及可选的提示词覆盖�
   "mcp": true, // 服务器定义放在 mcp.json 中。
   "codemode": {
     "enabled": false,
-    "inlineBudget": 3000,
+    "inlineBudget": 0,
     "cache": true // 使用默认缓存目录；false 关闭缓存，路径字符串指定新位置。
   },
 

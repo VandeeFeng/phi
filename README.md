@@ -343,7 +343,7 @@ See [command hooks](phi-interactive/README.md#command-hooks) for event fields, s
   "mcp": true, // Server definitions belong in mcp.json.
   "codemode": {
     "enabled": false,
-    "inlineBudget": 3000,
+    "inlineBudget": 0,
     "cache": true // Default cache directory; false disables, a path relocates it.
   },
 

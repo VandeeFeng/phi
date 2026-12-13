@@ -515,16 +515,17 @@ where
             compaction.publish(&self.hooks).await;
         }
         let dynamic_context = emit_context(&self.hooks, &turn.id).await;
-        let build_request = |mut messages: Vec<Message>| {
+        let build_request = async |mut messages: Vec<Message>| {
             let prompt = messages.pop().ok_or_else(|| {
                 prompt_error(anyhow::anyhow!("canonical request context is empty"))
             })?;
             let history = crate::context::append_dynamic_context(messages, dynamic_context.clone());
             self.runtime
                 .request(prompt, history)
+                .await
                 .map_err(LoopError::from)
         };
-        let mut request = build_request(context.messages)?;
+        let mut request = build_request(context.messages).await?;
         if let Some(budget) = context.budget
             && budget.exceeds(&request).map_err(prompt_error)?
         {
@@ -536,7 +537,7 @@ where
                 if let Some(compaction) = context.compaction {
                     compaction.publish(&self.hooks).await;
                 }
-                request = build_request(context.messages)?;
+                request = build_request(context.messages).await?;
             }
             if budget.exceeds(&request).map_err(prompt_error)? {
                 return Err(prompt_error(anyhow::anyhow!(

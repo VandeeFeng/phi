@@ -397,6 +397,47 @@ struct ResolvedTool {
     script_output_schema: Option<serde_json::Value>,
 }
 
+/// Read-only tool metadata from an Agent's resolved registry.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolInfo {
+    pub name: String,
+    pub description: String,
+    pub parameters: serde_json::Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<serde_json::Value>,
+    pub prompt_guidelines: Vec<String>,
+    pub namespace: Option<String>,
+    pub exposure: ToolExposure,
+}
+
+impl From<&ResolvedTool> for ToolInfo {
+    fn from(entry: &ResolvedTool) -> Self {
+        Self {
+            name: entry.name.clone(),
+            description: entry.definition.description.clone(),
+            parameters: entry.definition.parameters.clone(),
+            output_schema: entry.script_output_schema.clone(),
+            prompt_guidelines: entry.metadata.prompt.guidelines.clone(),
+            namespace: entry.namespace.clone(),
+            exposure: entry.metadata.runtime.exposure,
+        }
+    }
+}
+
+impl ResolvedTool {
+    fn is_searchable(&self) -> bool {
+        matches!(
+            self.metadata.runtime.exposure,
+            ToolExposure::Deferred | ToolExposure::Codemode
+        ) && self.has_declarable_schema()
+    }
+
+    fn has_declarable_schema(&self) -> bool {
+        super::policy::is_schema_declarable(&self.definition.parameters)
+    }
+}
+
 fn discovery_definition(entry: &ResolvedTool) -> phi_codemode::ToolDefinition {
     let mut description = entry.definition.description.clone();
     for guideline in &entry.metadata.prompt.guidelines {
@@ -818,7 +859,6 @@ pub struct ToolRegistry {
 pub(crate) enum McpDiscovery<'a> {
     Cached,
     Namespace(&'a str),
-    All,
 }
 
 impl ToolRegistry {
@@ -904,19 +944,93 @@ impl ToolRegistry {
         &self,
         discovery: McpDiscovery<'_>,
     ) -> anyhow::Result<Self> {
-        let matches_namespace = |server: &str| match discovery {
-            McpDiscovery::Namespace(namespace) => namespace_matches(server, namespace),
-            McpDiscovery::Cached | McpDiscovery::All => true,
-        };
         let Some(manager) = self.discovery_manager() else {
             return Ok(self.clone());
         };
+        let scope = match discovery {
+            McpDiscovery::Cached => None,
+            McpDiscovery::Namespace(namespace) => {
+                if let Some(exact) = manager
+                    .script_namespaces()
+                    .find(|server| *server == namespace)
+                {
+                    Some(exact)
+                } else {
+                    let mut aliases = manager
+                        .script_namespaces()
+                        .filter(|server| namespace_matches(server, namespace));
+                    match (aliases.next(), aliases.next()) {
+                        (Some(server), None) => Some(server),
+                        _ => return Ok(self.clone()),
+                    }
+                }
+            }
+        };
         let registrations = manager
-            .deferred_registrations(self.permission.clone(), matches_namespace, |server| {
-                !matches!(discovery, McpDiscovery::Cached) && matches_namespace(server)
-            })
+            .script_registrations(self.permission.clone(), scope)
             .await;
         self.with_discovered_tools(registrations)
+    }
+
+    pub(crate) async fn get_all_tools(&self) -> anyhow::Result<Vec<ToolInfo>> {
+        let registry = self.discovery_registry(McpDiscovery::Cached).await?;
+        Ok(registry
+            .entries
+            .iter()
+            .filter(|entry| registry.is_available(&entry.name))
+            .map(ToolInfo::from)
+            .collect())
+    }
+
+    pub(crate) fn has_namespace(&self, name: &str) -> bool {
+        self.entries.iter().any(|entry| {
+            self.is_script_callable(&entry.name) && self.tool_in_namespace(&entry.name, name)
+        }) || self.discovery_manager().is_some_and(|manager| {
+            manager
+                .script_namespaces()
+                .any(|namespace| namespace_matches(namespace, name))
+        })
+    }
+
+    pub(crate) fn script_member(&self, namespace: &str, member: &str) -> Option<String> {
+        let candidates = self.entries.iter().filter(|entry| {
+            self.is_script_callable(&entry.name) && self.tool_in_namespace(&entry.name, namespace)
+        });
+        let mut exact = candidates
+            .clone()
+            .filter(|entry| mcp_member_name(entry) == Some(member) || entry.name == member);
+        if let Some(entry) = exact.next() {
+            return exact.next().is_none().then(|| entry.name.clone());
+        }
+        let mut aliases = candidates.filter(|entry| {
+            phi_codemode::to_codemode_identifier(&entry.name) == member
+                || mcp_member_name(entry)
+                    .is_some_and(|name| phi_codemode::to_codemode_identifier(name) == member)
+        });
+        match (aliases.next(), aliases.next()) {
+            (Some(entry), None) => Some(entry.name.clone()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn has_script_namespaces(&self) -> bool {
+        self.discovery_manager()
+            .is_some_and(|manager| manager.script_namespaces().next().is_some())
+    }
+
+    pub(crate) fn script_tool_scope(&self, name: &str) -> Option<&str> {
+        self.discovery_manager()?.script_tool_scope(name)
+    }
+
+    pub(crate) fn script_tool_name(&self, name: &str) -> Option<String> {
+        self.entries
+            .iter()
+            .find(|entry| {
+                self.is_script_callable(&entry.name)
+                    && (entry.name == name
+                        || phi_codemode::to_codemode_identifier(&entry.name) == name)
+            })
+            .map(|entry| entry.name.clone())
     }
 
     pub(crate) async fn direct_registry(&self) -> anyhow::Result<Self> {
@@ -933,8 +1047,17 @@ impl ToolRegistry {
     ) -> anyhow::Result<Self> {
         let mut catalog = ToolCatalogBuilder::new(false);
         catalog.permission(Some(self.permission.clone()));
+        let mcp_owner = crate::extension::ExtensionId::mcp();
+        let known_mcp_tools = self
+            .entries
+            .iter()
+            .filter_map(|entry| mcp_capability(&entry.governance))
+            .collect::<BTreeSet<_>>();
         for registration in registrations {
-            if self.entry(registration.tool.name()).is_none() {
+            if self.entry(registration.tool.name()).is_none()
+                && (registration.owner != mcp_owner
+                    || !known_mcp_tools.contains(registration.capability.as_str()))
+            {
                 catalog.register(registration.into());
             }
         }
@@ -974,7 +1097,15 @@ impl ToolRegistry {
                 .discovery_registry(McpDiscovery::Namespace(namespace))
                 .await?;
         }
-        projected.loaded_tools = tools.into_keys().collect();
+        projected.loaded_tools = tools
+            .into_iter()
+            .filter(|(name, scope)| {
+                scope
+                    .as_ref()
+                    .is_none_or(|scope| projected.tool_load_scope(name).as_ref() == Some(scope))
+            })
+            .map(|(name, _)| name)
+            .collect();
         Ok(projected)
     }
 
@@ -1032,13 +1163,13 @@ impl ToolRegistry {
             .collect()
     }
 
-    pub(crate) fn deferred_declarations(&self) -> Vec<phi_codemode::ToolDefinition> {
+    pub(crate) fn searchable_declarations(&self) -> Vec<phi_codemode::ToolDefinition> {
         self.entries
             .iter()
             .filter(|entry| {
                 self.is_available(&entry.name)
-                    && entry.metadata.runtime.exposure == ToolExposure::Deferred
-                    && !self.is_declared(&entry.name)
+                    && entry.is_searchable()
+                    && !self.loaded_tools.contains(&entry.name)
             })
             .map(discovery_definition)
             .collect()
@@ -1075,11 +1206,16 @@ impl ToolRegistry {
             })
     }
 
+    pub(crate) fn has_declarable_schema(&self, name: &str) -> bool {
+        self.entry(name)
+            .is_some_and(ResolvedTool::has_declarable_schema)
+    }
+
     pub(crate) fn is_declared(&self, name: &str) -> bool {
         self.is_available(name)
             && self.entry(name).is_some_and(|entry| {
                 entry.metadata.runtime.exposure == ToolExposure::Direct
-                    || self.loaded_tools.contains(&entry.name)
+                    || (self.loaded_tools.contains(&entry.name) && entry.is_searchable())
             })
     }
 
@@ -1118,31 +1254,68 @@ impl ToolRegistry {
             .join("\n")
     }
 
+    pub(crate) async fn codemode_prompt(&self) -> Option<String> {
+        if !self.is_declared("Codemode") {
+            return None;
+        }
+        let cached = if self.discovery_manager().is_some() {
+            match self.discovery_registry(McpDiscovery::Cached).await {
+                Ok(registry) => Some(registry),
+                Err(error) => {
+                    tracing::warn!(%error, "Could not project cached Codemode tools");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let registry = cached.as_ref().unwrap_or(self);
+        let mut groups = BTreeMap::<Option<&str>, Vec<&ResolvedTool>>::new();
+        for entry in &registry.entries {
+            if !registry.is_script_callable(&entry.name) {
+                continue;
+            }
+            let namespace = entry.namespace.as_deref();
+            match entry.metadata.runtime.exposure {
+                ToolExposure::Codemode => groups.entry(namespace).or_default().push(entry),
+                ToolExposure::Deferred if namespace.is_some() => {
+                    groups.entry(namespace).or_default();
+                }
+                _ => {}
+            }
+        }
+        let mut connecting = BTreeSet::new();
+        if let Some(manager) = self.discovery_manager() {
+            connecting = manager.connecting_script_namespaces().await;
+            for name in manager.script_namespaces() {
+                groups.entry(Some(name)).or_default();
+            }
+        }
+        render_codemode_prompt(groups, &connecting, self.codemode.inline_budget)
+    }
+
     pub(crate) fn provider_declarations(&self) -> Vec<ToolDefinition> {
+        let codemode = self.is_declared("Codemode");
         self.entries
             .iter()
             .filter(|entry| self.is_declared(&entry.name))
             .map(|entry| {
                 let mut definition = entry.definition.clone();
-                if entry.name == "Codemode"
-                    && matches!(
-                        entry.governance,
-                        ResolvedToolGovernance::Phi {
-                            owner: ToolOwner::Phi
-                        }
-                    )
+                if codemode
+                    && self.is_script_callable(&entry.name)
+                    && let Some(schema) = &entry.script_output_schema
+                    && schema.get("type").and_then(serde_json::Value::as_str) != Some("string")
                 {
-                    definition.description = crate::extension::codemode::description(
-                        &self
-                            .script_declarations()
-                            .into_iter()
-                            .filter(|tool| {
-                                self.entry(&tool.name).is_some_and(|entry| {
-                                    entry.metadata.runtime.exposure == ToolExposure::Direct
-                                })
-                            })
-                            .collect::<Vec<_>>(),
-                        self.codemode.inline_budget,
+                    let name = phi_codemode::to_codemode_identifier(&entry.name);
+                    let shape = phi_codemode::schema_to_type(schema, 240);
+                    let output = if shape == "unknown" || shape.contains('\n') {
+                        format!("a value; `await api({name:?})` shows its type")
+                    } else {
+                        format!("`{shape}`")
+                    };
+                    definition.description = format!(
+                        "{}\n\nCodemode: `tools.{name}(args)` resolves to {output}.",
+                        definition.description.trim()
                     );
                 }
                 definition
@@ -1156,12 +1329,8 @@ impl ToolRegistry {
 
     pub(crate) fn tool_load_scope(&self, name: &str) -> Option<String> {
         let entry = self.entry(name)?;
-        match &entry.governance {
-            ResolvedToolGovernance::Delegated { owner, .. } if owner.0.as_ref() == "mcp" => {
-                entry.namespace.clone()
-            }
-            _ => None,
-        }
+        mcp_capability(&entry.governance)?;
+        entry.namespace.clone()
     }
 
     pub(crate) fn tool_in_namespace(&self, tool: &str, namespace: &str) -> bool {
@@ -1265,6 +1434,102 @@ impl ToolRegistry {
             .map(|entry| entry.metadata.runtime.execution_mode)
             .unwrap_or_default()
     }
+}
+
+fn mcp_capability(governance: &ResolvedToolGovernance) -> Option<&str> {
+    match governance {
+        ResolvedToolGovernance::Delegated {
+            owner, capability, ..
+        } if owner.0.as_ref() == "mcp" => Some(capability),
+        _ => None,
+    }
+}
+
+fn mcp_member_name(entry: &ResolvedTool) -> Option<&str> {
+    mcp_capability(&entry.governance)
+        .and_then(crate::extension::mcp::McpClientManager::tool_member_name)
+}
+
+fn render_codemode_prompt(
+    groups: BTreeMap<Option<&str>, Vec<&ResolvedTool>>,
+    connecting: &BTreeSet<String>,
+    mut budget: usize,
+) -> Option<String> {
+    const CHARS_PER_TOKEN: usize = 4;
+    const NAMESPACE_HEADER: &str = "Namespaces of tools scripts can call; a namespace is not a tool, api(\"<namespace>\") shows its tools:";
+    let mut shown = BTreeMap::new();
+    if budget > 0 {
+        let mut queues = Vec::new();
+        for entries in groups.values() {
+            let mut queue = Vec::new();
+            for entry in entries {
+                let mut tool = discovery_definition(entry);
+                let id = phi_codemode::to_codemode_identifier(&tool.name);
+                let title = if id == tool.name {
+                    format!("### `{id}`")
+                } else {
+                    format!("### `{id}` (`{}`)", tool.name)
+                };
+                tool.output_schema
+                    .get_or_insert_with(|| serde_json::json!({"type":"string"}));
+                let signature = phi_codemode::render_tool_signature(&tool);
+                let sample = format!(
+                    "{title}\n{}\n\ncodemode tool declaration:\n```ts\ndeclare const tools: {{ {signature} }};\n```",
+                    tool.description.trim()
+                );
+                let cost = sample.encode_utf16().count().div_ceil(CHARS_PER_TOKEN);
+                queue.push((cost, entry.name.as_str(), sample));
+            }
+            queue.sort_by_key(|&(cost, _, _)| cost);
+            queues.push(queue.into_iter());
+        }
+        // Pi chooses the cheapest declaration per group, one group at a time.
+        while !queues.is_empty() {
+            queues.retain_mut(|queue| {
+                let Some((cost, name, sample)) = queue.next() else {
+                    return false;
+                };
+                if cost > budget {
+                    return false;
+                }
+                budget -= cost;
+                shown.insert(name, sample);
+                queue.len() != 0
+            });
+        }
+    }
+    let mut lines = Vec::new();
+    let mut has_namespace = false;
+    for (namespace, entries) in groups {
+        if let Some(name) = namespace {
+            if !has_namespace {
+                lines.push(NAMESPACE_HEADER.into());
+                has_namespace = true;
+            }
+            let note = if entries.is_empty() && connecting.contains(name) {
+                " (connecting: its tools are not listed yet; a call to one by name waits for it)"
+            } else {
+                ""
+            };
+            lines.push(format!("- {name}{note}"));
+        }
+        for entry in &entries {
+            if let Some(sample) = shown.get(entry.name.as_str()) {
+                lines.push(format!("\n{sample}\n"));
+            }
+        }
+        if namespace.is_none() {
+            let names = entries
+                .iter()
+                .filter(|entry| !shown.contains_key(entry.name.as_str()))
+                .map(|entry| phi_codemode::to_codemode_identifier(&entry.name))
+                .collect::<Vec<_>>();
+            if !names.is_empty() {
+                lines.push(format!("Tools scripts can call: {}", names.join(", ")));
+            }
+        }
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
 fn short_tool_description(description: &str) -> Option<String> {
@@ -1849,7 +2114,7 @@ mod runtime_tests {
                 .unwrap()
                 .with_policy(Some(vec!["Grep".into()]), Vec::new());
             assert!(registry.entry("Grep").is_some());
-            assert!(registry.deferred_declarations().is_empty());
+            assert!(registry.searchable_declarations().is_empty());
             assert!(registry.script_declarations().is_empty());
             let restored = registry
                 .loaded_registry([("Grep".into(), None)].into())
@@ -1931,7 +2196,7 @@ mod runtime_tests {
         }
         let names = |registry: &ToolRegistry| {
             let mut names = registry
-                .search_tools(&registry.deferred_declarations(), "documents", None, 20)
+                .search_tools(&registry.searchable_declarations(), "documents", None, 20)
                 .into_iter()
                 .map(|tool| tool.name)
                 .collect::<Vec<_>>();

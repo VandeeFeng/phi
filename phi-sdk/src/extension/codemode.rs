@@ -7,7 +7,7 @@ use crate::transcript::{ImageSource, Transcript, TranscriptEntryKind};
 use futures::future::BoxFuture;
 use phi_codemode::{
     ArgumentMode, CodemodeError, CodemodeSandbox, CodemodeTool, ErrorKind, ExecuteOptions,
-    ExecutionOutcome, ExecutionResult, ExecutionTimeout, OutputItem, SandboxOptions,
+    ExecutionOutcome, ExecutionResult, ExecutionTimeout, LateToolCall, OutputItem, SandboxOptions,
     ToolDefinition, parse_codemode_source, render_tool_signature, to_codemode_identifier,
 };
 use rig::tool::{DynamicTool, ToolExecutionError, ToolOutput};
@@ -23,14 +23,18 @@ const MAX_TOTAL_ARGUMENT_BYTES: usize = 32 * 1024;
 const MAX_SUMMARY_BYTES: usize = 64 * 1024;
 const DEFAULT_OUTPUT_TOKENS: usize = 10_000;
 const CHARS_PER_TOKEN: usize = 4;
-const DESCRIPTION: &str = "Run JavaScript as an async function body in an isolated QuickJS sandbox. Use top-level await and return. No filesystem, network, timers or Node APIs. Call tools.Name(args); calls retain normal permissions and tool restrictions. Tools return text or structured JSON; failures reject. Use Promise.allSettled for independent calls. Reads, including the same file, and edits/writes to different files can overlap; edits/writes to the same file use a mutation queue. Explicitly await an edit/write before reading its result. Codemode scripts run serially to preserve store updates. Only text(), image(), console output and return reach the model. Failed scripts retain partial output; tool effects are not rolled back. Unfinished calls are cancelled. Codemode cannot call itself, mutate Tape anchors or threads, or call tools requiring durable finalization. Optional first line: // @options: {\"max_output_tokens\":10000,\"timeout_ms\":60000}. No default deadline. store(key,value)/load(key) keep small JSON values on the current history branch; only successful scripts commit writes. Discover tools with ALL_TOOLS, searchTools(query,{limit?,namespace?}), describeTool(name), describeNamespace(name).";
+// Pi 1.10.0 CODEMODE_DESCRIPTION; Phi wraps the source in a JSON code field.
+const DESCRIPTION: &str = r#"Run JavaScript in a sandbox: `code` is the raw body of an async function (no code fence). Tools are `await tools.<name>(args)`: the tools you are offered, and the tools and namespaces in the `codemode` section. Calls resolve to JSON values, or text for tools without an output type, and reject on failure, unless a tool with an output type resolves with a value reporting it (check its fields). Only what you `return` or `text()` comes back, so filter, join and count inside the script.
+Before first use, `return await api(...)` shows APIs: a namespace (signatures, or its tool names when it is large), tools by name (with their whole documentation), or `{ query: "what you want to do", namespace? }` to search. Ask for everything you need in one call; "…" marks text cut short.
+Also: `console.log()`, `image(dataUrlOrImageBlock)`, `exit()`, `store(key, value)`/`load(key)` across calls, an optional first line `// @options: {"max_output_tokens": 10000, "timeout_ms": 60000}`.
+When a script does not work as described: https://codeberg.org/Vandee/phi/src/branch/main/phi-codemode/README.md."#;
 
 pub(crate) fn registration() -> ToolRegistration {
     let tool = DynamicTool::new_with_context(
         rig::message::ToolName::new("Codemode").expect("nonempty builtin tool name"),
-        description(&[], 0),
+        DESCRIPTION,
         json!({
-            "type":"object", "properties":{"code":{"type":"string","description":"JavaScript async function body"}}, "required":["code"], "additionalProperties":false
+            "type":"object", "properties":{"code":{"type":"string","description":"Raw JavaScript source."}}, "required":["code"], "additionalProperties":false
         }),
         |context: &mut rig::tool::ToolContext, input| {
             Box::pin(async move {
@@ -58,24 +62,9 @@ pub(crate) fn registration() -> ToolRegistration {
         },
     );
     ToolRegistration::phi_dynamic(tool, "builtin", ToolOwner::Phi,
-        ToolMetadata::sequential(ToolPromptMetadata::new("Run JavaScript to compose governed tool calls")
-            .with_guidelines(["Use Codemode to batch independent calls, chain tools and filter large results before returning output."]))
+        ToolMetadata::sequential(ToolPromptMetadata::new("Run JavaScript that calls other tools")
+            .with_guidelines(["Use Codemode to batch independent tool calls (Promise.allSettled), chain them, or filter large output, instead of many separate calls."]))
             .with_authorization(ToolAuthorization::Invocation))
-}
-
-pub(crate) fn description(tools: &[ToolDefinition], inline_budget: usize) -> String {
-    let mut text = DESCRIPTION.to_string();
-    let mut remaining = inline_budget.saturating_mul(CHARS_PER_TOKEN);
-    for tool in tools {
-        let section = tool_description(tool);
-        let length = section.chars().count();
-        if length <= remaining {
-            remaining -= length;
-            text.push_str("\n\n");
-            text.push_str(&section);
-        }
-    }
-    text
 }
 
 fn tool_description(tool: &ToolDefinition) -> String {
@@ -194,6 +183,28 @@ impl CodemodeHost {
         }
     }
 
+    async fn call_tool(
+        &self,
+        registry: ToolRegistry,
+        name: &str,
+        arguments: Option<Value>,
+    ) -> phi_codemode::ToolResult {
+        let arguments = arguments.unwrap_or_else(|| json!({}));
+        let call = self
+            .recorder
+            .lock()
+            .unwrap()
+            .start(&self.parent, name, &arguments);
+        let recorder = self.recorder.clone();
+        (self.invoke)(
+            registry,
+            call,
+            arguments,
+            Arc::new(move |call| recorder.lock().unwrap().finish(call)),
+        )
+        .await
+    }
+
     async fn execute(&self, source: &str) -> Result<(String, ToolResultDetails, bool), String> {
         let started = Instant::now();
         let source = parse_codemode_source(source).map_err(|error| error.to_string())?;
@@ -208,11 +219,7 @@ impl CodemodeHost {
             .transpose()?;
         let prepare = async {
             let mut host = self.clone();
-            host.tools = self
-                .tools
-                .discovery_registry(crate::tools::McpDiscovery::All)
-                .await
-                .map_err(|error| error.to_string())?;
+            host.tools = discover_registry(&self.tools, None).await?;
             let declarations = host.tools.script_declarations();
             let tools = declarations
                 .iter()
@@ -223,22 +230,7 @@ impl CodemodeHost {
                     CodemodeTool::new(definition, move |arguments, _context| {
                         let host = host.clone();
                         let name = name.clone();
-                        async move {
-                            let arguments = arguments.unwrap_or_else(|| json!({}));
-                            let call = host.recorder.lock().unwrap().start(
-                                &host.parent,
-                                &name,
-                                &arguments,
-                            );
-                            let recorder = host.recorder.clone();
-                            (host.invoke)(
-                                host.tools.clone(),
-                                call,
-                                arguments,
-                                Arc::new(move |call| recorder.lock().unwrap().finish(call)),
-                            )
-                            .await
-                        }
+                        async move { host.call_tool(host.tools.clone(), &name, arguments).await }
                     })
                 })
                 .collect();
@@ -246,7 +238,18 @@ impl CodemodeHost {
             let sandbox = CodemodeSandbox::new(SandboxOptions {
                 cache_dir: self.tools.codemode_cache_dir(),
                 tools,
-                globals: discovery_globals(declarations, host.tools.clone()),
+                globals: discovery_globals(host.tools.clone()),
+                late_tool_call: host.tools.has_script_namespaces().then(|| {
+                    LateToolCall::new(move |name, arguments, _| {
+                        let host = host.clone();
+                        async move {
+                            let (registry, name) = find_script_tool(&host.tools, &name)
+                                .await?
+                                .ok_or_else(|| format!("unknown tool: {name}"))?;
+                            host.call_tool(registry, &name, arguments).await
+                        }
+                    })
+                }),
                 timeout: None,
                 ..Default::default()
             })
@@ -383,38 +386,239 @@ pub(crate) fn read_store(transcript: &Transcript) -> BTreeMap<String, Value> {
     store
 }
 
-fn discovery_globals(
-    tools: Vec<ToolDefinition>,
-    registry: crate::tools::ToolRegistry,
-) -> Vec<CodemodeTool> {
-    let tools = Arc::new(tools);
-    ["searchTools", "describeTool", "describeNamespace"].into_iter().map(|name| {
-        let tools = tools.clone();
+async fn discover_registry(
+    registry: &ToolRegistry,
+    scope: Option<&str>,
+) -> Result<ToolRegistry, String> {
+    use crate::tools::McpDiscovery;
+    registry
+        .discovery_registry(scope.map_or(McpDiscovery::Cached, McpDiscovery::Namespace))
+        .await
+        .map_err(|error| error.to_string())
+}
+
+async fn find_script_tool(
+    registry: &ToolRegistry,
+    name: &str,
+) -> Result<Option<(ToolRegistry, String)>, String> {
+    if let Some(name) = registry.script_tool_name(name) {
+        return Ok(Some((registry.clone(), name)));
+    }
+    let cached = discover_registry(registry, None).await?;
+    if let Some(name) = cached.script_tool_name(name) {
+        return Ok(Some((cached, name)));
+    }
+    discover_script_tool(registry, name).await
+}
+
+async fn discover_script_tool(
+    registry: &ToolRegistry,
+    name: &str,
+) -> Result<Option<(ToolRegistry, String)>, String> {
+    let Some(scope) = registry.script_tool_scope(name) else {
+        return Ok(None);
+    };
+    let scoped = discover_registry(registry, Some(scope)).await?;
+    Ok(scoped.script_tool_name(name).map(|name| (scoped, name)))
+}
+
+fn script_definition(registry: &ToolRegistry, name: &str) -> Option<ToolDefinition> {
+    registry
+        .script_declarations()
+        .into_iter()
+        .find(|tool| tool.name == name)
+}
+
+async fn namespace_tools(
+    registry: &ToolRegistry,
+    namespace: &str,
+) -> Result<Vec<ToolDefinition>, String> {
+    let registry = discover_registry(registry, Some(namespace)).await?;
+    Ok(registry
+        .script_declarations()
+        .into_iter()
+        .filter(|tool| registry.tool_in_namespace(&tool.name, namespace))
+        .collect())
+}
+
+async fn search_script_tools(
+    registry: &ToolRegistry,
+    query: &str,
+    scope: Option<&str>,
+    limit: usize,
+) -> Result<Vec<ToolDefinition>, String> {
+    let registry = discover_registry(registry, scope).await?;
+    Ok(registry.search_tools(&registry.script_declarations(), query, scope, limit))
+}
+
+fn namespace_option(options: &Value) -> Result<Option<&str>, String> {
+    options
+        .get("namespace")
+        .map(|value| {
+            value
+                .as_str()
+                .ok_or_else(|| "namespace must be a string".into())
+        })
+        .transpose()
+}
+
+const API_NAMESPACE_CHARS: usize = 6_000;
+const API_ANSWER_CHARS: usize = 16_000;
+
+async fn lookup_api(registry: &ToolRegistry, args: &[Value]) -> Result<String, String> {
+    let args = args.iter().flat_map(|arg| {
+        arg.as_array()
+            .map_or_else(|| std::slice::from_ref(arg), Vec::as_slice)
+    });
+    let mut answer = String::new();
+    for arg in args {
+        let block = if let Some(name) = arg.as_str() {
+            let cached = discover_registry(registry, None).await?;
+            let qualified = name.strip_prefix("mcp__").unwrap_or(name);
+            if cached.has_namespace(name) {
+                api_namespace(&cached, name).await?
+            } else if let Some(resolved) = cached.script_tool_name(name) {
+                api_tool(&cached, &resolved)
+            } else if let Some((namespace, member)) = qualified
+                .split_once('.')
+                .or_else(|| qualified.split_once("__"))
+                .filter(|(namespace, _)| cached.has_namespace(namespace))
+            {
+                let scoped = discover_registry(&cached, Some(namespace)).await?;
+                scoped
+                    .script_member(namespace, member)
+                    .and_then(|resolved| script_definition(&scoped, &resolved))
+                    .map_or_else(
+                        || format!("// No tool named {name:?}."),
+                        |tool| api_signature(&tool, true),
+                    )
+            } else if let Some((scoped, name)) = discover_script_tool(&cached, name).await? {
+                api_tool(&scoped, &name)
+            } else {
+                format!("// No tool or namespace named {name:?}.")
+            }
+        } else if arg.is_object() {
+            let scope = namespace_option(arg)?;
+            if let Some(query) = arg.get("query") {
+                let query = query
+                    .as_str()
+                    .filter(|query| !query.trim().is_empty())
+                    .ok_or("query must be a non-empty string")?;
+                let limit = search_limit(arg)?;
+                let tools = search_script_tools(registry, query, scope, limit).await?;
+                if tools.is_empty() {
+                    "// No matching tools in available metadata.".into()
+                } else {
+                    tools
+                        .iter()
+                        .map(|tool| api_signature(tool, false))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                }
+            } else if let Some(scope) = scope {
+                api_namespace(registry, scope).await?
+            } else {
+                return Err(
+                    "api() expects names, { namespace }, or { query, namespace?, limit? }".into(),
+                );
+            }
+        } else {
+            return Err("api() expects tool or namespace names, or search options".into());
+        };
+        if !answer.is_empty() {
+            answer.push_str("\n\n");
+        }
+        let remaining = API_ANSWER_CHARS.saturating_sub(answer.chars().count());
+        if block.chars().count() > remaining {
+            answer.extend(block.chars().take(remaining));
+            answer.push_str("\n// …");
+            break;
+        }
+        answer.push_str(&block);
+    }
+    if answer.is_empty() {
+        answer.push_str("// Pass a tool or namespace name, or { query, namespace? }.");
+    }
+    Ok(answer)
+}
+
+async fn api_namespace(registry: &ToolRegistry, namespace: &str) -> Result<String, String> {
+    let tools = namespace_tools(registry, namespace).await?;
+    if tools.is_empty() {
+        return Ok(format!("// No available tools under {namespace:?}."));
+    }
+    let mut answer = format!("// {namespace:?}\n");
+    for tool in &tools {
+        let signature = api_signature(tool, false);
+        if answer.chars().count() + signature.chars().count() > API_NAMESPACE_CHARS {
+            return Ok(format!(
+                "// Tools under {namespace:?} (pass names to api):\n// {}",
+                tools
+                    .iter()
+                    .map(|tool| to_codemode_identifier(&tool.name))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        answer.push_str(&signature);
+        answer.push('\n');
+    }
+    Ok(answer)
+}
+
+fn api_tool(registry: &ToolRegistry, name: &str) -> String {
+    script_definition(registry, name).map_or_else(String::new, |tool| api_signature(&tool, true))
+}
+
+fn api_signature(tool: &ToolDefinition, full: bool) -> String {
+    let line_limit = if full { usize::MAX } else { 1 };
+    let comments = tool
+        .description
+        .lines()
+        .take(line_limit)
+        .map(|line| format!("// {line}\n"))
+        .collect::<String>();
+    format!("{comments}tools.{}", render_tool_signature(tool))
+}
+
+fn search_limit(options: &Value) -> Result<usize, String> {
+    match options.get("limit") {
+        Some(value) => value
+            .as_u64()
+            .and_then(|limit| usize::try_from(limit).ok())
+            .filter(|limit| *limit > 0)
+            .ok_or_else(|| "limit must be a positive integer".into()),
+        None => Ok(DEFAULT_TOOL_SEARCH_LIMIT),
+    }
+}
+
+fn discovery_globals(registry: ToolRegistry) -> Vec<CodemodeTool> {
+    ["api", "searchTools", "describeTool", "describeNamespace"].into_iter().map(|name| {
         let registry = registry.clone();
         CodemodeTool::new(ToolDefinition { name: name.into(), ..Default::default() }, move |args, _| {
-            let tools = tools.clone();
             let registry = registry.clone();
             async move {
                 let args = args.as_ref().and_then(Value::as_array).ok_or("expected arguments")?;
+                if name == "api" {
+                    return lookup_api(&registry, args).await.map(|result| Some(Value::String(result)));
+                }
                 let query = args.first().and_then(Value::as_str).ok_or("expected a string")?;
                 match name {
-                    "describeTool" => Ok(tools.iter().find(|tool| tool.name == query || to_codemode_identifier(&tool.name) == query)
-                        .map(|tool| Value::String(tool_description(tool)))),
+                    "describeTool" => Ok(find_script_tool(&registry, query).await?
+                        .and_then(|(registry, name)| script_definition(&registry, &name))
+                        .map(|tool| Value::String(tool_description(&tool)))),
                     "describeNamespace" => {
-                        let names = tools.iter().filter(|tool| registry.tool_in_namespace(&tool.name, query))
+                        let names = namespace_tools(&registry, query).await?.iter()
                             .map(|tool| to_codemode_identifier(&tool.name)).collect::<Vec<_>>();
                         Ok((!names.is_empty()).then(|| json!({"name":query,"tools":names})))
                     }
                     _ => {
                         let options = args.get(1).filter(|value| !value.is_null());
                         if options.is_some_and(|value| !value.is_object()) { return Err("search options must be an object".into()); }
-                        let limit = match options.and_then(|value| value.get("limit")) {
-                            Some(value) => value.as_u64().filter(|value| *value > 0).ok_or("limit must be a positive integer")? as usize,
-                            None => DEFAULT_TOOL_SEARCH_LIMIT,
-                        };
-                        let filter = options.and_then(|value| value.get("namespace"));
-                        if filter.is_some_and(|value| !value.is_string()) { return Err("namespace must be a string".into()); }
-                        let entries = registry.search_tools(&tools, query, filter.and_then(Value::as_str), limit).iter()
+                        let options = options.unwrap_or(&Value::Null);
+                        let limit = search_limit(options)?;
+                        let scope = namespace_option(options)?;
+                        let entries = search_script_tools(&registry, query, scope, limit).await?.iter()
                             .map(|tool| json!({"name":to_codemode_identifier(&tool.name),"description":tool_description(tool)})).collect::<Vec<_>>();
                         Ok(Some(json!(entries)))
                     }
@@ -592,7 +796,7 @@ mod tests {
         let directory = root.join("custom");
         for cache in [json!(false), json!(directory)] {
             let config = serde_json::from_value(json!({"cache": cache})).unwrap();
-            let registry = discovery_registry().with_codemode_config(config);
+            let registry = discovery_registry([]).with_codemode_config(config);
             let expected = if cache == false {
                 None
             } else {
@@ -624,7 +828,7 @@ mod tests {
             (60, "return await tools.renamed_probe({});"),
         ] {
             let host = CodemodeHost::new(
-                discovery_registry(),
+                discovery_registry([]),
                 "parent".into(),
                 Arc::new(|_, _, _, _| {
                     Box::pin(async {
@@ -651,7 +855,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn codemode_deadline_covers_cold_mcp_discovery() {
+    async fn codemode_does_not_wait_for_unrelated_mcp() {
         use crate::extension::mcp::{
             McpClientManager,
             config::{McpServerConfig, McpSettings},
@@ -663,21 +867,23 @@ mod tests {
         let manager = McpClientManager::load_with_settings(
             &HashMap::from([("deadline-probe".into(), config)]),
             McpSettings::default(),
-        );
+        )
+        .unwrap();
         let host = CodemodeHost::new(
-            discovery_registry().with_mcp_manager(Some(manager.clone())),
+            discovery_registry([]).with_mcp_manager(Some(manager.clone())),
             "parent".into(),
             Arc::new(|_, _, _, _| Box::pin(async { panic!("no tools expected") })),
-            Arc::new(|| Box::pin(async { panic!("discovery exhausted the deadline") })),
-            Arc::new(|_| Box::pin(async { panic!("timed out scripts must not commit") })),
+            Arc::new(|| Box::pin(async { Ok(Default::default()) })),
+            Arc::new(|_| Box::pin(async { Ok(()) })),
         );
-        let result = host
-            .execute("// @options: {\"timeout_ms\":100}\nreturn 1;")
-            .await;
+        let (text, _, success) = host.execute("return 1;").await.unwrap();
+        assert!(success, "{text}");
+        assert!(text.ends_with("1"), "{text}");
+        assert!(matches!(
+            manager.status_entries().await[0].state,
+            crate::extension::mcp::McpConnectionState::Idle
+        ));
         manager.shutdown().await;
-        let (text, _, success) = result.unwrap();
-        assert!(!success, "{text}");
-        assert!(text.contains("Timeout"), "{text}");
     }
 
     #[tokio::test]
@@ -745,7 +951,7 @@ mod tests {
         }
     }
 
-    fn discovery_registry() -> ToolRegistry {
+    fn discovery_registry(extra_tools: impl IntoIterator<Item = ToolRegistration>) -> ToolRegistry {
         let mut catalog = ToolCatalogBuilder::new(false);
         catalog.register(registration());
         for (name, namespace) in [("other_probe", "other"), ("hidden_probe", "fixture")] {
@@ -780,6 +986,9 @@ mod tests {
             )
             .with_namespace("fixture"),
         );
+        for tool in extra_tools {
+            catalog.register(tool);
+        }
         catalog
             .build()
             .unwrap()
@@ -790,51 +999,96 @@ mod tests {
             })
     }
 
-    #[test]
-    fn codemode_inline_budget_limits_descriptions_not_callable_tools() {
-        let registry = discovery_registry();
-        let tools = registry.script_declarations();
-        assert_eq!(tools.len(), 2);
-        let base = description(&[], 0);
-        assert_eq!(description(&tools, 0), base);
-        for budget in [1, 16, 64, 256] {
-            let rendered = description(&tools, budget);
-            assert!(
-                rendered.chars().count() - base.chars().count()
-                    <= budget * CHARS_PER_TOKEN + tools.len() * 2
+    #[tokio::test]
+    async fn codemode_prompt_lists_namespaces_and_budgets_only_script_tools() {
+        use crate::tools::{PortableDynamicTool, ToolDeclaration, ToolExposure};
+        let registry = discovery_registry([
+            ToolDeclaration::dynamic(PortableDynamicTool::new(
+                "script_probe",
+                "Read a fixture",
+                json!({"type":"object"}),
+                |_| Box::pin(async { Ok(ToolOutput::text("result")) }),
+            ))
+            .exposure(ToolExposure::Codemode)
+            .registration(),
+            ToolDeclaration::dynamic(PortableDynamicTool::new(
+                "deferred_probe",
+                "Read a fixture",
+                json!({"type":"object"}),
+                |_| Box::pin(async { Ok(ToolOutput::text("result")) }),
+            ))
+            .exposure(ToolExposure::Deferred)
+            .registration(),
+        ]);
+        let namespaces = "Namespaces of tools scripts can call; a namespace is not a tool, api(\"<namespace>\") shows its tools:\n- fixture";
+        let fallback = format!("Tools scripts can call: script_probe\n{namespaces}");
+        assert_eq!(
+            registry.codemode_prompt().await.as_deref(),
+            Some(fallback.as_str())
+        );
+        let sample = "### `script_probe`\nRead a fixture\n\ncodemode tool declaration:\n```ts\ndeclare const tools: { script_probe(args: { [key: string]: unknown; }): Promise<string>; };\n```";
+        let cost = sample.encode_utf16().count().div_ceil(4);
+        for (budget, expected) in [
+            (cost - 1, fallback),
+            (cost, format!("\n{sample}\n\n{namespaces}")),
+            (3000, format!("\n{sample}\n\n{namespaces}")),
+        ] {
+            let registry = registry
+                .clone()
+                .with_codemode_config(crate::config::CodemodeConfig {
+                    inline_budget: budget,
+                    ..Default::default()
+                });
+            assert_eq!(
+                registry.codemode_prompt().await.as_deref(),
+                Some(expected.as_str())
             );
-            assert!(!rendered.contains("hidden_probe"));
+            let names = registry.script_declarations();
+            assert_eq!(names.len(), 4);
+            for name in [
+                "script_probe",
+                "deferred_probe",
+                "renamed_probe",
+                "other_probe",
+            ] {
+                assert!(names.iter().any(|tool| tool.name == name), "{name}");
+            }
         }
-        let declarations = registry
-            .with_codemode_config(crate::config::CodemodeConfig {
-                inline_budget: 0,
-                ..Default::default()
-            })
-            .provider_declarations();
-        let codemode = declarations
-            .iter()
-            .find(|tool| tool.name == "Codemode")
-            .unwrap();
-        assert_eq!(codemode.description, base);
-        assert!(!declarations.iter().any(|tool| tool.name == "renamed_probe"));
-        assert!(!codemode.description.contains("renamed_probe"));
-        let mut unicode = tools[0].clone();
-        unicode.description = "中".repeat(100);
-        assert_eq!(description(&[unicode], 1), base);
+        assert!(
+            registry
+                .with_policy(None, vec!["Codemode".into()])
+                .codemode_prompt()
+                .await
+                .is_none()
+        );
     }
 
     #[tokio::test]
     async fn codemode_namespace_discovery_does_not_infer_server_from_tool_name() {
-        let registry = discovery_registry();
+        let registry = discovery_registry([]);
         let sandbox = CodemodeSandbox::new(SandboxOptions {
-            globals: discovery_globals(registry.script_declarations(), registry.clone()),
+            globals: discovery_globals(registry.clone()),
             ..Default::default()
         })
         .await
         .unwrap();
         let result = sandbox
             .execute(
-                "const namespace = await describeNamespace('fixture'); const matches = await searchTools('documents', {namespace:'fixture',limit:1}); const hidden = await describeTool('hidden_probe'); const known = await describeTool('renamed_probe'); let rejected = 0; for (const options of [{limit:0},{limit:-1},{limit:1.5},{namespace:1},[]]) { try { await searchTools('documents', options); } catch { rejected++; } } return {namespace, matches:matches.map(tool => tool.name), hidden:hidden === undefined, known:known.includes('query'), rejected};",
+                r#"
+                const namespace = await describeNamespace('fixture');
+                const options = {namespace:'fixture', limit:1};
+                const matches = await searchTools('documents', options);
+                const hidden = await describeTool('hidden_probe');
+                const known = await describeTool('renamed_probe');
+                const lookup = await api('renamed_probe', {namespace:'fixture'}, {query:'documents', ...options});
+                const agrees = lookup.split('tools.renamed_probe(args:').length === 4
+                    && !lookup.includes('tools.hidden_probe') && !lookup.includes('tools.other_probe');
+                let rejected = 0;
+                for (const options of [{limit:0},{limit:-1},{limit:1.5},{namespace:1},[]]) {
+                    try { await searchTools('documents', options); } catch { rejected++; }
+                }
+                return {namespace, matches:matches.map(tool => tool.name), hidden:hidden === undefined, known:known.includes('query'), agrees, rejected};
+                "#,
                 ExecuteOptions::default(),
             )
             .await;
@@ -844,7 +1098,7 @@ mod tests {
         assert_eq!(
             value,
             Some(
-                json!({"namespace":{"name":"fixture","tools":["renamed_probe"]},"matches":["renamed_probe"],"hidden":true,"known":true,"rejected":5})
+                json!({"namespace":{"name":"fixture","tools":["renamed_probe"]},"matches":["renamed_probe"],"hidden":true,"known":true,"agrees":true,"rejected":5})
             )
         );
         sandbox.close().await;

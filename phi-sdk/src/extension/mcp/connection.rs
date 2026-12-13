@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Instant;
 
 use tokio::sync::Mutex;
@@ -50,9 +50,9 @@ impl Drop for McpConnectionTasks {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct McpConnectAttempt {
     pub(super) generation: ConnectionGeneration,
+    _active: Arc<()>,
 }
 
 pub(super) enum McpConnectStart {
@@ -69,14 +69,14 @@ pub(super) struct RemovedConnection {
 #[derive(Default)]
 struct McpConnectionPoolState {
     connections: HashMap<String, McpConnection>,
-    attempts: HashMap<String, ConnectionGeneration>,
+    attempts: HashMap<String, (ConnectionGeneration, Weak<()>)>,
     cancelled: HashSet<String>,
     shutdown: bool,
 }
 
 impl McpConnectionPoolState {
     fn take_commit_slot(&mut self, server: &str, attempt: McpConnectAttempt) -> anyhow::Result<()> {
-        let current = self.attempts.get(server).copied();
+        let current = self.attempts.get(server).map(|(generation, _)| *generation);
         if self.shutdown || self.cancelled.contains(server) || current != Some(attempt.generation) {
             self.attempts.remove(server);
             anyhow::bail!("Connection to MCP server '{server}' cancelled before commit");
@@ -122,8 +122,14 @@ impl McpConnectionPool {
             anyhow::bail!("Connection to MCP server '{server}' cancelled");
         }
         let generation = ConnectionGeneration(self.next_generation.fetch_add(1, Ordering::Relaxed));
-        state.attempts.insert(server.to_string(), generation);
-        Ok(McpConnectStart::Attempt(McpConnectAttempt { generation }))
+        let active = Arc::new(());
+        state
+            .attempts
+            .insert(server.to_string(), (generation, Arc::downgrade(&active)));
+        Ok(McpConnectStart::Attempt(McpConnectAttempt {
+            generation,
+            _active: active,
+        }))
     }
 
     pub(super) async fn commit(
@@ -138,9 +144,12 @@ impl McpConnectionPool {
         Ok(())
     }
 
-    pub(super) async fn fail(&self, server: &str, attempt: McpConnectAttempt) -> bool {
+    pub(super) async fn fail(&self, server: &str, attempt: &McpConnectAttempt) -> bool {
         let mut state = self.state.lock().await;
-        let current = state.attempts.get(server) == Some(&attempt.generation);
+        let current = state
+            .attempts
+            .get(server)
+            .is_some_and(|(generation, _)| *generation == attempt.generation);
         if current {
             state.attempts.remove(server);
         }
@@ -202,7 +211,12 @@ impl McpConnectionPool {
     }
 
     pub(super) async fn connecting(&self) -> HashSet<String> {
-        self.state.lock().await.attempts.keys().cloned().collect()
+        let mut state = self.state.lock().await;
+        // A dropped discovery future no longer owns its connection attempt.
+        state
+            .attempts
+            .retain(|_, (_, active)| active.strong_count() > 0);
+        state.attempts.keys().cloned().collect()
     }
 
     pub(super) async fn remove(&self, server: &str, reason: &str) -> Option<RemovedConnection> {
@@ -303,6 +317,15 @@ impl McpConnectionPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn dropped_attempt_is_no_longer_connecting() {
+        let pool = McpConnectionPool::new();
+        let attempt = pool.begin_connect("cold").await.unwrap();
+        assert!(pool.connecting().await.contains("cold"));
+        drop(attempt);
+        assert!(pool.connecting().await.is_empty());
+    }
 
     #[tokio::test]
     async fn cancelled_and_shutdown_attempts_cannot_commit() {

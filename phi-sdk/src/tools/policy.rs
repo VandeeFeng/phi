@@ -623,5 +623,32 @@ pub enum ToolExposure {
     #[default]
     Direct,
     Deferred,
+    /// Callable through Codemode and eligible for inline declarations.
+    /// ToolSearch can load it if its input schema is declarable.
+    Codemode,
     Hidden,
+}
+
+pub(crate) fn is_schema_declarable(schema: &serde_json::Value) -> bool {
+    use serde_json::Value;
+
+    const MAX_PROPERTY_LEN: usize = 64;
+    match schema {
+        Value::Array(items) => items.iter().all(is_schema_declarable),
+        Value::Object(fields) => fields.iter().all(|(key, value)| match key.as_str() {
+            "properties" if value.is_object() => {
+                value.as_object().unwrap().iter().all(|(name, schema)| {
+                    !name.is_empty()
+                        && name.len() <= MAX_PROPERTY_LEN
+                        && name.bytes().all(|byte| {
+                            byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-')
+                        })
+                        && is_schema_declarable(schema)
+                })
+            }
+            "const" | "enum" | "default" | "examples" => true,
+            _ => is_schema_declarable(value),
+        }),
+        _ => true,
+    }
 }

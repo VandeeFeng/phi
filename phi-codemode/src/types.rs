@@ -13,6 +13,32 @@ pub const MAX_OUTPUT_ITEMS: usize = 100_000;
 
 pub type ToolResult = Result<Option<Value>, String>;
 type ToolFuture = Pin<Box<dyn Future<Output = ToolResult> + Send>>;
+type LateToolHandler = dyn Fn(String, Option<Value>, ToolContext) -> ToolFuture + Send + Sync;
+
+#[derive(Clone)]
+pub struct LateToolCall(Arc<LateToolHandler>);
+
+impl LateToolCall {
+    pub fn new<F, Fut>(handler: F) -> Self
+    where
+        F: Fn(String, Option<Value>, ToolContext) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ToolResult> + Send + 'static,
+    {
+        Self(Arc::new(move |name, args, context| {
+            Box::pin(handler(name, args, context))
+        }))
+    }
+
+    pub(crate) async fn call(
+        &self,
+        name: String,
+        args: Option<Value>,
+        context: ToolContext,
+    ) -> ToolResult {
+        (self.0)(name, args, context).await
+    }
+}
+
 type ToolHandler = dyn Fn(Option<Value>, ToolContext) -> ToolFuture + Send + Sync;
 
 /// Schemas describe the model-facing API; the host tool validates actual arguments.
@@ -123,6 +149,8 @@ pub struct SandboxOptions {
     pub cache_dir: Option<PathBuf>,
     pub tools: Vec<CodemodeTool>,
     pub globals: Vec<CodemodeTool>,
+    /// Optional host dispatch for tool names absent from the initial catalog.
+    pub late_tool_call: Option<LateToolCall>,
     pub timeout: Option<Duration>,
     pub limits: SandboxLimits,
 }
@@ -134,6 +162,7 @@ impl Default for SandboxOptions {
             cache_dir: None,
             tools: Vec::new(),
             globals: Vec::new(),
+            late_tool_call: None,
             timeout: Some(Duration::from_secs(300)),
             limits: SandboxLimits::default(),
         }

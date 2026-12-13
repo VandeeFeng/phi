@@ -139,6 +139,7 @@ impl CodemodeSandbox {
         let compiled = self.compiled.clone();
         let tools = self.options.tools.clone();
         let globals = self.options.globals.clone();
+        let late_tool_call = self.options.late_tool_call.clone();
         let limits = self.options.limits.clone();
         let surface = self.options.surface;
         let code = code.to_owned();
@@ -153,9 +154,11 @@ impl CodemodeSandbox {
                     saved: options.store,
                     tools,
                     globals,
+                    late_tool_call: late_tool_call.is_some(),
                     limits,
                     control,
                 },
+                late_tool_call,
             )
             .await
         });
@@ -192,7 +195,11 @@ impl Drop for CodemodeSandbox {
     }
 }
 
-async fn supervise(compiled: Arc<Compiled>, input: RunInput) -> ExecutionResult {
+async fn supervise(
+    compiled: Arc<Compiled>,
+    input: RunInput,
+    late_tool_call: Option<LateToolCall>,
+) -> ExecutionResult {
     let control = input.control.clone();
     let tools = input.tools.clone();
     let globals = input.globals.clone();
@@ -218,7 +225,8 @@ async fn supervise(compiled: Arc<Compiled>, input: RunInput) -> ExecutionResult 
                 if let Some(request) = request {
                     let candidates = match request.target { CallTarget::Tool => &tools, CallTarget::Global => &globals };
                     let tool = candidates.iter().find(|tool| tool.definition().name == request.name).cloned();
-                    tasks.spawn(invoke(tool, request, control.clone()));
+                    let late = match request.target { CallTarget::Tool => late_tool_call.clone(), CallTarget::Global => None };
+                    tasks.spawn(invoke(tool, late, request, control.clone()));
                 } else {
                     receiver.close();
                     // The worker owns the sender and is about to finish.
@@ -260,29 +268,26 @@ async fn supervise(compiled: Arc<Compiled>, input: RunInput) -> ExecutionResult 
 
 async fn invoke(
     tool: Option<CodemodeTool>,
+    late: Option<LateToolCall>,
     request: Invocation,
     control: RunControl,
 ) -> Completion {
     let cancellation = control.cancellation.child_token();
-    let result = match tool {
-        Some(tool) => {
-            let call = AssertUnwindSafe(async {
-                tool.call(
-                    request.args,
-                    ToolContext {
-                        cancellation: cancellation.clone(),
-                    },
-                )
-                .await
-            })
-            .catch_unwind();
-            tokio::select! {
-                biased;
-                _ = control.stopped() => { cancellation.cancel(); Err("tool call cancelled".into()) },
-                result = call => result.unwrap_or_else(|_| Err("tool handler panicked".into())),
-            }
+    let call = AssertUnwindSafe(async {
+        let context = ToolContext {
+            cancellation: cancellation.clone(),
+        };
+        match (tool, late) {
+            (Some(tool), _) => tool.call(request.args, context).await,
+            (None, Some(late)) => late.call(request.name, request.args, context).await,
+            (None, None) => Err(format!("unknown tool: {}", request.name)),
         }
-        None => Err(format!("unknown tool: {}", request.name)),
+    })
+    .catch_unwind();
+    let result = tokio::select! {
+        biased;
+        _ = control.stopped() => { cancellation.cancel(); Err("tool call cancelled".into()) },
+        result = call => result.unwrap_or_else(|_| Err("tool handler panicked".into())),
     };
     Completion {
         id: request.id,
@@ -292,7 +297,9 @@ async fn invoke(
 
 fn validate_options(options: &SandboxOptions) -> Result<(), SandboxBuildError> {
     let invalid = |message: &str| SandboxBuildError::InvalidOptions(message.to_owned());
-    if options.surface == SandboxSurface::HostOnly && !options.tools.is_empty() {
+    if options.surface == SandboxSurface::HostOnly
+        && (!options.tools.is_empty() || options.late_tool_call.is_some())
+    {
         return Err(invalid("host-only sandboxes do not accept tools"));
     }
     let limits = &options.limits;

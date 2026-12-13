@@ -3,13 +3,14 @@ mod declaration;
 mod display;
 mod policy;
 
+pub use catalog::ToolInfo;
 pub(crate) use catalog::{
     DEFAULT_TOOL_SEARCH_LIMIT, McpDiscovery, ScriptToolResult, ToolAuthority, ToolAuthorization,
     ToolCatalogBuilder, ToolExecutionMode, ToolMetadata, ToolOwner, ToolPromptMetadata,
     ToolRegistration, ToolRegistry, ToolResultFinalizeContext, ToolResultFinalizer, ToolSet,
     ToolTurnEnd,
 };
-pub(crate) use policy::canonical_tool_name;
+pub(crate) use policy::{canonical_tool_name, is_schema_declarable};
 
 pub use crate::core::event::ToolDiffChange;
 pub use crate::core::event::ToolDiffChangeKind;

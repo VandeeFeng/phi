@@ -479,29 +479,36 @@ impl RuntimeResources {
         &self,
         cli: &Cli,
         settings: &Settings,
-    ) -> Option<phi_sdk::extension::mcp::McpClientManager> {
-        if !settings.mcp_enabled() {
-            return None;
-        }
-        let servers = settings.mcp_servers.as_ref()?;
-        Some(
+    ) -> anyhow::Result<Option<phi_sdk::extension::mcp::McpClientManager>> {
+        let Some(servers) = settings
+            .mcp_servers
+            .as_ref()
+            .filter(|_| settings.mcp_enabled())
+        else {
+            return Ok(None);
+        };
+        Ok(Some(
             phi_sdk::extension::mcp::McpClientManager::load_with_settings(
                 servers,
                 settings.mcp_settings.clone().unwrap_or_default(),
-            )
+            )?
             .with_execution_environment(
                 self.sandbox.clone(),
                 crate::security::mcp_transport_policy(cli),
             ),
-        )
+        ))
     }
 
-    pub(super) async fn with_started_mcp(self, cli: &Cli, settings: &Settings) -> Self {
-        let manager = self.create_mcp_manager(cli, settings);
+    pub(super) async fn with_started_mcp(
+        self,
+        cli: &Cli,
+        settings: &Settings,
+    ) -> anyhow::Result<Self> {
+        let manager = self.create_mcp_manager(cli, settings)?;
         if let Some(manager) = &manager {
             manager.start().await;
         }
-        self.mcp_manager(manager)
+        Ok(self.mcp_manager(manager))
     }
 
     pub(crate) fn mcp_manager(

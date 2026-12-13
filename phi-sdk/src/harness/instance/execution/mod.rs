@@ -222,6 +222,19 @@ impl AgentInstanceState {
         self.transcript.append_context_edit(target_id, replacement)
     }
 
+    pub(super) async fn get_all_tools(
+        &mut self,
+    ) -> Result<Vec<crate::tools::ToolInfo>, AgentInstanceError> {
+        let Some(model) = &self.generation.model else {
+            return Ok(Vec::new());
+        };
+        model
+            .runtime
+            .get_all_tools()
+            .await
+            .map_err(|source| AgentInstanceError::Operation { source })
+    }
+
     fn require_model(&self) -> Result<&ModelExecution, PhiTurnError> {
         self.generation
             .model

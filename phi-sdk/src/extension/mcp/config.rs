@@ -4,6 +4,35 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+/// Keeps the lexically first server for each Codemode namespace.
+pub fn resolve_namespaces(
+    configs: &HashMap<String, McpServerConfig>,
+) -> HashMap<String, McpServerConfig> {
+    let mut names = configs.keys().collect::<Vec<_>>();
+    names.sort_unstable();
+    let mut namespaces = HashMap::new();
+    let mut resolved = HashMap::new();
+    for name in names {
+        let namespace = phi_codemode::to_codemode_identifier(name);
+        match namespaces.entry(namespace) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(name);
+            }
+            std::collections::hash_map::Entry::Occupied(entry) => {
+                tracing::error!(
+                    namespace = %entry.key(),
+                    kept = %entry.get(),
+                    skipped = %name,
+                    "skipping MCP server with a conflicting namespace"
+                );
+                continue;
+            }
+        }
+        resolved.insert(name.clone(), configs[name].clone());
+    }
+    resolved
+}
+
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum McpLifecycle {
@@ -72,7 +101,7 @@ impl Default for McpSettings {
         Self {
             tool_prefix: McpToolPrefix::Server,
             idle_timeout_minutes: 10,
-            exposure: ToolExposure::Deferred,
+            exposure: ToolExposure::Codemode,
             tool_exposure: HashMap::new(),
             show_status: false,
             notify: false,
@@ -185,8 +214,8 @@ impl McpServerConfig {
         }
     }
 
-    pub fn tool_exposure(&self, settings: &McpSettings, tool_name: &str) -> ToolExposure {
-        let (exposure, tools) = match self {
+    fn exposure_config(&self) -> (Option<ToolExposure>, &HashMap<String, ToolExposure>) {
+        match self {
             Self::Command {
                 exposure,
                 tool_exposure,
@@ -197,7 +226,11 @@ impl McpServerConfig {
                 tool_exposure,
                 ..
             } => (*exposure, tool_exposure),
-        };
+        }
+    }
+
+    pub fn tool_exposure(&self, settings: &McpSettings, tool_name: &str) -> ToolExposure {
+        let (exposure, tools) = self.exposure_config();
         tools
             .get(tool_name)
             .copied()
@@ -207,18 +240,7 @@ impl McpServerConfig {
     }
 
     pub(crate) fn has_exposure(&self, settings: &McpSettings, requested: ToolExposure) -> bool {
-        let (exposure, tools) = match self {
-            Self::Command {
-                exposure,
-                tool_exposure,
-                ..
-            }
-            | Self::Url {
-                exposure,
-                tool_exposure,
-                ..
-            } => (*exposure, tool_exposure),
-        };
+        let (exposure, tools) = self.exposure_config();
         exposure.unwrap_or(settings.exposure) == requested
             || tools
                 .keys()
@@ -372,6 +394,7 @@ mod exposure_tests {
         proptest::sample::select(vec![
             ToolExposure::Direct,
             ToolExposure::Deferred,
+            ToolExposure::Codemode,
             ToolExposure::Hidden,
         ])
     }
@@ -398,7 +421,7 @@ mod exposure_tests {
                 let config: McpServerConfig = serde_json::from_value(input).unwrap();
                 proptest::prop_assert_eq!(config.tool_exposure(&settings, "target"), expected);
                 proptest::prop_assert_eq!(config.tool_exposure(&settings, "TARGET"), fallback);
-                for requested in [ToolExposure::Direct, ToolExposure::Deferred, ToolExposure::Hidden] {
+                for requested in [ToolExposure::Direct, ToolExposure::Deferred, ToolExposure::Codemode, ToolExposure::Hidden] {
                     proptest::prop_assert_eq!(config.has_exposure(&settings, requested), fallback == requested || expected == requested);
                 }
             }

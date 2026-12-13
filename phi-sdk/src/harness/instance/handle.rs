@@ -472,6 +472,13 @@ impl AgentInstance {
         Ok(self.view().await?.transcript)
     }
 
+    /// Lists available tools, including deferred tools with known metadata.
+    /// Does not connect to MCP servers or change the tools offered to the model.
+    pub async fn get_all_tools(&self) -> Result<Vec<crate::tools::ToolInfo>, AgentInstanceError> {
+        self.request(|reply| AgentInstanceCommand::GetAllTools { reply })
+            .await?
+    }
+
     /// Counts canonical history entries without copying the Transcript.
     pub async fn history_entry_count(&self) -> Result<usize, AgentInstanceError> {
         if let Some(view) = self.final_view.get() {

@@ -471,15 +471,15 @@ for line in sys.stdin:
     print(json.dumps({'jsonrpc':'2.0','id':request['id'],'result':result}), flush=True)
 "#).unwrap();
     let configs = serde_json::from_value(json!({
-        "fixture": {"command":"python3","args":[script,effects],"exposure":"deferred","toolExposure":{"direct":"direct","blocked":"hidden"}},
+        "search_resume": {"command":"python3","args":[script,effects],"toolExposure":{"direct":"direct","blocked":"hidden"}},
         "unrelated": {"command":"python3","args":[script,effects,unrelated_started],"exposure":"deferred"}
     })).unwrap();
-    let mcp = McpClientManager::load_with_settings(&configs, Default::default());
+    let mcp = McpClientManager::load_with_settings(&configs, Default::default()).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = instance_for_provider(&root, listener.local_addr().unwrap(), false).await;
     let (sender, mut requests) = tokio::sync::mpsc::unbounded_channel();
     let server = tokio::spawn(mock_provider(listener, sender, |request| {
-        search_flow_response(request, "fixture_probe", Some("fixture"))
+        search_flow_response(request, "search_resume_probe", Some("search_resume"))
     }));
     let mut phi = base.phi.clone();
     phi.cfg.extensions.codemode.enabled = false;
@@ -505,21 +505,21 @@ for line in sys.stdin:
     let loaded = requests.try_recv().unwrap();
     let executed = requests.try_recv().unwrap();
     assert!(declares(&initial, "ToolSearch"));
-    assert!(!declares(&initial, "fixture_probe"));
-    assert!(declares(&initial, "fixture_direct"));
+    assert!(!declares(&initial, "search_resume_probe"));
+    assert!(declares(&initial, "search_resume_direct"));
     assert!(!declares(&initial, "Codemode"));
-    assert!(declares(&loaded, "fixture_probe"));
+    assert!(declares(&loaded, "search_resume_probe"));
     assert!(executed["messages"].to_string().contains("probe-result"));
     for request in [&initial, &loaded, &executed] {
-        assert!(!declares(request, "fixture_blocked"));
+        assert!(!declares(request, "search_resume_blocked"));
         assert!(!declares(request, "MCP"));
     }
     assert_eq!(std::fs::read_to_string(&effects).unwrap(), "probe\n");
     base.manager.shutdown().await.unwrap();
     mcp.shutdown().await;
-    let resumed_mcp = McpClientManager::load_with_settings(&configs, Default::default());
+    let resumed_mcp = McpClientManager::load_with_settings(&configs, Default::default()).unwrap();
     let snapshots = resumed_mcp.server_snapshots().await;
-    assert_eq!(snapshots[0].name, "fixture");
+    assert_eq!(snapshots[0].name, "search_resume");
     assert!(snapshots[0].status.cached);
     assert!(!snapshots[0].status.connected);
     phi.runtime_services = phi.runtime_services.mcp_manager(resumed_mcp.clone());
@@ -541,7 +541,10 @@ for line in sys.stdin:
         !unrelated_started.exists(),
         "restoring scoped tools started an unrelated MCP server"
     );
-    assert!(declares(&requests.try_recv().unwrap(), "fixture_probe"));
+    assert!(declares(
+        &requests.try_recv().unwrap(),
+        "search_resume_probe"
+    ));
     let _ = requests.try_recv().unwrap();
     assert_eq!(std::fs::read_to_string(&effects).unwrap(), "probe\nprobe\n");
     manager.shutdown().await.unwrap();
@@ -2337,11 +2340,142 @@ async fn codemode_declarations_require_opt_in_and_respect_no_tools() {
                     .any(|tool| tool["function"]["name"] == "Codemode")
             });
             assert_eq!(declared, enabled && !no_tools);
+            let catalog = instance.get_all_tools().await.unwrap();
+            assert_eq!(catalog.iter().any(|tool| tool.name == "Codemode"), declared);
+            if !no_tools {
+                let read = catalog.iter().find(|tool| tool.name == "Read").unwrap();
+                assert!(read.parameters.is_object());
+                assert!(serde_json::to_value(read).unwrap()["outputSchema"].is_object());
+                assert!(
+                    catalog
+                        .iter()
+                        .find(|tool| tool.name == "Write")
+                        .unwrap()
+                        .output_schema
+                        .is_none()
+                );
+            } else {
+                assert!(catalog.is_empty());
+            }
+            if let Some(tools) = request["tools"].as_array() {
+                if declared {
+                    let codemode = tools
+                        .iter()
+                        .find(|tool| tool["function"]["name"] == "Codemode")
+                        .unwrap();
+                    assert!(
+                        codemode["function"]["description"]
+                            .as_str()
+                            .unwrap()
+                            .contains("`code` is the raw body")
+                    );
+                    assert_eq!(
+                        codemode["function"]["parameters"]["properties"]["code"]["type"],
+                        "string"
+                    );
+                }
+                for (name, structured) in [("Read", true), ("Write", false)] {
+                    if let Some(tool) = tools.iter().find(|tool| tool["function"]["name"] == name) {
+                        let description = tool["function"]["description"].as_str().unwrap();
+                        assert_eq!(
+                            description.contains("Codemode: `tools."),
+                            declared && structured
+                        );
+                    }
+                }
+            }
             if no_tools {
                 assert!(request["tools"].as_array().is_none_or(Vec::is_empty));
             }
         }
     }
+    base.manager.shutdown().await.unwrap();
+    server.abort();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn codemode_tools_support_scripts_and_direct_calls_after_loading() {
+    use crate::tools::{PortableDynamicTool, ToolDeclaration, ToolExposure, ToolOutput};
+    let root = std::env::temp_dir().join(format!("phi-script-only-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = instance_for_provider(&root, listener.local_addr().unwrap(), false).await;
+    let (sender, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(mock_provider(listener, sender, |request| {
+        if request["messages"].to_string().contains("search-and-load") {
+            return search_flow_response(request, "script_probe", None);
+        }
+        let mut response = codemode_response(request, "return await tools.script_probe({});");
+        let direct = request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|message| message["role"] == "user")
+            .is_some_and(|message| message["content"].to_string().contains("direct-call"));
+        if direct && let Some(call) = response["choices"][0]["delta"]["tool_calls"].get_mut(0) {
+            call["function"] = json!({"name":"script_probe","arguments":"{}"});
+        }
+        response
+    }));
+    let mut phi = base.phi.clone();
+    phi.cfg.extensions.codemode.enabled = true;
+    phi.cfg.extensions.codemode.inline_budget = 300;
+    phi.cfg.default_tools = Some(vec!["ToolSearch".into()]);
+    phi.tool_declarations.push(
+        ToolDeclaration::dynamic(PortableDynamicTool::new(
+            "script_probe",
+            "Read a fixture: schemaonlykeyword",
+            json!({"type":"object"}),
+            |_| Box::pin(async { Ok(ToolOutput::text("script-only-result")) }),
+        ))
+        .exposure(ToolExposure::Codemode),
+    );
+    let instance = base
+        .manager
+        .register_agent(
+            phi.agent_instance_builder()
+                .working_dir(root.clone())
+                .build()
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+    submit_prompt(&instance, "direct-call").await;
+    let request = requests.try_recv().unwrap();
+    assert!(!declares(&request, "script_probe"));
+    assert!(
+        request["messages"]
+            .to_string()
+            .contains("### `script_probe`")
+    );
+    let rejected = requests.try_recv().unwrap()["messages"].to_string();
+    assert!(rejected.contains("load it with ToolSearch"), "{rejected}");
+    assert!(!rejected.contains("script-only-result"));
+    let transcript = submit_prompt(&instance, "call through script").await;
+    let (output, is_error) = codemode_result(&transcript);
+    assert!(
+        !is_error && output.contains("script-only-result"),
+        "{output}"
+    );
+    let _ = requests.try_recv().unwrap();
+    let _ = requests.try_recv().unwrap();
+    let transcript = submit_prompt(&instance, "search-and-load").await;
+    let initial = requests.try_recv().unwrap();
+    let loaded = requests.try_recv().unwrap();
+    let executed = requests.try_recv().unwrap();
+    assert!(!declares(&initial, "script_probe"));
+    assert!(declares(&loaded, "script_probe"));
+    assert_eq!(
+        super::search::read_loaded_tools(&transcript),
+        [("script_probe".into(), None)].into()
+    );
+    assert!(
+        executed["messages"]
+            .to_string()
+            .contains("script-only-result")
+    );
     base.manager.shutdown().await.unwrap();
     server.abort();
     std::fs::remove_dir_all(root).unwrap();

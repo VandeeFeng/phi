@@ -61,7 +61,10 @@ impl SettingsManager {
             "command hooks are only supported in global settings; project hooks require explicit trust"
         );
         ResourcePolicy::from_settings(working_dir, global.clone().into(), project.clone().into())?;
-        let merged = global.clone().merge_project(project.clone());
+        let mut merged = global.clone().merge_project(project.clone());
+        if let Some(servers) = &mut merged.mcp_servers {
+            *servers = phi_sdk::extension::mcp::config::resolve_namespaces(servers);
+        }
         Ok(SettingsState {
             global,
             project,

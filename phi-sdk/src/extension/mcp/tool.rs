@@ -457,7 +457,8 @@ for line in sys.stdin:
             let configs: HashMap<String, McpServerConfig> = serde_json::from_value(serde_json::json!({
                 "fixture": {"command":"python3", "args":[root.join("server.py"), root.join("effects")], "exposure":"direct", "exposeResources":true, "toolExposure": hidden.iter().map(|name| (*name, crate::tools::ToolExposure::Hidden)).collect::<std::collections::HashMap<_, _>>()}
             })).unwrap();
-            let manager = McpClientManager::load_with_settings(&configs, Default::default());
+            let manager =
+                McpClientManager::load_with_settings(&configs, Default::default()).unwrap();
             manager.connect("fixture").await.unwrap();
             Self { root, manager }
         }

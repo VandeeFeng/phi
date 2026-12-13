@@ -142,12 +142,18 @@ CLI `phi --codemode`, or application settings:
 
 ```json
 {
-  "codemode": { "inlineBudget": 3000, "cache": true }
+  "codemode": { "inlineBudget": 0, "cache": true }
 }
 ```
 
 Application settings follow the [feature-block rules](../README.md#settings).
-SDK `CodemodeConfig::default()` is disabled. `inlineBudget` defaults to `3000`.
+SDK `CodemodeConfig::default()` is disabled. `inlineBudget` defaults to `0`.
+This estimated token budget inlines declarations only for tools registered as
+`Codemode`, such as `ToolDeclaration::exposure(ToolExposure::Codemode)` in Rust.
+With no budget, ungrouped tools are listed by name and grouped tools by namespace.
+Direct tools are not repeated. MCP `codemode` configuration registers tools as
+`Deferred`: use `api(...)` to discover them; they do not consume the inline budget.
+ToolSearch can load both internal types when their input schemas are declarable.
 `cache` defaults to `true`: Phi stores compilation artifacts in
 `~/.phi/cache/codemode/`, or `$PHI_CONFIG_DIR/cache/codemode/` when overridden.
 Set `cache` to `false` to disable disk caching, or to a directory string to choose
@@ -192,12 +198,34 @@ Other tools marked sequential retain exclusive admission within a script.
 
 Rust tool declarations may use
 `.exposure(phi_sdk::tools::ToolExposure::Deferred)`. Deferred tools are initially omitted
-from provider declarations and system-prompt tool lists/guidelines, and always
-omitted from Codemode's inline catalog, regardless of `inlineBudget`. Scripts still find them through
-`ALL_TOOLS`, `searchTools()`, `describeTool()` and `describeNamespace()`, and call
-them through the same governed nested execution path. Discovery includes tool
+from provider declarations. The Codemode prompt lists their namespaces (or names
+for ungrouped tools), not their signatures. Scripts find available declarations
+through `api()` or `ALL_TOOLS` and call them through the same governed nested
+execution path. The older `searchTools()`, `describeTool()`, and
+`describeNamespace()` helpers remain available. Discovery includes tool
 guidelines. Codemode discovery does not load direct declarations. An available
 ToolSearch can load deferred tools for direct model calls from the next request.
+
+Use `api()` before calling unfamiliar tools. It accepts tool and namespace names,
+qualified names such as `github.get_me`, and searches in one call:
+
+```js
+return await api("Read", "github.get_me", { query: "issues", namespace: "github" });
+```
+
+It returns TypeScript-style signatures and uses a tool-name index for large
+namespaces. The signatures show the registered identifiers to use in `tools`.
+
+Rust callers can inspect the live Agent with `AgentInstance::get_all_tools()`.
+The read-only snapshot includes available direct and known deferred tools,
+input schemas, and `outputSchema` when declared. It does not connect to MCP or
+load tools into the model. An instance without a model returns an empty list.
+
+Scripts start with existing declarations and cached MCP metadata. `ALL_TOOLS`
+is a startup snapshot; unscoped `searchTools()` sees available metadata without
+connecting. `describeNamespace(name)`, scoped search, and calls or lookups with
+an unambiguous configured tool prefix can discover that server on demand. With
+unprefixed tool names, discover the namespace before calling a cold tool.
 
 `searchTools()` and ToolSearch rank normalized full names and suffixes after
 `__` ahead of BM25 results. For example, `thread_read` matches

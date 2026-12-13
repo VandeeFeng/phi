@@ -234,7 +234,7 @@ async fn run_local(cli: cli::Cli, startup_dir: PathBuf, mode: LocalMode) -> anyh
         session.name = name.into();
     }
 
-    let mcp_manager = resources.create_mcp_manager(&cli, &settings);
+    let mcp_manager = resources.create_mcp_manager(&cli, &settings)?;
     let resources = resources.mcp_manager(mcp_manager.clone());
     let workflows = Arc::new(phi_sdk::workflow::WorkflowRuntime::default());
     let agent_manager = phi_sdk::agent_manager::AgentManager::new();
@@ -504,7 +504,8 @@ mod tests {
                 "probe": {"command": "/usr/bin/false", "args": []}
             }))
             .unwrap();
-            let manager = McpClientManager::load_with_settings(&servers, Default::default());
+            let manager =
+                McpClientManager::load_with_settings(&servers, Default::default()).unwrap();
             let observer = manager.clone();
             let expected = result.as_ref().cloned().map_err(ToString::to_string);
             let sessions = runtime::SessionBindings::new(

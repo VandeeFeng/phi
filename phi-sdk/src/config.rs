@@ -149,7 +149,7 @@ impl Default for CodemodeConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            inline_budget: 3000,
+            inline_budget: 0,
             cache: CodemodeCache::default(),
         }
     }
@@ -332,7 +332,7 @@ mod tests {
         }
         let config: CodemodeConfig = serde_json::from_value(json!({"enabled": true})).unwrap();
         assert!(config.enabled);
-        assert_eq!(config.inline_budget, 3000);
+        assert_eq!(config.inline_budget, 0);
         for invalid in [
             json!({"mode": "on"}),
             json!({"enabled": "true"}),

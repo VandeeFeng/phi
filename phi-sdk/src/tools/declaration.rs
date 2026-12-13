@@ -223,7 +223,7 @@ mod declaration_tests {
 
         #[test]
         fn exposure_and_loading_preserve_capability_boundaries(
-            exposure in proptest::sample::select(vec![ToolExposure::Direct, ToolExposure::Deferred, ToolExposure::Hidden]),
+            exposure in proptest::sample::select(vec![ToolExposure::Direct, ToolExposure::Deferred, ToolExposure::Codemode, ToolExposure::Hidden]),
             globally_disabled in proptest::bool::ANY,
             excluded in proptest::bool::ANY,
             selected in proptest::bool::ANY,
@@ -243,7 +243,7 @@ mod declaration_tests {
             )).unwrap();
             let available = !globally_disabled && !excluded && selected && exposure != ToolExposure::Hidden;
             proptest::prop_assert_eq!(registry.is_declared("echo"), available && exposure == ToolExposure::Direct);
-            proptest::prop_assert_eq!(registry.deferred_declarations().len(), usize::from(available && exposure == ToolExposure::Deferred));
+            proptest::prop_assert_eq!(registry.searchable_declarations().len(), usize::from(available && matches!(exposure, ToolExposure::Deferred | ToolExposure::Codemode)));
             for projection in [&registry, &loaded] {
                 let declared = projection.is_declared("echo");
                 proptest::prop_assert_eq!(projection.is_available("echo"), available);
@@ -257,7 +257,7 @@ mod declaration_tests {
                 )).is_ok(), available);
             }
             proptest::prop_assert_eq!(loaded.is_declared("echo"), available);
-            proptest::prop_assert!(loaded.deferred_declarations().is_empty());
+            proptest::prop_assert!(loaded.searchable_declarations().is_empty());
         }
     }
 

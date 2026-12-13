@@ -213,12 +213,13 @@
 	// Reading a member that does not exist throws an error that names the close matches, instead of
 	// a later "not a function". `in` checks still work.
 	const comparable = (name) => name.toLowerCase().replace(/[^a-z0-9]/g, "");
-	function guard(target, label, names, hint) {
+	function guard(target, label, names, hint, missing) {
 		return new Proxy(target, {
 			get(object, property, receiver) {
 				if (typeof property !== "string" || property in object || property in Object.prototype || property === "then" || property === "toJSON") {
 					return Reflect.get(object, property, receiver);
 				}
+				if (missing) return missing(property);
 				const wanted = comparable(property);
 				const exact = names.filter((name) => comparable(name) === wanted);
 				const close = exact.length > 0 ? exact : names.filter((name) => wanted && (comparable(name).includes(wanted) || wanted.includes(comparable(name))));
@@ -235,7 +236,8 @@
 		tools,
 		"tools",
 		allTools.map((tool) => tool.name),
-		"ALL_TOOLS lists every tool; searchTools(query) finds tools by topic.",
+		"ALL_TOOLS lists tools known at startup; searchTools(query) finds tools by topic.",
+		limits.lateToolCall ? (name) => caller("call", name) : undefined,
 	);
 
 	const namespaces = new Map();

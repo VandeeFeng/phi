@@ -283,10 +283,12 @@ fn toggle_direct(panel: &mut McpPanelState, item: Option<VisibleItem>) {
         Some(index) => &mut tools[index..=index],
         None => tools.as_mut_slice(),
     };
-    let exposure = if tools
-        .iter()
-        .any(|tool| tool.exposure == ToolExposure::Deferred)
-    {
+    let exposure = if tools.iter().any(|tool| {
+        matches!(
+            tool.exposure,
+            ToolExposure::Deferred | ToolExposure::Codemode
+        )
+    }) {
         ToolExposure::Direct
     } else {
         ToolExposure::Deferred
@@ -415,7 +417,7 @@ fn render_tool_segments(
     let (toggle, toggle_color) = match tool.exposure {
         ToolExposure::Hidden => ("✕", ThemeColor::Error),
         ToolExposure::Direct => ("●", ThemeColor::Success),
-        ToolExposure::Deferred => ("○", ThemeColor::Dim),
+        ToolExposure::Deferred | ToolExposure::Codemode => ("○", ThemeColor::Dim),
     };
     let max_desc = inner.saturating_sub(display_width(&tool.name) + 10);
     let desc = if max_desc > 5 && !tool.description.is_empty() {

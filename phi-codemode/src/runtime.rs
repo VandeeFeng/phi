@@ -49,6 +49,7 @@ pub(crate) struct RunInput {
     pub saved: BTreeMap<String, Value>,
     pub tools: Vec<CodemodeTool>,
     pub globals: Vec<CodemodeTool>,
+    pub late_tool_call: bool,
     pub limits: SandboxLimits,
     pub control: RunControl,
 }
@@ -258,6 +259,7 @@ impl Compiled {
             saved,
             tools,
             globals,
+            late_tool_call,
             limits,
             control,
             ..
@@ -280,6 +282,7 @@ impl Compiled {
                 limits,
                 control: control.clone(),
                 requests,
+                late_tool_call,
                 tools: tools
                     .iter()
                     .map(|tool| tool.definition().name.clone())
@@ -406,6 +409,7 @@ struct HostState {
     control: RunControl,
     requests: tokio::sync::mpsc::Sender<Invocation>,
     tools: Vec<String>,
+    late_tool_call: bool,
     globals: Vec<String>,
     saved: BTreeMap<String, Value>,
     pending: HashMap<u64, PendingCall>,
@@ -439,7 +443,8 @@ impl HostState {
                     CallTarget::Global => &self.globals,
                 };
                 ensure!(
-                    names.iter().any(|candidate| candidate == name),
+                    (matches!(target, CallTarget::Tool) && self.late_tool_call)
+                        || names.iter().any(|candidate| candidate == name),
                     "unknown tool"
                 );
                 ensure!(!self.pending.contains_key(&id), "duplicate call id");
@@ -828,6 +833,7 @@ impl Guest {
         let limits = self.new_string(
             &json!({
                 "hostOnly": surface == SandboxSurface::HostOnly,
+                "lateToolCall": self.store.data().late_tool_call,
                 "storeValueChars": MAX_STORE_VALUE_CHARS,
                 "storeTotalChars": MAX_STORE_TOTAL_CHARS,
                 "outputChars": MAX_OUTPUT_CHARS,

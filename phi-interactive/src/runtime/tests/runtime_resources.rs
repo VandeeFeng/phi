@@ -123,7 +123,8 @@ async fn unloaded_builtin_mcp_does_not_inherit_a_shared_pool() {
     let manager = phi_sdk::extension::mcp::McpClientManager::load_with_settings(
         &Default::default(),
         Default::default(),
-    );
+    )
+    .unwrap();
     let resources = AgentRuntimeAssembler::resources_for(
         &current.cli,
         &current.settings,
@@ -135,6 +136,7 @@ async fn unloaded_builtin_mcp_does_not_inherit_a_shared_pool() {
     assert!(
         resources
             .create_mcp_manager(&current.cli, &current.settings)
+            .unwrap()
             .is_none()
     );
     let resources = resources.mcp_manager(Some(manager));
@@ -188,7 +190,9 @@ async fn protected_url_mcp_is_blocked_before_connection() {
         &root,
     )
     .unwrap();
-    let manager = resources.create_mcp_manager(&current.cli, &current.settings);
+    let manager = resources
+        .create_mcp_manager(&current.cli, &current.settings)
+        .unwrap();
     if let Some(manager) = &manager {
         manager.start().await;
     }
@@ -1022,6 +1026,74 @@ async fn model_selection_uses_latest_catalog_not_retained_snapshot() {
             .get("local", "selected")
             .is_some()
     );
+    test_runtime
+        .sessions
+        .shutdown(SessionEndReason::Quit)
+        .await
+        .unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn reload_skips_mcp_namespace_conflicts() {
+    if run_isolated_test(concat!(
+        module_path!(),
+        "::reload_skips_mcp_namespace_conflicts"
+    )) {
+        return;
+    }
+    let (root, policy, test_runtime) = session_test_runtime();
+    install_reload_catalog(&root, &policy.configuration.snapshot().model_catalog);
+    policy.install(&test_runtime.preparation);
+    let session = crate::session::new("local", "test", 128_000, &root);
+    let agent = SessionActivation::new(
+        test_runtime.sessions.clone(),
+        test_runtime.preparation.clone(),
+    )
+    .unwrap()
+    .start_session(session, false)
+    .await
+    .unwrap();
+    let access = test_runtime.sessions.session_access(agent.instance().id());
+    let mcp_path = crate::config::settings::mcp_config_file_path();
+    std::fs::write(
+        &mcp_path,
+        r#"{"mcpServers":{"foo-bar":{"command":"unused","exposure":"deferred"}}}"#,
+    )
+    .unwrap();
+    Box::pin(test_runtime.preparation.reload_resources(&access))
+        .await
+        .unwrap();
+    let before = {
+        let runtime = agent.runtime();
+        assert!(runtime.mcp_manager().is_some());
+        runtime.generation_id().to_owned()
+    };
+
+    std::fs::write(
+        &mcp_path,
+        r#"{"mcpServers":{"foo_bar":{"command":"unused","exposure":"deferred"},"other":{"command":"unused","exposure":"deferred"},"foo-bar":{"command":"unused","exposure":"deferred"}}}"#,
+    )
+    .unwrap();
+    Box::pin(test_runtime.preparation.reload_resources(&access))
+        .await
+        .unwrap();
+    let settings = {
+        let runtime = agent.runtime();
+        assert_ne!(runtime.generation_id(), before);
+        runtime.settings_manager().unwrap().settings()
+    };
+    let servers = settings.mcp_servers.unwrap();
+    assert_eq!(servers.len(), 2);
+    assert!(servers.contains_key("foo-bar"));
+    assert!(servers.contains_key("other"));
+    let snapshots = agent.mcp_manager().unwrap().server_snapshots().await;
+    let names = snapshots
+        .iter()
+        .map(|server| server.name.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(names, ["foo-bar", "other"]);
+
     test_runtime
         .sessions
         .shutdown(SessionEndReason::Quit)

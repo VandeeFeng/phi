@@ -15,7 +15,8 @@ use metadata::{
     McpMetadataSource as RuntimeMetadataSource,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -253,6 +254,8 @@ fn builtin_tool_names() -> HashSet<String> {
         "grep",
         "glob",
         "agent",
+        "task",
+        "codemode",
         "mcp",
         "toolsearch",
         "tool_search",
@@ -260,6 +263,32 @@ fn builtin_tool_names() -> HashSet<String> {
     .into_iter()
     .map(str::to_string)
     .collect()
+}
+
+fn tool_alias_key(name: &str) -> String {
+    phi_codemode::to_codemode_identifier(name).to_ascii_lowercase()
+}
+
+fn suffixed_tool_alias(base: &str, server: &str, tool: &str, used: &mut HashSet<String>) -> String {
+    const HASH_BYTES: usize = 6;
+    const MAX_ALIAS_LEN: usize = 64;
+    let mut stem = phi_codemode::to_codemode_identifier(base);
+    stem.truncate(MAX_ALIAS_LEN - 1 - HASH_BYTES * 2);
+    let identity = mcp_tool_capability(server, tool);
+    for attempt in 0_u64.. {
+        let mut hash = Sha256::new();
+        hash.update(identity.as_bytes());
+        hash.update(attempt.to_be_bytes());
+        let suffix = hash.finalize()[..HASH_BYTES]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let alias = format!("{stem}_{suffix}");
+        if used.insert(tool_alias_key(&alias)) {
+            return alias;
+        }
+    }
+    unreachable!()
 }
 
 fn snapshot_tools(
@@ -358,24 +387,30 @@ async fn wait_for_connection_commit(start: &mut watch::Receiver<bool>) -> bool {
 }
 
 impl McpClientManager {
-    pub async fn connect_all(configs: &HashMap<String, McpServerConfig>) -> Self {
+    pub async fn connect_all(configs: &HashMap<String, McpServerConfig>) -> anyhow::Result<Self> {
         Self::connect_all_with_settings(configs, McpSettings::default()).await
     }
 
     pub async fn connect_all_with_settings(
         configs: &HashMap<String, McpServerConfig>,
         settings: McpSettings,
-    ) -> Self {
-        let manager = Self::load_with_settings(configs, settings);
+    ) -> anyhow::Result<Self> {
+        let manager = Self::load_with_settings(configs, settings)?;
         manager.start().await;
-        manager
+        Ok(manager)
     }
 
     pub fn load_with_settings(
         configs: &HashMap<String, McpServerConfig>,
         settings: McpSettings,
-    ) -> Self {
-        Self::load_with_environment(configs, settings, None, McpTransportPolicy::All)
+    ) -> anyhow::Result<Self> {
+        let configs = config::resolve_namespaces(configs);
+        Ok(Self::load_with_environment(
+            &configs,
+            settings,
+            None,
+            McpTransportPolicy::All,
+        ))
     }
 
     /// Reuses connections only when the complete execution environment matches.
@@ -496,13 +531,9 @@ impl McpClientManager {
             )
             .await;
         }
-        let mut live = self.clone();
-        live.tool_specs = None;
-        live.tool_registrations(Some(permission))
-            .await
-            .into_iter()
-            .filter(|registration| registration.metadata.runtime.exposure == ToolExposure::Direct)
-            .collect()
+        let mut specs = self.tool_specs().await;
+        specs.retain(|tool| tool.exposure == ToolExposure::Direct);
+        self.registrations_for(specs, Some(permission))
     }
 
     async fn wait_for_startup(&self, matches: impl Fn(&str, StartupWork) -> bool) {
@@ -668,6 +699,14 @@ impl McpClientManager {
             Some(specs) => specs.as_ref().clone(),
             None => self.tool_specs().await,
         };
+        self.registrations_for(specs, permission)
+    }
+
+    fn registrations_for(
+        &self,
+        specs: Vec<McpToolSpec>,
+        permission: Option<PermissionRuntime>,
+    ) -> Vec<ExtensionToolRegistration> {
         let authority: Arc<dyn ToolAuthority> = Arc::new(self.clone());
         specs
             .into_iter()
@@ -703,48 +742,89 @@ impl McpClientManager {
             .collect()
     }
 
-    pub(crate) async fn deferred_registrations(
+    pub(crate) async fn script_registrations(
         &self,
         permission: PermissionRuntime,
-        matches_namespace: impl Fn(&str) -> bool,
-        refresh_namespace: impl Fn(&str) -> bool,
+        scope: Option<&str>,
     ) -> Vec<ExtensionToolRegistration> {
-        let mut live = self.clone();
-        live.tool_specs = None;
-        futures::stream::iter(self.inner.configs.iter().filter(|(server, config)| {
-            refresh_namespace(server)
-                && self.inner.transport_policy.allows(config)
-                && config.has_exposure(&self.inner.settings, ToolExposure::Deferred)
-        }))
-        .for_each_concurrent(STARTUP_CONNECTION_CONCURRENCY, |(server, _)| {
-            let manager = &live;
-            async move {
-                if manager
-                    .current_metadata_for_server(server)
-                    .await
-                    .is_ok_and(|snapshot| snapshot.is_none())
-                {
-                    manager
-                        .wait_for_startup(|pending, _| pending == server)
-                        .await;
-                }
-                if let Err(error) = manager.metadata_for_server(server).await {
-                    tracing::warn!(target: "mcp", "{server} deferred discovery failed: {error}");
-                }
+        if let Some(server) = scope {
+            // The per-server lock joins an active attempt without waiting in the startup queue.
+            if let Err(error) = self.metadata_for_server(server).await {
+                tracing::warn!(target: "mcp", "{server} tool discovery failed: {error}");
             }
+        }
+        let mut specs = self.tool_specs().await;
+        specs.retain(|tool| {
+            matches!(
+                tool.exposure,
+                ToolExposure::Deferred | ToolExposure::Codemode
+            ) && scope.is_none_or(|server| server == tool.server_name)
+        });
+        self.registrations_for(specs, Some(permission))
+    }
+
+    pub(crate) fn script_namespaces(&self) -> impl Iterator<Item = &str> {
+        self.inner.configs.iter().filter_map(|(name, config)| {
+            (self.inner.transport_policy.allows(config)
+                && [ToolExposure::Deferred, ToolExposure::Codemode]
+                    .into_iter()
+                    .any(|exposure| config.has_exposure(&self.inner.settings, exposure)))
+            .then_some(name.as_str())
         })
-        .await;
-        live.tool_registrations(Some(permission))
-            .await
-            .into_iter()
-            .filter(|registration| {
-                registration.metadata.runtime.exposure == ToolExposure::Deferred
-                    && registration
-                        .namespace
-                        .as_deref()
-                        .is_some_and(&matches_namespace)
+    }
+
+    pub(crate) async fn connecting_script_namespaces(&self) -> BTreeSet<String> {
+        let connecting = self.inner.connections.connecting().await;
+        let mut pending = BTreeSet::new();
+        for server in self
+            .script_namespaces()
+            .filter(|name| connecting.contains(*name))
+        {
+            let config = &self.inner.configs[server];
+            let has_script_tools = self
+                .current_metadata_for_server(server)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|snapshot| {
+                    snapshot.into_tools().any(|tool| {
+                        matches!(
+                            config.tool_exposure(&self.inner.settings, &tool.name),
+                            ToolExposure::Deferred | ToolExposure::Codemode
+                        )
+                    })
+                });
+            if !has_script_tools {
+                pending.insert(server.into());
+            }
+        }
+        pending
+    }
+
+    pub(crate) fn tool_member_name(capability: &str) -> Option<&str> {
+        parse_mcp_tool_capability(capability).map(|(_, name)| name)
+    }
+
+    pub(crate) fn script_tool_scope(&self, name: &str) -> Option<&str> {
+        if self.inner.settings.tool_prefix == config::McpToolPrefix::None {
+            return None;
+        }
+        let mut matches = self
+            .script_namespaces()
+            .filter_map(|server| {
+                let prefix = phi_codemode::to_codemode_identifier(&config::format_tool_name(
+                    "",
+                    server,
+                    self.inner.settings.tool_prefix,
+                ));
+                name.strip_prefix(&prefix)
+                    .is_some_and(|suffix| !suffix.is_empty())
+                    .then_some((prefix.len(), server))
             })
-            .collect()
+            .collect::<Vec<_>>();
+        matches.sort_unstable_by_key(|(length, _)| std::cmp::Reverse(*length));
+        let &(length, server) = matches.first()?;
+        (!matches.get(1).is_some_and(|(other, _)| *other == length)).then_some(server)
     }
 
     pub async fn server_snapshots(&self) -> Vec<McpServerSnapshot> {
@@ -966,7 +1046,10 @@ impl McpClientManager {
             McpConnectStart::Connected => return Ok(()),
             McpConnectStart::Attempt(attempt) => attempt,
         };
-        let prepared = match self.prepare_connection(server_name, attempt).await {
+        let prepared = match self
+            .prepare_connection(server_name, attempt.generation)
+            .await
+        {
             Ok(prepared) => prepared,
             Err(error) => return self.fail_connect(server_name, attempt, error).await,
         };
@@ -1010,7 +1093,7 @@ impl McpClientManager {
     async fn prepare_connection(
         &self,
         server_name: &str,
-        attempt: McpConnectAttempt,
+        generation: ConnectionGeneration,
     ) -> anyhow::Result<PreparedConnection> {
         let config = self
             .inner
@@ -1056,14 +1139,14 @@ impl McpClientManager {
         let (start_tasks, task_start) = watch::channel(false);
         let mut tasks = vec![self.spawn_metadata_listener(
             server_name.to_string(),
-            attempt.generation,
+            generation,
             metadata_changes,
             task_start.clone(),
         )];
         if let Some(subscription) = subscription {
             tasks.push(self.spawn_subscription(
                 server_name.to_string(),
-                attempt.generation,
+                generation,
                 subscription,
                 change_sender,
                 task_start,
@@ -1071,7 +1154,7 @@ impl McpClientManager {
         }
         Ok(PreparedConnection {
             connection: McpConnection {
-                generation: attempt.generation,
+                generation,
                 handle,
                 _tasks: McpConnectionTasks(tasks),
                 last_used: Instant::now(),
@@ -1091,7 +1174,7 @@ impl McpClientManager {
         attempt: McpConnectAttempt,
         error: anyhow::Error,
     ) -> anyhow::Result<()> {
-        let record_failure = self.inner.connections.fail(server_name, attempt).await;
+        let record_failure = self.inner.connections.fail(server_name, &attempt).await;
         self.inner
             .metadata
             .lock()
@@ -1497,7 +1580,9 @@ impl McpClientManager {
 
     async fn available_tool_metadata(&self) -> Vec<(String, McpToolMetadata)> {
         let mut tools = Vec::new();
-        for (server, config) in &self.inner.configs {
+        let mut servers = self.inner.configs.iter().collect::<Vec<_>>();
+        servers.sort_by_key(|(server, _)| *server);
+        for (server, config) in servers {
             let Ok(Some(snapshot)) = self.current_metadata_for_server(server).await else {
                 continue;
             };
@@ -1541,15 +1626,44 @@ impl McpClientManager {
         let metadata = self.available_tool_metadata().await;
         self.update_capabilities(&metadata);
         let mut tools = Vec::new();
-        let mut names = builtin_tool_names();
+        let mut seen = HashSet::new();
+        let frozen = self.tool_specs.as_deref().map(Vec::as_slice).unwrap_or(&[]);
+        let frozen_aliases = frozen
+            .iter()
+            .map(|tool| {
+                (
+                    (tool.server_name.as_str(), tool.tool_name.as_str()),
+                    &tool.registered_name,
+                )
+            })
+            .collect::<HashMap<_, _>>();
+        // Late discovery must not rename an alias already accepted in this generation.
+        let mut reserved = builtin_tool_names();
+        reserved.extend(frozen_aliases.values().map(|name| tool_alias_key(name)));
+        let mut counts = HashMap::new();
+        let mut candidates = Vec::new();
         for (server, metadata) in metadata {
-            let tool = metadata.snapshot;
-            let registered_name =
-                config::format_tool_name(&tool.name, &server, self.inner.settings.tool_prefix);
-            if !names.insert(registered_name.to_ascii_lowercase()) {
-                tracing::warn!(target: "mcp", "Skipping duplicate MCP tool '{registered_name}'");
+            let name = &metadata.snapshot.name;
+            if !seen.insert((server.clone(), name.clone())) {
                 continue;
             }
+            let base = config::format_tool_name(name, &server, self.inner.settings.tool_prefix);
+            let key = tool_alias_key(&base);
+            *counts.entry(key.clone()).or_insert(0) += 1;
+            candidates.push((server, metadata, base, key));
+        }
+        let mut used = reserved.clone();
+        used.extend(counts.keys().cloned());
+        for (server, metadata, base, key) in candidates {
+            let tool = metadata.snapshot;
+            let registered_name =
+                if let Some(alias) = frozen_aliases.get(&(server.as_str(), tool.name.as_str())) {
+                    (*alias).clone()
+                } else if counts[&key] == 1 && !reserved.contains(&key) {
+                    base
+                } else {
+                    suffixed_tool_alias(&base, &server, &tool.name, &mut used)
+                };
             tools.push(McpToolSpec {
                 display_name: config::format_tool_display_name(
                     &tool.name,
@@ -1559,7 +1673,15 @@ impl McpClientManager {
                 server_name: server,
                 tool_name: tool.name,
                 registered_name,
-                exposure: tool.exposure,
+                exposure: match tool.exposure {
+                    ToolExposure::Codemode => ToolExposure::Deferred,
+                    ToolExposure::Direct
+                        if !crate::tools::is_schema_declarable(&tool.input_schema) =>
+                    {
+                        ToolExposure::Codemode
+                    }
+                    exposure => exposure,
+                },
                 description: tool.description,
                 input_schema: tool.input_schema,
                 output_schema: metadata.output_schema,
@@ -1800,7 +1922,7 @@ mod tests {
             }
             assert_eq!(
                 config.tool_exposure(&McpSettings::default(), "probe"),
-                exposure.unwrap_or(ToolExposure::Deferred)
+                exposure.unwrap_or(ToolExposure::Codemode)
             );
             let configs = HashMap::from([("server".into(), config.clone())]);
             let manager = test_manager(
@@ -1877,6 +1999,147 @@ mod tests {
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].tool.name(), "server_late");
         assert_eq!(tokio::time::Instant::now(), finished);
+    }
+
+    #[tokio::test]
+    async fn scoped_discovery_bypasses_startup_queue() {
+        let config = serde_json::from_value(serde_json::json!({
+            "command": "/nonexistent/phi-mcp-test", "exposure": "deferred"
+        }))
+        .unwrap();
+        let manager = test_manager(
+            HashMap::from([("target".into(), config)]),
+            McpMetadataCache::default(),
+            McpSettings::default(),
+        );
+        manager
+            .inner
+            .background_started
+            .store(true, Ordering::Release);
+        manager
+            .inner
+            .startup_pending
+            .send_replace(Some(HashMap::from([
+                ("target".into(), StartupWork::Lifecycle),
+                ("unrelated".into(), StartupWork::Lifecycle),
+            ])));
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            manager.script_registrations(PermissionRuntime::open(), Some("target")),
+        )
+        .await
+        .expect("scoped discovery must not wait for the startup queue");
+        let failures = manager.inner.failures.lock().await;
+        assert!(failures.contains_key("target"));
+        assert!(!failures.contains_key("unrelated"));
+    }
+
+    #[tokio::test]
+    async fn mcp_aliases_are_ordered_and_keep_their_targets() {
+        let config = test_config();
+        let mut cache = McpMetadataCache::default();
+        for (server, names) in [("beta", ["search", "read"]), ("alpha", ["zebra", "search"])] {
+            cache.update_metadata(
+                server,
+                &config,
+                cached(names.into_iter().map(test_tool).collect()),
+                cached(Vec::new()),
+                cached(Vec::new()),
+            );
+        }
+        let manager = test_manager(
+            HashMap::from([("beta".into(), config.clone()), ("alpha".into(), config)]),
+            cache,
+            McpSettings {
+                tool_prefix: config::McpToolPrefix::None,
+                ..Default::default()
+            },
+        );
+        let specs = manager.tool_specs().await;
+        assert_eq!(
+            specs
+                .iter()
+                .map(|spec| (spec.server_name.as_str(), spec.tool_name.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("alpha", "zebra"),
+                ("alpha", "search"),
+                ("beta", "search"),
+                ("beta", "read")
+            ]
+        );
+        assert_eq!(specs[0].registered_name, "zebra");
+        assert!(specs[1].registered_name.starts_with("search_"));
+        assert!(specs[2].registered_name.starts_with("search_"));
+        assert_ne!(specs[1].registered_name, specs[2].registered_name);
+        assert!(specs[3].registered_name.starts_with("read_"));
+
+        let (snapshot, _) = manager.snapshot_tool_contracts().await;
+        let mut catalog = crate::tools::ToolCatalogBuilder::new(false);
+        for registration in snapshot.tool_registrations(None).await {
+            catalog.register(registration.into());
+        }
+        let registry = catalog.build().unwrap().with_mcp_manager(Some(snapshot));
+        for spec in &specs {
+            assert_eq!(
+                registry
+                    .script_member(&spec.server_name, &spec.tool_name)
+                    .as_deref(),
+                Some(spec.registered_name.as_str())
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn late_mcp_alias_preserves_accepted_name() {
+        let config = test_config();
+        let mut cache = McpMetadataCache::default();
+        cache.update_metadata(
+            "beta",
+            &config,
+            cached(vec![test_tool("search")]),
+            cached(Vec::new()),
+            cached(Vec::new()),
+        );
+        let manager = test_manager(
+            HashMap::from([
+                ("beta".into(), config.clone()),
+                ("alpha".into(), config.clone()),
+            ]),
+            cache,
+            McpSettings {
+                tool_prefix: config::McpToolPrefix::None,
+                ..Default::default()
+            },
+        );
+        let (snapshot, _) = manager.snapshot_tool_contracts().await;
+        let mut catalog = crate::tools::ToolCatalogBuilder::new(false);
+        for registration in snapshot.tool_registrations(None).await {
+            catalog.register(registration.into());
+        }
+        assert!(manager.inner.metadata.lock().await.set_active(
+            "alpha",
+            ConnectionGeneration(1),
+            &config,
+            cached(vec![test_tool("search")]),
+            cached(Vec::new()),
+            cached(Vec::new()),
+        ));
+        let registry = catalog
+            .build()
+            .unwrap()
+            .with_mcp_manager(Some(snapshot.clone()))
+            .direct_registry()
+            .await
+            .unwrap();
+        assert_eq!(
+            registry.script_member("beta", "search").as_deref(),
+            Some("search")
+        );
+        let alias = registry.script_member("alpha", "search").unwrap();
+        assert!(alias.starts_with("search_"));
+        assert!(registry.is_declared(&alias));
+        assert_eq!(registry.provider_declarations().len(), 2);
     }
 
     #[tokio::test]
@@ -2183,6 +2446,7 @@ mod tests {
         let configs = HashMap::from([("external".into(), config.clone())]);
         let sandbox = crate::sandbox::Sandbox::new(false, std::env::temp_dir()).unwrap();
         let local = McpClientManager::load_with_settings(&configs, McpSettings::default())
+            .unwrap()
             .with_sandbox(sandbox.clone());
         let blocked = local
             .clone()
@@ -2240,7 +2504,8 @@ mod tests {
     #[test]
     fn connection_pools_are_scoped_to_the_execution_environment() {
         let configs = HashMap::new();
-        let manager = McpClientManager::load_with_settings(&configs, McpSettings::default());
+        let manager =
+            McpClientManager::load_with_settings(&configs, McpSettings::default()).unwrap();
         let sandbox = crate::sandbox::Sandbox::new(false, std::env::temp_dir()).unwrap();
         let scoped = manager.clone().with_sandbox(sandbox.clone());
         assert!(!Arc::ptr_eq(&manager.inner, &scoped.inner));
@@ -2258,6 +2523,7 @@ mod tests {
         std::fs::create_dir_all(root.join(".phi")).unwrap();
         let sandbox = crate::sandbox::Sandbox::new(true, &root).unwrap();
         let manager = McpClientManager::load_with_settings(&HashMap::new(), McpSettings::default())
+            .unwrap()
             .with_sandbox(sandbox.clone());
         let protected = sandbox
             .with_write_protection(vec![root.join(".phi")], Vec::new())
@@ -2293,6 +2559,7 @@ mod tests {
             &HashMap::from([("probe".into(), config)]),
             McpSettings::default(),
         )
+        .unwrap()
         .with_execution_environment(sandbox, McpTransportPolicy::CommandOnly);
         manager.start().await;
         assert!(manager.connect("probe").await.is_err());
@@ -2302,6 +2569,162 @@ mod tests {
         assert_eq!(std::fs::read_to_string(marker).unwrap(), expected);
         manager.shutdown().await;
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn codemode_prompt_marks_only_connecting_namespaces_without_tools() {
+        let config: McpServerConfig = serde_json::from_value(serde_json::json!({
+            "command": "test", "exposure": "codemode"
+        }))
+        .unwrap();
+        let mut cache = McpMetadataCache::default();
+        cache.update_metadata(
+            "cached",
+            &config,
+            cached(vec![test_tool("probe")]),
+            cached(Vec::new()),
+            cached(Vec::new()),
+        );
+        let manager = test_manager(
+            ["pending", "idle", "cached"]
+                .map(|name| (name.to_string(), config.clone()))
+                .into_iter()
+                .collect(),
+            cache,
+            McpSettings::default(),
+        );
+        let _cached = manager
+            .inner
+            .connections
+            .begin_connect("cached")
+            .await
+            .unwrap();
+        let pending = manager
+            .inner
+            .connections
+            .begin_connect("pending")
+            .await
+            .unwrap();
+        let mut catalog = crate::tools::ToolCatalogBuilder::new(false);
+        catalog.register(crate::extension::codemode::registration());
+        let registry = catalog.build().unwrap().with_mcp_manager(Some(manager));
+        let cached = registry
+            .discovery_registry(crate::tools::McpDiscovery::Namespace("cached"))
+            .await
+            .unwrap();
+        assert!(cached.is_script_callable("cached_probe"));
+        assert_eq!(
+            cached
+                .searchable_declarations()
+                .iter()
+                .map(|tool| tool.name.as_str())
+                .collect::<Vec<_>>(),
+            ["cached_probe"]
+        );
+        let loaded = cached
+            .loaded_registry([("cached_probe".into(), Some("cached".into()))].into())
+            .await
+            .unwrap();
+        assert!(loaded.is_declared("cached_probe"));
+        let inline = registry
+            .clone()
+            .with_codemode_config(crate::config::CodemodeConfig {
+                inline_budget: 3000,
+                ..Default::default()
+            });
+        assert!(
+            !inline
+                .codemode_prompt()
+                .await
+                .unwrap()
+                .contains("cached_probe")
+        );
+        let prompt = registry.codemode_prompt().await.unwrap();
+        assert_eq!(
+            prompt.lines().skip(1).collect::<Vec<_>>(),
+            [
+                "- cached",
+                "- idle",
+                "- pending (connecting: its tools are not listed yet; a call to one by name waits for it)",
+            ]
+        );
+        drop(pending);
+        assert!(
+            !registry
+                .codemode_prompt()
+                .await
+                .unwrap()
+                .contains("connecting:")
+        );
+    }
+
+    #[tokio::test]
+    async fn codemode_inlines_demoted_mcp_tool_without_making_it_loadable() {
+        let config = test_config();
+        let mut incompatible = test_tool("special");
+        let schema = serde_json::json!({"type":"object","properties":{"nested":{
+            "type":"object","properties":{"$query":{"type":"string"}}
+        }}});
+        incompatible.input_schema = Arc::new(schema.as_object().unwrap().clone());
+        let mut cache = McpMetadataCache::default();
+        cache.update_metadata(
+            "fixture",
+            &config,
+            cached(vec![test_tool("ordinary"), incompatible]),
+            cached(Vec::new()),
+            cached(Vec::new()),
+        );
+        let manager = test_manager(
+            HashMap::from([("fixture".into(), config)]),
+            cache,
+            McpSettings::default(),
+        );
+        let mut catalog = crate::tools::ToolCatalogBuilder::new(false);
+        catalog.register(crate::extension::codemode::registration());
+        for registration in manager.tool_registrations(None).await {
+            catalog.register(registration.into());
+        }
+        let registry =
+            catalog
+                .build()
+                .unwrap()
+                .with_codemode_config(crate::config::CodemodeConfig {
+                    inline_budget: 3000,
+                    ..Default::default()
+                });
+        assert!(registry.is_declared("fixture_ordinary"));
+        assert!(!registry.is_declared("fixture_special"));
+        assert!(registry.is_script_callable("fixture_special"));
+        assert!(registry.searchable_declarations().is_empty());
+        let replay = registry
+            .loaded_registry([("fixture_special".into(), Some("fixture".into()))].into())
+            .await
+            .unwrap();
+        assert!(!replay.is_declared("fixture_special"));
+        let section = replay.codemode_prompt().await.unwrap();
+        assert!(section.contains("### `fixture_special`"));
+        assert!(!section.contains("fixture_ordinary"));
+    }
+
+    #[test]
+    fn manager_skips_namespace_conflicts() {
+        for names in [["foo-bar", "foo_bar"], ["foo_bar", "foo-bar"]] {
+            let configs = names
+                .into_iter()
+                .chain(["foo.bar", "other"])
+                .map(|name| (name.to_owned(), test_config()))
+                .collect();
+            let manager =
+                McpClientManager::load_with_settings(&configs, Default::default()).unwrap();
+            let mut names = manager
+                .inner
+                .configs
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>();
+            names.sort_unstable();
+            assert_eq!(names, ["foo-bar", "other"]);
+        }
     }
 
     fn test_manager(

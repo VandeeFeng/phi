@@ -18,9 +18,10 @@ pub use source::{
 pub use tokio_util::sync::CancellationToken;
 pub use types::{
     ArgumentMode, CallRecord, CallStatus, CodemodeError, CodemodeTool, ErrorKind, ExecuteOptions,
-    ExecutionOutcome, ExecutionResult, ExecutionTimeout, MAX_OUTPUT_CHARS, MAX_OUTPUT_ITEMS,
-    MAX_STORE_TOTAL_CHARS, MAX_STORE_VALUE_CHARS, OutputItem, SandboxBuildError, SandboxLimits,
-    SandboxOptions, SandboxSurface, StoreWrites, ToolContext, ToolDefinition, ToolResult,
+    ExecutionOutcome, ExecutionResult, ExecutionTimeout, LateToolCall, MAX_OUTPUT_CHARS,
+    MAX_OUTPUT_ITEMS, MAX_STORE_TOTAL_CHARS, MAX_STORE_VALUE_CHARS, OutputItem, SandboxBuildError,
+    SandboxLimits, SandboxOptions, SandboxSurface, StoreWrites, ToolContext, ToolDefinition,
+    ToolResult,
 };
 
 #[cfg(test)]
