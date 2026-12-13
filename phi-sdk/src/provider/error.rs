@@ -41,13 +41,30 @@ pub(super) fn rejects_cache_control(error: &CompletionError) -> bool {
         return false;
     };
     if let Ok(payload) = serde_json::from_str::<Value>(body) {
-        // Validation errors that identify a nested block are not about our top-level option.
         if let Some(details) = payload.get("detail").and_then(Value::as_array) {
             return !details.is_empty()
                 && details.iter().all(|detail| {
                     detail
                         .get("loc")
-                        .is_some_and(|path| path == &serde_json::json!(["body", "cache_control"]))
+                        .and_then(Value::as_array)
+                        .is_some_and(|path| match path.as_slice() {
+                            [root, field] => root == "body" && field == "cache_control",
+                            [root, section, index, field] => {
+                                root == "body"
+                                    && (section == "tools" || section == "system")
+                                    && index.is_u64()
+                                    && field == "cache_control"
+                            }
+                            [root, messages, message, content, block, field] => {
+                                root == "body"
+                                    && messages == "messages"
+                                    && message.is_u64()
+                                    && content == "content"
+                                    && block.is_u64()
+                                    && field == "cache_control"
+                            }
+                            _ => false,
+                        })
                         && detail.get("type").and_then(Value::as_str) == Some("extra_forbidden")
                 });
         }
@@ -59,7 +76,7 @@ pub(super) fn rejects_cache_control(error: &CompletionError) -> bool {
 
 static CACHE_FIELD_REJECTION: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?ix) ^(?:
-        ["'`]?cache_control["'`]?\s*:\s*(?:extra\ inputs\ are\ not\ permitted|unknown\ field|not\ supported)
+        (?:(?:tools|system)\.\d+\.|messages\.\d+\.content\.\d+\.)?["'`]?cache_control["'`]?\s*:\s*(?:extra\ inputs\ are\ not\ permitted|unknown\ field|not\ supported)
         | (?:unexpected|unknown|unrecognized|unsupported)\s+(?:request\s+)?(?:field|parameter)\s*[:=]?\s*["'`]?cache_control["'`]?
         | ["'`]?cache_control["'`]?\s+is\s+not\s+supported
     )[.!]?$"#).expect("valid cache field rejection regex")
@@ -785,7 +802,7 @@ mod tests {
     }
 
     #[test]
-    fn cache_rejection_requires_top_level_field() {
+    fn cache_rejection_requires_cache_field() {
         for (body, expected) in [
             ("Unknown field: cache_control", true),
             (
@@ -799,7 +816,11 @@ mod tests {
             (r#"{"error":{"message":"max_tokens is invalid"}}"#, false),
             (
                 r#"{"error":{"message":"tools.0.cache_control: Extra inputs are not permitted"}}"#,
-                false,
+                true,
+            ),
+            (
+                r#"{"detail":[{"loc":["body","messages",0,"content",0,"cache_control"],"type":"extra_forbidden"}]}"#,
+                true,
             ),
             (
                 r#"{"detail":[{"loc":["body","messages",0,"cache_control"],"type":"extra_forbidden"}]}"#,

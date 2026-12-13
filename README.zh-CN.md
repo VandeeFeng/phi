@@ -107,6 +107,30 @@ Phi 加载全局配置 `~/.phi/settings.json` 和工作区根目录的 `.phi/set
 
 修改配置后，可在正在运行的独立会话中执行 `/reload` 重新加载。
 
+### Anthropic 提示词缓存
+
+`promptCache` 仅对 Anthropic Messages 服务商（含兼容网关）生效，默认使用 `short`。可在 `~/.phi/models.json` 的服务商配置中覆盖：
+
+```json
+{
+  "providers": {
+    "anthropic": { "promptCache": "long" },
+    "my-gateway": {
+      "api": "anthropic-messages",
+      "baseUrl": "https://gateway.example/v1",
+      "promptCache": "none",
+      "models": { "your-model-id": {} }
+    }
+  }
+}
+```
+
+- `short`：使用服务商的默认缓存时长（Anthropic 为 5 分钟）。
+- `long`：在支持的端点请求 1 小时缓存。
+- `none`：不发送缓存断点。网关拒绝 `cache_control` 时可使用此值。
+
+如果 Anthropic Messages 端点在返回任何流式数据之前以 HTTP 400 明确拒绝 `cache_control`，Phi 会发出警告并关闭缓存重试一次，不修改配置。
+
 ### Switch：可复用的工作预设
 
 Switch 将服务商、模型、思考级别、模式及可选的提示词覆盖内容组合成一个具名预设。无需逐项修改配置，为当前任务选一个预设，完成后再切回来即可。在 `~/.phi/settings.json` 或项目的 `.phi/settings.json` 中添加 `switches`：

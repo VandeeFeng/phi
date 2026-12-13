@@ -1,6 +1,7 @@
 use crate::config::{CustomProviderConfig, PromptCacheRetention, RuntimeConfig};
 use std::collections::HashMap;
 
+mod anthropic_cache;
 mod auth;
 mod backend;
 mod error;
@@ -52,11 +53,8 @@ impl ProviderApi {
         retention: Option<PromptCacheRetention>,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
-            retention.is_none()
-                || self == Self::AnthropicMessages
-                || (self == Self::OpenAiCompletions
-                    && parse_provider_adapter(provider) == Some(ProviderAdapter::OpenRouter)),
-            "provider {provider}: promptCache requires anthropic-messages or OpenRouter"
+            retention.is_none() || self == Self::AnthropicMessages,
+            "provider {provider}: promptCache requires anthropic-messages"
         );
         Ok(())
     }

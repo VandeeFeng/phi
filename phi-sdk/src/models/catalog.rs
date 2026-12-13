@@ -1049,12 +1049,9 @@ mod tests {
     }
 
     #[test]
-    fn openrouter_accepts_prompt_cache_without_model_overrides() {
-        use crate::config::PromptCacheRetention;
-
+    fn openrouter_rejects_prompt_cache() {
         let mut model = descriptor();
         model.provider = "openrouter".into();
-        model.id = "anthropic/claude-sonnet-4.5".into();
         model.api = ProviderApi::OpenAiCompletions;
         let mut providers = BTreeMap::from([(
             model.provider.clone(),
@@ -1062,10 +1059,12 @@ mod tests {
         )]);
         let mut runtime_providers = BTreeMap::new();
         let config = serde_json::from_str(r#"{"promptCache":"long"}"#).unwrap();
-        apply_user_provider(&mut providers, &mut runtime_providers, "openrouter", config).unwrap();
+        let error =
+            apply_user_provider(&mut providers, &mut runtime_providers, "openrouter", config)
+                .unwrap_err();
         assert_eq!(
-            runtime_providers["openrouter"].prompt_cache,
-            Some(PromptCacheRetention::Long)
+            error.to_string(),
+            "provider openrouter: promptCache requires anthropic-messages"
         );
     }
 

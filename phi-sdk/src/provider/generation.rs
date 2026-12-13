@@ -373,10 +373,7 @@ impl<M: GenerationModel> PreparedGeneration<M> {
         on_fallback: impl FnOnce(),
     ) -> Result<GenerationStream, CompletionError> {
         if api != Some(ProviderApi::AnthropicMessages)
-            || !matches!(
-                self.request.options.cache,
-                Some(CacheRetention::Short | CacheRetention::Long)
-            )
+            || !super::anthropic_cache::cache_enabled(self.request.options.cache)
         {
             return self
                 .model
@@ -1078,7 +1075,7 @@ mod tests {
         let server = tokio::spawn(async move {
             let mut bodies = Vec::new();
             for message in [
-                "cache_control: Extra inputs are not permitted",
+                "system.0.cache_control: Extra inputs are not permitted",
                 "Unknown field: cache_control",
             ] {
                 let (socket, _) = listener.accept().await.unwrap();
@@ -1107,12 +1104,17 @@ mod tests {
             }
             bodies
         });
-        let model = AnthropicConfig::new("test-key")
+        use crate::provider::anthropic_cache::AnthropicCacheWire;
+        let wire = AnthropicConfig::new("test-key")
             .with_base_url(url)
-            .connect(crate::provider::transport::ProviderTransport::default())
-            .completion("claude-sonnet-4-5")
-            .erase();
+            .completion("claude-sonnet-4-5");
+        let model = rig::driver::Model::new(
+            AnthropicCacheWire(wire),
+            crate::provider::transport::ProviderTransport::default(),
+        )
+        .erase();
         let request = CompletionRequest::new("Continue.")
+            .preamble("Stable instructions.")
             .max_tokens(1024)
             .cache(CacheRetention::Long);
         let notices = AtomicUsize::new(0);
@@ -1143,10 +1145,18 @@ mod tests {
         );
         assert_eq!(notices.load(Ordering::Relaxed), 1);
         let mut first = bodies.remove(0);
-        assert_eq!(
-            first.as_object_mut().unwrap().remove("cache_control"),
-            Some(json!({"type":"ephemeral","ttl":"1h"}))
-        );
+        assert!(first.get("cache_control").is_none());
+        for path in ["/system/0", "/messages/0/content/0"] {
+            assert_eq!(
+                first
+                    .pointer_mut(path)
+                    .unwrap()
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("cache_control"),
+                Some(json!({"type":"ephemeral","ttl":"1h"}))
+            );
+        }
         assert_eq!(bodies, [first]);
     }
 
@@ -1222,7 +1232,7 @@ mod tests {
                 ProviderApi::AnthropicMessages,
                 CacheRetention::Short,
                 None,
-                "tools.0.cache_control: Extra inputs are not permitted",
+                "tools.0.function.parameters.cache_control: Extra inputs are not permitted",
             ),
         ] {
             let attempts = Arc::new(AtomicUsize::new(0));

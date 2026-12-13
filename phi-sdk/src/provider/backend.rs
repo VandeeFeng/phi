@@ -1,3 +1,4 @@
+use super::anthropic_cache::AnthropicCacheWire;
 use super::generation::{GenerationModel as CompletionModel, GenerationStream};
 use super::transport::ProviderTransport;
 use super::{
@@ -11,7 +12,7 @@ use crate::harness::agentic_loop::AgentRuntime;
 use crate::messages::{GenerationSettings, MessageError, MessageErrorKind, MessageRequest};
 use crate::models::{ModelDescriptor, ModelInput};
 use rig::completion::{AssistantContent, CacheRetention, Message};
-use rig::driver::DynModel;
+use rig::driver::{DynModel, Model};
 use rig::error::ProviderError as CompletionError;
 use rig::message::{ToolResultContent, UserContent};
 use rig::operation::Completion;
@@ -168,14 +169,7 @@ impl AnyClient {
 
     fn completion_model(&self, name: impl Into<String>) -> AnyModel {
         let name = name.into();
-        let supports_cache = matches!(&self.backend, ClientBackend::Anthropic(_))
-            || (matches!(&self.backend, ClientBackend::OpenRouter(_))
-                && name.starts_with("anthropic/"));
-        let cache = supports_cache.then(|| match self.prompt_cache.unwrap_or_default() {
-            PromptCacheRetention::None => CacheRetention::None,
-            PromptCacheRetention::Short => CacheRetention::Short,
-            PromptCacheRetention::Long => CacheRetention::Long,
-        });
+        let mut cache = None;
         let model = match &self.backend {
             ClientBackend::OpenRouter(client) | ClientBackend::OpenAICompletions(client) => {
                 client.chat(name).erase()
@@ -184,7 +178,15 @@ impl AnyClient {
             ClientBackend::ChatGPT(client) => {
                 return AnyModel::ChatGPT(client.completion_model(name));
             }
-            ClientBackend::Anthropic(client) => client.completion(name).erase(),
+            ClientBackend::Anthropic(client) => {
+                cache = Some(match self.prompt_cache.unwrap_or_default() {
+                    PromptCacheRetention::None => CacheRetention::None,
+                    PromptCacheRetention::Short => CacheRetention::Short,
+                    PromptCacheRetention::Long => CacheRetention::Long,
+                });
+                let model = client.completion(name);
+                Model::new(AnthropicCacheWire(model.wire), model.transport).erase()
+            }
             ClientBackend::Gemini(client) => client.completion(name).erase(),
             ClientBackend::DeepSeek(client) => client.chat(name).erase(),
             ClientBackend::Ollama(client) => client.native_completion(name).erase(),
@@ -811,11 +813,6 @@ mod tests {
             ),
             (
                 Some("https://gateway.example/v1"),
-                Some(PromptCacheRetention::Short),
-                Some(json!({"type": "ephemeral"})),
-            ),
-            (
-                Some("https://gateway.example/v1"),
                 Some(PromptCacheRetention::None),
                 None,
             ),
@@ -842,9 +839,16 @@ mod tests {
             let ClientBackend::Anthropic(client) = client.backend else {
                 panic!("expected Anthropic client");
             };
-            let wire = client.completion(model).wire;
+            let wire = AnthropicCacheWire(client.completion(model).wire);
             let request = generation::apply_prompt_cache(
-                CompletionRequest::new("Continue.").max_tokens(1024),
+                CompletionRequest::new("Continue.")
+                    .preamble("Stable instructions.")
+                    .max_tokens(1024)
+                    .tools(vec![rig::completion::ToolDefinition::new(
+                        rig::message::ToolName::new("Read").unwrap(),
+                        "Read a file",
+                        json!({"type": "object"}),
+                    )]),
                 cache,
             );
             let request = Completion::prepare(request, &wire.describe()).unwrap();
@@ -853,75 +857,70 @@ mod tests {
                 panic!("expected JSON request");
             };
             let body: Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(body.get("cache_control"), expected.as_ref());
+            assert!(body.get("cache_control").is_none());
+            for path in ["/tools/0", "/system/0", "/messages/0/content/0"] {
+                assert_eq!(
+                    body.pointer(path).unwrap().get("cache_control"),
+                    expected.as_ref()
+                );
+            }
         }
     }
 
     #[test]
-    fn openrouter_cache_applies_only_to_anthropic_models() {
-        use rig::completion::CompletionRequest;
+    fn anthropic_cache_moves_to_tool_result() {
+        use rig::completion::{CompletionRequest, ToolDefinition};
+        use rig::message::{
+            AssistantMessage, CallId, ToolCall, ToolFunction, ToolName, ToolResult,
+        };
         use rig::wire::{Body, Mode, Operation, Wire};
         use serde_json::{Value, json};
 
-        for (retention, expected) in [
-            (None, Some(json!({"type": "ephemeral"}))),
-            (
-                Some(PromptCacheRetention::Short),
-                Some(json!({"type": "ephemeral"})),
-            ),
-            (
-                Some(PromptCacheRetention::Long),
-                Some(json!({"type": "ephemeral", "ttl": "1h"})),
-            ),
-            (Some(PromptCacheRetention::None), None),
-        ] {
-            let providers = HashMap::from([(
-                "openrouter".into(),
-                CustomProviderConfig {
-                    api: ProviderApi::OpenAiCompletions,
-                    base_url: None,
-                    api_key: None,
-                    prompt_cache: retention,
-                },
-            )]);
-            let client = build_client("openrouter", Some("test-key"), &providers, 0).unwrap();
-            let ClientBackend::OpenRouter(router) = &client.backend else {
-                panic!("expected OpenRouter client");
-            };
-            for model in [
-                "anthropic/claude-sonnet-4.5",
-                "openai/gpt-5",
-                "deepseek/deepseek-chat",
-                "google/gemini-2.5-pro",
-                "openrouter/auto",
-                "~anthropic/claude-sonnet-latest",
-            ] {
-                let mut descriptor = test_descriptor("openrouter", ProviderApi::OpenAiCompletions);
-                descriptor.id = model.into();
-                let AnyModel::Native { cache, .. } =
-                    client.resolve_model(&descriptor).unwrap().backend
-                else {
-                    panic!("expected native model");
-                };
-                let request = generation::apply_prompt_cache(
-                    CompletionRequest::new("Continue.").max_tokens(1024),
-                    cache,
-                );
-                let wire = router.chat(model).wire;
-                let request = Completion::prepare(request, &wire.describe()).unwrap();
-                let encoded = wire.encode(request, Mode::Streaming).unwrap();
-                let Body::Bytes(bytes) = encoded.request.into_body() else {
-                    panic!("expected JSON request");
-                };
-                let body: Value = serde_json::from_slice(&bytes).unwrap();
-                let marker = if model.starts_with("anthropic/") {
-                    expected.as_ref()
-                } else {
-                    None
-                };
-                assert_eq!(body.get("cache_control"), marker, "{model}: {retention:?}");
-            }
-        }
+        let wire = AnthropicCacheWire(
+            anthropic::AnthropicConfig::new("test-key").completion("claude-sonnet-4-5"),
+        );
+        let tool = ToolName::new("Read").unwrap();
+        let call = CallId::from_wire("toolu_read");
+        let prompt = Message::user("Read the file.");
+        let request = CompletionRequest::new(Message::User {
+            content: vec![UserContent::ToolResult(ToolResult {
+                call: call.clone(),
+                name: tool.clone(),
+                content: vec![ToolResultContent::text("file content")],
+                is_error: false,
+            })],
+        })
+        .messages([
+            prompt,
+            Message::Assistant(AssistantMessage::new(vec![AssistantContent::ToolCall(
+                ToolCall::new(call, ToolFunction::new(tool.clone(), json!({"path": "a"}))),
+            )])),
+        ])
+        .max_tokens(1024)
+        .tools(vec![ToolDefinition::new(
+            tool,
+            "Read a file",
+            json!({"type": "object"}),
+        )])
+        .cache(CacheRetention::Short);
+        let request = Completion::prepare(request, &wire.describe()).unwrap();
+        let encoded = wire.encode(request, Mode::Streaming).unwrap();
+        let Body::Bytes(bytes) = encoded.request.into_body() else {
+            panic!("expected JSON request");
+        };
+        let next: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(
+            next["messages"][0]["content"][0]
+                .get("cache_control")
+                .is_none()
+        );
+        let result = &next["messages"][2]["content"][0];
+        assert_eq!(result["type"], "tool_result");
+        assert_eq!(
+            result["tool_use_id"],
+            next["messages"][1]["content"][0]["id"]
+        );
+        assert_eq!(result["cache_control"], json!({"type": "ephemeral"}));
     }
 
     #[tokio::test]

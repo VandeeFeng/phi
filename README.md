@@ -112,13 +112,12 @@ Reload an active standalone session with `/reload` after editing settings.
 
 ### Anthropic prompt cache
 
-Anthropic Messages providers (including compatible gateways) and OpenRouter models with an `anthropic/` ID default to short prompt caching. Set `promptCache` under the provider in `~/.phi/models.json` to override it. On OpenRouter, other model IDs and router aliases such as `openrouter/auto` are unaffected:
+Anthropic Messages providers (including compatible gateways) default to short prompt caching. Set `promptCache` under the provider in `~/.phi/models.json` to override it. `promptCache` applies only to Anthropic Messages providers.
 
 ```json
 {
   "providers": {
     "anthropic": { "promptCache": "long" },
-    "openrouter": { "promptCache": "short" },
     "my-gateway": {
       "api": "anthropic-messages",
       "baseUrl": "https://gateway.example/v1",
@@ -131,9 +130,9 @@ Anthropic Messages providers (including compatible gateways) and OpenRouter mode
 
 - `short`: use the provider's default cache lifetime (5 minutes on Anthropic).
 - `long`: request a 1-hour cache lifetime where supported.
-- `none`: omit the cache field. Use this if your gateway rejects top-level `cache_control`.
+- `none`: omit all cache breakpoints. Use this if your gateway rejects `cache_control`.
 
-If an Anthropic Messages endpoint explicitly rejects that field with HTTP 400 before any stream item, Phi warns and retries once without caching. It does not change the configuration.
+If an Anthropic Messages endpoint explicitly rejects `cache_control` with HTTP 400 before any stream item, Phi warns and retries once without caching. It does not change the configuration.
 
 ### Images opened by Read
 
