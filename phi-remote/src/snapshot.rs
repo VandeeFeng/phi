@@ -167,6 +167,8 @@ enum EntryContent {
     Compaction {
         summary: String,
         tokens_before: u64,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        summary_usage: Vec<phi_sdk::transcript::UsageObservation>,
     },
     Reset {
         handoff: Option<SharedText>,
@@ -323,9 +325,11 @@ impl From<Transcript> for History {
                         TranscriptEntryKind::Compaction {
                             summary,
                             tokens_before,
+                            summary_usage,
                         } => EntryContent::Compaction {
                             summary: summary.to_string(),
                             tokens_before,
+                            summary_usage,
                         },
                         TranscriptEntryKind::Reset { handoff } => EntryContent::Reset { handoff },
                     },
@@ -366,9 +370,11 @@ impl History {
                         EntryContent::Compaction {
                             summary,
                             tokens_before,
+                            summary_usage,
                         } => TranscriptEntryKind::Compaction {
                             summary: summary.into(),
                             tokens_before,
+                            summary_usage,
                         },
                         EntryContent::Reset { handoff } => TranscriptEntryKind::Reset { handoff },
                         EntryContent::Failure { turn_id, failure } => {

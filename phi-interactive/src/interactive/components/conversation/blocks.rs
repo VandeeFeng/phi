@@ -435,6 +435,22 @@ impl ConversationView {
         );
     }
 
+    pub(super) fn project_compaction(&mut self, summary: &str, tokens_before: u64) {
+        let digits = tokens_before.to_string();
+        let mut tokens = String::new();
+        for (index, digit) in digits.bytes().enumerate() {
+            if index > 0 && (digits.len() - index).is_multiple_of(3) {
+                tokens.push(',');
+            }
+            tokens.push(char::from(digit));
+        }
+        self.push_prompt_disclosure_block(
+            BlockRole::Assistant,
+            format!("[compaction] Compacted from {tokens} tokens"),
+            summary,
+        );
+    }
+
     pub(in crate::interactive) fn notify(&mut self, kind: NotifyKind, message: impl Into<String>) {
         self.push_notify_body(BlockBody::Notify(NotifyMessage::new(kind, message)));
     }
@@ -1306,6 +1322,46 @@ mod tests {
     use crate::interactive::components::format::{
         format_default_tool_display, format_tool_display,
     };
+
+    #[test]
+    fn compaction_header_uses_normal_text_and_hides_summary() {
+        let mut view = ConversationView::default();
+        view.project_compaction("Previous decisions", 123_274);
+        let render = |view: &mut ConversationView| {
+            view.materialize(phi_tui::TranscriptRenderRequest {
+                width: 100,
+                row_budget: 128,
+                projection_revision: view.projection_revision,
+                theme_revision: 0,
+                expansion_key_hint: Some("ctrl+o"),
+                text_expansion_row_limit: None,
+            })
+        };
+        let collapsed = render(&mut view);
+        assert_eq!(collapsed.lines.len(), 1);
+        let line = &collapsed.lines[0];
+        assert_eq!(
+            line.text.trim_end(),
+            "[compaction] Compacted from 123,274 tokens (ctrl+o to expand)"
+        );
+        assert_eq!(
+            line.segments
+                .iter()
+                .find(|segment| segment.text().starts_with("[compaction]"))
+                .unwrap()
+                .color(),
+            ThemeColor::Default
+        );
+
+        assert!(view.toggle_all_collapsible_blocks());
+        let expanded = render(&mut view);
+        assert!(
+            expanded
+                .lines
+                .iter()
+                .any(|line| line.text.contains("Previous decisions"))
+        );
+    }
 
     #[test]
     fn turn_summary_boundaries() {

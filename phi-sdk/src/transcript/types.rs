@@ -117,6 +117,8 @@ pub enum TranscriptEntryKind {
     Compaction {
         summary: CompactString,
         tokens_before: u64,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        summary_usage: Vec<UsageObservation>,
     },
     Reset {
         handoff: Option<SharedText>,

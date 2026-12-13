@@ -475,8 +475,8 @@ pub(crate) fn convert_history_for_target(
 
     if let Some(marker) = context.marker {
         match &marker.kind {
-            TranscriptEntryKind::Compaction { summary, .. } => messages.push(Message::system(
-                format!("[Previous conversation summary]\n{}", summary),
+            TranscriptEntryKind::Compaction { summary, .. } => messages.push(Message::user(
+                format!("The conversation history before this point was compacted into the following summary:\n\n<summary>\n{summary}\n</summary>"),
             )),
             TranscriptEntryKind::Reset {
                 handoff: Some(handoff),
@@ -848,12 +848,16 @@ impl RequestBudget {
         }
     }
 
-    pub(crate) fn exceeds(&self, request: &CompletionRequest) -> anyhow::Result<bool> {
+    pub(crate) fn input_room(&self, request: &CompletionRequest) -> u64 {
         if self.context_window == 0 {
-            return Ok(false);
+            return u64::MAX;
         }
-        let reserved = self.reserve_tokens.max(request.max_tokens.unwrap_or(0));
-        Ok(estimate_request(request)?.saturating_add(reserved) > self.context_window)
+        self.context_window
+            .saturating_sub(self.reserve_tokens.max(request.max_tokens.unwrap_or(0)))
+    }
+
+    pub(crate) fn exceeds(&self, request: &CompletionRequest) -> anyhow::Result<bool> {
+        Ok(estimate_request(request)? > self.input_room(request))
     }
 
     pub(crate) fn output_constrained(&self, limit: u64, (input, output): (u64, u64)) -> bool {
@@ -867,9 +871,19 @@ impl RequestBudget {
     }
 }
 
-fn estimate_request(request: &CompletionRequest) -> anyhow::Result<u64> {
+pub(crate) fn estimate_request(request: &CompletionRequest) -> anyhow::Result<u64> {
+    let mut tokens = estimate_history(&request.chat_history)?;
+    tokens = tokens.saturating_add(estimate_json(&request.tools)?);
+    tokens = tokens.saturating_add(estimate_json(&request.documents)?);
+    if let Some(schema) = &request.output_schema {
+        tokens = tokens.saturating_add(estimate_json(schema)?);
+    }
+    Ok(tokens)
+}
+
+pub(crate) fn estimate_history(history: &[std::sync::Arc<Message>]) -> anyhow::Result<u64> {
     let mut tokens = 0_u64;
-    for message in &request.chat_history {
+    for message in history {
         let estimated = match message.as_ref() {
             Message::System { content } => Transcript::estimate_tokens(content),
             Message::User { content } => {
@@ -911,11 +925,6 @@ fn estimate_request(request: &CompletionRequest) -> anyhow::Result<u64> {
         };
         tokens = tokens.saturating_add(estimated);
     }
-    tokens = tokens.saturating_add(estimate_json(&request.tools)?);
-    tokens = tokens.saturating_add(estimate_json(&request.documents)?);
-    if let Some(schema) = &request.output_schema {
-        tokens = tokens.saturating_add(estimate_json(schema)?);
-    }
     Ok(tokens)
 }
 
@@ -926,20 +935,30 @@ fn estimate_json(value: &impl serde::Serialize) -> anyhow::Result<u64> {
 const MAX_TOOL_RESULT_CHARS: usize = 2_000;
 const IMAGE_SUMMARY_PLACEHOLDER: &str = "[Image content not represented in text summary]";
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) enum CompactionTrigger {
-    Threshold,
-    Budget,
-    Overflow,
+    Inspect,
+    Budget(u64),
+    Overflow(Option<CompactString>),
+    Manual,
 }
 
 pub(crate) struct PreparedCompaction {
     pub(crate) head: compact_str::CompactString,
     pub(crate) summary: String,
     boundary: usize,
+    pub(crate) summary_usage: Vec<crate::transcript::UsageObservation>,
 }
 
 impl PreparedCompaction {
+    pub(crate) fn commit(&mut self, transcript: &mut Transcript) -> anyhow::Result<()> {
+        transcript.compress_with_usage(
+            self.summary.clone(),
+            &self.head,
+            std::mem::take(&mut self.summary_usage),
+        )
+    }
+
     pub(crate) async fn publish(&self, hooks: &HookRegistry) {
         emit_post_compact(hooks, self.boundary, &self.summary).await;
     }
@@ -949,35 +968,68 @@ pub(crate) async fn prepare_compaction(
     client: &AnyClient,
     model_name: &str,
     cfg: &RuntimeConfig,
+    max_output: u64,
     session: &Transcript,
     hooks: &HookRegistry,
     trigger: CompactionTrigger,
+    instructions: Option<String>,
 ) -> anyhow::Result<Option<PreparedCompaction>> {
-    if !cfg.resolve_compact_enabled() {
-        anyhow::ensure!(
-            matches!(trigger, CompactionTrigger::Threshold),
-            "context budget or overflow recovery requires automatic compaction"
-        );
+    if matches!(trigger, CompactionTrigger::Inspect) {
         return Ok(None);
     }
-    if matches!(trigger, CompactionTrigger::Threshold)
-        && !session.needs_compaction(cfg.resolve_context_window(), cfg.resolve_reserve_tokens())
-    {
-        return Ok(None);
-    }
-    let prepared = summarize_context(
-        session,
-        cfg.resolve_keep_recent_tokens(),
-        hooks,
-        |conversation, previous| async move {
-            client
-                .compress_conversation(model_name, &conversation, previous.as_deref(), None)
-                .await
-        },
-    )
-    .await?;
     anyhow::ensure!(
-        prepared.is_some() || matches!(trigger, CompactionTrigger::Threshold),
+        matches!(trigger, CompactionTrigger::Manual) || cfg.resolve_compact_enabled(),
+        "context budget or overflow recovery requires automatic compaction"
+    );
+    let keep = cfg.resolve_keep_recent_tokens();
+    let keep = match &trigger {
+        CompactionTrigger::Budget(available) => keep.min(available / 2),
+        CompactionTrigger::Overflow(_) => keep.min(
+            cfg.resolve_context_window()
+                .saturating_sub(cfg.resolve_reserve_tokens())
+                / 2,
+        ),
+        _ => keep,
+    };
+    let context = session.effective_context()?;
+    let boundary = context.compaction_boundary(keep.max(1));
+    let boundary = if let CompactionTrigger::Overflow(Some(failed)) = &trigger {
+        context.recovery_boundary(boundary, keep, failed)
+    } else {
+        boundary
+    };
+    let prepared = summarize_context(&context, boundary, hooks, |part, conversation, previous| {
+        let instructions = instructions.as_deref();
+        async move {
+            let mut request = format!("<conversation>\n{conversation}</conversation>\n\n");
+            if let Some(previous) = previous {
+                let _ = writeln!(
+                    request,
+                    "<previous-summary>\n{previous}\n</previous-summary>\n"
+                );
+            }
+            request.push_str(match part {
+                SummaryPart::History => crate::agent::options::COMPACTION_PROMPT,
+                SummaryPart::TurnPrefix => crate::agent::options::TURN_CHECKPOINT_PROMPT,
+            });
+            if let Some(instructions) = instructions {
+                let _ = write!(request, "\n\nAdditional focus: {instructions}");
+            }
+            client
+                .compress_conversation(model_name, cfg, max_output, request)
+                .await
+        }
+    })
+    .await?;
+    if let Some(prepared) = &prepared {
+        let removed = context.removed_tokens(boundary);
+        anyhow::ensure!(
+            Transcript::estimate_tokens(&prepared.summary) < removed,
+            "Compaction summary did not reduce context"
+        );
+    }
+    anyhow::ensure!(
+        prepared.is_some() || matches!(trigger, CompactionTrigger::Manual),
         "context budget or overflow recovery has no safe compaction boundary"
     );
     Ok(prepared)
@@ -994,7 +1046,8 @@ where
     F: FnOnce(String, Option<String>) -> Fut,
     Fut: Future<Output = anyhow::Result<String>>,
 {
-    let Some(compaction) = summarize_context(session, keep_recent_tokens, hooks, summarize).await?
+    let Some(compaction) =
+        summarize_test_context(session, keep_recent_tokens, hooks, summarize).await?
     else {
         return Ok(false);
     };
@@ -1003,7 +1056,8 @@ where
     Ok(true)
 }
 
-async fn summarize_context<F, Fut>(
+#[cfg(test)]
+async fn summarize_test_context<F, Fut>(
     session: &Transcript,
     keep_recent_tokens: u64,
     hooks: &HookRegistry,
@@ -1015,6 +1069,30 @@ where
 {
     let context = session.effective_context()?;
     let boundary = context.compaction_boundary(keep_recent_tokens);
+    let mut summarize = Some(summarize);
+    summarize_context(&context, boundary, hooks, |_, text, previous| {
+        let summarize = summarize.take().expect("one summary for this fixture");
+        async move { Ok((summarize(text, previous).await?, Default::default())) }
+    })
+    .await
+}
+
+#[derive(Clone, Copy)]
+enum SummaryPart {
+    History,
+    TurnPrefix,
+}
+
+async fn summarize_context<F, Fut>(
+    context: &crate::transcript::TranscriptContext<'_>,
+    boundary: usize,
+    hooks: &HookRegistry,
+    mut summarize: F,
+) -> anyhow::Result<Option<PreparedCompaction>>
+where
+    F: FnMut(SummaryPart, String, Option<String>) -> Fut,
+    Fut: Future<Output = anyhow::Result<(String, crate::transcript::UsageObservation)>>,
+{
     if boundary == 0 {
         return Ok(None);
     }
@@ -1029,15 +1107,55 @@ where
         .filter(|entry| summarized.contains(entry.id.as_str()))
         .map(|entry| entry.as_ref())
         .collect::<Vec<_>>();
-    let conversation = serialize_conversation(&entries);
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    // Pi semantics: the kept suffix starts at a valid cut point. When it starts
+    // at an assistant reply, the turn's prefix up to that reply is summarized
+    // separately and the first kept entry keeps its tool exchange intact.
+    let first_kept = projected.get(entries.len());
+    let split = if first_kept.is_some_and(|entry| !entry.starts_turn()) {
+        entries.iter().rposition(|entry| entry.starts_turn())
+    } else {
+        None
+    };
+    let history_end = split.unwrap_or(entries.len());
     let previous = context.preamble_text().map(str::to_owned);
     emit_pre_compact(hooks, boundary).await;
-    let summary = summarize(conversation, previous).await?;
-    anyhow::ensure!(!summary.trim().is_empty(), "compaction summary is empty");
+    let mut summary_usage = Vec::new();
+    let mut summary = if history_end > 0 {
+        let (text, usage) = summarize(
+            SummaryPart::History,
+            serialize_conversation(&entries[..history_end]),
+            previous,
+        )
+        .await?;
+        anyhow::ensure!(!text.trim().is_empty(), "compaction summary is empty");
+        summary_usage.push(usage);
+        text
+    } else {
+        previous.unwrap_or_default()
+    };
+    if split.is_some() {
+        let (text, usage) = summarize(
+            SummaryPart::TurnPrefix,
+            serialize_conversation(&entries[history_end..]),
+            None,
+        )
+        .await?;
+        anyhow::ensure!(!text.trim().is_empty(), "compaction checkpoint is empty");
+        summary_usage.push(usage);
+        if !summary.is_empty() {
+            summary.push_str("\n\n---\n\n");
+        }
+        summary.push_str("**Turn Context (split turn):**\n\n");
+        summary.push_str(&text);
+    }
     Ok(Some(PreparedCompaction {
         head,
         summary,
         boundary,
+        summary_usage,
     }))
 }
 
@@ -1106,13 +1224,15 @@ fn serialize_tool_result(
 fn serialize_blocks(content: &[ContentBlock]) -> String {
     content
         .iter()
-        .map(|block| match block {
-            ContentBlock::Text { text, .. } => text.to_string(),
-            ContentBlock::Thinking { text, .. } => format!("[Thinking] {text}"),
-            ContentBlock::Image { .. } => IMAGE_SUMMARY_PLACEHOLDER.into(),
-            ContentBlock::ToolCall { id, name, args, .. } => {
-                format!("[Tool call] {name} ({id}) {args}")
-            }
+        .filter_map(|block| {
+            Some(match block {
+                ContentBlock::Text { text, .. } => text.to_string(),
+                ContentBlock::Thinking { .. } => return None,
+                ContentBlock::Image { .. } => IMAGE_SUMMARY_PLACEHOLDER.into(),
+                ContentBlock::ToolCall { id, name, args, .. } => {
+                    format!("[Tool call] {name} ({id}) {args}")
+                }
+            })
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -1132,6 +1252,7 @@ mod tests {
             head: "head".into(),
             summary: "summary".into(),
             boundary: 1,
+            summary_usage: Vec::new(),
         }
         .publish(&hooks)
         .await;
@@ -2917,6 +3038,8 @@ mod tests {
             let restored: Transcript =
                 serde_json::from_value(serde_json::to_value(&transcript).unwrap()).unwrap();
             let messages = convert_history(&restored).unwrap();
+            assert!(matches!(messages.first(), Some(Message::User { content })
+                if matches!(content.as_slice(), [UserContent::Text(text)] if text.text.contains("<summary>\nbranch summary\n</summary>"))));
             assert!(matches!(messages.last(), Some(Message::User { content })
                 if matches!(content.as_slice(), [UserContent::Text(text)] if text.text == "new feedback")));
             let history = serde_json::to_string(&messages).unwrap();
@@ -3115,7 +3238,7 @@ mod tests {
             .unwrap();
             assert!(request.contains("small replacement"));
             assert!(!request.contains("large payload"));
-            let summary = summarize_context(
+            let summary = summarize_test_context(
                 &transcript,
                 1,
                 &HookRegistry::new(),
@@ -3193,7 +3316,6 @@ mod tests {
                     for expected in [
                         "old prompt",
                         "attached file",
-                        "reasoning",
                         "src/file.rs",
                         "delegated result",
                         "[Tool result truncated]",
@@ -3201,6 +3323,7 @@ mod tests {
                         assert!(text.contains(expected), "missing {expected}");
                     }
                     assert!(!text.contains("retained prompt"));
+                    assert!(!text.contains("reasoning"));
                     Ok("first summary".into())
                 })
                 .await

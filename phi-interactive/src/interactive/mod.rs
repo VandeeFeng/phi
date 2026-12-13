@@ -1041,8 +1041,27 @@ async fn run(
                         let outcome = interactive_controller!()
                             .execute_command(&display, command)
                             .await;
-                        if let CommandOutcome::Tui(mode) = outcome {
-                            match mode {
+                        match outcome {
+                            CommandOutcome::Handled => {}
+                            CommandOutcome::Compact(instructions) => {
+                                run_compaction(
+                                    &agent_instance,
+                                    instructions,
+                                    &mut terminal_events,
+                                    &mut renderer,
+                                    fullscreen.as_mut(),
+                                    &mut subagents,
+                                    &mut state,
+                                    session,
+                                )
+                                .await?;
+                                if components.extensions.is_some() {
+                                    let _ = agent_instance
+                                        .extension_after_command(&display, true)
+                                        .await;
+                                }
+                            }
+                            CommandOutcome::Tui(mode) => match mode {
                                 TuiCommand::Query => state.notify(
                                     NotifyKind::Info,
                                     if fullscreen.is_some() {
@@ -1058,7 +1077,7 @@ async fn run(
                                     &mut terminal_guard,
                                     &mut renderer,
                                 )?,
-                            }
+                            },
                         }
                         if session.id != previous_session_id {
                             state.runtime.request_immediate_render();
@@ -1217,6 +1236,73 @@ async fn run(
     }
     drop(terminal_events);
     terminal_guard.stop_input()?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_compaction(
+    attachment: &AgentAttachment,
+    instructions: Option<String>,
+    terminal_events: &mut EventStream,
+    renderer: &mut TuiRenderer,
+    mut fullscreen: Option<&mut FullscreenView>,
+    subagents: &mut SubagentProjection,
+    state: &mut UiState,
+    session: &mut Session,
+) -> anyhow::Result<()> {
+    use phi_sdk::agent_instance::AgentInstanceError;
+
+    let (cancel, cancelled) = tokio::sync::oneshot::channel();
+    let mut cancel = Some(cancel);
+    let compact = attachment.compact(instructions, cancelled);
+    tokio::pin!(compact);
+    subagents.switch_to_main();
+    state.compacting = true;
+    let mut repaint = true;
+    let result = loop {
+        if repaint {
+            state.runtime.request_immediate_render();
+            if let Some(view) = fullscreen.as_deref_mut() {
+                render_fullscreen(view, subagents, state, session)?;
+            } else {
+                render_classic(renderer, subagents, state, session)?;
+            }
+            repaint = false;
+        }
+        tokio::select! {
+            result = &mut compact => break result,
+            event = next_terminal_event(terminal_events, SAVE_STATUS_INTERVAL) => {
+                let event = event?;
+                state.runtime.accept_event(&event);
+                match event {
+                    RuntimeEvent::Key(KeyInput::Esc | KeyInput::Ctrl('c')) => {
+                        if let Some(cancel) = cancel.take() {
+                            let _ = cancel.send(());
+                        }
+                    }
+                    RuntimeEvent::Resize => {
+                        state.runtime.terminal_resized()?;
+                        repaint = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    };
+    state.compacting = false;
+    state.runtime.request_immediate_render();
+    match result {
+        Ok(Some(updated)) => {
+            *session = updated;
+            state.recover_history(session);
+            release_transcript_snapshot(session);
+        }
+        Ok(None) => state.notify(NotifyKind::Info, "Nothing to compact"),
+        Err(AgentInstanceError::CompactionCancelled) => {
+            state.notify(NotifyKind::Info, "Compaction canceled");
+        }
+        Err(error) => state.notify(NotifyKind::Error, format!("Compact failed: {error}")),
+    }
     Ok(())
 }
 
@@ -2532,12 +2618,9 @@ mod tests {
         let preparation =
             crate::runtime::RuntimePreparation::new(AgentRuntimeAssembler::new(resources));
         let cli = Cli::parse_from(["phi"]);
-        let mut config = Settings::default();
-        config.memory = Some(phi_sdk::extension::memory::MemoryConfig {
-            enabled: false,
-            ..Default::default()
-        });
-        config.compact_enabled = Some(false);
+        let config =
+            serde_json::from_str::<Settings>(r#"{"memory":false,"compact":{"enabled":false}}"#)
+                .unwrap();
         let mut session =
             crate::session::new("local", "test", 128_000, &std::env::current_dir().unwrap());
         session.working_dir = root.to_string_lossy().into();

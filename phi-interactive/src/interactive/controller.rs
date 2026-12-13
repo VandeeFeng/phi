@@ -13,10 +13,11 @@ use super::state::state_from_session;
 use super::{materialize_transcript_snapshot, release_transcript_snapshot};
 use crate::commands::{BuiltinCommand, CommandInvocation, ModelCommand, TuiCommand};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub(super) enum CommandOutcome {
     Handled,
     Tui(TuiCommand),
+    Compact(Option<String>),
 }
 
 pub(super) struct InteractiveController<'a> {
@@ -375,6 +376,11 @@ impl InteractiveController<'_> {
                     format!("failed to load rewind history: {error}"),
                 ),
             },
+            BuiltinCommand::Compact(instructions) => {
+                return CommandOutcome::Compact(
+                    (!instructions.trim().is_empty()).then_some(instructions),
+                );
+            }
             BuiltinCommand::MemoryCheck(command) => {
                 if let Some(memory) = self.memory {
                     commands::handle_memory_check_command(&command, memory, self.state);

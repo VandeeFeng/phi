@@ -61,23 +61,109 @@ impl<'a> TranscriptContext<'a> {
             })
     }
 
+    pub(crate) fn removed_tokens(&self, boundary: usize) -> u64 {
+        self.project_entries().take(boundary).flatten().fold(
+            self.preamble_text().map_or(0, Transcript::estimate_tokens),
+            |sum, entry| sum.saturating_add(entry.estimated_tokens()),
+        )
+    }
+
     fn retained_boundary(&self, entry_id: &str) -> Option<usize> {
         let boundary = self.entries.iter().position(|entry| entry.id == entry_id)?;
         (boundary > 0 && self.safe_boundary(boundary) == boundary).then_some(boundary)
     }
 
+    /// Accumulate from the newest entry and keep the closest valid cut point at or
+    /// after the entry that crosses the budget, so a split tool exchange is
+    /// summarized instead of retained whole.
     pub(crate) fn compaction_boundary(&self, keep_recent_tokens: u64) -> usize {
+        let projection = self.project_entries().collect::<Vec<_>>();
+        let cut_points = projection
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.as_ref().is_some_and(|entry| entry.is_cut_point()))
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        let Some(first_cut_point) = cut_points.first().copied() else {
+            return 0;
+        };
+        let mut boundary = first_cut_point;
         let mut kept_tokens: u64 = 0;
-        let mut boundary = 0;
-        for (index, entry) in self.project_entries().enumerate().rev() {
-            let tokens = entry.map_or(0, |entry| entry.estimated_tokens());
+        for index in (0..projection.len()).rev() {
+            let tokens = projection[index]
+                .as_ref()
+                .map_or(0, |entry| entry.estimated_tokens());
+            if tokens == 0 {
+                continue;
+            }
             kept_tokens = kept_tokens.saturating_add(tokens);
-            boundary = index;
             if kept_tokens >= keep_recent_tokens {
+                // Trailing tool results can cross the budget alone; their issuing
+                // assistant is then the newest cut point.
+                boundary = cut_points
+                    .iter()
+                    .copied()
+                    .find(|candidate| *candidate >= index)
+                    .unwrap_or_else(|| cut_points[cut_points.len() - 1]);
                 break;
             }
         }
         self.safe_boundary(boundary)
+    }
+
+    pub(crate) fn recovery_boundary(&self, boundary: usize, keep: u64, failed: &str) -> usize {
+        let projection = self.project_entries().collect::<Vec<_>>();
+        let Some(last) = projection.iter().rposition(Option::is_some) else {
+            return boundary;
+        };
+        // The candidate input is the newest user turn; injected context belongs to it.
+        let Some(input) = projection[..=last].iter().rposition(|entry| {
+            entry.as_ref().is_some_and(|entry| {
+                matches!(
+                    entry.kind,
+                    TranscriptEntryKind::Message {
+                        message: AgentMessage::User { .. }
+                    }
+                )
+            })
+        }) else {
+            return boundary;
+        };
+        if boundary < input
+            || projection[input..=last].iter().flatten().any(|entry| {
+                !matches!(
+                    entry.kind,
+                    TranscriptEntryKind::Message {
+                        message: AgentMessage::User { .. } | AgentMessage::Context { .. }
+                    }
+                )
+            })
+            || projection[input..=last]
+                .iter()
+                .flatten()
+                .fold(0_u64, |sum, entry| {
+                    sum.saturating_add(entry.estimated_tokens())
+                })
+                <= keep
+        {
+            return boundary;
+        }
+        let suffix = &self.entries[last + 1..];
+        let omitted_attempt = suffix.iter().any(|entry| matches!(&entry.kind,
+            TranscriptEntryKind::Message { message: AgentMessage::Assistant { stop_reason, .. } }
+            if entry.id == failed && super::is_failed_assistant_stop(stop_reason)
+        ));
+        let external_replacement = suffix.iter().any(|entry| {
+            matches!(&entry.kind,
+                TranscriptEntryKind::ContextEdit { target_id, replacement: Some(_) }
+                if !suffix.iter().any(|source| source.id == *target_id)
+            )
+        });
+        if omitted_attempt && !external_replacement && self.safe_boundary(last + 1) == last + 1 {
+            last + 1
+        } else {
+            boundary
+        }
     }
 
     pub(crate) fn safe_boundary(&self, mut boundary: usize) -> usize {
@@ -246,13 +332,6 @@ impl Transcript {
         (text.len() as u64 / 4).max(1)
     }
 
-    pub fn needs_compaction(&self, context_window: u64, reserve_tokens: u64) -> bool {
-        if context_window == 0 {
-            return false;
-        }
-        self.estimated_context_tokens() > context_window.saturating_sub(reserve_tokens)
-    }
-
     pub fn effective_context(&self) -> anyhow::Result<TranscriptContext<'_>> {
         let branch = self.current_branch();
         anyhow::ensure!(
@@ -314,7 +393,27 @@ impl Transcript {
             .unwrap_or(0)
     }
 
+    /// Token count recorded by the most recent compaction entry, if any.
+    pub fn last_compaction_tokens_before(&self) -> Option<u64> {
+        self.entries
+            .iter()
+            .rev()
+            .find_map(|entry| match &entry.kind {
+                TranscriptEntryKind::Compaction { tokens_before, .. } => Some(*tokens_before),
+                _ => None,
+            })
+    }
+
     pub fn compress(&mut self, summary: String, head: &str) -> anyhow::Result<()> {
+        self.compress_with_usage(summary, head, Vec::new())
+    }
+
+    pub(crate) fn compress_with_usage(
+        &mut self,
+        summary: String,
+        head: &str,
+        summary_usage: Vec<super::UsageObservation>,
+    ) -> anyhow::Result<()> {
         anyhow::ensure!(!summary.trim().is_empty(), "compaction summary is empty");
         let context = self.effective_context()?;
         anyhow::ensure!(
@@ -328,6 +427,7 @@ impl Transcript {
             TranscriptEntryKind::Compaction {
                 summary: summary.into(),
                 tokens_before,
+                summary_usage,
             },
         );
         Ok(())
@@ -438,6 +538,29 @@ impl Transcript {
 }
 
 impl TranscriptEntry {
+    /// Entry may start the retained suffix: user turns and assistant replies split
+    /// turns, never tool results, injected context, or prompt-state instructions.
+    fn is_cut_point(&self) -> bool {
+        matches!(
+            &self.kind,
+            TranscriptEntryKind::Message {
+                message: AgentMessage::User { .. }
+                    | AgentMessage::Assistant { .. }
+                    | AgentMessage::Agent { .. }
+            }
+        )
+    }
+
+    /// Entry begins a model-visible turn; assistant replies continue one.
+    pub(crate) fn starts_turn(&self) -> bool {
+        matches!(
+            &self.kind,
+            TranscriptEntryKind::Message {
+                message: AgentMessage::User { .. } | AgentMessage::Agent { .. }
+            }
+        )
+    }
+
     fn context_dependency<'a>(
         &'a self,
         index: usize,
@@ -964,6 +1087,7 @@ mod tests {
             TranscriptEntryKind::Compaction {
                 summary: "corrupt summary".into(),
                 tokens_before: 0,
+                summary_usage: Vec::new(),
             },
         );
         assert!(corrupt.effective_context().is_err());
@@ -1027,6 +1151,42 @@ mod tests {
     }
 
     #[test]
+    fn budget_crossing_a_tool_result_moves_forward_to_the_next_assistant() {
+        let mut transcript = Transcript::new();
+        transcript.append_user_message("q");
+        assistant(
+            &mut transcript,
+            vec![ContentBlock::ToolCall {
+                metadata: None,
+                invalid_arguments: None,
+                id: "call".into(),
+                provider_call_id: None,
+                provider_item_id: None,
+                name: "read".into(),
+                args: serde_json::json!({"path":"src"}),
+            }],
+        );
+        transcript.append_tool_result("call", &"r".repeat(4_000), false, None);
+        transcript.append_tool_result("call", "small", false, None);
+        assistant(
+            &mut transcript,
+            vec![ContentBlock::Text {
+                metadata: None,
+                text: "answer".into(),
+            }],
+        );
+        let answer = transcript.leaf_id.clone().unwrap();
+        let context = transcript.effective_context().unwrap();
+        assert_eq!(context.compaction_boundary(3), 4);
+        assert!(!context.entries[4].starts_turn());
+        assert_eq!(context.entries[4].id, answer);
+        transcript.compress("summary".into(), &answer).unwrap();
+        let retained = transcript.effective_context().unwrap();
+        assert_eq!(retained.entries.len(), 1);
+        assert_eq!(retained.entries[0].id, answer);
+    }
+
+    #[test]
     fn invalid_persisted_head_fails_closed_without_changing_history() {
         let mut transcript = Transcript::new();
         transcript.append_user_message("request");
@@ -1052,6 +1212,7 @@ mod tests {
                 TranscriptEntryKind::Compaction {
                     summary: "invalid summary".into(),
                     tokens_before: 0,
+                    summary_usage: Vec::new(),
                 },
             );
             let before = serde_json::to_value(&candidate).unwrap();

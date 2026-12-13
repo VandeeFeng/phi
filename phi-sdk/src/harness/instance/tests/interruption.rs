@@ -551,6 +551,76 @@ async fn stream_interrupt_terminates_after_partial_commit() {
 }
 
 #[tokio::test]
+async fn cancelled_manual_compaction_can_be_retried_with_auto_disabled() {
+    let root = std::path::Path::new("/tmp").join(format!("phi-compact-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut base = instance_for_provider(&root, listener.local_addr().unwrap(), false).await;
+    base.phi.cfg.compact_enabled = Some(false);
+    base.phi.cfg.keep_recent_tokens = Some(u64::MAX);
+    base.phi.cfg.compaction_overrides.insert(
+        "local/test".into(),
+        crate::config::CompactionOverride {
+            keep_recent_tokens: Some(1),
+            ..Default::default()
+        },
+    );
+    let mut transcript = Transcript::new();
+    transcript.append_user_message(&"earlier context ".repeat(100));
+    transcript.append_user_message(&"retain this context ".repeat(10_000));
+    let candidate = base
+        .phi
+        .agent_instance_builder()
+        .working_dir(root.clone())
+        .transcript(transcript)
+        .build()
+        .await
+        .unwrap();
+    let instance = base.manager.register_agent(candidate).unwrap();
+    let before = instance.transcript().await.unwrap();
+    let mut events = instance.subscribe();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (cancel, cancelled) = oneshot::channel();
+        let compact = instance.compact_cancellable(Some("keep the API decisions".into()), cancelled);
+        let provider = async {
+            let (mut request, _) = listener.accept().await.unwrap();
+            let body = read_request(&mut request).await;
+            assert!(body.to_string().contains("keep the API decisions"));
+            assert_eq!(instance.view().await.unwrap().transcript.leaf_id, before.leaf_id);
+            assert!(matches!(instance.reset_context(None).await, Err(AgentInstanceError::Busy)));
+            cancel.send(()).unwrap();
+            request
+        };
+        let (cancelled, stalled_request) = tokio::join!(compact, provider);
+        assert!(matches!(cancelled, Err(AgentInstanceError::CompactionCancelled)));
+        let after = instance.transcript().await.unwrap();
+        assert_eq!(after.leaf_id, before.leaf_id);
+        assert_eq!(after.entries.len(), before.entries.len());
+        assert!(!std::iter::from_fn(|| events.try_recv().ok())
+            .any(|event| matches!(event, AgentInstanceEvent::HistoryChanged)));
+        drop(stalled_request);
+
+        let provider = async {
+            let (mut request, _) = listener.accept().await.unwrap();
+            read_request(&mut request).await;
+            let body = json!({"id":"summary","object":"chat.completion","created":0,"model":"test",
+                "choices":[{"index":0,"message":{"role":"assistant","content":"Compacted history"},"finish_reason":"stop"}],
+                "usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}).to_string();
+            request.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+        };
+        let (committed, ()) = tokio::join!(instance.compact(None), provider);
+        assert!(committed.unwrap().is_some());
+        let after = instance.transcript().await.unwrap();
+        assert_eq!(after.entries.len(), before.entries.len() + 1);
+        assert!(matches!(&after.entries.last().unwrap().kind,
+            TranscriptEntryKind::Compaction { summary, .. } if summary == "Compacted history"));
+    }).await.unwrap();
+    base.manager.shutdown().await.unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn interrupt_preserves_unterminated_stream_text_without_retry() {
     const HTTP_OK: &str = "HTTP/1.1 200 OK";
     let root =

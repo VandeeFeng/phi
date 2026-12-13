@@ -84,6 +84,7 @@ pub(crate) enum BuiltinCommand {
     Reload,
     ResumePicker(String),
     RewindPicker,
+    Compact(String),
     MemoryCheck(MemoryCheckOptions),
     MemoryRefresh,
     MemoryReview(usize),
@@ -362,6 +363,15 @@ const BUILTIN_COMMANDS: &[CommandSpec] = &[
         CommandSyntax::NoArguments(|| BuiltinCommand::Tasks),
     ),
     WORKFLOW_COMMAND,
+    command(
+        "compact",
+        "summarize and compact conversation context",
+        CommandSyntax::Arguments {
+            usage: ArgumentUsage::Text("[instructions]"),
+            values: no_values,
+            parse: |_, args| Ok(Some(BuiltinCommand::Compact(args.into()))),
+        },
+    ),
     CommandSpec {
         enabled: CommandEnabled::Mcp,
         ..command(

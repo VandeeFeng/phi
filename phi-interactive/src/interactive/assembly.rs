@@ -51,6 +51,7 @@ impl InteractiveFeatures {
                 BuiltinCommand::MemoryCheck(_)
                 | BuiltinCommand::MemoryRefresh
                 | BuiltinCommand::MemoryReview(_) => self.memory,
+                BuiltinCommand::Compact(_) => true,
             },
         }
     }

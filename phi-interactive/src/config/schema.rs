@@ -52,6 +52,29 @@ pub struct AgentConfig {
     pub workflow: Option<bool>,
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub(crate) struct CompactSettings {
+    enabled: Option<bool>,
+    reserve_tokens: Option<u64>,
+    keep_recent_tokens: Option<u64>,
+    model_overrides: HashMap<String, phi_sdk::config::CompactionOverride>,
+}
+
+impl CompactSettings {
+    fn merge(&mut self, project: Self) {
+        self.enabled = project.enabled.or(self.enabled);
+        self.reserve_tokens = project.reserve_tokens.or(self.reserve_tokens);
+        self.keep_recent_tokens = project.keep_recent_tokens.or(self.keep_recent_tokens);
+        for (model, budget) in project.model_overrides {
+            let inherited = self.model_overrides.entry(model).or_default();
+            inherited.reserve_tokens = budget.reserve_tokens.or(inherited.reserve_tokens);
+            inherited.keep_recent_tokens =
+                budget.keep_recent_tokens.or(inherited.keep_recent_tokens);
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HookTrust {
     Trusted,
@@ -170,9 +193,7 @@ pub struct Settings {
     pub agent: AgentConfig,
     pub no_context_files: Option<bool>,
     pub context_window: Option<u64>,
-    pub reserve_tokens: Option<u64>,
-    pub keep_recent_tokens: Option<u64>,
-    pub compact_enabled: Option<bool>,
+    pub(crate) compact: CompactSettings,
     /// Global TUI history budget in terminal bytes.
     #[serde(rename = "scrollback-limit")]
     pub scrollback_limit: Option<std::num::NonZeroUsize>,
@@ -436,9 +457,10 @@ impl From<&Settings> for phi_sdk::config::RuntimeConfig {
             agent_background: settings.agent.background.unwrap_or(false),
             no_context_files: settings.no_context_files,
             context_window: settings.context_window,
-            reserve_tokens: settings.reserve_tokens,
-            keep_recent_tokens: settings.keep_recent_tokens,
-            compact_enabled: settings.compact_enabled,
+            reserve_tokens: settings.compact.reserve_tokens,
+            keep_recent_tokens: settings.compact.keep_recent_tokens,
+            compact_enabled: settings.compact.enabled,
+            compaction_overrides: settings.compact.model_overrides.clone(),
             max_provider_retry_delay_ms: settings.max_provider_retry_delay_ms,
             max_provider_http_retries: settings.max_provider_http_retries,
             ..Default::default()
@@ -481,9 +503,7 @@ impl Settings {
         self.agent.workflow = project.agent.workflow.or(self.agent.workflow);
         self.no_context_files = project.no_context_files.or(self.no_context_files);
         self.context_window = project.context_window.or(self.context_window);
-        self.reserve_tokens = project.reserve_tokens.or(self.reserve_tokens);
-        self.keep_recent_tokens = project.keep_recent_tokens.or(self.keep_recent_tokens);
-        self.compact_enabled = project.compact_enabled.or(self.compact_enabled);
+        self.compact.merge(project.compact);
         self.max_provider_retry_delay_ms = project
             .max_provider_retry_delay_ms
             .or(self.max_provider_retry_delay_ms);
@@ -612,18 +632,6 @@ impl Settings {
         self.context_window.unwrap_or(model.context_window)
     }
 
-    pub fn resolve_reserve_tokens(&self) -> u64 {
-        self.reserve_tokens.unwrap_or(16_384)
-    }
-
-    pub fn resolve_keep_recent_tokens(&self) -> u64 {
-        self.keep_recent_tokens.unwrap_or(20_000)
-    }
-
-    pub fn resolve_compact_enabled(&self) -> bool {
-        self.compact_enabled.unwrap_or(true)
-    }
-
     pub fn validation_warnings(&self) -> Vec<String> {
         let mut warnings = Vec::new();
         if let Some(level) = &self.default_thinking_level
@@ -652,6 +660,49 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::{Settings, SwitchConfig};
+
+    #[test]
+    fn compact_settings_merge_by_field() {
+        use phi_sdk::config::RuntimeConfig;
+
+        let defaults = RuntimeConfig::from(&Settings::default());
+        assert!(defaults.resolve_compact_enabled());
+        assert_eq!(defaults.resolve_reserve_tokens(), 16_384);
+        assert_eq!(defaults.resolve_keep_recent_tokens(), 20_000);
+
+        let global: Settings = serde_json::from_str(
+            r#"{"compact":{"enabled":true,"reserveTokens":8192,"keepRecentTokens":4000,
+                "modelOverrides":{"local/org/model":{"reserveTokens":1000}}}}"#,
+        )
+        .unwrap();
+        let project: Settings = serde_json::from_str(r#"{"compact":{"enabled":false}}"#).unwrap();
+        let merged = RuntimeConfig::from(&global.clone().merge_project(project));
+        assert!(!merged.resolve_compact_enabled());
+        assert_eq!(merged.resolve_reserve_tokens(), 8192);
+
+        let project: Settings = serde_json::from_str(
+            r#"{"compact":{"reserveTokens":0,"modelOverrides":{
+                "local/org/model":{"keepRecentTokens":800},"local/other":{"reserveTokens":2000}}}}"#,
+        )
+        .unwrap();
+        let merged = RuntimeConfig::from(&global.merge_project(project));
+        assert!(merged.resolve_compact_enabled());
+        assert_eq!(merged.resolve_reserve_tokens(), 0);
+        assert_eq!(merged.resolve_keep_recent_tokens(), 4000);
+        let budget = merged.compaction_overrides["local/org/model"];
+        assert_eq!(budget.reserve_tokens, Some(1000));
+        assert_eq!(budget.keep_recent_tokens, Some(800));
+        assert_eq!(
+            merged.compaction_overrides["local/other"].reserve_tokens,
+            Some(2000)
+        );
+        assert!(
+            serde_json::from_str::<Settings>(
+                r#"{"compact":{"modelOverrides":{"local/model":{"enabled":false}}}}"#,
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn codemode_settings_preserve_options() {

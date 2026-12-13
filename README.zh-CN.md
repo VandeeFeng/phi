@@ -222,9 +222,15 @@ Switch 将服务商、模型、思考级别、模式及可选的提示词覆盖�
   "max_tokens": null,
   "temperature": null,
   "context_window": null,
-  "reserve_tokens": 16384,
-  "keep_recent_tokens": 20000,
-  "compact_enabled": true,
+  "compact": {
+    "enabled": true, // 仅控制自动压缩，关闭后仍可手动 /compact。
+    "reserveTokens": 16384,
+    "keepRecentTokens": 20000,
+    "modelOverrides": {
+      // 精确匹配 provider/modelId，未填写的预算沿用上面的值。
+      "some-provider/big-model": { "reserveTokens": 400000 }
+    }
+  },
   // Phi TUI 历史预算，单位为字节（仅全局配置）。省略时使用此默认值，
   // 不继承终端设置。实际可回滚的历史仍受终端上限限制。
   "scrollback-limit": 8000000,

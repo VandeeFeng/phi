@@ -921,6 +921,34 @@ mod tests {
     }
 
     #[test]
+    fn compaction_status_is_transient_and_preserves_the_draft() {
+        let session = crate::session::new("test", "test", 0, &std::env::current_dir().unwrap());
+        let mut state = UiState::default();
+        state.editor.set_text("draft");
+        for compacting in [false, true, false] {
+            state.compacting = compacting;
+            let frame = build_main_ui_frame(
+                &mut state,
+                &session,
+                RenderArea::width(80),
+                &Theme::default(),
+            )
+            .frame;
+            assert_eq!(
+                frame
+                    .lines
+                    .iter()
+                    .any(|line| line.text.contains("Compacting... (esc to cancel)")),
+                compacting
+            );
+            assert_eq!(
+                frame.lines[frame.cursor.unwrap().row].text.trim_end(),
+                "draft"
+            );
+        }
+    }
+
+    #[test]
     fn main_editor_keeps_status_above_and_switch_below() {
         let session = crate::session::new("test", "test", 0, &std::env::current_dir().unwrap());
         let mut state = UiState::default();

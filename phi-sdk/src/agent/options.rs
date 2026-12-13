@@ -45,24 +45,25 @@ In plan mode:
 - Keep the plan concise and executable.";
 
 pub const COMPACTION_PROMPT: &str = "\
-You are a conversation summarizer for a coding session. Distill the following conversation into a concise summary.
+Summarize the conversation in <conversation> for the next model. If a previous summary is provided, preserve its relevant facts, incorporate new work, and update progress and next steps. Move completed work out of In Progress. Remove obsolete details only.
 
-Focus on:
-- The user's goal and what they are trying to accomplish
-- Key decisions that were made and why
-- What work has been completed
-- What is currently in progress or blocked
-- Files that were read or modified
-- Important context needed to continue working seamlessly
+## Goal
+## Constraints & Preferences
+## Progress
+### Done
+### In Progress
+### Blocked
+## Key Decisions
+## Next Steps
+## Critical Context
 
-Previous summary (for iterative context):
-{previous_summary}
+Keep each section concise. Preserve exact file paths, function names, and error messages.";
 
-Additional instructions: {instructions}
+pub(crate) const TURN_CHECKPOINT_PROMPT: &str = "\
+Create a concise checkpoint of the user's request and progress in <conversation>. These messages precede later work which will be kept separately.
 
-Conversation to summarize:
----
-{conversation}
----
+## Original Request
+## Progress So Far
+## Context Needed to Continue
 
-Format the summary as structured text covering: Goal, Progress, Key Decisions, Next Steps, and Critical Context. Be concise but include all essential details.";
+Preserve exact requirements, decisions, paths, and errors needed to understand later work. Summarize only what is present; do not infer or recreate later messages.";

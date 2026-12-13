@@ -743,8 +743,17 @@ fn rewind_entry_label(
     label_prefix: &str,
     kind: &TranscriptEntryKind,
 ) -> Option<String> {
-    let TranscriptEntryKind::Message { message } = kind else {
-        return None;
+    let message = match kind {
+        TranscriptEntryKind::Message { message } => message,
+        TranscriptEntryKind::Compaction { tokens_before, .. } => {
+            let tokens = if *tokens_before < 1_000 {
+                tokens_before.to_string()
+            } else {
+                format!("{}k", tokens_before.saturating_add(500) / 1_000)
+            };
+            return Some(format!("[compaction: {tokens} tokens]"));
+        }
+        _ => return None,
     };
     let (source, content) = match message {
         AgentMessage::User { content } => {
@@ -1022,6 +1031,31 @@ mod tests {
         let picker = state.picker.as_ref().unwrap();
         assert_eq!(picker.items.len(), 2);
         assert_eq!(picker.selected_item().unwrap().label, "• user: latest");
+    }
+
+    #[test]
+    fn rewind_shows_compaction_as_a_selectable_point() {
+        let mut session =
+            crate::session::new("local", "test", 1_000, &std::env::current_dir().unwrap());
+        session.transcript.append_user_message("before compaction");
+        let entry_id = session
+            .transcript
+            .append_entry(TranscriptEntryKind::Compaction {
+                summary: "summary not shown in the picker".into(),
+                tokens_before: 72_000,
+                summary_usage: Vec::new(),
+            });
+        let mut state = UiState::default();
+        open_rewind_picker(&mut state, &session, &RewindAnnotations::default());
+
+        let picker = state.picker.as_ref().unwrap();
+        assert_eq!(picker.items.len(), 2);
+        let item = picker.selected_item().unwrap();
+        assert_eq!(item.value, format!("rewind:{entry_id}"));
+        assert_eq!(
+            render_rewind_item(item, true, 80).text.trim_end(),
+            "› • [compaction: 72k tokens]"
+        );
     }
 
     #[test]

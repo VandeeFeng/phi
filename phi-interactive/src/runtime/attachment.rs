@@ -922,6 +922,17 @@ impl AgentAttachment {
             .await
     }
 
+    pub(crate) async fn compact(
+        &self,
+        instructions: Option<String>,
+        cancel: tokio::sync::oneshot::Receiver<()>,
+    ) -> Result<Option<Session>, AgentInstanceError> {
+        self.session_binding()
+            .map_err(operation_error)?
+            .compact(instructions, cancel)
+            .await
+    }
+
     #[cfg(test)]
     pub(crate) async fn checkpoint(&self) -> anyhow::Result<()> {
         self.local()?.session.checkpoint().await

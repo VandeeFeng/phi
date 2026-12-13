@@ -73,6 +73,7 @@ fn save_session_at_path(
             } | TranscriptEntryKind::Reset { .. }
                 | TranscriptEntryKind::ContextEdit { .. }
                 | TranscriptEntryKind::Failure { .. }
+                | TranscriptEntryKind::Compaction { .. }
         )
     });
     if !retains_metadata && !has_conversation {

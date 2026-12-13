@@ -97,7 +97,7 @@ pub(crate) enum RoundRequest {
 
 pub(crate) enum RecoveryDecision {
     Disabled,
-    Compact,
+    Compact(Option<CompactString>),
     Retry(RetryBackoff),
 }
 
@@ -446,6 +446,31 @@ impl ProviderRecoveryState {
     }
 }
 
+struct UsageAnchor {
+    request: CompletionRequest,
+    input_tokens: u64,
+}
+
+impl UsageAnchor {
+    fn estimate(&self, request: &CompletionRequest) -> anyhow::Result<Option<u64>> {
+        // Only carry usage across append-only requests with the same provider input.
+        if !request.chat_history.starts_with(&self.request.chat_history)
+            || request.tools != self.request.tools
+            || request.documents != self.request.documents
+            || request.output_schema != self.request.output_schema
+            || request.additional_params != self.request.additional_params
+            || request.model != self.request.model
+        {
+            return Ok(None);
+        }
+        let tail = &request.chat_history[self.request.chat_history.len()..];
+        Ok(Some(
+            self.input_tokens
+                .saturating_add(crate::context::estimate_history(tail)?),
+        ))
+    }
+}
+
 const DEFAULT_MAX_TURNS: usize = 100;
 const MAX_PROVIDER_RETRIES: usize = 3;
 const PROVIDER_RETRY_DELAY: Duration = Duration::from_secs(2);
@@ -496,6 +521,7 @@ where
         control: &RoundControl,
         turn: &AgentTurn,
         trigger: CompactionTrigger,
+        usage: Option<&UsageAnchor>,
     ) -> Result<(CompletionRequest, Option<crate::context::RequestBudget>), LoopError> {
         let target = crate::context::HistoryTarget {
             provider: self.runtime.provider_id().to_owned(),
@@ -526,12 +552,18 @@ where
                 .map_err(LoopError::from)
         };
         let mut request = build_request(context.messages).await?;
-        if let Some(budget) = context.budget
-            && budget.exceeds(&request).map_err(prompt_error)?
-        {
-            if !compacted {
+        if let Some(budget) = context.budget {
+            let room = budget.input_room(&request);
+            let estimate = usage
+                .map(|usage| usage.estimate(&request))
+                .transpose()
+                .map_err(prompt_error)?
+                .flatten();
+            let exceeds = budget.exceeds(&request).map_err(prompt_error)?
+                || estimate.is_some_and(|tokens| tokens > room);
+            if exceeds && !compacted {
                 let context = control
-                    .context(CompactionTrigger::Budget, target)
+                    .context(CompactionTrigger::Budget(room), target)
                     .await
                     .map_err(|failure| prompt_error(failure.into()))?;
                 if let Some(compaction) = context.compaction {
@@ -539,7 +571,7 @@ where
                 }
                 request = build_request(context.messages).await?;
             }
-            if budget.exceeds(&request).map_err(prompt_error)? {
+            if (compacted && exceeds) || budget.exceeds(&request).map_err(prompt_error)? {
                 return Err(prompt_error(anyhow::anyhow!(
                     "estimated request context exceeds the model window after compaction and output reservation"
                 )));
@@ -652,18 +684,20 @@ where
     ) -> Result<(String, Usage), LoopError> {
         emit_agent_start(&self.hooks, self.lifecycle_run_event()).await;
         let mut total_usage = AccountedUsage::default();
+        let mut usage_anchor = None;
 
         for turn_index in 0..self.max_turns {
             let can_continue = turn_index + 1 < self.max_turns;
             let turn = AgentTurn::new(turn_index);
             emit_agent_turn_start(&self.hooks, self.lifecycle_turn_event(&turn)).await;
             let mut recovery = ProviderRecoveryState::default();
-            let mut context_trigger = CompactionTrigger::Threshold;
+            let mut context_trigger = CompactionTrigger::Inspect;
             let (text, tool_calls, finish_reason) = loop {
                 let (request, budget) = self
-                    .prepare_request(&control, &turn, context_trigger)
+                    .prepare_request(&control, &turn, context_trigger, usage_anchor.as_ref())
                     .await?;
                 let output_limit = request.max_tokens;
+                let usage_request = budget.map(|_| request.clone());
                 let request = self.runtime.prepare_generation(request)?;
                 emit_before_provider_request(&self.hooks, &turn.id).await;
                 let attempt = 'attempt: {
@@ -905,6 +939,21 @@ where
                             self.runtime.provider_api(),
                         )
                     };
+                    if matches!(
+                        finish_reason,
+                        GenerationFinish::Stop | GenerationFinish::ToolCalls
+                    ) && let Some(request) = usage_request
+                        && let Some((input_tokens, _)) = self
+                            .runtime
+                            .provider_api()
+                            .and_then(|api| execution.observed_usage.context_tokens(api))
+                        && input_tokens > 0
+                    {
+                        usage_anchor = Some(UsageAnchor {
+                            request,
+                            input_tokens,
+                        });
+                    }
                     let constrained = matches!(finish_reason, GenerationFinish::Length)
                         && tool_calls.is_empty()
                         && emitted_tool_calls.is_empty()
@@ -1170,7 +1219,9 @@ where
                 .await
                 .map_err(|error| prompt_error(error.into()))?
             {
-                RecoveryDecision::Compact => return Ok(CompactionTrigger::Overflow),
+                RecoveryDecision::Compact(failed) => {
+                    return Ok(CompactionTrigger::Overflow(failed));
+                }
                 RecoveryDecision::Retry(RetryBackoff {
                     deadline,
                     cancelled,
@@ -1178,7 +1229,7 @@ where
                     tokio::select! {
                         biased;
                         Ok(()) = cancelled => recovery.retry_cancelled = true,
-                        _ = tokio::time::sleep_until(deadline) => return Ok(CompactionTrigger::Threshold),
+                        _ = tokio::time::sleep_until(deadline) => return Ok(CompactionTrigger::Inspect),
                     }
                 }
                 RecoveryDecision::Disabled => {}
@@ -1318,6 +1369,21 @@ mod tests {
     use crate::core::lifecycle::UserPromptSubmitSource;
     use crate::core::turn::PreparedTurnPrompt;
     use crate::transcript::UserContentBlock;
+    #[test]
+    fn compaction_usage_anchor_requires_unchanged_request_prefix() {
+        let original = CompletionRequest::new("original").preamble("instructions");
+        let anchor = UsageAnchor {
+            request: original.clone(),
+            input_tokens: 10_000,
+        };
+        let mut next = original;
+        next.chat_history
+            .push(Arc::new(Message::user("next input")));
+        assert_eq!(anchor.estimate(&next).unwrap(), Some(10_002));
+        next.chat_history[0] = Arc::new(Message::system("compacted or edited"));
+        assert_eq!(anchor.estimate(&next).unwrap(), None);
+    }
+
     #[derive(Clone, Copy)]
     enum ReplyEnd {
         Stop,
@@ -1513,7 +1579,7 @@ mod tests {
                         let decision = if recovery.reason == RecoveryReason::ProviderRetry {
                             RecoveryDecision::Retry(RetryBackoff::start(delay).0)
                         } else {
-                            RecoveryDecision::Compact
+                            RecoveryDecision::Compact(None)
                         };
                         let _ = reply.send(Ok(decision));
                     }

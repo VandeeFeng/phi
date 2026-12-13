@@ -187,6 +187,11 @@ pub(crate) enum AgentInstanceCommand {
         replacement: Option<crate::transcript::ContextReplacement>,
         reply: oneshot::Sender<Result<AgentInstanceView, AgentInstanceError>>,
     },
+    Compact {
+        instructions: Option<String>,
+        cancel: Option<oneshot::Receiver<()>>,
+        reply: CompactionReply,
+    },
     ToolDisplay {
         reply: oneshot::Sender<ToolDisplayRegistry>,
     },
@@ -255,6 +260,15 @@ enum InputPreparation {
     Preparing(SubmissionPreparation),
 }
 
+type CompactionReply = oneshot::Sender<Result<Option<u64>, AgentInstanceError>>;
+type CompactionResult = Result<Option<crate::context::PreparedCompaction>, AgentInstanceError>;
+
+struct PendingCompaction {
+    prepare: futures::future::BoxFuture<'static, CompactionResult>,
+    leaf: Option<compact_str::CompactString>,
+    reply: CompactionReply,
+}
+
 struct PendingInput {
     preparation: InputPreparation,
     reply: oneshot::Sender<Result<SubmissionDisposition, PhiTurnError>>,
@@ -264,6 +278,7 @@ pub(crate) struct AgentInstanceActor {
     state: Box<AgentInstanceState>,
     commands: mpsc::Receiver<AgentInstanceCommand>,
     pending_inputs: VecDeque<PendingInput>,
+    compaction: Option<PendingCompaction>,
     snapshot_tx: watch::Sender<AgentInstanceSnapshot>,
     event_tx: broadcast::Sender<AgentInstanceEvent>,
     pub(crate) final_view: Arc<std::sync::OnceLock<AgentInstanceView>>,
@@ -297,6 +312,7 @@ impl AgentInstanceActor {
             state,
             commands,
             pending_inputs: VecDeque::new(),
+            compaction: None,
             snapshot_tx,
             event_tx,
             final_view: Arc::new(std::sync::OnceLock::new()),
@@ -337,7 +353,13 @@ impl AgentInstanceActor {
                         break;
                     }
                 }
-                _ = pump.tick() => self.pump().await,
+                prepared = async {
+                    match &mut self.compaction {
+                        Some(compaction) => compaction.prepare.as_mut().await,
+                        None => std::future::pending().await,
+                    }
+                } => self.finish_compaction(prepared).await,
+                _ = pump.tick(), if self.compaction.is_none() => self.pump().await,
             }
         }
     }
@@ -473,6 +495,11 @@ impl AgentInstanceActor {
                 let result = self.edit_context(&target_id, replacement);
                 let _ = reply.send(result);
             }
+            AgentInstanceCommand::Compact {
+                instructions,
+                cancel,
+                reply,
+            } => self.start_compaction(instructions, cancel, reply),
             AgentInstanceCommand::ToolDisplay { reply } => {
                 let _ = reply.send(self.state.tool_display().clone());
             }
@@ -489,7 +516,9 @@ impl AgentInstanceActor {
                 reply,
             } => {
                 let completion = completion.unwrap_or_else(|| self.completion.clone());
-                let result = if completion.is_cancelled() {
+                let result = if self.compaction.is_some() {
+                    Err(PhiSubagentError::ParentTurnRunning)
+                } else if completion.is_cancelled() {
                     Err(PhiSubagentError::PromptCancelled)
                 } else {
                     self.state
@@ -703,7 +732,8 @@ impl AgentInstanceActor {
     }
 
     fn require_context_idle(&self) -> Result<(), AgentInstanceError> {
-        if !self.pending_inputs.is_empty()
+        if self.compaction.is_some()
+            || !self.pending_inputs.is_empty()
             || self.teammate.busy()
             || self.state.has_workflows()
             || self.state.needs_progress()
@@ -733,6 +763,66 @@ impl AgentInstanceActor {
         Ok(self.view(snapshot))
     }
 
+    fn start_compaction(
+        &mut self,
+        instructions: Option<String>,
+        cancel: Option<oneshot::Receiver<()>>,
+        reply: CompactionReply,
+    ) {
+        let prepare = self.require_context_idle().and_then(|()| {
+            self.state
+                .prepare_compaction(instructions)
+                .map_err(|source| AgentInstanceError::Operation { source })
+        });
+        let prepare = match prepare {
+            Ok(prepare) => prepare,
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
+        self.compaction = Some(PendingCompaction {
+            leaf: self.state.transcript().leaf_id.clone(),
+            prepare: Box::pin(async move {
+                tokio::select! {
+                    biased;
+                    () = async {
+                        match cancel {
+                            Some(cancel) => { let _ = cancel.await; }
+                            None => std::future::pending().await,
+                        }
+                    } => Err(AgentInstanceError::CompactionCancelled),
+                    result = prepare => result.map_err(|source| AgentInstanceError::Operation { source }),
+                }
+            }),
+            reply,
+        });
+    }
+
+    async fn finish_compaction(&mut self, prepared: CompactionResult) {
+        let compaction = self.compaction.take().expect("active compaction");
+        let result = match prepared {
+            Ok(Some(_)) if self.state.transcript().leaf_id != compaction.leaf => {
+                Err(AgentInstanceError::Busy)
+            }
+            Ok(Some(prepared)) => self
+                .state
+                .commit_compaction(prepared)
+                .await
+                .map_err(|source| AgentInstanceError::Operation { source }),
+            Ok(None) => Ok(None),
+            Err(error) => Err(error),
+        };
+        if matches!(result, Ok(Some(_))) {
+            self.revision = self.revision.saturating_add(1);
+            self.snapshot_tx
+                .send_replace(self.capture_snapshot(self.status()));
+        }
+        self.publish_snapshot(None);
+        self.complete_quiescence_waits();
+        let _ = compaction.reply.send(result);
+    }
+
     fn validate_replacement(
         &self,
         candidate: &RuntimeCandidate,
@@ -753,7 +843,8 @@ impl AgentInstanceActor {
         if candidate.task_list != self.state.task_list {
             return Err(AgentInstanceError::ReplacementTaskList);
         }
-        if !self.pending_inputs.is_empty()
+        if self.compaction.is_some()
+            || !self.pending_inputs.is_empty()
             || self.state.has_workflows()
             || self.state.needs_progress()
             || !self.state.pending_submission_ids().is_empty()
@@ -803,6 +894,9 @@ impl AgentInstanceActor {
     }
 
     async fn shutdown(&mut self) -> Transcript {
+        if let Some(compaction) = self.compaction.take() {
+            let _ = compaction.reply.send(Err(AgentInstanceError::Stopped));
+        }
         self.cancel_preparations();
         self.observe_initial_cancellation();
         self.teammate.suspend();
@@ -1027,7 +1121,8 @@ impl AgentInstanceActor {
     }
 
     fn local_execution_pending(&self) -> bool {
-        !self.pending_inputs.is_empty()
+        self.compaction.is_some()
+            || !self.pending_inputs.is_empty()
             || self.teammate.busy()
             || self.state.needs_progress()
             || !self.state.pending_submission_ids().is_empty()

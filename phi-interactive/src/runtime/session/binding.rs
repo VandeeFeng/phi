@@ -305,6 +305,42 @@ impl AgentSession {
         })?
     }
 
+    pub(crate) async fn compact(
+        self: &Arc<Self>,
+        instructions: Option<String>,
+        mut cancel: tokio::sync::oneshot::Receiver<()>,
+    ) -> Result<Option<Session>, AgentInstanceError> {
+        let transition = tokio::select! {
+            biased;
+            _ = &mut cancel => return Err(AgentInstanceError::CompactionCancelled),
+            transition = self.transition.clone().lock_owned() => transition,
+        };
+        self.ensure_session_open()
+            .await
+            .map_err(|source| AgentInstanceError::Operation { source })?;
+        let agent_session = self.clone();
+        tokio::spawn(async move {
+            let _transition = transition;
+            if agent_session
+                .instance
+                .compact_cancellable(instructions, cancel)
+                .await?
+                .is_none()
+            {
+                return Ok(None);
+            }
+            agent_session.request_checkpoint();
+            let transcript = agent_session.instance.transcript().await?;
+            let mut state = agent_session.session.lock().await;
+            state.session.set_transcript(transcript);
+            Ok(Some(state.session.clone()))
+        })
+        .await
+        .map_err(|error| AgentInstanceError::Operation {
+            source: error.into(),
+        })?
+    }
+
     pub(crate) fn take_notices(&self) -> anyhow::Result<SessionNotices> {
         SessionNotices::take(self.instance.id().clone(), &self.runtime().sdk_resources())
     }

@@ -950,6 +950,14 @@ impl ConversationView {
         if let TranscriptEntryKind::Failure { failure, .. } = entry {
             self.project_failure(failure_notice(failure));
         }
+        if let TranscriptEntryKind::Compaction {
+            summary,
+            tokens_before,
+            ..
+        } = entry
+        {
+            self.project_compaction(summary, *tokens_before);
+        }
         if let TranscriptEntryKind::Event { name, data } = entry
             && name == "nested_tool_call"
             && let Ok(call) = serde_json::from_value(data.clone())

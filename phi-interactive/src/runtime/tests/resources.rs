@@ -926,7 +926,7 @@ async fn prompt_resources_follow_their_committed_generation() {
     );
     std::fs::write(
         root.join("a/.phi/settings.json"),
-        r#"{"compact_enabled":false}"#,
+        r#"{"compact":{"enabled":false}}"#,
     )
     .unwrap();
     assert_eq!(agents[0].capabilities().compact_enabled, Some(true));
@@ -985,7 +985,7 @@ async fn prompt_resources_follow_their_committed_generation() {
     std::fs::write(&invalid_agent, "---\nname: [invalid\n---\nbroken").unwrap();
     std::fs::write(
         root.join("a/.phi/settings.json"),
-        r#"{"compact_enabled":true,"permission":{"bash":"invalid"}}"#,
+        r#"{"compact":{"enabled":true},"permission":{"bash":"invalid"}}"#,
     )
     .unwrap();
     assert!(

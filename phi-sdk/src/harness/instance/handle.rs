@@ -30,6 +30,8 @@ pub enum AgentInstanceError {
     Unavailable,
     #[error("agent instance is busy")]
     Busy,
+    #[error("context compaction cancelled")]
+    CompactionCancelled,
     #[error("agent runtime was replaced while waiting")]
     RuntimeReplaced,
     #[error("replacement transcript ID `{actual}` does not match instance `{expected}`")]
@@ -470,6 +472,36 @@ impl AgentInstance {
 
     pub async fn transcript(&self) -> Result<Transcript, AgentInstanceError> {
         Ok(self.view().await?.transcript)
+    }
+
+    /// Summarize and compact the active context.
+    /// Returns `None` when there is no compaction boundary to compact.
+    /// Rejected while execution or pending admission can still advance the Transcript.
+    pub async fn compact(
+        &self,
+        instructions: Option<String>,
+    ) -> Result<Option<u64>, AgentInstanceError> {
+        self.request(|reply| AgentInstanceCommand::Compact {
+            instructions,
+            cancel: None,
+            reply,
+        })
+        .await?
+    }
+
+    /// As with [Self::compact], but sending or dropping the cancellation sender
+    /// before the history commit ends preparation without changing the Transcript.
+    pub async fn compact_cancellable(
+        &self,
+        instructions: Option<String>,
+        cancel: oneshot::Receiver<()>,
+    ) -> Result<Option<u64>, AgentInstanceError> {
+        self.request(|reply| AgentInstanceCommand::Compact {
+            instructions,
+            cancel: Some(cancel),
+            reply,
+        })
+        .await?
     }
 
     /// Lists available tools, including deferred tools with known metadata.

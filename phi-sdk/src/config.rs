@@ -206,6 +206,13 @@ pub struct ModelImageLimits {
     pub resize: ImageResizeLimits,
 }
 
+#[derive(Debug, Clone, Copy, Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct CompactionOverride {
+    pub reserve_tokens: Option<u64>,
+    pub keep_recent_tokens: Option<u64>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct RuntimeConfig {
     /// Application-owned identity captured with effective configuration during execution.
@@ -234,7 +241,10 @@ pub struct RuntimeConfig {
     pub context_window: Option<u64>,
     pub reserve_tokens: Option<u64>,
     pub keep_recent_tokens: Option<u64>,
+    /// Enables automatic compaction. Manual compaction remains available.
     pub compact_enabled: Option<bool>,
+    /// Token budget overrides keyed by an exact `provider/modelId`.
+    pub compaction_overrides: HashMap<String, CompactionOverride>,
     /// Maximum provider-requested retry wait, in milliseconds. Defaults to 60 seconds.
     /// Zero rejects positive provider delays without changing the local fallback.
     pub max_provider_retry_delay_ms: Option<u64>,
@@ -293,6 +303,16 @@ impl RuntimeConfig {
 
     pub fn resolve_keep_recent_tokens(&self) -> u64 {
         self.keep_recent_tokens.unwrap_or(20_000)
+    }
+
+    pub(crate) fn apply_compaction_override(&mut self, provider: &str, model: &str) {
+        if let Some(budget) = self
+            .compaction_overrides
+            .get(&format!("{provider}/{model}"))
+        {
+            self.reserve_tokens = budget.reserve_tokens.or(self.reserve_tokens);
+            self.keep_recent_tokens = budget.keep_recent_tokens.or(self.keep_recent_tokens);
+        }
     }
 
     pub fn resolve_compact_enabled(&self) -> bool {

@@ -372,11 +372,13 @@ impl AgentInstanceState {
             .unwrap_or(&model.descriptor.id)
             .to_owned();
         let mut cfg = self.generation.cfg.clone();
+        let mut max_output = model.descriptor.max_output_tokens;
         if let Some(descriptor) = self
             .generation
             .catalog
             .get(&model.descriptor.provider, &model_name)
         {
+            max_output = descriptor.max_output_tokens;
             cfg.context_window = self
                 .generation
                 .child_factory
@@ -391,6 +393,7 @@ impl AgentInstanceState {
                 api: Some(model.descriptor.api),
                 model: model_name,
             },
+            max_output,
             cfg,
             self.generation.hooks.clone(),
         );

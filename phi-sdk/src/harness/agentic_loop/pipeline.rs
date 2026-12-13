@@ -86,6 +86,7 @@ impl RetryWait {
 struct CompactionStage {
     client: AnyClient,
     target: crate::context::HistoryTarget,
+    max_output: u64,
     cfg: RuntimeConfig,
     hooks: HookRegistry,
 }
@@ -111,13 +112,16 @@ impl EventPipeline {
         mut self,
         client: AnyClient,
         target: crate::context::HistoryTarget,
-        cfg: RuntimeConfig,
+        max_output: u64,
+        mut cfg: RuntimeConfig,
         hooks: HookRegistry,
     ) -> Self {
+        cfg.apply_compaction_override(&target.provider, &target.model);
         self.reducer = CoreRunState::new(&cfg);
         self.compaction = Some(CompactionStage {
             client,
             target,
+            max_output,
             cfg,
             hooks,
         });
@@ -349,18 +353,23 @@ impl EventPipeline {
                     let _ = reply.send(Ok(RecoveryDecision::Disabled));
                     return;
                 }
-                if let Some(id) = failed_assistant.as_deref() {
-                    let omission = self
-                        .reducer
-                        .failed_assistant_entry(id)
-                        .and_then(|entry_id| {
-                            entry_id.map_or(Ok(()), |id| transcript.omit_failed_assistant(id))
-                        });
-                    if let Err(error) = omission {
+                let omitted = failed_assistant
+                    .as_deref()
+                    .map(|id| {
+                        let entry = self.reducer.failed_assistant_entry(id)?;
+                        if let Some(entry) = entry {
+                            transcript.omit_failed_assistant(entry)?;
+                        }
+                        Ok::<_, anyhow::Error>(entry.map(CompactString::from))
+                    })
+                    .transpose();
+                let omitted = match omitted {
+                    Ok(entry) => entry.flatten(),
+                    Err(error) => {
                         let _ = reply.send(Err(failure(error)));
                         return;
                     }
-                }
+                };
                 let decision = if recovery.reason == crate::RecoveryReason::ProviderRetry {
                     let (backoff, cancel) = RetryBackoff::start(delay);
                     let remaining = backoff
@@ -381,7 +390,7 @@ impl EventPipeline {
                     });
                     RecoveryDecision::Retry(backoff)
                 } else {
-                    RecoveryDecision::Compact
+                    RecoveryDecision::Compact(omitted)
                 };
                 self.pending_events
                     .push_back(CoreEvent::ProviderRecovery { recovery });
@@ -452,9 +461,11 @@ impl EventPipeline {
                                     &stage.client,
                                     &stage.target.model,
                                     &stage.cfg,
+                                    stage.max_output,
                                     &transcript,
                                     &stage.hooks,
                                     trigger,
+                                    None,
                                 )
                                 .await
                             }
@@ -544,9 +555,9 @@ impl EventPipeline {
                     .expect("finished worker")
                     .map_err(anyhow::Error::from)
                     .and_then(|result| result)
-                    .and_then(|compaction| {
-                        if let Some(compaction) = &compaction {
-                            transcript.compress(compaction.summary.clone(), &compaction.head)?;
+                    .and_then(|mut compaction| {
+                        if let Some(compaction) = &mut compaction {
+                            compaction.commit(transcript)?;
                             self.compacted = true;
                         }
                         Ok(RequestContext {
@@ -555,9 +566,13 @@ impl EventPipeline {
                                 Some(&target),
                             )?,
                             loaded_tools: super::search::read_loaded_tools(transcript),
-                            budget: self.compaction.as_ref().map(|stage| {
-                                crate::context::RequestBudget::from_config(&stage.cfg)
-                            }),
+                            budget: self
+                                .compaction
+                                .as_ref()
+                                .filter(|stage| stage.cfg.resolve_compact_enabled())
+                                .map(|stage| {
+                                    crate::context::RequestBudget::from_config(&stage.cfg)
+                                }),
                             compaction,
                         })
                     })
@@ -953,6 +968,7 @@ mod pipeline_tests {
                     api: Some(ProviderApi::OpenAiResponses),
                     model: "selected-model".into(),
                 },
+                16_384,
                 RuntimeConfig {
                     switch: Some("review".into()),
                     ..Default::default()

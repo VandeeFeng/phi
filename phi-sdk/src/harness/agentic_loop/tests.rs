@@ -592,7 +592,7 @@ async fn request_compaction_uses_selected_model_and_commits_only_complete_summar
         let context = tokio::spawn(async move {
             control
                 .context(
-                    crate::context::CompactionTrigger::Threshold,
+                    crate::context::CompactionTrigger::Budget(1_000_000),
                     crate::context::HistoryTarget {
                         provider: "test".into(),
                         api: None,
@@ -617,11 +617,19 @@ async fn request_compaction_uses_selected_model_and_commits_only_complete_summar
                 api: Some(crate::provider::ProviderApi::OpenAiCompletions),
                 model: model.into(),
             },
+            16_384,
             RuntimeConfig {
                 switch: Some("review".into()),
-                context_window: Some(1),
+                context_window: Some(1_000_000),
                 reserve_tokens: Some(0),
-                keep_recent_tokens: Some(1),
+                compaction_overrides: [(
+                    format!("local/{model}"),
+                    crate::config::CompactionOverride {
+                        reserve_tokens: Some(1_000_000),
+                        keep_recent_tokens: Some(1),
+                    },
+                )]
+                .into(),
                 ..Default::default()
             },
             Default::default(),
@@ -641,7 +649,10 @@ async fn request_compaction_uses_selected_model_and_commits_only_complete_summar
         .await
         .unwrap();
         let context = context.await.unwrap();
-        let request = received.recv().await.unwrap();
+        let request = tokio::time::timeout(Duration::from_secs(2), received.recv())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(request["model"], model);
         assert!(request["messages"].to_string().contains("end-of-old-input"));
         let successful = model == "selected-model";
@@ -659,8 +670,16 @@ async fn request_compaction_uses_selected_model_and_commits_only_complete_summar
         assert_eq!(history.contains("complete summary"), successful);
         assert_eq!(history.contains("end-of-old-input"), !successful);
         assert!(history.contains("retained input"));
-        assert_eq!(transcript.needs_compaction(64, 0), !successful);
+        assert_eq!(transcript.estimated_context_tokens() > 64, !successful);
         assert_eq!(transcript.total_tokens, 1_000_000);
+        if successful {
+            let TranscriptEntryKind::Compaction { summary_usage, .. } =
+                &transcript.entries.last().unwrap().kind
+            else {
+                panic!("expected compaction")
+            };
+            assert_eq!(summary_usage[0].input_tokens, Some(1));
+        }
     }
     server.abort();
 }
@@ -828,7 +847,7 @@ async fn canonical_compaction_and_request_retries_never_replay_tools() {
         let requests = std::iter::from_fn(|| requests.try_recv().ok()).collect::<Vec<_>>();
         assert_eq!(
             requests.len(),
-            2 + 4 * (1 + http_retries.unwrap_or(0) as usize)
+            3 + 4 * (1 + http_retries.unwrap_or(0) as usize)
         );
         assert_eq!(
             view.transcript
@@ -849,7 +868,15 @@ async fn canonical_compaction_and_request_retries_never_replay_tools() {
                 .contains("canonical compacted prefix")
         );
         assert_ne!(requests[1]["stream"], true);
-        for request in &requests[2..] {
+        assert_ne!(requests[2]["stream"], true);
+        assert!(requests[1]["messages"].to_string().contains("old-prefix"));
+        assert!(
+            requests[2]["messages"]
+                .to_string()
+                .contains("## Original Request")
+        );
+        assert!(!requests[2]["messages"].to_string().contains("old-prefix"));
+        for request in &requests[3..] {
             let messages = request["messages"].to_string();
             assert!(messages.contains("canonical compacted prefix"));
             assert!(messages.contains("tool-payload"));
@@ -1268,14 +1295,16 @@ async fn overflow_compacts_canonical_context_once_before_retry() {
     use OverflowReply::*;
 
     let pressured = Length(Some((127_000, 500)));
-    for (reply, repeated, enabled, recovers) in [
-        (Http, None, true, true),
-        (StreamError, None, false, false),
-        (StreamError, None, true, true),
-        (pressured, None, true, true),
-        (pressured, Some(Http), true, true),
-        (Length(None), None, true, false),
-        (Length(Some((50_000, 500))), None, true, false),
+    for (reply, repeated, enabled, recovers, oversized_input) in [
+        (Http, None, true, true, false),
+        (StreamError, None, false, false, false),
+        (pressured, None, false, false, false),
+        (StreamError, None, true, true, false),
+        (StreamError, None, true, true, true),
+        (pressured, None, true, true, false),
+        (pressured, Some(Http), true, true, false),
+        (Length(None), None, true, false, false),
+        (Length(Some((50_000, 500))), None, true, false, false),
     ] {
         let root =
             std::path::Path::new("/tmp").join(format!("phi-overflow-{}", uuid::Uuid::new_v4()));
@@ -1333,10 +1362,17 @@ async fn overflow_compacts_canonical_context_once_before_retry() {
         phi.options.max_tokens = Some(2_000);
         phi.cfg.context_window = Some(128_000);
         phi.cfg.compact_enabled = Some(enabled);
-        phi.cfg.keep_recent_tokens = Some(1);
+        phi.cfg.keep_recent_tokens = Some(if oversized_input { 256 } else { 1 });
         let mut transcript = Transcript::new();
-        transcript.append_user_message("old input below the configured threshold");
-        transcript.append_user_message("retained input");
+        if !oversized_input {
+            transcript.append_user_message("old input below the configured threshold");
+            transcript.append_user_message("retained input");
+        }
+        let prompt = if oversized_input {
+            "oversized submitted input ".repeat(200)
+        } else {
+            "finish the task".into()
+        };
         let instance = base
             .manager
             .register_agent(
@@ -1351,7 +1387,7 @@ async fn overflow_compacts_canonical_context_once_before_retry() {
         let mut events = instance.subscribe();
         instance
             .submit(TurnPrompt {
-                prompt: "finish the task".into(),
+                prompt: prompt.into(),
                 source: UserPromptSubmitSource::Sdk,
                 images: Vec::new(),
                 injected_context: Vec::new(),
@@ -1424,10 +1460,28 @@ async fn overflow_compacts_canonical_context_once_before_retry() {
             );
             assert!(!requests[2]["messages"].to_string().contains("old input"));
         }
+        if oversized_input {
+            assert!(
+                requests[1]["messages"]
+                    .to_string()
+                    .contains("oversized submitted input")
+            );
+            let retry = requests[2]["messages"].as_array().unwrap();
+            assert_eq!(retry.last().unwrap()["role"], "user");
+            assert!(
+                !requests[2]["messages"]
+                    .to_string()
+                    .contains("oversized submitted input")
+            );
+        }
         assert!(
             serde_json::to_string(&view.transcript)
                 .unwrap()
-                .contains("old input")
+                .contains(if oversized_input {
+                    "oversized submitted input"
+                } else {
+                    "old input"
+                })
         );
         assert_eq!(
             view.transcript
@@ -1518,7 +1572,7 @@ async fn request_budget_rechecks_frozen_context_after_canonical_compaction() {
             .unwrap()
             .unwrap();
         let requests = std::iter::from_fn(|| requests.try_recv().ok()).collect::<Vec<_>>();
-        let successful = enabled && !oversized_summary;
+        let successful = !oversized_summary;
         assert_eq!(
             view.snapshot.latest_error.is_none(),
             successful,
@@ -1551,7 +1605,7 @@ async fn request_budget_rechecks_frozen_context_after_canonical_compaction() {
                 .iter()
                 .filter(|entry| matches!(entry.kind, TranscriptEntryKind::Compaction { .. }))
                 .count(),
-            usize::from(enabled)
+            usize::from(enabled && successful)
         );
         assert!(
             serde_json::to_string(&view.transcript)
@@ -1561,10 +1615,10 @@ async fn request_budget_rechecks_frozen_context_after_canonical_compaction() {
         if successful {
             let request = requests.last().unwrap();
             let messages = request["messages"].to_string();
-            assert!(messages.contains("budgeted summary"));
+            assert_eq!(messages.contains("budgeted summary"), enabled);
             assert!(messages.contains("dynamic-budget-marker"));
             assert!(messages.contains("retained input"));
-            assert!(!messages.contains("old-budget-marker"));
+            assert_eq!(messages.contains("old-budget-marker"), !enabled);
         }
         base.manager.shutdown().await.unwrap();
         server.abort();

@@ -35,6 +35,7 @@ use crate::tools::ToolDisplayRegistry;
 #[cfg(test)]
 use crate::transcript::ContextSource;
 use crate::transcript::Transcript;
+use anyhow::Context;
 use compact_str::CompactString;
 pub use delegation::PhiSubagentError;
 use futures::{FutureExt, future::BoxFuture};
@@ -207,6 +208,51 @@ impl AgentInstanceState {
         &self.transcript
     }
 
+    pub(super) fn prepare_compaction(
+        &self,
+        instructions: Option<String>,
+    ) -> anyhow::Result<
+        futures::future::BoxFuture<
+            'static,
+            anyhow::Result<Option<crate::context::PreparedCompaction>>,
+        >,
+    > {
+        let model = self
+            .generation
+            .model
+            .as_ref()
+            .context("no model is selected")?;
+        let client = model.client.clone();
+        let model_id = model.descriptor.id.clone();
+        let max_output = model.descriptor.max_output_tokens;
+        let mut config = self.generation.cfg.clone();
+        config.apply_compaction_override(&model.descriptor.provider, &model_id);
+        let transcript = self.transcript.clone();
+        let hooks = self.generation.hooks.clone();
+        Ok(Box::pin(async move {
+            crate::context::prepare_compaction(
+                &client,
+                &model_id,
+                &config,
+                max_output,
+                &transcript,
+                &hooks,
+                crate::context::CompactionTrigger::Manual,
+                instructions,
+            )
+            .await
+        }))
+    }
+
+    pub(super) async fn commit_compaction(
+        &mut self,
+        mut prepared: crate::context::PreparedCompaction,
+    ) -> anyhow::Result<Option<u64>> {
+        prepared.commit(&mut self.transcript)?;
+        prepared.publish(&self.generation.hooks).await;
+        Ok(self.transcript.last_compaction_tokens_before())
+    }
+
     pub(crate) fn reset_context(
         &mut self,
         handoff: Option<String>,
@@ -338,6 +384,7 @@ impl AgentInstanceState {
                 api: Some(model.descriptor.api),
                 model: model.descriptor.id.clone(),
             },
+            model.descriptor.max_output_tokens,
             self.generation.cfg.clone(),
             self.generation.hooks.clone(),
         );

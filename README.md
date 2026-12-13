@@ -267,9 +267,15 @@ See [command hooks](phi-interactive/README.md#command-hooks) for event fields, s
   "max_tokens": null,
   "temperature": null,
   "context_window": null,
-  "reserve_tokens": 16384,
-  "keep_recent_tokens": 20000,
-  "compact_enabled": true,
+  "compact": {
+    "enabled": true, // Automatic only; /compact remains available when false.
+    "reserveTokens": 16384,
+    "keepRecentTokens": 20000,
+    "modelOverrides": {
+      // Exact provider/modelId; omitted budgets inherit the values above.
+      "some-provider/big-model": { "reserveTokens": 400000 }
+    }
+  },
   // Phi TUI history budget in bytes (global only). Omit to use this default,
   // not the terminal’s setting. The terminal still caps visible scrollback.
   "scrollback-limit": 8000000,
