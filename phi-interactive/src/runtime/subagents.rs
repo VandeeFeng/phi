@@ -2,16 +2,12 @@
 
 use std::sync::Arc;
 
-use crate::runtime::SessionManager;
 use crate::session::Session;
 #[cfg(test)]
 use phi_sdk::agent_instance::AgentInstanceId;
 
 use super::session::AgentSession;
-use super::{
-    AgentRuntimeAssembler, PreparedAgentRuntime, SessionRuntime,
-    session::lifecycle::SessionBindings,
-};
+use super::{AgentRuntimeAssembler, SessionRuntime, session::lifecycle::SessionBindings};
 
 #[derive(Debug, Clone)]
 pub(crate) struct SubagentView {
@@ -49,20 +45,6 @@ impl phi_sdk::agents::SubagentPreparation for ChildRuntimePolicy {
 }
 
 impl ChildRuntimePolicy {
-    async fn prepare_child_session(
-        &self,
-        parent: &AgentSession,
-        child: &mut Session,
-        task_list: Option<phi_sdk::tasks::TaskListBinding>,
-    ) -> anyhow::Result<PreparedAgentRuntime> {
-        let (session, runtime) = parent.runtime_seed().await;
-        child.provider = session.provider;
-        child.model = session.model;
-        child.context_window = session.context_window;
-        child.current_switch = session.current_switch;
-        AgentRuntimeAssembler::assemble_child_agent(&runtime, child, self.clone(), task_list).await
-    }
-
     async fn prepare_child(
         self,
         creation: phi_sdk::agents::AgentCreation,
@@ -78,20 +60,17 @@ impl ChildRuntimePolicy {
                 creation.creator_id()
             )
         })?;
-        let parent_session = parent.session().await;
-        let mut child = SessionManager::create(
-            &parent_session.provider,
-            &parent_session.model,
-            parent_session.context_window,
-            creation.working_dir(),
-        );
+        let (mut child, parent_runtime) = parent.child_runtime_seed(creation.working_dir()).await;
         child.id = creation.instance_id().as_str().into();
         child.name = format!("agent:{}", creation.definition()).into();
         child.bind_task_list(creation.task_list())?;
-        child.current_switch = parent_session.current_switch.clone();
-        let prepared = self
-            .prepare_child_session(&parent, &mut child, creation.task_list().cloned())
-            .await?;
+        let prepared = AgentRuntimeAssembler::assemble_child_agent(
+            &parent_runtime,
+            &child,
+            self,
+            creation.task_list().cloned(),
+        )
+        .await?;
         let (candidate, runtime) = prepared.into_parts();
         let association = Arc::new(ChildAssociation {
             sessions,
@@ -389,9 +368,8 @@ mod tests {
         let policy = ChildRuntimePolicy {
             sessions: Arc::downgrade(&runtime.sessions),
         };
-        let result = policy
-            .prepare_child_session(&parent, &mut session, None)
-            .await;
+        let (child, seed) = parent.child_runtime_seed(&root).await;
+        let result = AgentRuntimeAssembler::assemble_child_agent(&seed, &child, policy, None).await;
         assert!(matches!(result, Err(error) if error.to_string().contains("source configuration")));
         runtime
             .sessions
@@ -514,13 +492,11 @@ mod tests {
             )
             .unwrap();
             std::fs::write(&prompt, "unaccepted prompt").unwrap();
-            let mut child =
-                crate::session::new("local", "test", 128_000, &std::env::current_dir().unwrap());
-            child.working_dir = working_dir.to_string_lossy().into();
-            let prepared = policy
-                .prepare_child_session(&parent, &mut child, None)
-                .await
-                .unwrap();
+            let (child, seed) = parent.child_runtime_seed(working_dir).await;
+            let prepared =
+                AgentRuntimeAssembler::assemble_child_agent(&seed, &child, policy.clone(), None)
+                    .await
+                    .unwrap();
             assert_eq!(child.model, "selected");
             assert_eq!(child.context_window, 64_000);
             let directory = prepared
@@ -599,11 +575,8 @@ mod tests {
             .reload_resources(&test_runtime.sessions.session_access(parent.instance().id()))
             .await
             .unwrap();
-        let mut child =
-            crate::session::new("local", "test", 128_000, &std::env::current_dir().unwrap());
-        child.working_dir = root.to_string_lossy().into();
-        let prepared = policy
-            .prepare_child_session(&parent, &mut child, None)
+        let (child, seed) = parent.child_runtime_seed(&root).await;
+        let prepared = AgentRuntimeAssembler::assemble_child_agent(&seed, &child, policy, None)
             .await
             .unwrap();
         assert_eq!(prepared.runtime.runtime_config().temperature, Some(0.75));

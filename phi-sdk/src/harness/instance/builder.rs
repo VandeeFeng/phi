@@ -210,7 +210,8 @@ impl AgentInstanceCandidate {
 
 /// Complete validated candidate consumed when creating an Agent Instance.
 pub struct AgentInstanceCandidate {
-    pub(crate) state: AgentInstanceState,
+    // Transfer the same allocation to the actor without moving execution state through admission futures.
+    pub(crate) state: Box<AgentInstanceState>,
 }
 
 /// Complete validated candidate for atomic runtime replacement.

@@ -432,7 +432,7 @@ impl<'a> AgentInstanceBuilder<'a> {
             };
         let (child_worker_sender, child_worker_messages) = tokio::sync::mpsc::unbounded_channel();
         Ok(AgentInstanceCandidate {
-            state: AgentInstanceState {
+            state: Box::new(AgentInstanceState {
                 delegated_child: self.delegated_child,
                 teammate_stop_requested: false,
                 automatic_turns: AutomaticTurnPolicy::Enabled,
@@ -483,7 +483,7 @@ impl<'a> AgentInstanceBuilder<'a> {
                 queued_steer_submissions: Default::default(),
                 follow_up_submissions: Default::default(),
                 pending_submissions: Default::default(),
-            },
+            }),
         })
     }
 }
@@ -642,7 +642,7 @@ impl AgentInstanceCandidate {
         Ok(())
     }
 
-    pub(crate) fn into_state(mut self) -> AgentInstanceState {
+    pub(crate) fn into_state(mut self) -> Box<AgentInstanceState> {
         self.state.recover_bash_history();
         self.state
     }

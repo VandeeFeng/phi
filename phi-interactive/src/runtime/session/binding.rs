@@ -580,9 +580,20 @@ impl AgentSession {
         }
     }
 
-    pub(in crate::runtime) async fn runtime_seed(&self) -> (Session, SessionRuntime) {
+    pub(in crate::runtime) async fn child_runtime_seed(
+        &self,
+        working_dir: &std::path::Path,
+    ) -> (Session, SessionRuntime) {
         let _transition = self.transition.lock().await;
-        (self.session().await, self.runtime().clone())
+        let parent = self.session.lock().await;
+        let mut child = SessionManager::create(
+            &parent.session.provider,
+            &parent.session.model,
+            parent.session.context_window,
+            working_dir,
+        );
+        child.current_switch = parent.session.current_switch.clone();
+        (child, self.runtime().clone())
     }
 
     pub(in crate::runtime) async fn configuration_seed(

@@ -261,7 +261,7 @@ struct PendingInput {
 }
 
 pub(crate) struct AgentInstanceActor {
-    state: AgentInstanceState,
+    state: Box<AgentInstanceState>,
     commands: mpsc::Receiver<AgentInstanceCommand>,
     pending_inputs: VecDeque<PendingInput>,
     snapshot_tx: watch::Sender<AgentInstanceSnapshot>,
@@ -286,7 +286,7 @@ pub(crate) struct AgentInstanceActor {
 
 impl AgentInstanceActor {
     pub(crate) fn new(
-        state: AgentInstanceState,
+        state: Box<AgentInstanceState>,
         commands: mpsc::Receiver<AgentInstanceCommand>,
         snapshot_tx: watch::Sender<AgentInstanceSnapshot>,
         event_tx: broadcast::Sender<AgentInstanceEvent>,

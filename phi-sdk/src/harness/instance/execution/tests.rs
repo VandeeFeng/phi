@@ -22,7 +22,7 @@ impl AgentInstanceState {
     }
 }
 
-pub(super) async fn test_client() -> AgentInstanceState {
+pub(super) async fn test_client() -> Box<AgentInstanceState> {
     test_client_with_config(RuntimeConfig {
         no_tools: Some(true),
         ..Default::default()
@@ -842,7 +842,7 @@ fn install_main_run(
     event_tx
 }
 
-async fn test_client_with_config(config: RuntimeConfig) -> AgentInstanceState {
+async fn test_client_with_config(config: RuntimeConfig) -> Box<AgentInstanceState> {
     let agent = AgentDefinition::new("reviewer", "review code", "review carefully").max_turns(1);
     let mut context = crate::context::load(true);
     context.agent_catalog = AgentCatalog::new(vec![agent]);
