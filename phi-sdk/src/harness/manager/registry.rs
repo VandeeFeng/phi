@@ -40,7 +40,7 @@ impl Member {
     fn new(
         instance: AgentInstance,
         epoch: uuid::Uuid,
-        creator: Option<&AgentInstanceId>,
+        kind: AgentKind,
         ancestors: Vec<uuid::Uuid>,
     ) -> Self {
         Self {
@@ -49,9 +49,7 @@ impl Member {
             closing: false,
             team: None,
             alias: None,
-            kind: creator.map_or(AgentKind::Master, |creator| AgentKind::Subagent {
-                creator: creator.clone(),
-            }),
+            kind,
             background_required: false,
             ancestors,
             admissions: Default::default(),
@@ -398,12 +396,11 @@ impl Registry {
                 return Err(AgentManagerError::AdmissionInterrupted);
             }
         }
-        let instance = self.register(candidate, Some(creation.creator_id()))?;
+        let instance = self.register_kind(candidate, creation.kind().clone())?;
         let member = self
             .members
             .get_mut(instance.id())
             .expect("registered child");
-        member.kind = creation.kind().clone();
         member.alias = creation.alias().cloned();
         let epoch = member.epoch;
         if matches!(creation.kind(), AgentKind::Subagent { .. })
@@ -537,8 +534,19 @@ impl Registry {
 
     pub(crate) fn register(
         &mut self,
-        mut candidate: AgentInstanceCandidate,
+        candidate: AgentInstanceCandidate,
         parent: Option<&AgentInstanceId>,
+    ) -> Result<AgentInstance, AgentManagerError> {
+        let kind = parent.map_or(AgentKind::Master, |creator| AgentKind::Subagent {
+            creator: creator.clone(),
+        });
+        self.register_kind(candidate, kind)
+    }
+
+    fn register_kind(
+        &mut self,
+        mut candidate: AgentInstanceCandidate,
+        kind: AgentKind,
     ) -> Result<AgentInstance, AgentManagerError> {
         if self.shutting_down {
             return Err(AgentManagerError::ShuttingDown);
@@ -552,6 +560,7 @@ impl Registry {
                 limit: MAX_AGENT_INSTANCES,
             });
         }
+        let parent = kind.creator();
         let ancestors = self.ancestors(parent)?;
         if let Some(parent) = parent {
             let inherited = self.member(parent)?.instance.task_list();
@@ -572,10 +581,11 @@ impl Registry {
             self.owner.clone(),
             id.clone(),
             epoch,
+            kind.clone(),
         ));
         let background_required = candidate.state.background_required();
         let instance = AgentInstance::spawn(candidate);
-        let mut member = Member::new(instance.clone(), epoch, parent, ancestors);
+        let mut member = Member::new(instance.clone(), epoch, kind, ancestors);
         member.background_required = background_required;
         self.members.insert(id, member);
         Ok(instance)

@@ -80,6 +80,12 @@ impl TeammateCheck {
 }
 
 impl AgentInstanceState {
+    pub(in crate::harness::instance) fn registered_kind(
+        &self,
+    ) -> Option<&crate::harness::manager::AgentKind> {
+        self.orchestration.as_ref().map(|scope| scope.kind())
+    }
+
     pub(super) fn completion_check(
         &self,
     ) -> impl FnOnce(

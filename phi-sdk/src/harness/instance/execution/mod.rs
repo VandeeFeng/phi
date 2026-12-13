@@ -977,6 +977,7 @@ mod task_tool_tests {
             Arc::downgrade(&manager.registry),
             instance.id().clone(),
             epoch,
+            crate::harness::manager::AgentKind::Master,
         ));
         let tasks = state.task_list_access(&scope).unwrap();
         assert_eq!(tasks.validate().unwrap(), &binding);

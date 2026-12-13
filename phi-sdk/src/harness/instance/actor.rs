@@ -14,6 +14,7 @@ use crate::harness::instance::handle::{
     AgentInstanceEvent, AgentInstanceId, AgentInstanceSnapshot, AgentInstanceStatus,
     AgentInstanceView, LiveRunSnapshot, PhiStreamError, snapshot_is_current,
 };
+use crate::harness::manager::AgentKind;
 use crate::harness::manager::preparation::{AgentCreation, AgentSpawnRequest};
 use crate::harness::task::TeammateTasks;
 use crate::tools::ToolDisplayRegistry;
@@ -75,10 +76,9 @@ impl TeammateState {
         }
     }
 
-    fn finished(&mut self, report: Option<String>) {
+    fn finished(&mut self) {
         self.pending = true;
         self.automatic_turn = None;
-        self.report = report;
     }
 
     fn failed(&mut self, report: Option<String>) {
@@ -1052,15 +1052,16 @@ impl AgentInstanceActor {
                 self.latest_error = None;
             }
             PhiEvent::TurnFinished { response, .. } => {
-                let report = self.completion.is_complete().then(|| response.clone());
                 self.clear_active_turn();
-                self.teammate.finished(report);
+                match self.state.registered_kind() {
+                    Some(AgentKind::Teammate { .. }) => self.teammate.finished(),
+                    Some(AgentKind::Subagent { .. } | AgentKind::Master) | None => {}
+                }
+                self.teammate.report = self.completed_child_report(|| response.clone());
             }
             PhiEvent::TurnFailed { failure } => {
                 let report = self
-                    .completion
-                    .is_complete()
-                    .then(|| format!("Agent turn failed: {}", failure.message));
+                    .completed_child_report(|| format!("Agent turn failed: {}", failure.message));
                 self.teammate.failed(report);
                 self.clear_active_turn();
                 self.latest_error = Some(failure.clone());
@@ -1070,6 +1071,15 @@ impl AgentInstanceActor {
             }
             _ => {}
         }
+    }
+
+    fn completed_child_report(&self, report: impl FnOnce() -> String) -> Option<String> {
+        (self.completion.is_complete()
+            && matches!(
+                self.state.registered_kind(),
+                Some(AgentKind::Subagent { .. } | AgentKind::Teammate { .. })
+            ))
+        .then(report)
     }
 
     fn clear_active_turn(&mut self) {
@@ -1358,7 +1368,15 @@ impl AgentInstanceActor {
             }
             return;
         }
-        if !self.pending_inputs.is_empty()
+        let poll_due = self
+            .teammate
+            .next_poll
+            .is_some_and(|deadline| tokio::time::Instant::now() >= deadline);
+        if (!self.teammate.pending
+            && self.teammate.worker.is_none()
+            && self.teammate.report.is_none()
+            && !poll_due)
+            || !self.pending_inputs.is_empty()
             || self.state.needs_progress()
             || !self.state.pending_submission_ids().is_empty()
             || self.state.has_pending_interactions()
@@ -1432,12 +1450,7 @@ impl AgentInstanceActor {
                 }
                 Err(error) => self.teammate_failure(error),
             }
-        } else if self.teammate.pending
-            || self
-                .teammate
-                .next_poll
-                .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
-        {
+        } else if self.teammate.pending || poll_due {
             match self.state.teammate_check(
                 MAX_TEAMMATE_CONTINUATIONS.saturating_sub(self.teammate.continuations),
             ) {

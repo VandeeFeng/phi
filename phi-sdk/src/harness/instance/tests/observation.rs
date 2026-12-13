@@ -88,6 +88,54 @@ async fn retained_snapshot_does_not_block_stop() {
 }
 
 #[tokio::test]
+async fn master_finishes_while_descendant_is_running() {
+    let manager = crate::harness::manager::AgentManager::new();
+    let mut candidate = test_client().await;
+    let root_events = candidate.install_test_main_run("root-turn");
+    let root = manager.register_agent(candidate).unwrap();
+    let mut candidate = test_client().await;
+    let child_events = candidate.install_test_main_run("child-turn");
+    let child = manager
+        .lock_live()
+        .unwrap()
+        .register(candidate, Some(root.id()))
+        .unwrap();
+    wait_for_status(&child, AgentInstanceStatus::Running).await;
+    let mut observer = root.subscribe();
+    root_events
+        .send(AgentEvent::RunFinished {
+            response: "done".into(),
+            usage: Default::default(),
+        })
+        .await
+        .unwrap();
+    drop(root_events);
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if matches!(observer.recv().await.unwrap(), AgentInstanceEvent::Phi(event)
+                if matches!(event.event, PhiEvent::TurnFinished { .. }))
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let view = root.view().await.unwrap();
+    assert!(view.snapshot.active_turn_id.is_none());
+    assert_eq!(view.snapshot.status, AgentInstanceStatus::Idle);
+    let mut drained = Box::pin(root.wait_for_quiescence(None));
+    assert!(futures::poll!(drained.as_mut()).is_pending());
+    child.stop().await.unwrap();
+    drop(child_events);
+    tokio::time::timeout(Duration::from_secs(1), drained)
+        .await
+        .unwrap()
+        .unwrap();
+    manager.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn quiescence_waits_for_preparing_descendants() {
     use crate::core::lifecycle::UserPromptSubmitOutcome;
     use crate::harness::manager::AgentManager;
@@ -241,6 +289,7 @@ async fn stop_invalidates_quiescence_wait_without_successor_identity_reuse() {
             registry.owner.clone(),
             instance.id().clone(),
             registry.member(instance.id()).unwrap().epoch,
+            crate::harness::manager::AgentKind::Master,
         )
     };
     let mut wait = Box::pin(instance.wait_for_quiescence(None));

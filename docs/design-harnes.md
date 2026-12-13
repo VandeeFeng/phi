@@ -41,6 +41,8 @@ A loop finishing, failing or being interrupted is not Instance termination. An I
 
 Completion gates stay in loop because they control whether the current execution finishes or continues. Registration readiness, teammate identity and Task cooperation policy are supplied through Instance-owned integration, not interpreted as loop-owned orchestration. Task owns recorded work facts; Instance owns retained idle episodes and future execution admission. Manager routes resulting messages without deciding their business meaning. Model-tool schemas and result formatting remain adapter concerns.
 
+Manager binds the instance kind before starting the actor. The actor uses that fixed kind to schedule post-turn work; enabling Team support does not make the lead a teammate. Only `Teammate` schedules an idle Task check. Later delegated results still follow [child completion routing](agent/design-parallel-agent.md#child-completion). A `Master` schedules neither operation for its own turn.
+
 These are ownership constraints, not a claim that every current implementation dependency already conforms. The source map below describes the current layout; moving code must preserve actor ordering, cancellation and completion gates without creating a second state owner or a speculative generic policy framework.
 
 ### Instance implementation boundaries

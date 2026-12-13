@@ -304,7 +304,7 @@ Hooks run outside list and registry locks. After callbacks, the harness rereads 
 
 Before publishing TurnFinished, the active Agentic Loop checks owned in-progress Tasks and runs TeammateIdle. Rejection supplies feedback through ordinary internal prompt preparation and continues the same turn; it does not publish provisional success or start another turn. Feedback continuation is bounded to eight rounds, and external Steer resets that bound. Hook errors fail the active turn. Stop requests managed termination after completion.
 
-Once execution, submissions and interactions are idle:
+After a successful turn, only a registered `Teammate` schedules an idle Task check. The lead and ordinary subagents do not enter this loop. Once execution, submissions and interactions are idle:
 
 1. Check current definition/ToolRegistry availability for Task.
 2. Select the lowest numeric ID among unowned, unblocked `pending` Tasks.

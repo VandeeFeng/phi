@@ -54,6 +54,8 @@ See [SDK Agent Instance runtime](../design-harnes.md#sdk-agent-instance-runtime)
 
 Lightweight snapshot subscriptions expose owned values, never publisher guards that could pin Stop or retirement. A coherent SDK view captures history and execution at one actor boundary. AgentSession wraps it with matching application metadata/declarations while serializing against replacement.
 
+Snapshot status is instance-local, not a drain result. A main Agent can report `Idle` after its own work ends while a descendant continues running. Waiting for quiescence still accounts for pending local work, including idle checks and report delivery, as well as managed descendant execution and pending admissions or messages.
+
 Interactive recovery subscribes before requesting a marked view, installs recovered state, discards only through the matching ViewBoundary and then consumes later events. Lag or a missing marker requires retry or explicit failure, never blind queue clearing. Stopped recovery does not restart execution. Queue chrome reconciles pending submission IDs, not prompt text or reconstructed payloads.
 
 Pending interaction reads are lightweight and side-effect-free. Replies return actual SDK answer status and confirmed AllowAlways deltas; queuing a reply is not approval. Stale or wrongly scoped request IDs fail.

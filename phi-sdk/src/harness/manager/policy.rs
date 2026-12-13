@@ -39,6 +39,7 @@ pub(crate) struct InstanceAgentScope {
     owner: std::sync::Weak<std::sync::Mutex<Registry>>,
     caller: AgentInstanceId,
     epoch: uuid::Uuid,
+    kind: super::AgentKind,
     pub(crate) finalization: tokio::sync::watch::Sender<super::control::AgentFinalizationStatus>,
 }
 
@@ -47,16 +48,22 @@ impl InstanceAgentScope {
         owner: std::sync::Weak<std::sync::Mutex<Registry>>,
         caller: AgentInstanceId,
         epoch: uuid::Uuid,
+        kind: super::AgentKind,
     ) -> Self {
         Self {
             owner,
             caller,
             epoch,
+            kind,
             finalization: tokio::sync::watch::channel(
                 super::control::AgentFinalizationStatus::Open,
             )
             .0,
         }
+    }
+
+    pub(crate) fn kind(&self) -> &super::AgentKind {
+        &self.kind
     }
 
     pub(crate) fn registration_id(&self) -> super::control::AgentRegistrationId {
