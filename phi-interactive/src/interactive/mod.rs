@@ -2789,7 +2789,19 @@ mod tests {
 
     #[tokio::test]
     async fn turn_summary_with_background_bash() {
-        use phi_sdk::agent_instance::{BashMode, BashStatus};
+        use phi_sdk::agent_instance::ExecutionStatus;
+
+        for outcome in [
+            ExecutionStatus::Completed,
+            ExecutionStatus::Cancelled,
+            ExecutionStatus::Failed,
+        ] {
+            check_bash_summary(outcome).await;
+        }
+    }
+
+    async fn check_bash_summary(outcome: phi_sdk::agent_instance::ExecutionStatus) {
+        use phi_sdk::agent_instance::{BashMode, BashStatus, ExecutionStatus};
         use serde_json::json;
 
         const BACKGROUND: &str = "deadline=$((SECONDS + 10)); while ! test -f release_background; do (( SECONDS < deadline )) || exit 124; sleep 0.01; done; printf background-result";
@@ -2814,16 +2826,23 @@ mod tests {
                 ),
                 (
                     json!({"tool_calls": [
-                        call(0, "foreground", FOREGROUND, BashMode::Foreground),
-                        call(1, "one", "printf one", BashMode::Foreground),
-                        call(2, "two", "printf two", BashMode::Foreground),
-                        call(3, "three", "printf three", BashMode::Foreground)
+                        call(0, "one", "printf one", BashMode::Foreground),
+                        call(1, "two", "printf two", BashMode::Foreground),
+                        call(2, "three", "printf three", BashMode::Foreground),
+                        call(3, "foreground", FOREGROUND, BashMode::Foreground)
                     ]}),
                     "tool_calls",
                 ),
                 (json!({"content": "all results handled"}), "stop"),
             ] {
                 let mut stream = read_provider_request(&listener).await;
+                if reason == "stop" && outcome == ExecutionStatus::Failed {
+                    let body = r#"{"error":{"message":"summary test provider failure"}}"#;
+                    stream.write_all(format!(
+                        "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()
+                    ).as_bytes()).await.unwrap();
+                    break;
+                }
                 let chunk = json!({"id":"completion", "model":"test", "choices":[{
                     "delta": delta, "finish_reason": reason
                 }]});
@@ -2858,18 +2877,26 @@ mod tests {
         })
         .await;
         assert!(ui.state.conversation.run_active_projection());
-        std::fs::write(root.join("release_foreground"), "").unwrap();
+        if outcome == ExecutionStatus::Cancelled {
+            cancel_run(&ui.attachment, &mut ui.state).await;
+            provider.abort();
+            assert!(provider.await.unwrap_err().is_cancelled());
+        } else {
+            std::fs::write(root.join("release_foreground"), "").unwrap();
+            provider.await.unwrap();
+        }
         ui.drain_until(|ui| !ui.state.conversation.run_active_projection())
             .await;
-        provider.await.unwrap();
 
         let transcript = ui.attachment.transcript().await.unwrap();
         let entries = serde_json::to_string(&transcript.entries).unwrap();
-        let feedback = entries
-            .find("phi_sdk.bash_feedback")
-            .expect("Bash feedback");
-        let answer = entries.find("all results handled").expect("final answer");
-        assert!(feedback < answer);
+        if outcome == ExecutionStatus::Completed {
+            let feedback = entries
+                .find("phi_sdk.bash_feedback")
+                .expect("Bash feedback");
+            let answer = entries.find("all results handled").expect("final answer");
+            assert!(feedback < answer);
+        }
         assert!(!entries.contains("cooked for"));
         let summary_count = |ui: &mut CancellationUi| {
             ui.paint()
@@ -2879,7 +2906,24 @@ mod tests {
                 .filter(|line| line.text.contains("cooked for"))
                 .count()
         };
-        assert_eq!(summary_count(&mut ui), 1, "first paint");
+        assert_eq!(summary_count(&mut ui), 1, "first paint: {outcome:?}");
+        let notice = match outcome {
+            ExecutionStatus::Cancelled => Some("Operation canceled"),
+            ExecutionStatus::Failed => Some("summary test provider failure"),
+            _ => None,
+        };
+        if let Some(notice) = notice {
+            assert_eq!(
+                ui.paint()
+                    .frame
+                    .lines
+                    .iter()
+                    .filter(|line| line.text.contains(notice))
+                    .count(),
+                1,
+                "original notice: {outcome:?}"
+            );
+        }
         assert_eq!(summary_count(&mut ui), 1, "ordinary repaint");
 
         ui.state.agent_recovery_pending = true;

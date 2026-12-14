@@ -116,7 +116,7 @@ fn summary_tokens(count: u64) -> String {
 }
 
 impl ConversationView {
-    pub(super) fn push_turn_summary(&mut self, turn: TurnSummary, seconds: u64, usage: PhiUsage) {
+    pub(super) fn push_turn_summary(&mut self, turn: TurnSummary, seconds: u64, usage: &PhiUsage) {
         let duration = if seconds < 60 {
             format!("{seconds}s")
         } else {
@@ -1366,6 +1366,7 @@ mod tests {
     #[test]
     fn turn_summary_boundaries() {
         use phi_sdk::PhiEvent;
+        use phi_sdk::agent_instance::{ExecutionProgress, ExecutionStatus};
 
         let mut session = crate::session::new(
             "test-provider",
@@ -1374,12 +1375,12 @@ mod tests {
             &std::env::temp_dir(),
         );
         let started_at = chrono::Utc::now();
-        for (calls, seconds, cancelled, scoped_finish, expected) in [
-            (4, 103, false, true, None),
-            (5, 103, true, true, None),
-            (5, 103, false, false, None),
-            (5, 4, false, true, Some("4s")),
-            (5, 103, false, true, Some("1m 43s")),
+        for (calls, seconds, status, usage, expected) in [
+            (4, 103, ExecutionStatus::Completed, true, None),
+            (4, 103, ExecutionStatus::Cancelled, false, None),
+            (5, 4, ExecutionStatus::Completed, true, Some("4s")),
+            (5, 103, ExecutionStatus::Failed, true, Some("1m 43s")),
+            (5, 103, ExecutionStatus::Cancelled, false, Some("1m 43s")),
         ] {
             let mut view = ConversationView::default();
             session.model = "claude-sonnet-4.6".into();
@@ -1389,54 +1390,37 @@ mod tests {
                     prompt: "inspect".into(),
                     source: "interactive".into(),
                 },
-                Some(("turn", started_at, &session)),
+                Some(("turn", &session)),
             );
-            session.model = "claude-sonnet-4-6".into();
-            for (id, turn) in (0..calls)
-                .map(|id| (id, "turn"))
-                .chain([(0, "turn"), (99, "other-turn")])
-            {
-                let scope = Some((turn, started_at, &session));
-                view.project_main_event(
-                    PhiEvent::ToolCallStarted {
-                        id: id.to_string(),
-                        provider_call_id: None,
-                        provider_item_id: None,
-                        name: "Read".into(),
-                        args: serde_json::json!({}),
-                        display: None,
-                    },
-                    scope,
-                );
-                view.project_main_event(
-                    PhiEvent::ToolCallFinished {
-                        id: id.to_string(),
-                        output: "done".into(),
-                        is_error: false,
-                        details: None,
-                    },
-                    scope,
-                );
-            }
-            if cancelled {
-                view.project_run_cancelled();
-            }
-            let finished_at = started_at + chrono::TimeDelta::seconds(seconds);
-            let finished = PhiEvent::TurnFinished {
-                response: String::new(),
-                display: String::new(),
-                usage: phi_sdk::PhiUsage {
-                    input_tokens: 24_800,
-                    output_tokens: 1_200,
-                    cache_read: 10_000,
-                    ..Default::default()
+            let mut progress = ExecutionProgress {
+                turn_id: "turn".into(),
+                started_at,
+                status: ExecutionStatus::Running,
+                duration_ms: seconds * 1000,
+                cancellation_reason: None,
+                usage: if usage {
+                    PhiUsage {
+                        input_tokens: 24_800,
+                        output_tokens: 1_200,
+                        cache_read: 10_000,
+                        ..Default::default()
+                    }
+                } else {
+                    PhiUsage::default()
                 },
-                compacted: false,
+                tool_uses: calls,
+                current_tools: Vec::new(),
+                last_tool: None,
             };
-            let scope = scoped_finish.then_some(("turn", finished_at, &session));
+            assert!(!view.project_turn_progress(&progress));
+            progress.status = status;
+            progress.turn_id = "other-turn".into();
+            assert!(!view.project_turn_progress(&progress));
+            view.project_main_run_finished();
             let before_finish = view.blocks.len();
-            view.project_main_event(finished.clone(), scope);
-            view.project_main_event(finished, scope);
+            progress.turn_id = "turn".into();
+            assert_eq!(view.project_turn_progress(&progress), expected.is_some());
+            assert!(!view.project_turn_progress(&progress));
             let summaries = &view.blocks[before_finish..];
             assert_eq!(summaries.len(), usize::from(expected.is_some()));
             if let Some(duration) = expected {
@@ -1449,11 +1433,10 @@ mod tests {
                     panic!("expected a single summary line");
                 };
                 assert_eq!(line.fg, ThemeColor::Dim);
+                let tokens = if usage { " · ↑24.8k ↓1.2k" } else { "" };
                 assert_eq!(
                     line.text,
-                    format!(
-                        "(test-provider) claude-sonnet-4.6 cooked for {duration} · ↑24.8k ↓1.2k"
-                    ),
+                    format!("(test-provider) claude-sonnet-4.6 cooked for {duration}{tokens}"),
                 );
             }
         }

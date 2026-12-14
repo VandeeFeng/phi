@@ -3,14 +3,13 @@
 mod blocks;
 pub(in crate::interactive) mod fullscreen;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hasher};
 use std::io::Write;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use chrono::{DateTime, Utc};
-use phi_sdk::agent_instance::LiveRunSnapshot;
+use phi_sdk::agent_instance::{ExecutionProgress, ExecutionStatus, LiveRunSnapshot};
 
 use phi_sdk::tools::ToolDisplay;
 use phi_sdk::transcript::{
@@ -63,7 +62,7 @@ pub(in crate::interactive) struct UiBlock {
 
 pub(in crate::interactive) const TOOL_TIMER_INTERVAL: Duration = Duration::from_secs(1);
 const STATUS_FRAME_INTERVAL: Duration = Duration::from_millis(80);
-const MIN_SUMMARY_TOOL_CALLS: usize = 5;
+const MIN_SUMMARY_TOOL_CALLS: u64 = 5;
 
 #[derive(Debug, Clone, Copy)]
 pub(super) enum ToolTimer {
@@ -98,7 +97,6 @@ pub(in crate::interactive) struct LiveRunView {
     pub(in crate::interactive) reasoning_block: Option<BlockId>,
     pub(in crate::interactive) tool_blocks: HashMap<String, BlockId>,
     pub(in crate::interactive) active_tool_block: Option<BlockId>,
-    summary: Option<TurnSummary>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -173,10 +171,8 @@ impl Eq for ConversationSource {}
 #[derive(Debug, Clone)]
 struct TurnSummary {
     id: String,
-    started_at: DateTime<Utc>,
     provider: compact_str::CompactString,
     model: compact_str::CompactString,
-    tool_calls: HashSet<String>,
 }
 
 pub(in crate::interactive) struct ConversationView {
@@ -195,6 +191,8 @@ pub(in crate::interactive) struct ConversationView {
     pub(in crate::interactive) usage: UsageStats,
     usage_key: Option<UsageStatsKey>,
     run_active: bool,
+    // Terminal progress can arrive after the live display has been cleared.
+    turn_summary: Option<TurnSummary>,
     compacting: bool,
     provider_recovery: Option<(phi_sdk::ProviderRecovery, Instant)>,
     // Image segmentation clears the live text block without clearing text observation.
@@ -228,6 +226,7 @@ impl Default for ConversationView {
             usage: UsageStats::default(),
             usage_key: None,
             run_active: false,
+            turn_summary: None,
             compacting: false,
             provider_recovery: None,
             assistant_visible: false,
@@ -270,7 +269,7 @@ impl ConversationView {
     pub(in crate::interactive) fn project_main_event(
         &mut self,
         event: PhiEvent,
-        turn: Option<(&str, DateTime<Utc>, &Session)>,
+        turn: Option<(&str, &Session)>,
     ) -> bool {
         match event {
             PhiEvent::NestedToolCall { call } => return self.project_nested_tool_call(&call),
@@ -284,15 +283,11 @@ impl ConversationView {
             }
             PhiEvent::TurnStarted { .. } => {
                 self.project_main_run_started();
-                if let (Some(run), Some((id, started_at, session))) = (&mut self.live_run, turn) {
-                    run.summary = Some(TurnSummary {
-                        id: id.to_owned(),
-                        started_at,
-                        provider: session.provider.clone(),
-                        model: session.model.clone(),
-                        tool_calls: HashSet::new(),
-                    });
-                }
+                self.turn_summary = turn.map(|(id, session)| TurnSummary {
+                    id: id.to_owned(),
+                    provider: session.provider.clone(),
+                    model: session.model.clone(),
+                });
             }
             PhiEvent::AssistantStarted { .. } => {
                 self.provider_recovery = None;
@@ -331,14 +326,6 @@ impl ConversationView {
                 }
                 self.reset_live_reasoning();
                 self.project_tool_call_started(&id, &name, &args.to_string(), display);
-                if let Some((turn_id, _, _)) = turn
-                    && let Some(summary) =
-                        self.live_run.as_mut().and_then(|run| run.summary.as_mut())
-                    && summary.id == turn_id
-                    && summary.tool_calls.len() < MIN_SUMMARY_TOOL_CALLS
-                {
-                    summary.tool_calls.insert(id);
-                }
             }
             PhiEvent::ToolExecutionTiming {
                 id,
@@ -379,17 +366,7 @@ impl ConversationView {
                 }
                 self.reset_live_assistant_display();
             }
-            PhiEvent::TurnFinished { usage, .. } => {
-                if let Some((turn_id, finished_at, _)) = turn
-                    && let Some(summary) = self.live_run.as_mut().and_then(|run| run.summary.take())
-                    && summary.id == turn_id
-                    && summary.tool_calls.len() >= MIN_SUMMARY_TOOL_CALLS
-                    && let Ok(elapsed) = (finished_at - summary.started_at).to_std()
-                {
-                    self.push_turn_summary(summary, elapsed.as_secs(), usage);
-                }
-                self.project_main_run_finished();
-            }
+            PhiEvent::TurnFinished { .. } => self.project_main_run_finished(),
             PhiEvent::TurnFailed { failure } => {
                 if failure.retry_cancelled {
                     self.notify_retry_cancelled(
@@ -406,6 +383,26 @@ impl ConversationView {
                 self.project_main_run_finished();
             }
         }
+        true
+    }
+
+    pub(in crate::interactive) fn project_turn_progress(
+        &mut self,
+        progress: &ExecutionProgress,
+    ) -> bool {
+        if progress.status == ExecutionStatus::Running
+            || self
+                .turn_summary
+                .as_ref()
+                .is_none_or(|turn| turn.id != progress.turn_id)
+        {
+            return false;
+        }
+        let summary = self.turn_summary.take().expect("matching turn summary");
+        if progress.tool_uses < MIN_SUMMARY_TOOL_CALLS {
+            return false;
+        }
+        self.push_turn_summary(summary, progress.duration_ms / 1000, &progress.usage);
         true
     }
 
@@ -498,6 +495,16 @@ impl ConversationView {
         &mut self,
         snapshot: &phi_sdk::agent_instance::AgentInstanceSnapshot,
     ) {
+        if let Some(progress) = &snapshot.progress {
+            self.project_turn_progress(progress);
+        }
+        if self
+            .turn_summary
+            .as_ref()
+            .is_some_and(|turn| Some(&turn.id) != snapshot.active_turn_id.as_ref())
+        {
+            self.turn_summary = None;
+        }
         if snapshot.active_turn_id.is_some() {
             self.restore_live_content(snapshot.live_run.as_ref());
             if let Some(retry) = snapshot
@@ -774,7 +781,9 @@ impl ConversationView {
             .enumerate()
             .filter(|(_, block)| block.view_notice)
             .collect::<Vec<_>>();
+        let turn_summary = self.turn_summary.take();
         self.rebuild_history(session);
+        self.turn_summary = turn_summary;
         for (position, block) in notices {
             self.blocks.insert(
                 position
@@ -807,6 +816,7 @@ impl ConversationView {
     }
 
     fn clear_history_projection(&mut self) {
+        self.turn_summary = None;
         self.assistant_visible = false;
         self.project_main_run_finished();
         self.blocks.clear();

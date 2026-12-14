@@ -27,13 +27,12 @@ pub(in crate::interactive) async fn drain_agent_events(
                 ) {
                     sync_metadata = true;
                 }
-                let turn = envelope
-                    .turn_id
-                    .as_deref()
-                    .filter(|_| !recover_transcript && !state.agent_recovery_pending)
-                    .map(|id| (id, envelope.emitted_at, &*session));
+                let turn = envelope.turn_id.as_deref().map(|id| (id, &*session));
                 observe_phi_event(&envelope.event, state);
                 changed |= state.conversation.project_main_event(envelope.event, turn);
+            }
+            Ok(AgentEvent::Progress(progress)) => {
+                changed |= state.conversation.project_turn_progress(&progress);
             }
             Ok(AgentEvent::HistoryChanged) => sync_metadata = true,
             Ok(AgentEvent::RuntimeReplaced | AgentEvent::PumpFailed) => {

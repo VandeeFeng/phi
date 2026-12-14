@@ -5,7 +5,7 @@ use std::sync::Arc;
 use futures_util::FutureExt;
 use phi_sdk::agent_instance::{
     AgentInstanceError, AgentInstanceEvent, AgentInstanceId, AgentInstanceSnapshot,
-    AgentSnapshotSubscription, BashExecution, BashMode,
+    AgentSnapshotSubscription, BashExecution, BashMode, ExecutionProgress,
 };
 use phi_sdk::agent_manager::DelegationMode;
 use phi_sdk::interaction::{InteractionEnvelope, InteractionResponse};
@@ -96,6 +96,7 @@ impl SaveObservationCursor {
 #[derive(Debug, Clone)]
 pub(crate) enum AgentEvent {
     Phi(phi_sdk::PhiEventEnvelope),
+    Progress(ExecutionProgress),
     RunCancelled,
     InteractionRequested(InteractionEnvelope),
     InteractionClosed { request_id: String },
@@ -225,6 +226,7 @@ fn local_subscription(session: &SessionAccess) -> broadcast::Receiver<AgentEvent
 fn project_event(event: AgentInstanceEvent) -> AgentEvent {
     match event {
         AgentInstanceEvent::Phi(event) => AgentEvent::Phi(event),
+        AgentInstanceEvent::Progress(progress) => AgentEvent::Progress(progress),
         AgentInstanceEvent::RunCancelled { .. } => AgentEvent::RunCancelled,
         AgentInstanceEvent::InteractionRequested(request) => {
             AgentEvent::InteractionRequested(request)

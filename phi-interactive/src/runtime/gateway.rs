@@ -182,8 +182,8 @@ impl GatewayAttachment {
                             let event = match event {
                                 phi_remote::RemoteEvent::Phi(envelope) => AgentEvent::Phi(envelope),
                                 phi_remote::RemoteEvent::Progress(progress) => {
-                                    current.snapshot.write().unwrap_or_else(std::sync::PoisonError::into_inner).view.snapshot.progress = Some(progress);
-                                    AgentEvent::Other
+                                    current.snapshot.write().unwrap_or_else(std::sync::PoisonError::into_inner).view.snapshot.progress = Some(progress.clone());
+                                    AgentEvent::Progress(progress)
                                 }
                                 phi_remote::RemoteEvent::Boundary { .. } => AgentEvent::Other,
                                 phi_remote::RemoteEvent::Refresh { .. } => AgentEvent::RuntimeReplaced,
