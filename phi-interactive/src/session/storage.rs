@@ -1,11 +1,13 @@
 use std::path::{Path, PathBuf};
 
 use phi_sdk::transcript::Transcript;
-use phi_sdk::workspace::session_scope_dir;
+use phi_sdk::workspace::{expand_home_path, session_scope_dir};
 
 use super::file_lock::FileLock;
 use super::workflow::{WorkflowRecord, WorkflowState};
 use super::{AgentMessage, SavedBoundary, Session, TranscriptEntryKind, discovery, journal};
+
+const SESSION_TIMESTAMP_FORMAT: &str = "%Y%m%dT%H%M%SZ";
 
 pub fn session_path(session: &Session) -> PathBuf {
     let directory = session.sidechain.as_ref().map_or_else(
@@ -22,7 +24,7 @@ fn session_file_name(session: &Session) -> String {
     let timestamp = chrono::DateTime::parse_from_rfc3339(&session.created_at)
         .map(|dt| {
             dt.with_timezone(&chrono::Utc)
-                .format("%Y%m%dT%H%M%SZ")
+                .format(SESSION_TIMESTAMP_FORMAT)
                 .to_string()
         })
         .unwrap_or_else(|_| {
@@ -33,6 +35,48 @@ fn session_file_name(session: &Session) -> String {
                 .collect()
         });
     format!("{timestamp}-{}.jsonl", session.id)
+}
+
+pub(crate) fn export_branch(
+    directory: &Path,
+    session: &Session,
+    transcript: Transcript,
+    requested: Option<&str>,
+) -> anyhow::Result<PathBuf> {
+    use anyhow::Context;
+
+    let (mut path, is_directory) = match requested {
+        Some(input) => {
+            anyhow::ensure!(
+                !input.is_empty()
+                    && !input.chars().any(char::is_control)
+                    && (cfg!(windows) || !input.contains('\\')),
+                "Invalid export path"
+            );
+            let path = directory.join(expand_home_path(input));
+            let is_directory = input.ends_with(std::path::is_separator) || path.is_dir();
+            (path, is_directory)
+        }
+        None => (directory.to_path_buf(), true),
+    };
+    if is_directory {
+        let timestamp = chrono::Utc::now().format(SESSION_TIMESTAMP_FORMAT);
+        path.push(format!("phi-session-{timestamp}.jsonl"));
+    } else {
+        anyhow::ensure!(path.file_name().is_some(), "Expected an export filename");
+        match path.extension() {
+            Some(extension) if extension == "jsonl" => {}
+            None => {
+                path.set_extension("jsonl");
+            }
+            _ => anyhow::bail!("Expected a .jsonl filename"),
+        }
+    }
+    let parent = path.parent().context("export path has no parent")?;
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("could not create export directory {}", parent.display()))?;
+    journal::export_branch(&path, session, transcript)?;
+    Ok(path)
 }
 
 pub(crate) fn save_session(session: &Session) -> anyhow::Result<Option<SavedBoundary>> {
@@ -344,7 +388,7 @@ pub(super) fn session_file_id(path: &Path) -> Option<&str> {
         Some(id) => id,
         None => {
             let (timestamp, id) = stem.split_once('-')?;
-            chrono::NaiveDateTime::parse_from_str(timestamp, "%Y%m%dT%H%M%SZ").ok()?;
+            chrono::NaiveDateTime::parse_from_str(timestamp, SESSION_TIMESTAMP_FORMAT).ok()?;
             id
         }
     };
@@ -453,6 +497,55 @@ fn lock_for_deletion(path: &Path, id: &str) -> anyhow::Result<SessionLock> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn export_uses_default_or_custom_filename_without_overwriting() {
+        let directory = tempfile::tempdir_in("/tmp").unwrap();
+        let session = crate::session::new("openai", "model", 128_000, directory.path());
+        let export =
+            |name| export_branch(directory.path(), &session, session.transcript.clone(), name);
+        let default = export(None).unwrap();
+        let stamp = default
+            .file_stem()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .strip_prefix("phi-session-")
+            .unwrap();
+        assert!(chrono::NaiveDateTime::parse_from_str(stamp, SESSION_TIMESTAMP_FORMAT).is_ok());
+        assert_eq!(default.extension().unwrap(), "jsonl");
+
+        let named = export(Some("session notes")).unwrap();
+        assert_eq!(named, directory.path().join("session notes.jsonl"));
+        let original = std::fs::read(&named).unwrap();
+        assert!(export(Some("session notes.jsonl")).is_err());
+        assert_eq!(std::fs::read(named).unwrap(), original);
+        for invalid in ["notes\n.jsonl", "not-created/notes.html"] {
+            assert!(export(Some(invalid)).is_err(), "{invalid}");
+        }
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn export_creates_parent_directories_for_paths() {
+        let directory = tempfile::tempdir_in("/tmp").unwrap();
+        let root = directory.path();
+        let session = crate::session::new("openai", "model", 128_000, root);
+        let export = |path| export_branch(root, &session, session.transcript.clone(), Some(path));
+        let relative = export("reports/nested/notes").unwrap();
+        assert_eq!(relative, root.join("reports/nested/notes.jsonl"));
+        assert!(relative.is_file());
+        let absolute = root.join("elsewhere/session.jsonl");
+        assert_eq!(export(absolute.to_str().unwrap()).unwrap(), absolute);
+        assert!(absolute.is_file());
+
+        for (argument, subdirectory) in [("reports", "reports"), ("new folder/", "new folder")] {
+            let path = export(argument).unwrap();
+            assert_eq!(path.parent().unwrap(), root.join(subdirectory));
+            assert_eq!(path.extension().unwrap(), "jsonl");
+            assert!(path.is_file());
+        }
+    }
 
     #[test]
     fn saved_open_retains_lock_and_rejects_mismatched_storage() {

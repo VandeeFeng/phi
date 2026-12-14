@@ -40,6 +40,7 @@ impl InteractiveFeatures {
                 BuiltinCommand::NewSession
                 | BuiltinCommand::ResumePicker(_)
                 | BuiltinCommand::Switch(_)
+                | BuiltinCommand::ExportSession(_)
                 | BuiltinCommand::Reload
                 | BuiltinCommand::Tui(_)
                 | BuiltinCommand::Workflow(_) => true,

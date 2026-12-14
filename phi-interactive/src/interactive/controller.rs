@@ -1,3 +1,4 @@
+use crate::runtime::SessionManager;
 use crate::runtime::attachment::{AgentAttachment, AgentCapabilities};
 use crate::runtime::preparation::BranchNavigation;
 use crate::session::Session;
@@ -345,6 +346,7 @@ impl InteractiveController<'_> {
             }
             BuiltinCommand::NewSession => self.start_new_session().await,
             BuiltinCommand::Reload => self.reload_resources().await,
+            BuiltinCommand::ExportSession(path) => self.export_session(path).await,
             BuiltinCommand::ResumePicker(query) => {
                 self.sessions
                     .open(self.agent_instance, &query, self.state, self.session)
@@ -404,6 +406,24 @@ impl InteractiveController<'_> {
                 .await;
         }
         outcome
+    }
+
+    async fn export_session(&mut self, path: Option<String>) {
+        let result = async {
+            let transcript = self.agent_instance.transcript().await?;
+            SessionManager::export(self.session.clone(), transcript, path).await
+        }
+        .await;
+        match result {
+            Ok(path) => self.state.notify(
+                phi_tui::NotifyKind::Info,
+                format!("Session exported to {}", path.display()),
+            ),
+            Err(error) => self.state.notify(
+                phi_tui::NotifyKind::Error,
+                format!("Failed to export session: {error:#}"),
+            ),
+        }
     }
 
     async fn start_new_session(&mut self) {

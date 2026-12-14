@@ -6,7 +6,7 @@ use std::sync::{Mutex, OnceLock};
 use compact_str::CompactString;
 use serde::{Deserialize, Serialize};
 
-use phi_sdk::transcript::{SwitchSnapshotRecord, Transcript};
+use phi_sdk::transcript::{AgentMessage, SwitchSnapshotRecord, Transcript, TranscriptEntryKind};
 
 use super::file_lock::FileLock;
 use super::{ChildSessionLink, PermissionAllowEntry, SavedBoundary, Session, TranscriptEntry};
@@ -136,15 +136,7 @@ fn merge_transcripts(saved: &Transcript, incoming: &Transcript) -> anyhow::Resul
         if !entries.insert(&entry.id) {
             continue;
         }
-        if let phi_sdk::transcript::TranscriptEntryKind::Message {
-            message: phi_sdk::transcript::AgentMessage::Assistant { usage, .. },
-        } = &entry.kind
-        {
-            merged.total_tokens = merged.total_tokens.saturating_add(usage.output);
-            merged.total_cache_read = merged.total_cache_read.saturating_add(usage.cache_read);
-            merged.total_cache_write = merged.total_cache_write.saturating_add(usage.cache_write);
-            merged.total_cost += usage.cost;
-        }
+        add_entry_usage(&mut merged, entry);
         merged.entries.push(entry.clone());
         merged.updated_at = incoming.updated_at.clone();
     }
@@ -152,6 +144,20 @@ fn merge_transcripts(saved: &Transcript, incoming: &Transcript) -> anyhow::Resul
     merged.effective_context()?;
     merged.validate_switch_snapshots()?;
     Ok(merged)
+}
+
+fn add_entry_usage(transcript: &mut Transcript, entry: &TranscriptEntry) {
+    if let TranscriptEntryKind::Message {
+        message: AgentMessage::Assistant { usage, .. },
+    } = &entry.kind
+    {
+        transcript.total_tokens = transcript.total_tokens.saturating_add(usage.output);
+        transcript.total_cache_read = transcript.total_cache_read.saturating_add(usage.cache_read);
+        transcript.total_cache_write = transcript
+            .total_cache_write
+            .saturating_add(usage.cache_write);
+        transcript.total_cost += usage.cost;
+    }
 }
 
 fn cursor_matches_session(cursor: &JournalCursor, transcript: &Transcript) -> bool {
@@ -261,6 +267,44 @@ fn append_session_records(
     writer.flush()?;
     writer.get_ref().sync_all()?;
     Ok(())
+}
+
+pub(super) fn export_branch(
+    path: &Path,
+    session: &Session,
+    mut transcript: Transcript,
+) -> anyhow::Result<()> {
+    use anyhow::Context;
+
+    anyhow::ensure!(
+        transcript.id == session.id,
+        "Session Transcript identity mismatch"
+    );
+    let entries: Vec<_> = transcript.current_branch().into_iter().cloned().collect();
+    transcript.total_tokens = 0;
+    transcript.total_cache_read = 0;
+    transcript.total_cache_write = 0;
+    transcript.total_cost = 0.0;
+    for entry in &entries {
+        add_entry_usage(&mut transcript, entry);
+    }
+    transcript.entries = entries;
+
+    let directory = path.parent().context("export path has no parent")?;
+    (|| -> anyhow::Result<()> {
+        let mut file = tempfile::Builder::new()
+            .prefix(".session-")
+            .suffix(".tmp")
+            .tempfile_in(directory)?;
+        {
+            let mut writer = BufWriter::new(file.as_file_mut());
+            write_checkpoint(&mut writer, session, &transcript)?;
+            writer.flush()?;
+        }
+        file.persist_noclobber(path)?;
+        Ok(())
+    })()
+    .with_context(|| format!("could not write {}", path.display()))
 }
 
 fn write_session_checkpoint(
@@ -508,6 +552,57 @@ mod tests {
     use super::*;
     use phi_sdk::transcript::SharedText;
     use std::io::Cursor;
+
+    proptest::proptest! {
+        #[test]
+        fn export_round_trips_only_the_selected_branch(abandoned in 1usize..5, selected in 0usize..5) {
+            let directory = tempfile::tempdir_in("/tmp").unwrap();
+            let mut session = super::super::new("openai", "model", 128_000, directory.path());
+            session.append_user_message("shared\nmessage");
+            let append_answer = |transcript: &mut Transcript| {
+                transcript.append_assistant_message(
+                    Default::default(),
+                    None,
+                    Vec::new(),
+                    "openai".into(),
+                    phi_sdk::providers::ProviderApi::OpenAiResponses,
+                    "model".into(),
+                    phi_sdk::transcript::Usage {
+                        output: 3,
+                        cache_read: 5,
+                        cache_write: 7,
+                        cost: 0.25,
+                        ..Default::default()
+                    },
+                    "stop".into(),
+                );
+            };
+            append_answer(&mut session.transcript);
+            let fork = session.leaf_id.clone();
+            for _ in 0..abandoned {
+                append_answer(&mut session.transcript);
+            }
+            session.select_branch(fork.as_deref()).unwrap();
+            for _ in 0..selected {
+                session.append_entry(TranscriptEntryKind::Event {
+                    name: "notice".into(),
+                    data: serde_json::json!({"detail": "selected"}),
+                });
+            }
+            let mut expected = session.entries[..2].to_vec();
+            expected.extend_from_slice(&session.entries[2 + abandoned..]);
+            let path = directory.path().join("branch.jsonl");
+            export_branch(&path, &session, session.transcript.clone()).unwrap();
+            let reopened = session_from_jsonl(BufReader::new(std::fs::File::open(&path).unwrap())).unwrap();
+            proptest::prop_assert_eq!(&reopened.id, &session.id);
+            proptest::prop_assert_eq!(&reopened.leaf_id, &session.leaf_id);
+            proptest::prop_assert_eq!(serde_json::to_value(&reopened.entries).unwrap(), serde_json::to_value(expected).unwrap());
+            proptest::prop_assert_eq!(reopened.total_tokens, 3);
+            proptest::prop_assert_eq!(reopened.total_cache_read, 5);
+            proptest::prop_assert_eq!(reopened.total_cache_write, 7);
+            proptest::prop_assert_eq!(reopened.total_cost, 0.25);
+        }
+    }
 
     #[test]
     fn execution_facts_survive_append_checkpoint_and_reopen() {

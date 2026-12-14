@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use phi_sdk::transcript::Transcript;
 use serde::{Deserialize, Serialize};
@@ -99,6 +99,18 @@ impl SessionManager {
             SessionPersistence::Durable => storage::save_session(session),
             SessionPersistence::InMemory => Ok(None),
         }
+    }
+
+    pub(crate) async fn export(
+        session: Session,
+        transcript: Transcript,
+        path: Option<String>,
+    ) -> anyhow::Result<PathBuf> {
+        let destination = std::env::current_dir()?;
+        tokio::task::spawn_blocking(move || {
+            storage::export_branch(&destination, &session, transcript, path.as_deref())
+        })
+        .await?
     }
 
     pub(crate) fn read(id: &str) -> anyhow::Result<Session> {

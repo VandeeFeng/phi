@@ -84,6 +84,7 @@ pub(crate) enum BuiltinCommand {
     Reload,
     ResumePicker(String),
     RewindPicker,
+    ExportSession(Option<String>),
     Compact(String),
     MemoryCheck(MemoryCheckOptions),
     MemoryRefresh,
@@ -311,6 +312,19 @@ const BUILTIN_COMMANDS: &[CommandSpec] = &[
         "rewind",
         "return to an earlier point in this session",
         CommandSyntax::NoArguments(|| BuiltinCommand::RewindPicker),
+    ),
+    command(
+        "export",
+        "export the current session branch as JSONL",
+        CommandSyntax::Arguments {
+            usage: ArgumentUsage::Text("[path]"),
+            values: no_values,
+            parse: |_, args| {
+                Ok(Some(BuiltinCommand::ExportSession(
+                    (!args.is_empty()).then(|| args.into()),
+                )))
+            },
+        },
     ),
     command(
         "reload",
@@ -625,6 +639,25 @@ fn mcp_servers(settings: &Settings) -> Vec<CommandArgument> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn export_accepts_an_optional_path() {
+        let registry = CommandRegistry::new(&[]);
+        assert_eq!(
+            registry.resolve("/export").unwrap(),
+            Some(CommandInvocation::Builtin {
+                command: BuiltinCommand::ExportSession(None),
+            })
+        );
+        assert_eq!(
+            registry
+                .resolve("/export reports/session notes.jsonl")
+                .unwrap(),
+            Some(CommandInvocation::Builtin {
+                command: BuiltinCommand::ExportSession(Some("reports/session notes.jsonl".into())),
+            })
+        );
+    }
 
     #[test]
     fn declarations_follow_loaded_settings_and_extension_arity() {
