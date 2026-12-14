@@ -389,7 +389,7 @@ Public scoped events route started/finished tools by call ID, not latest block. 
 
 ### Turn completion summary
 
-The TUI displays a summary after a successful main Agent turn with at least five distinct tool calls. The line is a view notice: event recovery retains it in the current view, but it is not written to the Session JSONL, does not enter model context, and is not replayed on resume. A future design may persist structured turn metadata and render the line from it on resume, rather than storing the formatted text.
+When the TUI observes a main Agent turn start and its terminal progress, it shows at most one summary of elapsed time and token usage if at least five distinct tool calls started, whether the turn completed, failed, or was cancelled. The summary is a view-only notice. Event recovery places retained summaries after their turns when the rebuilt view provides an anchor. Summaries are not written to the Session JSONL, included in model context, or replayed on resume.
 
 ### Tool display projection
 

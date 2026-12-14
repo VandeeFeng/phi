@@ -193,6 +193,7 @@ pub(in crate::interactive) struct ConversationView {
     run_active: bool,
     // Terminal progress can arrive after the live display has been cleared.
     turn_summary: Option<TurnSummary>,
+    turn_summary_block_to_turn: HashMap<BlockId, String>,
     compacting: bool,
     provider_recovery: Option<(phi_sdk::ProviderRecovery, Instant)>,
     // Image segmentation clears the live text block without clearing text observation.
@@ -227,6 +228,7 @@ impl Default for ConversationView {
             usage_key: None,
             run_active: false,
             turn_summary: None,
+            turn_summary_block_to_turn: HashMap::new(),
             compacting: false,
             provider_recovery: None,
             assistant_visible: false,
@@ -399,7 +401,12 @@ impl ConversationView {
             return false;
         }
         let summary = self.turn_summary.take().expect("matching turn summary");
-        if progress.tool_uses < MIN_SUMMARY_TOOL_CALLS {
+        if progress.tool_uses < MIN_SUMMARY_TOOL_CALLS
+            || self
+                .turn_summary_block_to_turn
+                .values()
+                .any(|turn_id| turn_id == &progress.turn_id)
+        {
             return false;
         }
         self.push_turn_summary(summary, progress.duration_ms / 1000, &progress.usage);
@@ -775,41 +782,98 @@ impl ConversationView {
 
     pub(in crate::interactive) fn recover_history(&mut self, session: &Session) {
         let retired_history_blocks = self.retired_history_blocks;
-        let notices = self
+        let mut notices = self
             .blocks
             .drain(..)
             .enumerate()
             .filter(|(_, block)| block.view_notice)
             .collect::<Vec<_>>();
+        let turn_summary_block_to_turn = std::mem::take(&mut self.turn_summary_block_to_turn);
+        let mut summary_anchors = turn_summary_block_to_turn
+            .values()
+            .map(|id| (id.as_str(), None))
+            .collect();
         let turn_summary = self.turn_summary.take();
-        self.rebuild_history(session);
+        self.rebuild_history_with_anchors(session, &mut summary_anchors);
         self.turn_summary = turn_summary;
-        for (position, block) in notices {
-            self.blocks.insert(
-                position
-                    .saturating_add(retired_history_blocks)
-                    .min(self.blocks.len()),
-                block,
-            );
+        // Live-only rows can disappear on recovery; their old offsets cannot anchor summaries.
+        for (index, (position, block)) in notices.iter_mut().enumerate() {
+            *position = turn_summary_block_to_turn
+                .get(&block.id)
+                .and_then(|id| summary_anchors[id.as_str()])
+                .map(|id| self.after_block_group(id))
+                .unwrap_or_else(|| {
+                    position
+                        .saturating_sub(index)
+                        .saturating_add(retired_history_blocks)
+                })
+                .min(self.blocks.len());
         }
+        notices.sort_by_key(|(position, _)| *position);
+        for (index, (position, block)) in notices.into_iter().enumerate() {
+            self.blocks.insert(position + index, block);
+        }
+        self.turn_summary_block_to_turn = turn_summary_block_to_turn;
         self.reindex_blocks();
     }
 
+    fn after_block_group(&self, id: BlockId) -> usize {
+        let position = self.block_positions[&id];
+        let group = self.blocks[position].group_id;
+        position
+            + self.blocks[position..]
+                .iter()
+                .take_while(|block| block.group_id == group)
+                .count()
+    }
+
     pub(in crate::interactive) fn rebuild_history(&mut self, session: &Session) {
+        self.rebuild_history_with_anchors(session, &mut HashMap::new());
+    }
+
+    fn rebuild_history_with_anchors(
+        &mut self,
+        session: &Session,
+        summary_anchors: &mut HashMap<&str, Option<BlockId>>,
+    ) {
         self.clear_history_projection();
         self.refresh_usage(session, &session.transcript);
-        self.project_history(session);
+        self.project_history_entries(session, summary_anchors);
     }
 
     pub(in crate::interactive) fn project_history(&mut self, session: &Session) {
+        self.project_history_entries(session, &mut HashMap::new());
+    }
+
+    fn project_history_entries(
+        &mut self,
+        session: &Session,
+        summary_anchors: &mut HashMap<&str, Option<BlockId>>,
+    ) {
         self.working_dir = std::path::PathBuf::from(session.working_dir.as_str());
         let mut calls = HashMap::new();
         for entry in session.current_branch() {
-            match &entry.kind {
+            let turn_id = match &entry.kind {
                 TranscriptEntryKind::Message { message } => {
                     project_transcript_message(self, message, &mut calls);
+                    if let AgentMessage::Assistant { turn_id, .. } = message {
+                        turn_id.as_deref()
+                    } else {
+                        None
+                    }
                 }
-                entry => self.project_history_event(entry),
+                entry => {
+                    self.project_history_event(entry);
+                    if let TranscriptEntryKind::Failure { turn_id, .. } = entry {
+                        turn_id.as_deref()
+                    } else {
+                        None
+                    }
+                }
+            };
+            // Tool results and nested rows extend the existing call group in place.
+            if let Some(anchor) = turn_id.and_then(|id| summary_anchors.get_mut(id)) {
+                *anchor = self.blocks.last().map(|block| block.id);
             }
         }
         self.replay_tool_calls = calls;
@@ -817,6 +881,7 @@ impl ConversationView {
 
     fn clear_history_projection(&mut self) {
         self.turn_summary = None;
+        self.turn_summary_block_to_turn.clear();
         self.assistant_visible = false;
         self.project_main_run_finished();
         self.blocks.clear();
@@ -1360,6 +1425,120 @@ mod tests {
             BlockBody::Notify(actual) if actual.kind == NotifyKind::Error
                 && actual.message == "Codex error: The usage limit has been reached"
         ));
+    }
+
+    #[test]
+    fn recovery_keeps_summaries_after_their_own_turns() {
+        let mut session = crate::session::new("local", "test", 1_000, std::path::Path::new("/tmp"));
+        let mut view = ConversationView::default();
+        for (id, duration, status) in [
+            ("first", 1_000, ExecutionStatus::Completed),
+            ("second", 2_000, ExecutionStatus::Failed),
+        ] {
+            session.transcript.append_user_message(id);
+            view.push_text_block(BlockRole::User, id);
+            view.project_main_event(
+                PhiEvent::TurnStarted {
+                    submission_id: None,
+                    prompt: id.into(),
+                    source: "interactive".into(),
+                },
+                Some((id, &session)),
+            );
+            for _ in 0..4 {
+                view.project_event(PhiEvent::System {
+                    message: "live-only status".into(),
+                });
+            }
+            let progress = ExecutionProgress {
+                turn_id: id.into(),
+                status,
+                cancellation_reason: None,
+                started_at: chrono::Utc::now(),
+                duration_ms: duration,
+                usage: Default::default(),
+                tool_uses: 5,
+                current_tools: Vec::new(),
+                last_tool: None,
+            };
+            assert!(view.project_turn_progress(&progress));
+            assert!(!view.project_turn_progress(&progress));
+            if status == ExecutionStatus::Completed {
+                session.transcript.append_assistant_message(
+                    Default::default(),
+                    Some(id.into()),
+                    vec![ContentBlock::ToolCall {
+                        id: "script".into(),
+                        name: "Codemode".into(),
+                        args: serde_json::json!({"code": "return 1;"}),
+                        metadata: None,
+                        invalid_arguments: None,
+                        provider_call_id: None,
+                        provider_item_id: None,
+                    }],
+                    "local".into(),
+                    phi_sdk::providers::ProviderApi::OpenAiCompletions,
+                    "test".into(),
+                    Default::default(),
+                    "stop".into(),
+                );
+                session
+                    .transcript
+                    .append_tool_result("script", "1", false, None);
+            } else {
+                session
+                    .transcript
+                    .append_entry(TranscriptEntryKind::Failure {
+                        turn_id: Some(id.into()),
+                        failure: PhiFailure::new(
+                            PhiFailureKind::RateLimited,
+                            "quota reached",
+                            None,
+                        ),
+                    });
+            }
+        }
+        let nested = phi_sdk::tools::NestedToolCall {
+            id: "script/1".into(),
+            parent_tool_call_id: "script".into(),
+            name: "Read".into(),
+            status: phi_sdk::tools::NestedCallStatus::Ok,
+            arguments: None,
+            duration_ms: 0,
+            error: None,
+            details: None,
+        };
+        session.transcript.append_entry(TranscriptEntryKind::Event {
+            name: "nested_tool_call".into(),
+            data: serde_json::to_value(nested).unwrap(),
+        });
+        for _ in 0..2 {
+            view.recover_history(&session);
+            let lines: Vec<_> = view
+                .blocks
+                .iter()
+                .filter_map(|block| {
+                    block.tool_call_id.as_deref().or(match &block.block.body {
+                        BlockBody::Styled(lines) => Some(lines[0].text.as_str()),
+                        BlockBody::Text(text) => Some(&**text),
+                        BlockBody::Notify(notice) => Some(notice.message.as_str()),
+                        _ => None,
+                    })
+                })
+                .collect();
+            assert_eq!(
+                lines,
+                [
+                    "first",
+                    "script",
+                    "script/1",
+                    "(local) test cooked for 1s",
+                    "second",
+                    "quota reached",
+                    "(local) test cooked for 2s"
+                ]
+            );
+        }
     }
 
     #[test]

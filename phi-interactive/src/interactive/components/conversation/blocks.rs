@@ -130,10 +130,11 @@ impl ConversationView {
                 summary_tokens(usage.output_tokens),
             ));
         }
-        self.push_notify_body(BlockBody::Styled(vec![StyledLine::new(
+        let id = self.push_notify_body(BlockBody::Styled(vec![StyledLine::new(
             line,
             ThemeColor::Dim,
         )]));
+        self.turn_summary_block_to_turn.insert(id, turn.id);
     }
 
     pub(in crate::interactive) fn start_live_run(&mut self) {
@@ -462,8 +463,8 @@ impl ConversationView {
         )]));
     }
 
-    fn push_notify_body(&mut self, body: BlockBody) {
-        self.push_block(
+    fn push_notify_body(&mut self, body: BlockBody) -> BlockId {
+        let id = self.push_block(
             BlockRole::Event,
             TranscriptBlock {
                 title: String::new(),
@@ -483,6 +484,7 @@ impl ConversationView {
             },
         );
         self.blocks.last_mut().unwrap().view_notice = true;
+        id
     }
 
     pub(in crate::interactive) fn push_thinking_block(
@@ -1219,6 +1221,8 @@ impl ConversationView {
                 .map(|(position, block)| (block.id, position)),
         );
         self.tool_block_meta
+            .retain(|block_id, _| !retired.contains(block_id));
+        self.turn_summary_block_to_turn
             .retain(|block_id, _| !retired.contains(block_id));
     }
 
