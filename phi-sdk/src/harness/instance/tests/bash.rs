@@ -663,6 +663,7 @@ async fn idle_bash_delivery_follows_completion_policy() {
         assert_eq!(receipt["status"], "background_started");
         assert_eq!(receipt["execution_id"], execution.id);
         assert_eq!(receipt["completion"], json!(completion));
+        assert!(receipt.get("background_execution_list").is_none());
         let launch_requests = std::iter::from_fn(|| received.try_recv().ok()).count();
         assert_eq!(launch_requests, if background { 2 } else { 1 });
         std::fs::write(root.join("release"), "").unwrap();
@@ -685,6 +686,7 @@ async fn idle_bash_delivery_follows_completion_policy() {
         }
         let history = serde_json::to_string(&view.transcript).unwrap();
         assert!(history.contains("readydone"));
+        assert!(history.contains(r#"\"background_execution_list\":[]"#));
         assert!(history.contains("not human input or approval"));
         assert_eq!(
             instance.read_bash_output(&execution.id).await.unwrap(),
@@ -735,11 +737,16 @@ async fn bash_results_join_active_turn_at_request_boundary() {
         let server = tokio::spawn(mock_provider(listener, requests, move |request| {
             let messages = request["messages"].to_string();
             let (delta, reason) = if !messages.contains("background_started") {
-                let calls = [0, 7].into_iter().enumerate().map(|(index, exit_code)| {
+                let calls = [0, 7, 0].into_iter().enumerate().map(|(index, exit_code)| {
+                    let (gate, policy) = if index == 2 {
+                        ("release_remaining", "passive")
+                    } else {
+                        ("release_background", completion)
+                    };
                     json!({"index": index, "id": format!("background-{index}"), "type": "function", "function": {
                         "name": "Bash", "arguments": json!({
-                            "command": format!("deadline=$((SECONDS + 10)); while ! test -f release_background; do (( SECONDS < deadline )) || exit 124; sleep 0.01; done; printf result-{index}; exit {exit_code}"),
-                            "background": true, "completion": completion
+                            "command": format!("deadline=$((SECONDS + 10)); while ! test -f {gate}; do (( SECONDS < deadline )) || exit 124; sleep 0.01; done; printf result-{index}; exit {exit_code}"),
+                            "background": true, "completion": policy
                         }).to_string()
                     }})
                 }).collect::<Vec<_>>();
@@ -816,24 +823,38 @@ async fn bash_results_join_active_turn_at_request_boundary() {
                 .unwrap()
                 .contains("Bash execution outcome.")
         );
+        let view = instance.view().await.unwrap();
+        let remaining = view
+            .snapshot
+            .bash_executions
+            .iter()
+            .find(|execution| execution.tool_call_id == "background-2")
+            .unwrap();
+        assert_eq!(remaining.status, BashStatus::Running);
         std::fs::write(root.join("release_foreground"), "").unwrap();
+        let final_request = tokio::time::timeout(Duration::from_secs(5), async {
+            received.recv().await.unwrap();
+            received.recv().await.unwrap();
+            received.recv().await.unwrap()
+        })
+        .await
+        .unwrap()
+        .to_string();
+        assert!(final_request.contains("result-0"));
+        assert!(final_request.contains("result-1"));
+        assert!(final_request.contains("Bash execution outcome."));
+        let list = format!(r#"\"background_execution_list\":[\"{}\"]"#, remaining.id);
+        assert_eq!(final_request.matches(&list).count(), 2);
+
+        std::fs::write(root.join("release_remaining"), "").unwrap();
         let view = tokio::time::timeout(Duration::from_secs(5), instance.wait_for_quiescence(None))
             .await
             .unwrap()
             .unwrap();
-        let requests = std::iter::from_fn(|| received.try_recv().ok()).collect::<Vec<_>>();
-        assert_eq!(
-            requests.len(),
-            3,
-            "{completion}: background results started extra rounds"
-        );
-        let final_request = requests.last().unwrap().to_string();
-        assert!(final_request.contains("result-0"));
-        assert!(final_request.contains("result-1"));
-        assert!(final_request.contains("Bash execution outcome."));
+        assert!(received.try_recv().is_err(), "{completion}: extra request");
         let history = serde_json::to_string(&view.transcript).unwrap();
-        assert_eq!(history.matches("phi_sdk.bash_feedback").count(), 2);
-        assert_eq!(history.matches("Bash execution outcome.").count(), 2);
+        assert_eq!(history.matches("phi_sdk.bash_feedback").count(), 3);
+        assert_eq!(history.matches("Bash execution outcome.").count(), 3);
         instance.stop().await.unwrap();
         server.abort();
         std::fs::remove_dir_all(root).unwrap();

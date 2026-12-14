@@ -455,6 +455,7 @@ impl AgentInstanceState {
                         bash::commit_bash_outcomes(
                             transcript,
                             self.bash_executions.take_outcomes(),
+                            &self.bash_executions,
                         );
                     },
                 );

@@ -1,7 +1,8 @@
 use super::*;
 use crate::agent::tools::BashTool;
 use crate::harness::instance::bash::{
-    BashCompletion, BashExecution, BashLifetime, BashMode, BashOutcome, BashStatus, BashStopReason,
+    BashCompletion, BashExecution, BashExecutions, BashLifetime, BashMode, BashOutcome, BashStatus,
+    BashStopReason,
 };
 use rig::tool::Tool;
 
@@ -219,7 +220,7 @@ impl AgentInstanceState {
         self.commit_bash_control_outcomes(outcomes);
         if self.can_start_main() {
             let passive = self.bash_executions.take_passive_outcomes();
-            commit_bash_outcomes(&mut self.transcript, passive);
+            commit_bash_outcomes(&mut self.transcript, passive, &self.bash_executions);
         }
     }
 
@@ -232,16 +233,17 @@ impl AgentInstanceState {
                     matches!(outcome.stop_reason, Some(BashStopReason::UserCancelled))
                 })
                 .collect(),
+            &self.bash_executions,
         );
     }
 
     pub(super) fn start_next_bash_outcome(&mut self) -> Result<bool, PhiTurnError> {
         self.record_bash_control_outcomes();
-        let batch = self.bash_executions.prepare_feedback_batch();
+        let (batch, running_ids) = self.bash_executions.prepare_feedback_batch();
         if batch.is_empty() {
             return Ok(false);
         }
-        let prompt = bash_outcomes_prompt(batch);
+        let prompt = bash_outcomes_prompt(batch, running_ids);
         let Poll::Ready(result) = self.start_internal_turn(prompt) else {
             return Ok(true);
         };
@@ -256,11 +258,15 @@ impl AgentInstanceState {
 pub(super) fn commit_bash_outcomes(
     transcript: &mut Transcript,
     outcomes: std::collections::VecDeque<BashOutcome>,
+    executions: &BashExecutions,
 ) {
     if outcomes.is_empty() {
         return;
     }
-    transcript.append_agent_message(&bash_outcomes_prompt(&outcomes));
+    transcript.append_agent_message(&bash_outcomes_prompt(
+        &outcomes,
+        &executions.running_background_ids(),
+    ));
     for outcome in outcomes {
         record_bash_feedback(transcript, &outcome.execution.id);
     }
@@ -273,15 +279,18 @@ fn record_bash_feedback(transcript: &mut Transcript, id: &str) {
     });
 }
 
-fn bash_outcomes_prompt(outcomes: &std::collections::VecDeque<BashOutcome>) -> String {
+fn bash_outcomes_prompt(
+    outcomes: &std::collections::VecDeque<BashOutcome>,
+    running_ids: &[String],
+) -> String {
     outcomes
         .iter()
-        .map(bash_outcome_prompt)
+        .map(|outcome| bash_outcome_prompt(outcome, running_ids))
         .collect::<Vec<_>>()
         .join("\n\n")
 }
 
-fn bash_outcome_prompt(outcome: &BashOutcome) -> String {
+fn bash_outcome_prompt(outcome: &BashOutcome, running_ids: &[String]) -> String {
     format!(
         "{AUTOMATED_FEEDBACK_NOTICE}\n\nBash execution outcome.\n\n{}",
         serde_json::json!({
@@ -295,6 +304,7 @@ fn bash_outcome_prompt(outcome: &BashOutcome) -> String {
             "exit_code": outcome.execution.exit_code,
             "error": outcome.execution.error,
             "output": outcome.output,
+            "background_execution_list": running_ids,
         }),
     )
 }

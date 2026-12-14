@@ -183,10 +183,12 @@ Bash separates execution mode (`background: false|true`) from completion policy 
 
 Bash is a narrow exception to deferred background-result delivery: terminal results already available at a normal provider-request boundary join that request's canonical context, for either completion policy. This does not interrupt an in-flight request, inject a Steer, create another request or rewrite a completed turn. Results arriving after the boundary wait for a later boundary or idle handling.
 
+Background Bash completion feedback includes `background_execution_list`: the IDs of other background Bash executions still running in the same Agent when the feedback batch is assembled, or `[]` if none. This snapshot is not part of the `background_started` receipt.
+
 When no turn is active:
 
 - `passive` commits the result as context without waking the Agent, including on failure.
-- `resume` batches available results into a later internal turn, behind queued Steer/Follow-up submissions. The batch remains fixed during asynchronous prompt preparation; later arrivals belong to a subsequent batch.
+- `resume` batches available results into a later internal turn, behind queued Steer/Follow-up submissions. The outcomes and their snapshot remain fixed during asynchronous prompt preparation; later arrivals belong to a subsequent batch.
 - Explicit user cancellation remains passive regardless of completion policy; lifecycle cleanup never starts recovery. User-cancellation suspension still overrides automatic activation.
 
 This exception belongs to Bash result delivery, not general background Agent feedback or ordinary coordination-message scheduling.

@@ -156,13 +156,19 @@ impl BashOutputSubscription {
     }
 }
 
+#[derive(Default)]
+struct BashFeedbackBatch {
+    outcomes: VecDeque<BashOutcome>,
+    running_ids: Vec<String>,
+}
+
 pub(crate) struct BashExecutions {
     output_changes: watch::Sender<()>,
     executions: VecDeque<Execution>,
     sender: mpsc::UnboundedSender<WorkerMessage>,
     receiver: mpsc::UnboundedReceiver<WorkerMessage>,
     outcomes: VecDeque<BashOutcome>,
-    feedback_batch: VecDeque<BashOutcome>,
+    feedback_batch: BashFeedbackBatch,
     timing_events: Vec<CoreEventEnvelope>,
 }
 
@@ -175,7 +181,7 @@ impl Default for BashExecutions {
             sender,
             receiver,
             outcomes: VecDeque::new(),
-            feedback_batch: VecDeque::new(),
+            feedback_batch: BashFeedbackBatch::default(),
             timing_events: Vec::new(),
         }
     }
@@ -208,7 +214,7 @@ impl BashExecutions {
             .filter(|entry| entry.view.status == BashStatus::Running)
             .count()
             >= ACTIVE_EXECUTION_LIMIT
-            || self.outcomes.len() + self.feedback_batch.len() >= RECENT_EXECUTION_LIMIT
+            || self.outcomes.len() + self.feedback_batch.outcomes.len() >= RECENT_EXECUTION_LIMIT
         {
             let _ = request
                 .reply
@@ -320,18 +326,36 @@ impl BashExecutions {
     }
 
     pub(crate) fn pending(&self) -> bool {
-        self.has_running() || !self.outcomes.is_empty() || !self.feedback_batch.is_empty()
+        self.has_running() || !self.outcomes.is_empty() || !self.feedback_batch.outcomes.is_empty()
     }
 
-    pub(crate) fn prepare_feedback_batch(&mut self) -> &VecDeque<BashOutcome> {
-        if self.feedback_batch.is_empty() {
-            self.feedback_batch = std::mem::take(&mut self.outcomes);
+    pub(super) fn running_background_ids(&self) -> Vec<String> {
+        self.executions
+            .iter()
+            .filter(|entry| {
+                entry.started_at.is_some()
+                    && entry.view.mode == BashMode::Background
+                    && entry.view.status == BashStatus::Running
+            })
+            .map(|entry| entry.view.id.clone())
+            .collect()
+    }
+
+    pub(crate) fn prepare_feedback_batch(&mut self) -> (&VecDeque<BashOutcome>, &[String]) {
+        if self.feedback_batch.outcomes.is_empty() && !self.outcomes.is_empty() {
+            self.feedback_batch = BashFeedbackBatch {
+                outcomes: std::mem::take(&mut self.outcomes),
+                running_ids: self.running_background_ids(),
+            };
         }
-        &self.feedback_batch
+        (
+            &self.feedback_batch.outcomes,
+            &self.feedback_batch.running_ids,
+        )
     }
 
     pub(crate) fn take_feedback_batch(&mut self) -> VecDeque<BashOutcome> {
-        std::mem::take(&mut self.feedback_batch)
+        std::mem::take(&mut self.feedback_batch).outcomes
     }
 
     pub(crate) fn take_outcomes(&mut self) -> VecDeque<BashOutcome> {
@@ -394,7 +418,7 @@ impl BashExecutions {
 
     pub(crate) fn discard_outcomes(&mut self) {
         self.outcomes.clear();
-        self.feedback_batch.clear();
+        self.feedback_batch = BashFeedbackBatch::default();
     }
 
     pub(crate) fn take_control_outcomes(&mut self) -> VecDeque<BashOutcome> {
@@ -750,17 +774,17 @@ mod tests {
             executions.outcomes.extend(
                 (0..batch_size).map(|index| outcome(index, BashCompletion::Resume))
             );
-            let prepared = ids(executions.prepare_feedback_batch());
+            let prepared = ids(executions.prepare_feedback_batch().0);
             for (index, passive) in arrivals.iter().enumerate() {
                 executions.outcomes.push_back(outcome(
                     batch_size + index,
                     if *passive { BashCompletion::Passive } else { BashCompletion::Resume },
                 ));
-                proptest::prop_assert_eq!(&ids(executions.prepare_feedback_batch()), &prepared);
+                proptest::prop_assert_eq!(&ids(executions.prepare_feedback_batch().0), &prepared);
             }
             let passive = executions.take_passive_outcomes();
             proptest::prop_assert!(passive.iter().all(|outcome| outcome.execution.completion == BashCompletion::Passive));
-            proptest::prop_assert_eq!(ids(executions.prepare_feedback_batch()), prepared);
+            proptest::prop_assert_eq!(ids(executions.prepare_feedback_batch().0), prepared);
             proptest::prop_assert!(executions.pending());
             let mut delivered = ids(&executions.take_outcomes());
             let expected = (0..batch_size).chain(
@@ -918,7 +942,7 @@ mod tests {
             executions.poll();
 
             assert!(executions.take_control_outcomes().is_empty());
-            let outcome = executions.prepare_feedback_batch().front().unwrap();
+            let outcome = executions.prepare_feedback_batch().0.front().unwrap();
             assert_eq!(outcome.execution.status, status);
             assert_eq!(outcome.execution.completion, BashCompletion::Resume);
             assert!(outcome.stop_reason.is_none());
