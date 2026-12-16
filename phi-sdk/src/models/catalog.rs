@@ -1017,8 +1017,50 @@ mod tests {
     }
 
     #[test]
+    fn prompt_cache_requires_an_object() {
+        for (input, expected) in [
+            (
+                r#"{"mode":"automatic","ttl":"off"}"#,
+                serde_json::json!({"mode":"automatic","ttl":"off"}),
+            ),
+            (
+                r#"{"mode":"explicit"}"#,
+                serde_json::json!({"mode":"explicit","ttl":"5m"}),
+            ),
+            (
+                r#"{"ttl":"1h"}"#,
+                serde_json::json!({"mode":"automatic","ttl":"1h"}),
+            ),
+        ] {
+            let config: crate::models::schema::UserProviderConfig =
+                serde_json::from_str(&format!(r#"{{"promptCache":{input}}}"#)).unwrap();
+            assert_eq!(
+                serde_json::to_value(config).unwrap()["promptCache"],
+                expected
+            );
+        }
+        for input in [
+            r#""none""#,
+            r#""short""#,
+            r#""long""#,
+            r#"{"ttl":"none"}"#,
+            r#"{"ttl":"short"}"#,
+            r#"{"ttl":0}"#,
+            r#"{"ttl":false}"#,
+            r#"{"ttl":"long"}"#,
+            r#"{"TIL":"5m"}"#,
+            r#"{"mode":"auto"}"#,
+        ] {
+            let result = serde_json::from_str::<crate::models::schema::UserProviderConfig>(
+                &format!(r#"{{"promptCache":{input}}}"#),
+            );
+            assert!(result.is_err(), "{input}");
+        }
+    }
+
+    #[test]
     fn prompt_cache_override_reaches_runtime_config() {
-        use crate::config::PromptCacheRetention;
+        use crate::config::{PromptCacheConfig, PromptCacheMode, PromptCacheRetention};
 
         let root = std::env::temp_dir().join(format!("phi-catalog-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
@@ -1027,7 +1069,7 @@ mod tests {
         let override_path = root.join("models.json");
         std::fs::write(
             &override_path,
-            br#"{"providers":{"anthropic":{"promptCache":"none"},"gateway":{"api":"anthropic-messages","baseUrl":"https://gateway.example","promptCache":"long","models":{"claude":{}}}}}"#,
+            br#"{"providers":{"anthropic":{"promptCache":{"ttl":"off"}},"gateway":{"api":"anthropic-messages","baseUrl":"https://gateway.example","promptCache":{"mode":"explicit","ttl":"1h"},"models":{"claude":{}}}}}"#,
         )
         .unwrap();
         let catalog = ModelCatalog::load(ModelCatalogOptions {
@@ -1039,11 +1081,17 @@ mod tests {
         let providers = catalog.custom_providers();
         assert_eq!(
             providers["anthropic"].prompt_cache,
-            Some(PromptCacheRetention::None)
+            Some(PromptCacheConfig {
+                mode: PromptCacheMode::Automatic,
+                ttl: PromptCacheRetention::None,
+            })
         );
         assert_eq!(
             providers["gateway"].prompt_cache,
-            Some(PromptCacheRetention::Long)
+            Some(PromptCacheConfig {
+                mode: PromptCacheMode::Explicit,
+                ttl: PromptCacheRetention::Long,
+            })
         );
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -1058,7 +1106,7 @@ mod tests {
             BTreeMap::from([(model.id.clone(), model)]),
         )]);
         let mut runtime_providers = BTreeMap::new();
-        let config = serde_json::from_str(r#"{"promptCache":"long"}"#).unwrap();
+        let config = serde_json::from_str(r#"{"promptCache":{"ttl":"1h"}}"#).unwrap();
         let error =
             apply_user_provider(&mut providers, &mut runtime_providers, "openrouter", config)
                 .unwrap_err();

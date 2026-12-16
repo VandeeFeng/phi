@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{ImageInputLimits, PromptCacheRetention};
+use crate::config::{ImageInputLimits, PromptCacheConfig};
 use crate::provider::ProviderApi;
 
 pub const MODEL_CATALOG_SCHEMA_VERSION: u32 = 2;
@@ -144,7 +144,7 @@ pub struct UserProviderConfig {
     pub api: Option<ProviderApi>,
     pub base_url: Option<String>,
     pub api_key: Option<String>,
-    pub prompt_cache: Option<PromptCacheRetention>,
+    pub prompt_cache: Option<PromptCacheConfig>,
     pub models: BTreeMap<String, ModelOverride>,
 }
 

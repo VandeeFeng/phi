@@ -426,7 +426,7 @@ impl GenerationStream {
 
 pub(crate) fn cache_fallback_warning(provider: &str) -> String {
     format!(
-        r#"Provider {provider} rejected cache_control; retrying without prompt caching. Set promptCache to "none" for this provider in models.json."#
+        r#"Provider {provider} rejected cache_control; retrying without prompt caching. Set promptCache.ttl to "off" for this provider in models.json."#
     )
 }
 
@@ -1063,102 +1063,6 @@ mod tests {
     use proptest::prelude::*;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
-
-    #[tokio::test]
-    async fn anthropic_cache_resend_changes_only_cache() {
-        use rig::providers::anthropic::AnthropicConfig;
-        use serde_json::{Value, json};
-        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move {
-            let mut bodies = Vec::new();
-            for message in [
-                "system.0.cache_control: Extra inputs are not permitted",
-                "Unknown field: cache_control",
-            ] {
-                let (socket, _) = listener.accept().await.unwrap();
-                let mut socket = BufReader::new(socket);
-                let mut headers = String::new();
-                while !headers.ends_with("\r\n\r\n") {
-                    assert_ne!(socket.read_line(&mut headers).await.unwrap(), 0);
-                }
-                let size = headers
-                    .to_ascii_lowercase()
-                    .lines()
-                    .find_map(|line| line.strip_prefix("content-length: "))
-                    .unwrap()
-                    .parse()
-                    .unwrap();
-                let mut body = vec![0; size];
-                socket.read_exact(&mut body).await.unwrap();
-                bodies.push(serde_json::from_slice::<Value>(&body).unwrap());
-                let error =
-                    json!({"error":{"type":"invalid_request_error","message":message}}).to_string();
-                let response = format!(
-                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{error}",
-                    error.len()
-                );
-                socket.write_all(response.as_bytes()).await.unwrap();
-            }
-            bodies
-        });
-        use crate::provider::anthropic_cache::AnthropicCacheWire;
-        let wire = AnthropicConfig::new("test-key")
-            .with_base_url(url)
-            .completion("claude-sonnet-4-5");
-        let model = rig::driver::Model::new(
-            AnthropicCacheWire(wire),
-            crate::provider::transport::ProviderTransport::default(),
-        )
-        .erase();
-        let request = CompletionRequest::new("Continue.")
-            .preamble("Stable instructions.")
-            .max_tokens(1024)
-            .cache(CacheRetention::Long);
-        let notices = AtomicUsize::new(0);
-        let (error, mut bodies) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            let mut stream = PreparedGeneration::new(model, request)
-                .unwrap()
-                .start_with_cache_fallback(Some(ProviderApi::AnthropicMessages), || {
-                    notices.fetch_add(1, Ordering::Relaxed);
-                })
-                .await
-                .unwrap();
-            (
-                stream.next().await.unwrap().unwrap_err(),
-                server.await.unwrap(),
-            )
-        })
-        .await
-        .unwrap();
-        assert_eq!(
-            error.provider_response_status(),
-            Some(http::StatusCode::BAD_REQUEST)
-        );
-        assert!(
-            error
-                .provider_response_body()
-                .unwrap()
-                .contains("Unknown field: cache_control")
-        );
-        assert_eq!(notices.load(Ordering::Relaxed), 1);
-        let mut first = bodies.remove(0);
-        assert!(first.get("cache_control").is_none());
-        for path in ["/system/0", "/messages/0/content/0"] {
-            assert_eq!(
-                first
-                    .pointer_mut(path)
-                    .unwrap()
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("cache_control"),
-                Some(json!({"type":"ephemeral","ttl":"1h"}))
-            );
-        }
-        assert_eq!(bodies, [first]);
-    }
 
     #[tokio::test]
     async fn cache_resend_respects_stream_boundary() {

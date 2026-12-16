@@ -1,4 +1,4 @@
-use crate::config::{CustomProviderConfig, PromptCacheRetention, RuntimeConfig};
+use crate::config::{CustomProviderConfig, PromptCacheConfig, RuntimeConfig};
 use std::collections::HashMap;
 
 mod anthropic_cache;
@@ -50,10 +50,10 @@ impl ProviderApi {
     pub(crate) fn validate_prompt_cache(
         self,
         provider: &str,
-        retention: Option<PromptCacheRetention>,
+        config: Option<PromptCacheConfig>,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
-            retention.is_none() || self == Self::AnthropicMessages,
+            config.is_none() || self == Self::AnthropicMessages,
             "provider {provider}: promptCache requires anthropic-messages"
         );
         Ok(())
@@ -83,7 +83,7 @@ pub struct Provider {
     api: ProviderApi,
     base_url: Option<String>,
     api_key: Option<String>,
-    prompt_cache: Option<PromptCacheRetention>,
+    prompt_cache: Option<PromptCacheConfig>,
 }
 
 impl Provider {

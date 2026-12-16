@@ -243,9 +243,14 @@ Prefer a valid `retry-after-ms`, then `retry-after` (seconds or date). A provide
 
 ### Anthropic prompt caching
 
-Agent generation and standalone Messages default to short prompt caching for all `anthropic-messages` providers, including custom gateways. The provider-level `promptCache` setting in `models.json` accepts `none`, `short` (provider default TTL), and `long` (one hour). Other protocols reject this setting. When enabled, Rig marks the final active tool and final top-level system block, when present. Phi moves Rig's automatic cache marker to the last block only when the final wire message is `user` or `system` and ends in `text`, `image`, or `tool_result`. It does not search backward or send top-level `cache_control`. Rig can keep dynamic system context in the conversation on supported models; otherwise it folds it into the top-level system prompt. A breakpoint cannot preserve a prefix whose content changes. Cache reads and writes still count toward the context window.
+Agent generation and standalone Messages share the provider-level `promptCache` object in `models.json`. Only `anthropic-messages` supports it, including custom gateways. `mode` defaults to `automatic`; `ttl` defaults to `5m`, can request `1h`, or can be `off` to omit all markers regardless of mode. Compaction remains uncached.
 
-If a cache-enabled Anthropic Messages streaming request gets an HTTP 400 that explicitly rejects a request `cache_control` field before any stream item, the shared generation path resends once with Rig retention set to `None`. Unrelated 400s and errors after a stream item do not trigger this fallback. The Agent records an interactive warning; standalone Messages logs it. Both suggest setting `promptCache` to `none` for that provider. The fallback does not change configuration or consume an Agent retry. The resend outcome follows normal success or failure handling.
+- `automatic`: Rig sends only a top-level `cache_control`; the provider chooses the last cacheable block.
+- `explicit`: Rig marks the final active tool and final top-level system block when present. Phi moves the top-level marker to the last block only when the final wire message is `user` or `system` and ends in `text`, `image`, or `tool_result`. It does not search backward or leave a top-level marker.
+
+Rig can keep dynamic system context in the conversation on supported models; otherwise it folds it into the top-level system prompt. A breakpoint cannot preserve a prefix whose content changes. Cache reads and writes still count toward the context window.
+
+If a cache-enabled Anthropic Messages streaming request gets an HTTP 400 that explicitly rejects a request `cache_control` field before any stream item, the shared generation path resends once with Rig retention set to `None`. Unrelated 400s and errors after a stream item do not trigger this fallback. The Agent records an interactive warning; standalone Messages logs it. Both suggest setting `promptCache.ttl` to `off` for that provider. The fallback does not change configuration or consume an Agent retry. The resend outcome follows normal success or failure handling.
 
 #### Planned: stable Anthropic cache prefixes
 

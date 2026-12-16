@@ -7,7 +7,9 @@ use super::{
 };
 use crate::agent::builder;
 use crate::agent::options::AgentOptions;
-use crate::config::{CustomProviderConfig, PromptCacheRetention, RuntimeConfig};
+use crate::config::{
+    CustomProviderConfig, PromptCacheConfig, PromptCacheMode, PromptCacheRetention, RuntimeConfig,
+};
 use crate::harness::agentic_loop::AgentRuntime;
 use crate::messages::{GenerationSettings, MessageError, MessageErrorKind, MessageRequest};
 use crate::models::{ModelDescriptor, ModelInput};
@@ -106,7 +108,7 @@ impl ProviderHistoryPolicy {
 pub(crate) struct AnyClient {
     provider_id: String,
     backend: ClientBackend,
-    prompt_cache: Option<PromptCacheRetention>,
+    prompt_cache: Option<PromptCacheConfig>,
 }
 
 #[derive(Clone)]
@@ -179,13 +181,19 @@ impl AnyClient {
                 return AnyModel::ChatGPT(client.completion_model(name));
             }
             ClientBackend::Anthropic(client) => {
-                cache = Some(match self.prompt_cache.unwrap_or_default() {
+                let config = self.prompt_cache.unwrap_or_default();
+                cache = Some(match config.ttl {
                     PromptCacheRetention::None => CacheRetention::None,
                     PromptCacheRetention::Short => CacheRetention::Short,
                     PromptCacheRetention::Long => CacheRetention::Long,
                 });
                 let model = client.completion(name);
-                Model::new(AnthropicCacheWire(model.wire), model.transport).erase()
+                match config.mode {
+                    PromptCacheMode::Automatic => model.erase(),
+                    PromptCacheMode::Explicit => {
+                        Model::new(AnthropicCacheWire(model.wire), model.transport).erase()
+                    }
+                }
             }
             ClientBackend::Gemini(client) => client.completion(name).erase(),
             ClientBackend::DeepSeek(client) => client.chat(name).erase(),
@@ -798,71 +806,152 @@ mod tests {
         }
     }
 
-    #[test]
-    fn anthropic_cache_respects_provider_retention() {
-        use rig::completion::CompletionRequest;
-        use rig::wire::{Body, Mode, Operation, Wire};
+    #[tokio::test]
+    async fn anthropic_cache_respects_mode_and_ttl() {
+        use rig::completion::{CompletionRequest, ToolDefinition};
+        use rig::message::ToolName;
         use serde_json::{Value, json};
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
-        for (base_url, retention, expected) in [
-            (None, None, Some(json!({"type": "ephemeral"}))),
+        let five_minutes = json!({"type": "ephemeral"});
+        let one_hour = json!({"type": "ephemeral", "ttl": "1h"});
+        let automatic = [""];
+        let explicit = ["/tools/0", "/system/0", "/messages/0/content/0"];
+        for (config, locations, marker) in [
+            (Value::Null, automatic.as_slice(), Some(&five_minutes)),
+            (json!({"ttl":"1h"}), automatic.as_slice(), Some(&one_hour)),
             (
-                Some("https://gateway.example/v1"),
-                None,
-                Some(json!({"type": "ephemeral"})),
+                json!({"mode":"explicit"}),
+                explicit.as_slice(),
+                Some(&five_minutes),
             ),
             (
-                Some("https://gateway.example/v1"),
-                Some(PromptCacheRetention::None),
+                json!({"mode":"explicit","ttl":"1h"}),
+                explicit.as_slice(),
+                Some(&one_hour),
+            ),
+            (
+                json!({"mode":"automatic","ttl":"off"}),
+                automatic.as_slice(),
                 None,
             ),
             (
-                Some("https://gateway.example/v1"),
-                Some(PromptCacheRetention::Long),
-                Some(json!({"type": "ephemeral", "ttl": "1h"})),
+                json!({"mode":"explicit","ttl":"off"}),
+                explicit.as_slice(),
+                None,
             ),
         ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let providers = HashMap::from([(
-                "anthropic".into(),
+                "gateway".into(),
                 CustomProviderConfig {
                     api: ProviderApi::AnthropicMessages,
-                    base_url: base_url.map(str::to_owned),
+                    base_url: Some(format!("http://{}", listener.local_addr().unwrap())),
                     api_key: None,
-                    prompt_cache: retention,
+                    prompt_cache: serde_json::from_value(config.clone()).unwrap(),
                 },
             )]);
-            let client = build_client("anthropic", Some("test-key"), &providers, 0).unwrap();
-            let model = "claude-sonnet-4-5";
-            let AnyModel::Native { cache, .. } = client.completion_model(model) else {
+            let client = build_client("gateway", Some("test-key"), &providers, 0).unwrap();
+            let AnyModel::Native { model, cache, .. } =
+                client.completion_model("claude-sonnet-4-5")
+            else {
                 panic!("expected Anthropic model");
             };
-            let ClientBackend::Anthropic(client) = client.backend else {
-                panic!("expected Anthropic client");
-            };
-            let wire = AnthropicCacheWire(client.completion(model).wire);
             let request = generation::apply_prompt_cache(
                 CompletionRequest::new("Continue.")
                     .preamble("Stable instructions.")
                     .max_tokens(1024)
-                    .tools(vec![rig::completion::ToolDefinition::new(
-                        rig::message::ToolName::new("Read").unwrap(),
+                    .tools(vec![ToolDefinition::new(
+                        ToolName::new("Read").unwrap(),
                         "Read a file",
                         json!({"type": "object"}),
                     )]),
                 cache,
             );
-            let request = Completion::prepare(request, &wire.describe()).unwrap();
-            let encoded = wire.encode(request, Mode::Streaming).unwrap();
-            let Body::Bytes(bytes) = encoded.request.into_body() else {
-                panic!("expected JSON request");
+            let rejection = if locations == explicit {
+                "system.0.cache_control: Extra inputs are not permitted"
+            } else {
+                "Unknown field: cache_control"
             };
-            let body: Value = serde_json::from_slice(&bytes).unwrap();
-            assert!(body.get("cache_control").is_none());
-            for path in ["/tools/0", "/system/0", "/messages/0/content/0"] {
+            let final_error = if marker.is_some() {
+                "max_tokens is invalid"
+            } else {
+                rejection
+            };
+            let capture = async {
+                let mut bodies = Vec::new();
+                for message in [rejection].into_iter().chain(marker.map(|_| final_error)) {
+                    let (socket, _) = listener.accept().await.unwrap();
+                    let mut socket = BufReader::new(socket);
+                    let mut headers = String::new();
+                    while !headers.ends_with("\r\n\r\n") {
+                        assert_ne!(socket.read_line(&mut headers).await.unwrap(), 0);
+                    }
+                    let size = headers
+                        .to_ascii_lowercase()
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length: "))
+                        .unwrap()
+                        .parse()
+                        .unwrap();
+                    let mut bytes = vec![0; size];
+                    socket.read_exact(&mut bytes).await.unwrap();
+                    bodies.push(serde_json::from_slice::<Value>(&bytes).unwrap());
+                    let error = json!({"error":{"type":"invalid_request_error","message":message}})
+                        .to_string();
+                    let response = format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{error}",
+                        error.len()
+                    );
+                    socket.write_all(response.as_bytes()).await.unwrap();
+                }
+                bodies
+            };
+            let mut warned = false;
+            let run = async {
+                let mut stream = generation::PreparedGeneration::new(model, request)
+                    .unwrap()
+                    .start_with_cache_fallback(Some(ProviderApi::AnthropicMessages), || {
+                        warned = true
+                    })
+                    .await
+                    .unwrap();
+                stream.next().await.unwrap().unwrap_err()
+            };
+            let (error, mut bodies) =
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    tokio::join!(run, capture)
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                error.provider_response_status(),
+                Some(http::StatusCode::BAD_REQUEST)
+            );
+            assert!(
+                error
+                    .provider_response_body()
+                    .unwrap()
+                    .contains(final_error),
+                "{config}: {error}"
+            );
+            assert_eq!(warned, marker.is_some(), "{config}");
+            let mut first = bodies.remove(0);
+            for path in automatic.iter().chain(&explicit) {
+                let actual = first
+                    .pointer_mut(path)
+                    .unwrap()
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("cache_control");
                 assert_eq!(
-                    body.pointer(path).unwrap().get("cache_control"),
-                    expected.as_ref()
+                    actual.as_ref(),
+                    marker.filter(|_| locations.contains(path)),
+                    "{config}: {path}"
                 );
+            }
+            if marker.is_some() {
+                assert_eq!(bodies, [first], "{config}");
             }
         }
     }

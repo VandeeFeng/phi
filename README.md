@@ -112,25 +112,26 @@ Reload an active standalone session with `/reload` after editing settings.
 
 ### Anthropic prompt cache
 
-Anthropic Messages providers (including compatible gateways) default to short prompt caching. Set `promptCache` under the provider in `~/.phi/models.json` to override it. `promptCache` applies only to Anthropic Messages providers.
+Anthropic Messages providers, including compatible gateways, default to automatic prompt caching with a five-minute TTL. Set `promptCache` under the provider in `~/.phi/models.json` to override it.
 
 ```json
 {
   "providers": {
-    "anthropic": { "promptCache": "long" },
+    "anthropic": { "promptCache": { "mode": "automatic", "ttl": "1h" } },
     "my-gateway": {
       "api": "anthropic-messages",
       "baseUrl": "https://gateway.example/v1",
-      "promptCache": "none",
+      "promptCache": { "mode": "explicit", "ttl": "5m" },
       "models": { "your-model-id": {} }
     }
   }
 }
 ```
 
-- `short`: use the provider's default cache lifetime (5 minutes on Anthropic).
-- `long`: request a 1-hour cache lifetime where supported.
-- `none`: omit all cache breakpoints. Use this if your gateway rejects `cache_control`.
+- `mode`: `automatic` (default) sends only top-level `cache_control`; `explicit` places block-level breakpoints. Use `explicit` for gateways that support only block-level markers.
+- `ttl`: `5m` (default), `1h` where supported, or `off` to send no markers regardless of mode.
+
+Replace old string values with an object. For example, `"long"` becomes `{ "mode": "explicit", "ttl": "1h" }`.
 
 If an Anthropic Messages endpoint explicitly rejects `cache_control` with HTTP 400 before any stream item, Phi warns and retries once without caching. It does not change the configuration.
 
