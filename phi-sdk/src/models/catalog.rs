@@ -5,9 +5,10 @@ use std::sync::{Arc, RwLock};
 use sha2::{Digest, Sha256};
 
 use super::schema::{
-    CatalogManifest, CatalogSource, CatalogStore, DEFAULT_CUSTOM_MODEL_CONTEXT_WINDOW,
-    DEFAULT_CUSTOM_MODEL_MAX_TOKENS, MODEL_CATALOG_SCHEMA_VERSION, ModelCost, ModelCostOverride,
-    ModelCostTier, ModelDescriptor, ModelInput, ModelOverride, ProviderModels, UserCatalogConfig,
+    CatalogManifest, CatalogSource, CatalogStore, CustomCatalogConfig,
+    DEFAULT_CUSTOM_MODEL_CONTEXT_WINDOW, DEFAULT_CUSTOM_MODEL_MAX_TOKENS,
+    MODEL_CATALOG_SCHEMA_VERSION, ModelCost, ModelCostOverride, ModelCostTier, ModelDescriptor,
+    ModelInput, ModelOverride, ProviderModels,
 };
 use crate::config::CustomProviderConfig;
 use crate::provider::ProviderApi;
@@ -427,7 +428,9 @@ fn load_user_config(
     if !path.exists() {
         return;
     }
-    let result = read_json::<UserCatalogConfig>(path).and_then(|config| {
+    let result = (|| -> anyhow::Result<_> {
+        let bytes = std::fs::read(path)?;
+        let config = CustomCatalogConfig::parse(&bytes)?;
         let mut model_candidate = providers.clone();
         let mut provider_candidate = custom_providers.clone();
         for (provider, config) in config.providers {
@@ -439,7 +442,7 @@ fn load_user_config(
             )?;
         }
         Ok((model_candidate, provider_candidate))
-    });
+    })();
     match result {
         Ok((models, runtime_providers)) => {
             *providers = models;
@@ -1059,6 +1062,61 @@ mod tests {
     }
 
     #[test]
+    fn invalid_user_config_is_not_applied() {
+        use serde_json::json;
+
+        let root = std::env::temp_dir().join(format!("phi-catalog-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let baseline = root.join("baseline.json");
+        let path = root.join("models.json");
+        std::fs::write(
+            &baseline,
+            br#"{"providers":{"one":{"api":"anthropic-messages","baseUrl":"https://one.example","models":{"good":{}}}}}"#,
+        )
+        .unwrap();
+
+        for (invalid_provider, expected) in [
+            (
+                json!({"promptCache": ["explicit", "1h"]}),
+                "/providers/two/promptCache: expected a JSON object",
+            ),
+            (
+                json!({"api": "anthropic-messages"}),
+                "custom provider two requires baseUrl",
+            ),
+        ] {
+            let document = json!({"providers": {
+                "one": {"baseUrl": "https://changed.example", "models": {"good": {"contextWindow": 64000}}},
+                "two": invalid_provider,
+            }});
+            std::fs::write(&path, document.to_string()).unwrap();
+            let catalog = ModelCatalog::load(ModelCatalogOptions {
+                store_path: root.join("store.json"),
+                user_paths: vec![baseline.clone(), path.clone()],
+                offline: true,
+            })
+            .unwrap();
+            let diagnostics = catalog.diagnostics();
+            let [diagnostic] = diagnostics.as_slice() else {
+                panic!("expected one diagnostic, got {diagnostics:?}");
+            };
+            assert_eq!(diagnostic.path, path);
+            assert_eq!(diagnostic.message, expected);
+            assert_eq!(
+                catalog.get("one", "good").unwrap().context_window,
+                DEFAULT_CUSTOM_MODEL_CONTEXT_WINDOW
+            );
+            let custom = catalog.custom_providers();
+            assert_eq!(custom.len(), 1);
+            assert_eq!(
+                custom["one"].base_url.as_deref(),
+                Some("https://one.example")
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn prompt_cache_override_reaches_runtime_config() {
         use crate::config::{PromptCacheConfig, PromptCacheMode, PromptCacheRetention};
 
@@ -1069,7 +1127,17 @@ mod tests {
         let override_path = root.join("models.json");
         std::fs::write(
             &override_path,
-            br#"{"providers":{"anthropic":{"promptCache":{"ttl":"off"}},"gateway":{"api":"anthropic-messages","baseUrl":"https://gateway.example","promptCache":{"mode":"explicit","ttl":"1h"},"models":{"claude":{}}}}}"#,
+            br#"{"providers":{
+                "anthropic":{"promptCache":{"ttl":"off"}},
+                "gateway":{
+                    "api":"anthropic-messages","baseUrl":"https://gateway.example",
+                    "promptCache":{"mode":"explicit","ttl":"1h"},
+                    "models":{"claude":{
+                        "input":["text","image"],
+                        "cost":{"tiers":[{"inputTokensAbove":100,"input":1,"output":2}]}
+                    }}
+                }
+            }}"#,
         )
         .unwrap();
         let catalog = ModelCatalog::load(ModelCatalogOptions {
@@ -1093,6 +1161,9 @@ mod tests {
                 ttl: PromptCacheRetention::Long,
             })
         );
+        let model = catalog.get("gateway", "claude").unwrap();
+        assert_eq!(model.input, [ModelInput::Text, ModelInput::Image]);
+        assert_eq!(model.cost.tiers[0].input_tokens_above, 100);
         std::fs::remove_dir_all(root).unwrap();
     }
 

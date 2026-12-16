@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::config::{ImageInputLimits, PromptCacheConfig};
 use crate::provider::ProviderApi;
@@ -134,8 +135,85 @@ pub struct ManifestProvider {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct UserCatalogConfig {
+pub struct CustomCatalogConfig {
     pub providers: BTreeMap<String, UserProviderConfig>,
+}
+
+impl CustomCatalogConfig {
+    pub(super) fn parse(bytes: &[u8]) -> anyhow::Result<Self> {
+        let value: Value = serde_json::from_slice(bytes)?;
+        CATALOG_SHAPE_GUARD.validate(&value, "")?;
+        // Decode the source to retain Serde's duplicate-field checks.
+        serde_json::from_slice(bytes).map_err(Into::into)
+    }
+}
+
+use CatalogShape::{List, Map, Nullable, Object, Text};
+
+// Reject Serde's alternate representations; typed decoding still owns field values and defaults.
+const CATALOG_SHAPE_GUARD: CatalogShape = Object(&[(
+    "providers",
+    Map(&Object(&[
+        ("api", Nullable(&Text)),
+        (
+            "promptCache",
+            Nullable(&Object(&[("mode", Text), ("ttl", Text)])),
+        ),
+        (
+            "models",
+            Map(&Object(&[
+                ("input", Nullable(&List(&Text))),
+                (
+                    "inputLimits",
+                    Nullable(&Object(&[("images", Object(&[("resize", Object(&[]))]))])),
+                ),
+                (
+                    "cost",
+                    Nullable(&Object(&[("tiers", Nullable(&List(&Object(&[]))))])),
+                ),
+            ])),
+        ),
+    ])),
+)]);
+
+enum CatalogShape {
+    Object(&'static [(&'static str, Self)]),
+    Map(&'static Self),
+    List(&'static Self),
+    Nullable(&'static Self),
+    Text,
+}
+
+impl CatalogShape {
+    fn validate(&self, value: &Value, path: &str) -> anyhow::Result<()> {
+        let location = if path.is_empty() { "root" } else { path };
+        match (self, value) {
+            (Object(fields), Value::Object(object)) => {
+                for (key, shape) in *fields {
+                    if let Some(value) = object.get(*key) {
+                        shape.validate(value, &format!("{path}/{key}"))?;
+                    }
+                }
+            }
+            (Map(shape), Value::Object(object)) => {
+                for (key, value) in object {
+                    let key = key.replace('~', "~0").replace('/', "~1");
+                    shape.validate(value, &format!("{path}/{key}"))?;
+                }
+            }
+            (List(shape), Value::Array(items)) => {
+                for (index, value) in items.iter().enumerate() {
+                    shape.validate(value, &format!("{path}/{index}"))?;
+                }
+            }
+            (Nullable(_), Value::Null) | (Text, Value::String(_)) => {}
+            (Nullable(shape), _) => shape.validate(value, path)?,
+            (Object(_) | Map(_), _) => anyhow::bail!("{location}: expected a JSON object"),
+            (List(_), _) => anyhow::bail!("{location}: expected a JSON array"),
+            (Text, _) => anyhow::bail!("{location}: expected a JSON string"),
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -221,6 +299,102 @@ impl CatalogSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catalog_requires_json_shapes() {
+        use serde_json::json;
+
+        let valid = json!({"providers": {"local": {
+            "api": "anthropic-messages",
+            "promptCache": {"mode": "explicit", "ttl": "1h"},
+            "models": {"test~/v1": {
+                "input": ["text", "image"],
+                "inputLimits": {"images": {"resize": {}}},
+                "cost": {"tiers": [{"inputTokensAbove": 100, "input": 1, "output": 2}]}
+            }}
+        }}});
+        CustomCatalogConfig::parse(&serde_json::to_vec(&valid).unwrap()).unwrap();
+
+        let reject = |path: &str, invalid, expected| {
+            let mut document = valid.clone();
+            *document.pointer_mut(path).unwrap() = invalid;
+            let bytes = serde_json::to_vec(&document).unwrap();
+            let error = CustomCatalogConfig::parse(&bytes).unwrap_err();
+            let location = if path.is_empty() { "root" } else { path };
+            assert_eq!(
+                error.to_string(),
+                format!("{location}: expected a JSON {expected}")
+            );
+        };
+
+        let model = "/providers/local/models/test~0~1v1";
+        for path in [
+            "",
+            "/providers",
+            "/providers/local",
+            "/providers/local/models",
+            "/providers/local/promptCache",
+        ] {
+            reject(path, json!([]), "object");
+        }
+        for field in [
+            "",
+            "/inputLimits",
+            "/inputLimits/images",
+            "/inputLimits/images/resize",
+            "/cost",
+        ] {
+            reject(&format!("{model}{field}"), json!([]), "object");
+        }
+        reject(
+            "/providers/local/promptCache",
+            json!(["explicit", "1h"]),
+            "object",
+        );
+        reject(
+            &format!("{model}/cost/tiers/0"),
+            json!([100, 1, 2]),
+            "object",
+        );
+        reject(&format!("{model}/input"), json!({}), "array");
+
+        for (path, tag) in [
+            ("/providers/local/api", "anthropic-messages"),
+            ("/providers/local/promptCache/mode", "explicit"),
+            ("/providers/local/promptCache/ttl", "1h"),
+            (&format!("{model}/input/0"), "text"),
+        ] {
+            reject(path, json!({(tag): null}), "string");
+        }
+    }
+
+    #[test]
+    fn catalog_keeps_serde_rules() {
+        let config = CustomCatalogConfig::parse(
+            br#"{"providers":{"local":{"promptCache":null,"models":{"test":{"input":null,"inputLimits":null,"cost":{"tiers":null}}}}}}"#,
+        )
+        .unwrap();
+        let provider = &config.providers["local"];
+        assert!(provider.prompt_cache.is_none());
+        let model = &provider.models["test"];
+        assert!(model.input.is_none() && model.input_limits.is_none());
+        assert!(model.cost.as_ref().unwrap().tiers.is_none());
+
+        for (document, expected) in [
+            (r#"{"providers":[],"typo":}"#, "expected value"),
+            (
+                r#"{"providers":{"local":{"promptCache":{"ttl":"5m","ttl":"1h"}}}}"#,
+                "duplicate field `ttl`",
+            ),
+            (
+                r#"{"providers":{"local":{"promptCache":{"til":"5m"}}}}"#,
+                "unknown field `til`",
+            ),
+        ] {
+            let error = CustomCatalogConfig::parse(document.as_bytes()).unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+    }
 
     fn reasoning_descriptor() -> ModelDescriptor {
         ModelDescriptor {
