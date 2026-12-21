@@ -888,7 +888,7 @@ mod tests {
             ));
             assert!(matches!(
                 &state.conversation.blocks[2].block.body,
-                phi_tui::BlockBody::Styled(lines) if lines[0].text == "Operation canceled"
+                phi_tui::BlockBody::Styled(lines) if lines[0].text == "Operation interrupted"
             ));
             for (position, block) in state.conversation.blocks.iter().enumerate() {
                 assert_eq!(

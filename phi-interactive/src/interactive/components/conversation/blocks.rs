@@ -456,9 +456,9 @@ impl ConversationView {
         self.push_notify_body(BlockBody::Notify(NotifyMessage::new(kind, message)));
     }
 
-    pub(in crate::interactive) fn notify_operation_canceled(&mut self) {
+    pub(in crate::interactive) fn notify_operation_interrupted(&mut self) {
         self.push_notify_body(BlockBody::Styled(vec![StyledLine::new(
-            "Operation canceled",
+            "Operation interrupted",
             ThemeColor::Warning,
         )]));
     }

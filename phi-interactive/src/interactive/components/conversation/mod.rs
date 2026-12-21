@@ -730,7 +730,7 @@ impl ConversationView {
         if let Some(recovery) = self.projected_retry() {
             self.notify_retry_cancelled(Some(recovery.attempt));
         } else {
-            self.notify_operation_canceled();
+            self.notify_operation_interrupted();
         }
     }
 
@@ -1671,7 +1671,7 @@ mod tests {
             } else {
                 assert!(matches!(
                     &view.blocks[0].block.body,
-                    BlockBody::Styled(lines) if lines[0].text == "Operation canceled"
+                    BlockBody::Styled(lines) if lines[0].text == "Operation interrupted"
                 ));
             }
         }

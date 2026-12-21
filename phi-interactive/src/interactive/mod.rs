@@ -2909,7 +2909,7 @@ mod tests {
         };
         assert_eq!(summary_count(&mut ui), 1, "first paint: {outcome:?}");
         let notice = match outcome {
-            ExecutionStatus::Cancelled => Some("Operation canceled"),
+            ExecutionStatus::Cancelled => Some("Operation interrupted"),
             ExecutionStatus::Failed => Some("summary test provider failure"),
             _ => None,
         };
@@ -3489,7 +3489,7 @@ mod tests {
                 &block.block.body, BlockBody::Notify(notice) if notice.message == "previous notice"
             )));
             assert_eq!(ui.state.conversation.blocks.iter().filter(|block| matches!(
-                &block.block.body, BlockBody::Styled(lines) if lines[0].text == "Operation canceled"
+                &block.block.body, BlockBody::Styled(lines) if lines[0].text == "Operation interrupted"
             )).count(), 1);
             let transcript = ui.attachment.transcript().await.unwrap();
             assert!(transcript.entries.iter().any(|entry| matches!(

@@ -2,7 +2,7 @@ use crate::runtime::SessionManager;
 use crate::runtime::attachment::{AgentAttachment, AgentCapabilities};
 use crate::runtime::preparation::BranchNavigation;
 use crate::session::Session;
-use phi_sdk::agent_instance::AgentInstanceStatus;
+use phi_sdk::agent_instance::{AgentInstanceSnapshot, AgentInstanceStatus, BashMode, BashStatus};
 
 use super::commands;
 use super::components::format::text_from_user_blocks;
@@ -37,16 +37,34 @@ pub(super) struct InteractiveController<'a> {
     pub state: &'a mut UiState,
 }
 
+fn busy_notice(snapshot: &AgentInstanceSnapshot, operation: &str) -> Option<String> {
+    (!matches!(
+        snapshot.status,
+        AgentInstanceStatus::Idle | AgentInstanceStatus::Failed
+    ))
+    .then(|| format!("Cannot {operation} while the agent is running."))
+}
+
+fn switch_busy_notice(snapshot: &AgentInstanceSnapshot) -> Option<String> {
+    if snapshot.status == AgentInstanceStatus::Running
+        && snapshot.active_turn_id.is_none()
+        && snapshot
+            .bash_executions
+            .iter()
+            .any(|bash| bash.mode == BashMode::Background && bash.status == BashStatus::Running)
+    {
+        return Some(
+            "Cannot switch modes while background Bash commands are running. Run /tasks for details on Bash activity."
+                .into(),
+        );
+    }
+    busy_notice(snapshot, "switch modes")
+}
+
 impl InteractiveController<'_> {
     fn require_idle(&mut self, operation: &str) -> bool {
-        if !matches!(
-            self.agent_instance.snapshot().status,
-            AgentInstanceStatus::Idle | AgentInstanceStatus::Failed
-        ) {
-            self.state.notify(
-                phi_tui::NotifyKind::Warning,
-                format!("Cannot {operation} while the agent is running."),
-            );
+        if let Some(notice) = busy_notice(&self.agent_instance.snapshot(), operation) {
+            self.state.notify(phi_tui::NotifyKind::Warning, notice);
             return false;
         }
         true
@@ -152,7 +170,8 @@ impl InteractiveController<'_> {
     }
 
     pub async fn select_switch(&mut self, name: String) {
-        if !self.require_idle("switch modes") {
+        if let Some(notice) = switch_busy_notice(&self.agent_instance.snapshot()) {
+            self.state.notify(phi_tui::NotifyKind::Warning, notice);
             return;
         }
         self.configure_runtime(crate::runtime::preparation::RuntimeSelection::Switch { name })
@@ -689,6 +708,56 @@ fn adjacent_thinking_level(
 mod tests {
     use super::*;
     use crate::commands::SlashCommand;
+
+    #[test]
+    fn switch_busy_notice_reports_running_background_bash() {
+        use phi_sdk::agent_instance::{AgentInstanceId, BashExecution};
+
+        let bash = BashExecution {
+            id: "bash-1".into(),
+            turn_id: "turn-1".into(),
+            tool_call_id: "call-1".into(),
+            command: "test".into(),
+            mode: BashMode::Background,
+            completion: Default::default(),
+            status: BashStatus::Running,
+            output_path: None,
+            exit_code: None,
+            error: None,
+        };
+        let mut snapshot = AgentInstanceSnapshot {
+            id: AgentInstanceId::new("test"),
+            definition: None,
+            working_dir: Default::default(),
+            status: AgentInstanceStatus::Running,
+            active_turn_id: None,
+            live_run: None,
+            progress: None,
+            bash_executions: vec![
+                BashExecution {
+                    mode: BashMode::Foreground,
+                    ..bash.clone()
+                },
+                BashExecution {
+                    status: BashStatus::Completed,
+                    ..bash.clone()
+                },
+            ],
+            pending_interactions: Vec::new(),
+            latest_error: None,
+            revision: 0,
+        };
+        let generic = Some("Cannot switch modes while the agent is running.".into());
+        assert_eq!(switch_busy_notice(&snapshot), generic);
+        let background = Some(
+            "Cannot switch modes while background Bash commands are running. Run /tasks for details on Bash activity."
+                .into(),
+        );
+        snapshot.bash_executions.push(bash);
+        assert_eq!(switch_busy_notice(&snapshot), background);
+        snapshot.active_turn_id = Some("turn-2".into());
+        assert_eq!(switch_busy_notice(&snapshot), generic);
+    }
 
     #[test]
     fn thinking_adjustment_uses_only_adjacent_supported_levels_without_wrapping() {
