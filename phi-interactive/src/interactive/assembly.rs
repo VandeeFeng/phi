@@ -709,8 +709,7 @@ mod tests {
             assert_eq!(intent.is_some(), switch_configuration);
             pickers
                 .sessions
-                .delete(session.id.as_str(), &attachment, &mut state, &session)
-                .await;
+                .delete(session.id.as_str(), &mut state, &session);
             assert!(matches!(
                 &state.conversation.blocks.last().unwrap().block.body,
                 phi_tui::BlockBody::Notify(notice)

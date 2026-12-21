@@ -15,7 +15,9 @@ use super::completion::{fuzzy_match, matching_arguments, matching_commands, pref
 use super::mentions::complete_mention;
 use super::picker::model;
 use super::picker::session::{ResumePickerAction, handle_resume_picker_input};
-use crate::commands::{MODEL_COMMAND_NAME, SlashCommand, SlashCommandSource};
+use crate::commands::{
+    MODEL_COMMAND_NAME, RESUME_COMMAND_NAME, SlashCommand, SlashCommandSource, split_slash_command,
+};
 use crate::runtime::attachment::AgentCatalog;
 
 #[derive(Debug, Clone, Default)]
@@ -67,7 +69,7 @@ fn argument_hint<'a>(input: &'a str, commands: &'a [SlashCommand]) -> Option<Arg
     if input.contains(['\n', '\r']) {
         return None;
     }
-    let (name, arguments) = crate::commands::slash_command_parts(input)?;
+    let (name, arguments) = split_slash_command(input)?;
     let command = commands.iter().find(|command| command.name == name)?;
     let specification = command.arguments.as_ref()?;
     let prompt_hint = |usage: &'a str| ArgumentHint {
@@ -762,7 +764,10 @@ fn apply_resume_picker_action(state: &mut UiState, action: ResumePickerAction) -
         ResumePickerAction::Selected(value) => pick_value(state, value),
         ResumePickerAction::Cancelled => cancel_picker(state),
         ResumePickerAction::Delete(value) => {
-            state.close_picker();
+            state.picker_confirming_delete = None;
+            if let Some(picker) = state.picker.as_mut() {
+                picker.title = super::picker::session::RESUME_PICKER_TITLE.into();
+            }
             UiAction::DeletePick(value)
         }
     }
@@ -1022,6 +1027,9 @@ pub(crate) fn slash_range(input: &str) -> Option<SlashRange<'_>> {
         .rev()
         .find_map(|(index, c)| c.is_whitespace().then_some(index + c.len_utf8()))
         .unwrap_or(0);
+    if start != 0 && matches!(split_slash_command(input), Some((RESUME_COMMAND_NAME, _))) {
+        return None;
+    }
     let token = &input[start..];
     let prefix = token.strip_prefix('/')?;
     Some(SlashRange { start, prefix })
@@ -1486,6 +1494,58 @@ mod tests {
         assert!(state.picker_confirming_delete.is_none());
         assert_eq!(handle_picker_key(&mut state, KeyInput::Esc), UiAction::None);
         assert!(state.picker.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resume_tab_completes_directory_with_spaces() {
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let project = root.path().join("other project");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::write(root.path().join("other file"), "").unwrap();
+        let agents = AgentCatalog::default();
+        let mut state = UiState::default();
+        let registry = CommandRegistry::new(&[]);
+        state.slash_commands = registry.declarations(Vec::new(), &Default::default());
+        let press_tab = |state: &mut UiState| {
+            handle_terminal_event(state, &mut None, &agents, RuntimeEvent::Key(KeyInput::Tab))
+                .unwrap();
+        };
+        for input in ["/resume /", "/resume "] {
+            state.editor.set_text(input);
+            update_completion_menus(&mut state, &agents);
+            press_tab(&mut state);
+            assert!(state.file_mentions.is_path_menu(), "{input:?}");
+            assert_eq!(state.editor.text(), input);
+        }
+        let home = phi_sdk::workspace::expand_home_path("~");
+        let home_to_root = "../".repeat(home.canonicalize().unwrap().ancestors().count() - 1);
+        let home_prefix = format!(
+            "~/{home_to_root}{}",
+            root.path().strip_prefix("/").unwrap().display()
+        );
+        for prefix in [root.path().display().to_string(), home_prefix] {
+            state.editor.set_text(format!("/resume {prefix}/other"));
+            update_completion_menus(&mut state, &agents);
+            press_tab(&mut state);
+            assert_eq!(
+                state.editor.text(),
+                format!("/resume {prefix}/other project/")
+            );
+            assert!(matches!(
+                registry.resolve(state.editor.text()).unwrap(),
+                Some(crate::commands::CommandInvocation::Builtin {
+                    command: crate::commands::BuiltinCommand::ResumePicker(Some(path)),
+                }) if path.canonicalize().unwrap() == project
+            ));
+        }
+        assert!(matches!(
+            registry.resolve("/resume ~").unwrap(),
+            Some(crate::commands::CommandInvocation::Builtin {
+                command: crate::commands::BuiltinCommand::ResumePicker(Some(path)),
+            }) if path == home
+        ));
+        assert!(registry.resolve("/resume session-id").is_err());
     }
 
     #[test]

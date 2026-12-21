@@ -1559,8 +1559,8 @@ mod tests {
                 .iter()
                 .any(|summary| summary.id == saved.id.as_str())
         );
-        let hosted_choices = super::super::selection::SessionSelection::Hosted
-            .choices(&attachment, saved.id.as_str())
+        let hosted_choices = attachment
+            .saved_session_choices(saved.id.as_str())
             .await
             .unwrap();
         let local_choices =
@@ -1728,8 +1728,8 @@ mod tests {
         assert_eq!(selected.accepted.session.current_switch, "plan");
         assert_eq!(selected.accepted.session.context_window, 64_000);
         assert!(selected.accepted.session.entries.is_empty());
-        let choices = selection
-            .choices(&attachment, selected.attachment.id().as_str())
+        let choices = attachment
+            .saved_session_choices(selected.attachment.id().as_str())
             .await
             .unwrap();
         assert!(choices.is_empty());

@@ -875,8 +875,13 @@ mod tests {
                 .iter()
                 .all(|line| phi_tui::text::display_width(&line.text) <= 30)
         );
-        runtime.dispatch_key(KeyInput::Esc);
-        assert!(runtime.widget(handle).unwrap().confirming_delete.is_none());
+        assert_eq!(runtime.dispatch_key(KeyInput::Esc), InputOutcome::Consumed);
+        let screen = runtime.widget(handle).unwrap();
+        assert!(screen.confirming_delete.is_none());
+        assert_eq!(
+            screen.picker.title,
+            super::resume_picker_from_summaries(&[], "").title
+        );
         assert_eq!(
             runtime.dispatch_key(KeyInput::Enter),
             InputOutcome::Action(super::ResumePickerAction::Selected("resume:id".into()))

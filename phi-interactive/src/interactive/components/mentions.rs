@@ -270,10 +270,10 @@ impl MentionState {
     }
 
     pub(super) fn open_paths(&mut self, editor: &phi_tui::EditorState) -> usize {
-        let Some(token) = path_token(editor) else {
+        let Some((token, kind)) = path_token(editor) else {
             return 0;
         };
-        let items = path_items(token);
+        let items = path_items(token, kind);
         let count = items.len();
         if count != 0 {
             let highlight =
@@ -292,7 +292,7 @@ impl MentionState {
     pub(super) fn apply_path(&mut self, editor: &mut phi_tui::EditorState) {
         let cursor = editor.cursor();
         if let Some(prefix) = self.path_prefix.as_deref()
-            && path_token(editor) == Some(prefix)
+            && path_token(editor).is_some_and(|(token, _)| token == prefix)
             && let Some(item) = self.menu.selected_item(&self.items)
         {
             editor.replace_range(cursor - prefix.len()..cursor, &item.value);
@@ -383,6 +383,9 @@ struct MentionRange<'a> {
 }
 
 fn mention_range(input: &str) -> Option<MentionRange<'_>> {
+    if resume_args(input).is_some() {
+        return None;
+    }
     let line = input.rsplit('\n').next()?;
     let token = reference_tokens(line).last()?;
     if !line.ends_with(token) {
@@ -472,8 +475,26 @@ fn match_agents<'a>(
         .collect()
 }
 
-fn path_token(editor: &phi_tui::EditorState) -> Option<&str> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PathKind {
+    Any,
+    Directory,
+}
+
+fn resume_args(input: &str) -> Option<&str> {
+    let (crate::commands::RESUME_COMMAND_NAME, args) = crate::commands::split_slash_command(input)?
+    else {
+        return None;
+    };
+    Some(args.trim_start())
+}
+
+fn path_token(editor: &phi_tui::EditorState) -> Option<(&str, PathKind)> {
     let (before, after) = editor.text().split_at(editor.cursor());
+    if let Some(args) = resume_args(editor.text()) {
+        return (after.is_empty() && (!args.is_empty() || before.ends_with(char::is_whitespace)))
+            .then_some((args, PathKind::Directory));
+    }
     if after.starts_with(|ch: char| !ch.is_whitespace()) {
         return None;
     }
@@ -481,17 +502,24 @@ fn path_token(editor: &phi_tui::EditorState) -> Option<&str> {
         .rsplit(char::is_whitespace)
         .next()
         .filter(|token| !token.is_empty())
+        .map(|token| (token, PathKind::Any))
 }
 
-fn path_items(token: &str) -> Vec<SelectItem> {
-    if !token.starts_with('/') && !token.starts_with("~/") {
+fn path_items(token: &str, kind: PathKind) -> Vec<SelectItem> {
+    if kind == PathKind::Any && !token.starts_with('/') && !token.starts_with("~/") {
         return Vec::new();
     }
-    let Some((parent, query)) = token.rsplit_once('/') else {
+    let token = match token {
+        "" => std::path::MAIN_SEPARATOR_STR,
+        "~" => "~/",
+        "$HOME" => "$HOME/",
+        token => token,
+    };
+    let Some(separator) = token.rfind(std::path::is_separator) else {
         return Vec::new();
     };
-    let parent = format!("{parent}/");
-    let directory = phi_sdk::workspace::expand_home_path(&parent);
+    let (parent, query) = token.split_at(separator + 1);
+    let directory = phi_sdk::workspace::expand_home_path(parent);
     if !directory.is_absolute() {
         return Vec::new();
     }
@@ -515,7 +543,9 @@ fn path_items(token: &str) -> Vec<SelectItem> {
                 return None;
             }
             if entry.path().is_dir() {
-                name.push('/');
+                name.push(std::path::MAIN_SEPARATOR);
+            } else if kind == PathKind::Directory {
+                return None;
             }
             let path = format!("{parent}{name}");
             Some(SelectItem::with_label(path.clone(), name, path))

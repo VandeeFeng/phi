@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use anyhow::Context;
 use phi_sdk::transcript::Transcript;
 use serde::{Deserialize, Serialize};
 
@@ -161,6 +162,23 @@ impl SessionManager {
         None
     }
 
+    pub(crate) fn resume_choices(
+        working_dir: PathBuf,
+        directory: Option<PathBuf>,
+    ) -> anyhow::Result<Vec<SessionSummary>> {
+        let directory = match directory {
+            Some(path) => {
+                let resolved = path
+                    .canonicalize()
+                    .with_context(|| format!("cannot access directory {}", path.display()))?;
+                anyhow::ensure!(resolved.is_dir(), "not a directory: {}", path.display());
+                resolved
+            }
+            None => working_dir,
+        };
+        discovery::scan_scope(&directory)
+    }
+
     pub(crate) fn discover(working_dir: &Path, query: &str) -> anyhow::Result<Vec<SessionSummary>> {
         if query.is_empty() {
             return Self::recent(working_dir, RECENT_SESSION_LIMIT);
@@ -256,6 +274,46 @@ impl SaveObservation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resume_choices_use_only_the_selected_directory() {
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let current = root.path().join("current");
+        let other = root.path().join("other/project");
+        let collision = root.path().join("other-project");
+        let empty = root.path().join("empty");
+        let file = root.path().join("file");
+        std::fs::create_dir(&empty).unwrap();
+        std::fs::write(&file, "").unwrap();
+        let mut ids = Vec::new();
+        let mut stores = std::collections::BTreeSet::new();
+        for path in [&current, &other, &collision] {
+            std::fs::create_dir_all(path).unwrap();
+            let mut session = SessionManager::create("provider", "model", 128_000, path);
+            session.transcript.reset_context(None).unwrap();
+            storage::save_session(&session).unwrap();
+            stores.insert(
+                storage::session_path(&session)
+                    .parent()
+                    .unwrap()
+                    .to_path_buf(),
+            );
+            ids.push(session.id.clone());
+        }
+        assert_eq!(stores.len(), 2, "two directories share a storage key");
+        let choices = |directory| SessionManager::resume_choices(current.clone(), directory);
+        for (directory, id) in [(None, &ids[0]), (Some(other.join("../project")), &ids[1])] {
+            let summaries = choices(directory).unwrap();
+            assert_eq!(summaries.len(), 1);
+            assert_eq!(&summaries[0].id, id);
+        }
+        assert!(choices(Some(empty)).unwrap().is_empty());
+        assert!(choices(Some(file)).is_err());
+        assert!(choices(Some(root.path().join("missing"))).is_err());
+        for path in stores {
+            std::fs::remove_dir_all(path).unwrap();
+        }
+    }
 
     #[test]
     fn pending_retains_failure_and_stale_completion_cannot_clear_it() {

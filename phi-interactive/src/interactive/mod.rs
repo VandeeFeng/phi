@@ -1621,14 +1621,15 @@ pub(crate) async fn verify_gateway_commands(mut attachment: AgentAttachment) -> 
         );
         controller.state.close_picker();
     }
-    let prompt = format!("/resume {}", uuid::Uuid::new_v4());
-    let command = CommandRegistry::new(&[]).resolve(&prompt).unwrap().unwrap();
-    Box::pin(controller.execute_command(&prompt, command)).await;
+    let prompt = "/resume /tmp";
+    let command = CommandRegistry::new(&[]).resolve(prompt).unwrap().unwrap();
+    Box::pin(controller.execute_command(prompt, command)).await;
     assert!(controller.state.picker.is_none());
     assert!(matches!(
         &controller.state.conversation.blocks.last().unwrap().block.body,
         phi_tui::BlockBody::Notify(notice)
-            if notice.kind == NotifyKind::Info && notice.message == "no matching sessions"
+            if notice.kind == NotifyKind::Error
+                && notice.message.contains("directory selection requires local mode")
     ));
     let command = CommandRegistry::new(&[])
         .resolve("/login")

@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 use crate::interactive::RewindAnnotations;
 use crate::interactive::state::{MenuKind, PickerKind, PickerState, UiState};
@@ -67,11 +68,19 @@ impl SessionPicker {
     pub(in crate::interactive) async fn open(
         &self,
         attachment: &AgentAttachment,
-        query: &str,
+        directory: Option<PathBuf>,
         state: &mut UiState,
         session: &Session,
     ) {
-        match self.selection.choices(attachment, query).await {
+        match self
+            .selection
+            .choices(
+                attachment,
+                Path::new(session.working_dir.as_str()),
+                directory,
+            )
+            .await
+        {
             Ok(summaries) => show_resume_picker(
                 state,
                 resume_picker_from_summaries(&summaries, session.id.as_str()),
@@ -83,13 +92,7 @@ impl SessionPicker {
         }
     }
 
-    pub(in crate::interactive) async fn delete(
-        &self,
-        id: &str,
-        attachment: &AgentAttachment,
-        state: &mut UiState,
-        session: &Session,
-    ) {
+    pub(in crate::interactive) fn delete(&self, id: &str, state: &mut UiState, session: &Session) {
         let Some(deletion) = &self.deletion else {
             state.notify(
                 NotifyKind::Warning,
@@ -102,7 +105,14 @@ impl SessionPicker {
             return;
         }
         match deletion.sessions.delete_session(id) {
-            Ok(()) => self.open(attachment, "", state, session).await,
+            Ok(()) => {
+                if let Some(picker) = state.picker.as_mut() {
+                    let value = format!("resume:{id}");
+                    picker.all_items.retain(|item| item.value != value);
+                    picker.items.retain(|item| item.value != value);
+                    picker.menu.selected = 0;
+                }
+            }
             Err(error) => {
                 state.notify(NotifyKind::Error, format!("session delete failed: {error}"))
             }
@@ -195,9 +205,9 @@ fn confirm_delete_action(
     confirming_delete: &mut Option<String>,
     key: &KeyInput,
 ) -> Option<ResumePickerAction> {
-    let value = confirming_delete.clone()?;
+    let value = confirming_delete.as_ref()?;
     Some(match key {
-        KeyInput::Enter => ResumePickerAction::Delete(value),
+        KeyInput::Enter => ResumePickerAction::Delete(value.clone()),
         KeyInput::Esc | KeyInput::Ctrl('c') => {
             *confirming_delete = None;
             picker.title = String::from(RESUME_PICKER_TITLE);
@@ -223,12 +233,8 @@ pub(crate) fn show_resume_picker(state: &mut UiState, mut picker: PickerState) {
     if !state.features.sessions.deletion {
         picker.title = String::from("resume session · / search · enter resume");
     }
-    if picker.items.is_empty() {
-        state.notify(NotifyKind::Info, "no matching sessions");
-    } else {
-        state.open_picker(MenuKind::Other, picker);
-        state.runtime.request_render();
-    }
+    state.open_picker(MenuKind::Other, picker);
+    state.runtime.request_render();
 }
 
 fn session_items(sessions: &[SessionSummary], current_id: &str) -> Vec<SelectItem> {
@@ -1238,38 +1244,5 @@ mod tests {
         assert!(!picker.filterable);
         assert!(picker.query.is_empty());
         assert_eq!(picker.items.len(), 2);
-    }
-
-    #[test]
-    fn resume_picker_maps_selection_cancellation_and_delete() {
-        let mut picker = PickerState::with_kind(
-            PickerKind::Resume,
-            RESUME_PICKER_TITLE,
-            vec![SelectItem::new("resume:session-id", "session")],
-        );
-        let mut confirming_delete = None;
-
-        assert_eq!(
-            handle_resume_picker_input(&mut picker, &mut confirming_delete, &KeyInput::Enter),
-            ResumePickerAction::Selected(String::from("resume:session-id"))
-        );
-        assert_eq!(
-            handle_resume_picker_input(&mut picker, &mut confirming_delete, &KeyInput::Esc),
-            ResumePickerAction::Cancelled
-        );
-
-        handle_resume_picker_input(&mut picker, &mut confirming_delete, &KeyInput::Ctrl('d'));
-        assert_eq!(confirming_delete.as_deref(), Some("resume:session-id"));
-        assert_eq!(
-            handle_resume_picker_input(&mut picker, &mut confirming_delete, &KeyInput::Esc),
-            ResumePickerAction::None
-        );
-        assert_eq!(picker.title, RESUME_PICKER_TITLE);
-
-        handle_resume_picker_input(&mut picker, &mut confirming_delete, &KeyInput::Ctrl('d'));
-        assert_eq!(
-            handle_resume_picker_input(&mut picker, &mut confirming_delete, &KeyInput::Enter),
-            ResumePickerAction::Delete(String::from("resume:session-id"))
-        );
     }
 }

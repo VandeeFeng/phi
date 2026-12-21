@@ -19,26 +19,35 @@ pub struct SessionSummary {
 }
 
 pub(crate) fn scan_scope(working_dir: &Path) -> anyhow::Result<Vec<SessionSummary>> {
-    load_session_summaries(&session_scope_dir(&working_dir.to_string_lossy()))
+    load_session_summaries(
+        &session_scope_dir(&working_dir.to_string_lossy()),
+        working_dir,
+    )
 }
 
-fn load_session_summaries(dir: &Path) -> anyhow::Result<Vec<SessionSummary>> {
-    if !dir.exists() {
-        return Ok(Vec::new());
+fn load_session_summaries(dir: &Path, working_dir: &Path) -> anyhow::Result<Vec<SessionSummary>> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(metadata) => anyhow::ensure!(
+            metadata.is_dir(),
+            "invalid Session scope: {}",
+            dir.display()
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
     }
 
     let mut sessions = Vec::new();
-    for (index, entry) in std::fs::read_dir(dir)?.enumerate() {
-        anyhow::ensure!(
-            index < MAX_SESSION_ENTRIES,
-            "Session discovery entry limit exceeded"
-        );
+    let mut remaining = MAX_SESSION_ENTRIES;
+    for entry in std::fs::read_dir(dir)? {
+        consume_entry(&mut remaining)?;
         let entry = entry?;
         let path = entry.path();
-        if entry.file_type()?.is_file()
-            && path.extension().is_some_and(|ext| ext == "jsonl")
-            && let Ok(session) = read_session_summary(&path)
-            && super::storage::session_file_id(&path) == Some(session.id.as_str())
+        if path.extension().is_some_and(|ext| ext == "jsonl")
+            && let Some(id) = super::storage::session_file_id(&path)
+            && entry.file_type()?.is_file()
+            && let Ok((session, stored_dir)) = read_summary(&path)
+            && session.id == id
+            && Path::new(stored_dir.as_str()) == working_dir
         {
             sessions.push(session);
         }
@@ -47,29 +56,47 @@ fn load_session_summaries(dir: &Path) -> anyhow::Result<Vec<SessionSummary>> {
     Ok(sessions)
 }
 
+#[cfg(test)]
 pub(super) fn read_session_summary(path: &Path) -> anyhow::Result<SessionSummary> {
-    let mut file = std::fs::File::open(path)?;
-    let mut summary =
-        session_summary_from_jsonl(BufReader::new(&mut file).take(SESSION_SUMMARY_BYTES))?;
-    let file_len = file.metadata()?.len();
-    let start = file_len.saturating_sub(SESSION_SUMMARY_BYTES);
-    file.seek(SeekFrom::Start(start))?;
-    let mut reader = BufReader::new(file);
-    if start > 0 {
-        let mut partial = String::new();
-        reader.read_line(&mut partial)?;
-    }
-    for line in reader.lines() {
-        if let Ok(SessionJsonlEntry::Metadata { metadata }) = serde_json::from_str(&line?) {
-            ensure_root_session(&metadata)?;
-            summary.name = metadata.name;
-            summary.updated_at = metadata.updated_at;
-        }
-    }
-    Ok(summary)
+    read_summary(path).map(|(summary, _)| summary)
 }
 
-pub(super) fn session_summary_from_jsonl(reader: impl BufRead) -> anyhow::Result<SessionSummary> {
+fn read_summary(path: &Path) -> anyhow::Result<(SessionSummary, CompactString)> {
+    let mut file = std::fs::File::open(path)?;
+    let file_len = file.metadata()?.len();
+    let (mut metadata, first_user_prompt) =
+        session_summary_from_jsonl(BufReader::new(&mut file).take(SESSION_SUMMARY_BYTES))?;
+    let start = file_len.saturating_sub(SESSION_SUMMARY_BYTES + 1);
+    file.seek(SeekFrom::Start(start))?;
+    let mut tail = Vec::new();
+    file.take(file_len - start).read_to_end(&mut tail)?;
+    let mut lines = tail.rsplit(|byte| *byte == b'\n');
+    if start > 0 {
+        lines.next_back();
+    }
+    // Checkpoints end with metadata; start there instead of decoding transcript entries again.
+    for line in lines.filter(|line| !line.is_empty()) {
+        if let Ok(SessionJsonlEntry::Metadata { metadata: latest }) = serde_json::from_slice(line) {
+            anyhow::ensure!(latest.id == metadata.id, "saved Session identity mismatch");
+            ensure_root_session(&latest)?;
+            metadata = latest;
+            break;
+        }
+    }
+    Ok((
+        SessionSummary {
+            id: metadata.id,
+            name: metadata.name,
+            updated_at: metadata.updated_at,
+            first_user_prompt,
+        },
+        metadata.working_dir,
+    ))
+}
+
+pub(super) fn session_summary_from_jsonl(
+    reader: impl BufRead,
+) -> anyhow::Result<(SessionMetadata, Option<CompactString>)> {
     let mut metadata = None;
     let mut first_user_prompt = None;
     for line in reader.lines() {
@@ -99,12 +126,7 @@ pub(super) fn session_summary_from_jsonl(reader: impl BufRead) -> anyhow::Result
     }
     let metadata = metadata.ok_or_else(|| anyhow::anyhow!("missing session metadata"))?;
     ensure_root_session(&metadata)?;
-    Ok(SessionSummary {
-        id: metadata.id,
-        name: metadata.name,
-        updated_at: metadata.updated_at,
-        first_user_prompt,
-    })
+    Ok((metadata, first_user_prompt))
 }
 
 fn ensure_root_session(metadata: &SessionMetadata) -> anyhow::Result<()> {
@@ -291,7 +313,8 @@ mod tests {
             resolve_session_id_in(&root, &parent.id).unwrap(),
             Some(parent_path.clone())
         );
-        let summaries = load_session_summaries(&scope).unwrap();
+        let summaries =
+            load_session_summaries(&scope, Path::new(parent.working_dir.as_str())).unwrap();
         assert_eq!(summaries.len(), 1);
         assert_eq!(summaries[0].id, parent.id);
         std::fs::remove_file(unrelated).unwrap();
@@ -354,7 +377,9 @@ mod tests {
             updated[field] = value;
             std::fs::write(&path, format!("{initial}{updated}\n")).unwrap();
             assert!(
-                load_session_summaries(&root).unwrap().is_empty(),
+                load_session_summaries(&root, Path::new(parent.working_dir.as_str()))
+                    .unwrap()
+                    .is_empty(),
                 "delegated history with updated {field} must not appear in root listings"
             );
         }
@@ -401,9 +426,9 @@ mod tests {
             r#"{"type":"metadata","version":1,"id":"session-id","name":"","created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z","total_tokens":0,"total_cost":0.0,"total_estimated_tokens":0,"context_window":128000,"model":"model","provider":"provider","working_dir":"/tmp","agent_kind":{"kind":"master"}}"#,
         );
 
-        let summary = session_summary_from_jsonl(Cursor::new(input)).unwrap();
+        let (metadata, first_user_prompt) = session_summary_from_jsonl(Cursor::new(input)).unwrap();
 
-        assert_eq!(summary.id, "session-id");
-        assert_eq!(summary.first_user_prompt.as_deref(), Some("hello"));
+        assert_eq!(metadata.id, "session-id");
+        assert_eq!(first_user_prompt.as_deref(), Some("hello"));
     }
 }

@@ -14,7 +14,7 @@ pub(in crate::interactive::components) fn completion_query(state: &UiState) -> O
     if input.contains(['\n', '\r']) || state.editor.cursor() != input.len() {
         return None;
     }
-    let (name, arguments) = crate::commands::slash_command_parts(input)?;
+    let (name, arguments) = crate::commands::split_slash_command(input)?;
     (name == MODEL_COMMAND_NAME && input.len() > name.len() + 1).then_some(arguments.trim_start())
 }
 

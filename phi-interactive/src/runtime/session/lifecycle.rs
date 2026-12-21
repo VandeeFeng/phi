@@ -1116,10 +1116,6 @@ impl LocalStartup {
 }
 
 impl SessionActivation {
-    pub(in crate::runtime) fn startup_dir(&self) -> &std::path::Path {
-        self.configuration.session_startup_dir()
-    }
-
     async fn recover_saved(
         &self,
         locator: SavedSessionLocator<'_>,

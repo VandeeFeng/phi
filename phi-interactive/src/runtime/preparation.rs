@@ -1596,9 +1596,6 @@ impl RuntimeConfiguration {
     pub(super) fn capture_resume(&self) -> ResumeRuntime {
         ResumeRuntime(self.snapshot())
     }
-    pub(super) fn session_startup_dir(&self) -> &std::path::Path {
-        &self.startup_dir
-    }
 }
 
 /// Captures the configuration before Session recovery can yield.

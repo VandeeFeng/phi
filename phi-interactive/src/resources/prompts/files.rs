@@ -27,7 +27,7 @@ pub(super) fn expand_prompt_command<'a>(
     input: &str,
     prompts: &'a HashMap<String, PromptTemplate>,
 ) -> Option<(String, &'a PromptTemplate)> {
-    let (name, args) = crate::commands::slash_command_parts(input)?;
+    let (name, args) = crate::commands::split_slash_command(input)?;
     let content = prompts.get(name)?;
     let expanded = expand_command(args, content);
     Some((

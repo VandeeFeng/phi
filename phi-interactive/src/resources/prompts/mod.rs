@@ -91,8 +91,8 @@ impl phi_sdk::context::PromptExpander for PromptResources {
         {
             return None;
         }
-        let (command, args) = crate::commands::slash_command_parts(&event.prompt)?;
-        let (original_command, _) = crate::commands::slash_command_parts(&event.original_prompt)?;
+        let (command, args) = crate::commands::split_slash_command(&event.prompt)?;
+        let (original_command, _) = crate::commands::split_slash_command(&event.original_prompt)?;
         if command != original_command {
             return None;
         }

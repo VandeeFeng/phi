@@ -82,7 +82,7 @@ pub(crate) enum BuiltinCommand {
     Switch(String),
     NewSession,
     Reload,
-    ResumePicker(String),
+    ResumePicker(Option<std::path::PathBuf>),
     RewindPicker,
     ExportSession(Option<String>),
     Compact(String),
@@ -123,7 +123,7 @@ impl<'a> CommandRegistry<'a> {
     }
 
     pub(crate) fn resolve(&self, input: &str) -> anyhow::Result<Option<CommandInvocation>> {
-        let Some((name, args)) = slash_command_parts(input) else {
+        let Some((name, args)) = split_slash_command(input) else {
             return Ok(None);
         };
         if let Some(spec) = BUILTIN_COMMANDS.iter().find(|spec| spec.name == name) {
@@ -216,7 +216,7 @@ impl<'a> CommandRegistry<'a> {
     }
 }
 
-pub(crate) fn slash_command_parts(input: &str) -> Option<(&str, &str)> {
+pub(crate) fn split_slash_command(input: &str) -> Option<(&str, &str)> {
     let rest = input.strip_prefix('/')?;
     Some(rest.split_once(char::is_whitespace).unwrap_or((rest, "")))
 }
@@ -226,6 +226,7 @@ pub(crate) fn is_builtin_command(name: &str) -> bool {
         || phi_sdk::extension::builtin_command_names().contains(&name)
 }
 
+pub(crate) const RESUME_COMMAND_NAME: &str = "resume";
 pub(crate) const MODEL_COMMAND_NAME: &str = "model";
 pub(crate) const MCP_AUTH_COMMAND_NAME: &str = "mcp-auth";
 
@@ -300,12 +301,19 @@ const BUILTIN_COMMANDS: &[CommandSpec] = &[
         },
     ),
     command(
-        "resume",
+        RESUME_COMMAND_NAME,
         "resume or delete a saved session",
         CommandSyntax::Arguments {
-            usage: ArgumentUsage::Text("<session query>"),
+            usage: ArgumentUsage::Text("[absolute directory]"),
             values: no_values,
-            parse: |_, args| Ok(Some(BuiltinCommand::ResumePicker(args.into()))),
+            parse: |_, args| {
+                let directory =
+                    (!args.is_empty()).then(|| phi_sdk::workspace::expand_home_path(args));
+                if directory.as_ref().is_some_and(|path| !path.is_absolute()) {
+                    return Err(CommandError::msg("/resume expects an absolute directory"));
+                }
+                Ok(Some(BuiltinCommand::ResumePicker(directory)))
+            },
         },
     ),
     command(
@@ -511,7 +519,7 @@ fn retain_builtin(
 }
 
 pub(crate) fn workflow_prompt(input: &str) -> Option<Result<&str, CommandUsage>> {
-    let (name, args) = slash_command_parts(input)?;
+    let (name, args) = split_slash_command(input)?;
     (name == WORKFLOW_COMMAND.name).then(|| WORKFLOW_COMMAND.require_argument(args.trim()))
 }
 

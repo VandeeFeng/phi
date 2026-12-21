@@ -14,13 +14,24 @@ impl SessionSelection {
     pub(crate) async fn choices(
         &self,
         current: &AgentAttachment,
-        query: &str,
+        working_dir: &std::path::Path,
+        directory: Option<std::path::PathBuf>,
     ) -> anyhow::Result<Vec<crate::session::discovery::SessionSummary>> {
         match self {
-            Self::Embedded(workflows) => {
-                crate::runtime::SessionManager::discover(workflows.startup_dir(), query)
+            Self::Embedded(_) => {
+                let working_dir = working_dir.to_path_buf();
+                tokio::task::spawn_blocking(move || {
+                    crate::runtime::SessionManager::resume_choices(working_dir, directory)
+                })
+                .await?
             }
-            Self::Hosted => current.saved_session_choices(query).await,
+            Self::Hosted => {
+                anyhow::ensure!(
+                    directory.is_none(),
+                    "directory selection requires local mode"
+                );
+                current.saved_session_choices("").await
+            }
         }
     }
 

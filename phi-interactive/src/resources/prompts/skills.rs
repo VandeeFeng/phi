@@ -317,7 +317,7 @@ pub fn parse_block(text: &str) -> Option<SkillBlock<'_>> {
 }
 
 pub fn expand_command(input: &str, skills: &[Skill]) -> Result<Option<String>, String> {
-    let Some((command, args)) = crate::commands::slash_command_parts(input) else {
+    let Some((command, args)) = crate::commands::split_slash_command(input) else {
         return Ok(None);
     };
     let Some(name) = command.strip_prefix("skill:") else {

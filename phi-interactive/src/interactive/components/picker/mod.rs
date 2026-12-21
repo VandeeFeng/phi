@@ -8,7 +8,7 @@ pub(in crate::interactive) type PickerDraft =
 
 use phi_tui::{
     Cursor, KeyInput, RenderContext, SelectItem, SelectMenu, StyledLine, TextInput, Theme,
-    ThemeColor, Widget, text::display_width,
+    ThemeColor, Widget, centered_visible_range, text::display_width,
 };
 
 use crate::interactive::state::{PickerKind, PickerState, UiState};
@@ -99,11 +99,28 @@ pub(crate) fn render_resume_picker(
     } else {
         Vec::new()
     };
-    lines.extend(render_standard_items(
-        picker,
-        session::RESUME_PICKER_MAX_VISIBLE,
-        context,
-    ));
+    let total = picker.items.len();
+    let selected = picker.menu.selected.min(total.saturating_sub(1));
+    let range = centered_visible_range(selected, total, session::RESUME_PICKER_MAX_VISIBLE);
+    lines.extend(
+        SelectMenu {
+            title: Some(picker.title.clone()),
+            items: picker.items[range.range()].to_vec(),
+            selected: selected - range.start,
+            max_visible: session::RESUME_PICKER_MAX_VISIBLE,
+        }
+        .render(context),
+    );
+    let status = if total == 0 {
+        Some("  no matching sessions".to_string())
+    } else if total > range.len() {
+        Some(format!("  ({}/{total})", selected + 1))
+    } else {
+        None
+    };
+    if let Some(status) = status {
+        lines.push(StyledLine::new(status, ThemeColor::Dim).fit(context.area.width));
+    }
     lines
 }
 

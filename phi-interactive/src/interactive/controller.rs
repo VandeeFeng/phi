@@ -106,9 +106,7 @@ impl InteractiveController<'_> {
         if let super::components::input::UiAction::DeletePick(value) = &action
             && let Some(id) = value.strip_prefix("resume:")
         {
-            self.sessions
-                .delete(id, self.agent_instance, self.state, self.session)
-                .await;
+            self.sessions.delete(id, self.state, self.session);
         } else if let Some(intent) = self.switches.action(action, self.state, self.session) {
             self.apply_switch_intent(intent).await;
         }
@@ -347,9 +345,9 @@ impl InteractiveController<'_> {
             BuiltinCommand::NewSession => self.start_new_session().await,
             BuiltinCommand::Reload => self.reload_resources().await,
             BuiltinCommand::ExportSession(path) => self.export_session(path).await,
-            BuiltinCommand::ResumePicker(query) => {
+            BuiltinCommand::ResumePicker(directory) => {
                 self.sessions
-                    .open(self.agent_instance, &query, self.state, self.session)
+                    .open(self.agent_instance, directory, self.state, self.session)
                     .await
             }
             BuiltinCommand::Login(command) => {
