@@ -151,6 +151,11 @@ pub(crate) enum AgentInstanceCommand {
     CancelRetry {
         reply: oneshot::Sender<bool>,
     },
+    StartShell {
+        executable: std::ffi::OsString,
+        command: String,
+        reply: oneshot::Sender<Result<super::bash::ShellRun, AgentInstanceError>>,
+    },
     ReadBashOutput {
         execution_id: String,
         reply: oneshot::Sender<Option<String>>,
@@ -427,6 +432,17 @@ impl AgentInstanceActor {
                 let cancelled = self.state.cancel_retry();
                 self.publish_snapshot(None);
                 let _ = reply.send(cancelled);
+            }
+            AgentInstanceCommand::StartShell {
+                executable,
+                command,
+                reply,
+            } => {
+                if !reply.is_closed() {
+                    let result = self.state.start_shell(executable, command);
+                    self.publish_snapshot(None);
+                    let _ = reply.send(result);
+                }
             }
             AgentInstanceCommand::ReadBashOutput {
                 execution_id,

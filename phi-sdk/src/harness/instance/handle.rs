@@ -314,6 +314,21 @@ impl AgentInstance {
         .map_err(|source| AgentInstanceError::Interaction { source })
     }
 
+    /// Run a command explicitly authorized by the local host, outside model tool policy.
+    /// The command and its output are not added to the transcript or model context.
+    pub async fn start_shell(
+        &self,
+        executable: std::ffi::OsString,
+        command: String,
+    ) -> Result<super::bash::ShellRun, AgentInstanceError> {
+        self.request(|reply| AgentInstanceCommand::StartShell {
+            executable,
+            command,
+            reply,
+        })
+        .await?
+    }
+
     pub async fn read_bash_output(&self, execution_id: &str) -> Result<String, AgentInstanceError> {
         match self
             .request(|reply| AgentInstanceCommand::ReadBashOutput {
@@ -852,6 +867,7 @@ impl AgentInstance {
                     | AgentInstanceCommand::StartDelegatedAgent { .. }
                     | AgentInstanceCommand::SpawnSubagent { .. }
                     | AgentInstanceCommand::CaptureWorkflowScope { .. }
+                    | AgentInstanceCommand::StartShell { .. }
                     | AgentInstanceCommand::BackgroundBash { .. }
                     | AgentInstanceCommand::ObserveStartedChild { .. }
                     | AgentInstanceCommand::ReplaceRuntime { .. }

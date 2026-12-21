@@ -2,7 +2,7 @@ use super::*;
 use crate::agent::tools::BashTool;
 use crate::harness::instance::bash::{
     BashCompletion, BashExecution, BashExecutions, BashLifetime, BashMode, BashOutcome, BashStatus,
-    BashStopReason,
+    BashStopReason, ShellRun,
 };
 use rig::tool::Tool;
 
@@ -159,6 +159,31 @@ impl AgentInstanceState {
 
     pub(in crate::harness::instance) fn read_bash_output(&self, id: &str) -> Option<String> {
         self.bash_executions.read_output(id)
+    }
+
+    pub(crate) fn start_shell(
+        &mut self,
+        executable: std::ffi::OsString,
+        description: String,
+    ) -> Result<ShellRun, AgentInstanceError> {
+        if description.trim().is_empty() {
+            return Err(bash_error("empty shell command".into()));
+        }
+        let mut command = tokio::process::Command::new(executable);
+        command
+            .current_dir(self.working_dir())
+            .arg("-c")
+            .arg(&description);
+        self.bash_executions
+            .start_shell(
+                command,
+                description,
+                crate::core::event::CoreEventScope {
+                    session_id: Some(self.transcript.id.clone()),
+                    ..Default::default()
+                },
+            )
+            .map_err(bash_error)
     }
 
     pub(crate) fn background_bash(

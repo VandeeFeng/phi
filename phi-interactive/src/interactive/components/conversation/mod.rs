@@ -788,6 +788,14 @@ impl ConversationView {
             .enumerate()
             .filter(|(_, block)| block.view_notice)
             .collect::<Vec<_>>();
+        let notice_tool_meta = notices
+            .iter()
+            .filter_map(|(_, block)| {
+                self.tool_block_meta
+                    .remove(&block.id)
+                    .map(|meta| (block.id, meta))
+            })
+            .collect::<Vec<_>>();
         let turn_summary_block_to_turn = std::mem::take(&mut self.turn_summary_block_to_turn);
         let mut summary_anchors = turn_summary_block_to_turn
             .values()
@@ -796,6 +804,7 @@ impl ConversationView {
         let turn_summary = self.turn_summary.take();
         self.rebuild_history_with_anchors(session, &mut summary_anchors);
         self.turn_summary = turn_summary;
+        self.tool_block_meta.extend(notice_tool_meta);
         // Live-only rows can disappear on recovery; their old offsets cannot anchor summaries.
         for (index, (position, block)) in notices.iter_mut().enumerate() {
             *position = turn_summary_block_to_turn

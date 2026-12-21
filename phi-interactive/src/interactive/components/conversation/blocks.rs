@@ -700,6 +700,37 @@ impl ConversationView {
         self.project_direct_tool_block(name, args, None)
     }
 
+    pub(in crate::interactive) fn project_shell_block(&mut self, id: &str, command: &str) {
+        let args = serde_json::json!({ "command": command }).to_string();
+        let mut display = super::super::format::format_tool_display("Bash", &args);
+        display.title = Some("!".into());
+        let block_id = self.project_direct_tool_block("Bash", args, Some(display));
+        if let Some(block) = self.touch_block(block_id) {
+            block.tool_call_id = Some(id.into());
+            block.view_notice = true;
+        }
+    }
+
+    pub(in crate::interactive) fn shell_block(&self, id: &str) -> Option<BlockId> {
+        self.blocks.iter().rev().find_map(|block| {
+            (block.tool_call_id.as_deref() == Some(id) && block.block.title == "!")
+                .then_some(block.id)
+        })
+    }
+
+    pub(in crate::interactive) fn project_shell_handoff(&mut self, id: &str) {
+        if let Some(block_id) = self.shell_block(id)
+            && self
+                .block(block_id)
+                .is_some_and(|block| block.block.title_suffix.is_empty())
+            && let Some(block) = self.touch_block(block_id)
+        {
+            block
+                .block
+                .set_title_suffix(dim_suffix(Some(" · background")));
+        }
+    }
+
     fn project_direct_tool_block(
         &mut self,
         name: impl Into<String>,
@@ -1242,6 +1273,9 @@ impl ConversationView {
 
     fn is_live_block(&self, id: BlockId) -> bool {
         self.focused_block == Some(id)
+            || self.block(id).is_some_and(|block| {
+                block.view_notice && block.block.status == BlockStatus::Running
+            })
             || self.live_run.as_ref().is_some_and(|run| {
                 run.assistant_block == Some(id)
                     || run.reasoning_block == Some(id)

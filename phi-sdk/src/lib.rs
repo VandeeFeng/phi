@@ -105,7 +105,7 @@ pub mod agent_instance {
     pub use crate::factory::AgentRuntimeResources;
     pub use crate::harness::instance::AgentInstanceView;
     pub use crate::harness::instance::bash::{
-        BashCompletion, BashExecution, BashMode, BashOutputSubscription, BashStatus,
+        BashCompletion, BashExecution, BashMode, BashOutputSubscription, BashStatus, ShellRun,
     };
     pub use crate::harness::instance::builder::BranchSelection;
     pub use crate::harness::instance::builder::RuntimeCandidate;

@@ -61,6 +61,41 @@ pub struct BashExecution {
     pub error: Option<String>,
 }
 
+/// A host-authorized shell command, not a model tool invocation.
+pub struct ShellRun {
+    pub execution: BashExecution,
+    result: oneshot::Receiver<Result<BashReply, ToolError>>,
+}
+
+impl ShellRun {
+    pub async fn wait(self) -> Result<(String, ToolOutputDetails), super::AgentInstanceError> {
+        use super::AgentInstanceError;
+        let reply = self
+            .result
+            .await
+            .map_err(|_| AgentInstanceError::Unavailable)?;
+        let source = match reply {
+            Ok(BashReply::Finished(output, details)) => return Ok((output, details)),
+            Ok(BashReply::Stopped { reason, output }) if output.is_empty() => {
+                anyhow::anyhow!(reason)
+            }
+            Ok(BashReply::Stopped { reason, output }) => anyhow::anyhow!("{output}\n\n{reason}"),
+            Err(error) => error.into(),
+            Ok(BashReply::Background(_) | BashReply::ManualHandoff(_)) => {
+                unreachable!("host shell retains its terminal reply")
+            }
+        };
+        Err(AgentInstanceError::Operation { source })
+    }
+}
+
+impl BashExecution {
+    /// A shell entered directly by the host has no model turn.
+    pub fn is_shell(&self) -> bool {
+        self.turn_id.is_empty()
+    }
+}
+
 pub(crate) struct BashRequest {
     pub(crate) command: tokio::process::Command,
     pub(crate) description: String,
@@ -208,33 +243,68 @@ impl BashExecutions {
         if request.reply.is_closed() {
             return;
         }
-        if self
+        let error = if request.scope.turn_id.is_none() {
+            Some("Bash requires an active turn")
+        } else if request.scope.parent_tool_call_id.is_none() {
+            Some("Bash requires a tool-call identity")
+        } else {
+            self.admission_error()
+        };
+        if let Some(error) = error {
+            let _ = request.reply.send(Err(ToolError::Msg(error.into())));
+            return;
+        }
+        self.launch(request);
+    }
+
+    pub(super) fn start_shell(
+        &mut self,
+        command: tokio::process::Command,
+        description: String,
+        scope: CoreEventScope,
+    ) -> Result<ShellRun, String> {
+        if let Some(error) = self.admission_error() {
+            return Err(error.into());
+        }
+        let (reply, result) = oneshot::channel();
+        let execution = self
+            .launch(BashRequest {
+                command,
+                description,
+                scope,
+                mode: BashMode::Foreground,
+                completion: BashCompletion::Passive,
+                timeout: None,
+                lifetime: BashLifetime::Interactive,
+                reply,
+            })
+            .clone();
+        Ok(ShellRun { execution, result })
+    }
+
+    fn admission_error(&self) -> Option<&'static str> {
+        (self
             .executions
             .iter()
             .filter(|entry| entry.view.status == BashStatus::Running)
             .count()
             >= ACTIVE_EXECUTION_LIMIT
-            || self.outcomes.len() + self.feedback_batch.outcomes.len() >= RECENT_EXECUTION_LIMIT
-        {
-            let _ = request
-                .reply
-                .send(Err(ToolError::Msg("Bash execution limit reached".into())));
-            return;
-        }
-        let scope = request.scope.clone();
-        let Some(turn_id) = request.scope.turn_id else {
-            let _ = request
-                .reply
-                .send(Err(ToolError::Msg("Bash requires an active turn".into())));
-            return;
-        };
-        let Some(tool_call_id) = request.scope.parent_tool_call_id else {
-            let _ = request.reply.send(Err(ToolError::Msg(
-                "Bash requires a tool-call identity".into(),
-            )));
-            return;
-        };
+            || self.outcomes.len() + self.feedback_batch.outcomes.len() >= RECENT_EXECUTION_LIMIT)
+            .then_some("Bash execution limit reached")
+    }
+
+    fn launch(&mut self, request: BashRequest) -> &BashExecution {
         let id = uuid::Uuid::new_v4().to_string();
+        let scope = request.scope;
+        let turn_id = scope
+            .turn_id
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_default();
+        let tool_call_id = scope
+            .parent_tool_call_id
+            .as_ref()
+            .map_or_else(|| id.clone(), ToString::to_string);
         let (cancellation, cancelled) = watch::channel(None);
         let output_tail = BashOutputTail::default();
         let spill_sender = self.sender.clone();
@@ -264,33 +334,37 @@ impl BashExecutions {
             }),
         };
         let auto_background = request.description.split_whitespace().next() != Some("sleep");
-        self.executions.push_back(Execution {
-            scope,
-            started_at: None,
-            view: BashExecution {
-                id,
-                turn_id: turn_id.to_string(),
-                tool_call_id: tool_call_id.to_string(),
-                command: request.description,
-                mode: request.mode,
-                completion: request.completion,
-                status: BashStatus::Running,
-                output_path: None,
-                exit_code: None,
-                error: None,
-            },
-            reply: Some(request.reply),
-            deadline: None,
-            wait_limit: request.timeout,
-            background_limit,
-            acknowledged: false,
-            observed_status: None,
-            auto_background,
-            cancellation,
-            output_tail,
-            stop_reason: None,
-            worker: Some(worker),
-        });
+        let view = BashExecution {
+            id,
+            turn_id,
+            tool_call_id,
+            command: request.description,
+            mode: request.mode,
+            completion: request.completion,
+            status: BashStatus::Running,
+            output_path: None,
+            exit_code: None,
+            error: None,
+        };
+        &self
+            .executions
+            .push_back_mut(Execution {
+                scope,
+                started_at: None,
+                view,
+                reply: Some(request.reply),
+                deadline: None,
+                wait_limit: request.timeout,
+                background_limit,
+                acknowledged: false,
+                observed_status: None,
+                auto_background,
+                cancellation,
+                output_tail,
+                stop_reason: None,
+                worker: Some(worker),
+            })
+            .view
     }
 
     pub(crate) fn take_timing_events(&mut self) -> Vec<CoreEventEnvelope> {
@@ -333,7 +407,8 @@ impl BashExecutions {
         self.executions
             .iter()
             .filter(|entry| {
-                entry.started_at.is_some()
+                !entry.view.is_shell()
+                    && entry.started_at.is_some()
                     && entry.view.mode == BashMode::Background
                     && entry.view.status == BashStatus::Running
             })
@@ -562,7 +637,9 @@ impl BashExecutions {
             if entry.view.status != BashStatus::Running {
                 continue;
             }
-            if entry.reply.as_ref().is_some_and(oneshot::Sender::is_closed) {
+            if !entry.view.is_shell()
+                && entry.reply.as_ref().is_some_and(oneshot::Sender::is_closed)
+            {
                 entry.cancel(BashStopReason::InvocationInterrupted);
             } else if entry
                 .deadline
@@ -596,7 +673,10 @@ fn acknowledge_background(
     completion: Option<BashCompletion>,
     timing_events: &mut Vec<CoreEventEnvelope>,
 ) -> Result<(), String> {
-    if let Some(reply) = entry.reply.take() {
+    if entry.view.is_shell() {
+        // Host commands retain their terminal reply across handoff and never generate Agent feedback.
+        entry.view.mode = BashMode::Background;
+    } else if let Some(reply) = entry.reply.take() {
         let mut view = entry.view.clone();
         view.mode = BashMode::Background;
         view.completion = completion.unwrap_or(view.completion);
@@ -612,8 +692,10 @@ fn acknowledge_background(
         timing_events.extend(execution_timing_event(entry, Some(Instant::now())));
         entry.view = view;
         entry.acknowledged = true;
-        entry.deadline = entry.background_limit.map(|limit| Instant::now() + limit);
+    } else {
+        return Ok(());
     }
+    entry.deadline = entry.background_limit.map(|limit| Instant::now() + limit);
     Ok(())
 }
 
@@ -743,6 +825,43 @@ mod tests {
             }
             let _ = std::fs::remove_dir_all(&self.root);
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shell_reports_output_and_exit_status() {
+        let mut fixture = Fixture::new();
+        for (script, exit_code, expected) in [
+            ("printf stdout", 0, &["stdout"][..]),
+            ("printf stderr >&2", 0, &["stderr"][..]),
+            (
+                "printf stdout; printf stderr >&2; exit 3",
+                3,
+                &["stdout", "stderr", "Command exited with code 3"][..],
+            ),
+            (":", 0, &["(no output)"][..]),
+        ] {
+            let mut command = tokio::process::Command::new("/bin/sh");
+            command.current_dir(&fixture.root).arg("-c").arg(script);
+            let shell = fixture
+                .executions
+                .start_shell(command, script.into(), CoreEventScope::default())
+                .unwrap();
+            let id = shell.execution.id.clone();
+            fixture
+                .poll_until(|executions| {
+                    executions.snapshots().iter().any(|execution| {
+                        execution.id == id && execution.exit_code == Some(exit_code)
+                    })
+                })
+                .await;
+            let (output, details) = shell.wait().await.unwrap();
+            assert_eq!(details.exit_code, exit_code, "{script}");
+            for part in expected {
+                assert!(output.contains(part), "{script}: {output:?}");
+            }
+        }
+        assert!(fixture.executions.take_outcomes().is_empty());
     }
 
     proptest::proptest! {

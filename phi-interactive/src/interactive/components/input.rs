@@ -9,6 +9,7 @@ use phi_tui::{
     text::{display_width, pad, truncate},
 };
 
+use super::super::commands::shell_command;
 use super::super::keybindings::{FILE_MENTIONS, PromptAction, SLASH_MENU, UserKeymap};
 use super::super::state::{PickerKind, UiState};
 use super::completion::{fuzzy_match, matching_arguments, matching_commands, preferred_highlight};
@@ -599,7 +600,7 @@ fn route_editor_input(
         PromptInput::Key(key) => key,
     };
     match key {
-        KeyInput::Tab => {
+        KeyInput::Tab if shell_command(state.editor.text()).is_none() => {
             if state.file_mentions.open_paths(&state.editor) == 1 {
                 apply_completion(state, &key, agents);
             }
@@ -641,7 +642,9 @@ fn handle_global_key(
     last_ctrl_c: &mut Option<Instant>,
 ) -> Option<UiAction> {
     Some(match key {
-        KeyInput::Esc | KeyInput::Ctrl('c') if state.conversation.run_active_projection() => {
+        KeyInput::Esc | KeyInput::Ctrl('c')
+            if state.shell_foreground || state.conversation.run_active_projection() =>
+        {
             UiAction::CancelRun
         }
         KeyInput::Ctrl('c') => handle_ctrl_c(state, last_ctrl_c),
@@ -1060,7 +1063,11 @@ fn submit(
 ) -> anyhow::Result<UiAction> {
     let display = state.editor.text().trim().to_string();
     let user_prompt = state.editor.expanded_text(&display);
-    let file_context = state.file_mentions.file_context(&user_prompt, agents);
+    let file_context = if shell_command(&user_prompt).is_none() {
+        state.file_mentions.file_context(&user_prompt, agents)
+    } else {
+        None
+    };
     if user_prompt.is_empty() {
         return Ok(UiAction::None);
     }
@@ -1126,6 +1133,11 @@ fn refresh_after_paste(state: &mut UiState, agents: &AgentCatalog) {
 
 fn update_completion_menus(state: &mut UiState, agents: &AgentCatalog) {
     state.argument_hint.refresh(state.editor.text());
+    if shell_command(state.editor.text()).is_some() {
+        state.file_mentions.close();
+        state.slash_menu.close();
+        return;
+    }
     let before_cursor = &state.editor.text()[..state.editor.cursor()];
     state.file_mentions.refresh(before_cursor, agents);
     if state.file_mentions.is_open() {
@@ -1202,7 +1214,7 @@ pub(in crate::interactive) fn render_editor(
         &RenderContext::width(width, theme),
         0,
         [
-            run_border(state, width, color),
+            run_border(state, editor_text, width, color),
             switch_border(switch, width, color),
         ],
     );
@@ -1245,25 +1257,36 @@ fn border_rail(width: usize, color: ThemeColor) -> StyledLine {
     StyledLine::new("─".repeat(width), color)
 }
 
-fn run_border(state: &UiState, width: u16, color: ThemeColor) -> StyledLine {
+fn run_border(state: &UiState, input: &str, width: u16, color: ThemeColor) -> StyledLine {
     const PREFIX: &str = "── ";
+    const SHELL_LABEL: &str = "bash";
     const MIN_TAIL: usize = 2; // space and one border cell
     let width = usize::from(width);
     let prefix_width = display_width(PREFIX);
     let room = width.saturating_sub(prefix_width + MIN_TAIL);
-    if room > 0
+    let (spinner, label) = if room >= display_width(SHELL_LABEL) && shell_command(input).is_some() {
+        (None, StyledSegment::new(SHELL_LABEL, ThemeColor::Success))
+    } else if room > 0
         && let Some([spinner, label]) = state.conversation.run_status_view().label_segments(room)
     {
-        let tail = room + MIN_TAIL - display_width(spinner.text()) - display_width(label.text());
-        StyledLine::rich_segments([
-            StyledSegment::new(PREFIX, color),
-            spinner,
-            label,
-            StyledSegment::new(format!(" {}", "─".repeat(tail - 1)), color),
-        ])
+        (Some(spinner), label)
     } else {
-        border_rail(width, color)
-    }
+        return border_rail(width, color);
+    };
+    let used = prefix_width
+        + spinner
+            .as_ref()
+            .map_or(0, |segment| display_width(segment.text()))
+        + display_width(label.text());
+    StyledLine::rich_segments(
+        [StyledSegment::new(PREFIX, color)]
+            .into_iter()
+            .chain(spinner)
+            .chain([
+                label,
+                StyledSegment::new(format!(" {}", "─".repeat(width - used - 1)), color),
+            ]),
+    )
 }
 
 fn switch_border(switch: &str, width: u16, color: ThemeColor) -> StyledLine {
@@ -1288,21 +1311,23 @@ fn highlight_bang_command(
     width: u16,
     first_line_scrolled: bool,
 ) {
-    if !input.starts_with('!') || first_line_scrolled {
+    let Some(prefix) = input.chars().next().filter(|ch| matches!(ch, '!' | '！')) else {
+        return;
+    };
+    if first_line_scrolled {
         return;
     }
     let Some(line) = lines.get_mut(1) else {
         return;
     };
-    let rest = line.text.strip_prefix('!').unwrap_or(&line.text);
-    *line = StyledLine::segments([
-        (String::from("!"), ThemeColor::Success),
-        (
-            pad(rest, width.saturating_sub(1) as usize),
-            ThemeColor::Default,
-        ),
-    ])
-    .fit(width);
+    let rest = line.text.strip_prefix(prefix).unwrap_or(&line.text);
+    let prefix = prefix.to_string();
+    let rest = pad(
+        rest,
+        usize::from(width).saturating_sub(display_width(&prefix)),
+    );
+    *line = StyledLine::segments([(prefix, ThemeColor::Success), (rest, ThemeColor::Default)])
+        .fit(width);
 }
 
 pub(in crate::interactive) fn render_menu(
@@ -1359,6 +1384,29 @@ mod tests {
     use crate::commands::{CommandArgument, CommandArguments, CommandRegistry};
     use crate::interactive::components::permission::{ConfirmState, InteractionPrompt};
     use crate::interactive::state::PickerState;
+
+    #[test]
+    fn shell_drafts_preserve_commands_and_show_mode() {
+        let mut state = UiState::default();
+        let theme = Theme::default();
+        for (draft, command) in [
+            ("!", Some("")),
+            ("！ printf '%s' 'a!b'", Some("printf '%s' 'a!b'")),
+            ("  ! echo @literal ", Some("echo @literal")),
+            ("echo !", None),
+            ("run!", None),
+            ("", None),
+        ] {
+            state.editor.set_text(draft);
+            let (lines, _) = render_editor(&mut state, "default", 30, &theme);
+            assert_eq!(
+                lines[0].text.contains("bash"),
+                command.is_some(),
+                "{draft:?}"
+            );
+            assert_eq!(shell_command(state.editor.text()), command, "{draft:?}");
+        }
+    }
 
     #[test]
     fn editor_rails_use_committed_border_color() {

@@ -790,6 +790,18 @@ impl AgentAttachment {
         })
     }
 
+    pub(crate) async fn start_shell(
+        &self,
+        executable: std::ffi::OsString,
+        command: String,
+    ) -> Result<phi_sdk::agent_instance::ShellRun, AgentInstanceError> {
+        self.session_binding()
+            .map_err(operation_error)?
+            .instance()
+            .start_shell(executable, command)
+            .await
+    }
+
     pub(crate) async fn background_bash(
         &self,
         id: &str,

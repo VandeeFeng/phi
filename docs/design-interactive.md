@@ -334,7 +334,7 @@ Editor/command routing -> original TurnPrompt submission
   -> policy validation/admission -> canonical commit -> projected history
 ```
 
-The standalone TUI consumes the optional CLI startup turn once, ahead of terminal input. It routes the turn through the interactive submission path without an editor history entry or editor dispatch. Only editor submissions interpret a leading `!` as a Shell command.
+The standalone TUI consumes the optional CLI startup turn once, ahead of terminal input. It routes the turn through the interactive submission path without an editor history entry or editor dispatch. Startup input does not trigger [local shell commands](#local-shell-commands).
 
 While a run is active, `chat:submit` requests Steer and `chat:followUp` requests ordinary Follow-up (Enter and Alt+Enter by [default](#keybinding-design)). Idle requests start immediately through SDK dispatch. Queue ownership, safe points and drain policy remain SDK-owned. Commit/discard events correlate queue projection by submission ID, even for identical text; cancellation restores original expanded editor content rather than transformed execution text.
 
@@ -353,6 +353,16 @@ Skill discovery exposes name, description and path; full SKILL.md content loads 
 In interactive prompt routing, a leading `@name` is directed Agent intent only when `name` exactly matches the current Agent catalog; otherwise it remains a normal file-mention prompt, with or without trailing text. Agent names take precedence over identical file paths, consistently with file-reference extraction. `@agent` passes exact original user text plus typed named-Agent intent to the master, never directly spawns from UI. If the `Agent` tool is unavailable, the SDK rejects the submission and the TUI reports the error. The Agent creates/assigns through scoped Manager protocols; directory preparation is separate. Directed creation cannot be satisfied by retained assignment. See [directed delegation](agent/design-worktree.md#directed-delegation).
 
 All submission modes use [application submission coordination](agent/design-agent-runtime.md#memory-preparation) over SDK-owned Memory hooks and context accounting. UI projects typed submission/readiness notices from scoped attachment observations, never constructs or retrieves execution-side Memory context, and paints restored history without waiting for startup. Successful manual injection uses the same Dim notification as automatic injection, prefixed with `/memory-inject ·`; an omitted prompt creates no User display block. Notifications remain UI-only, outside the canonical Transcript. Retrieval and manual injection follow [SDK Memory](design-sdk.md#memory-and-tape).
+
+### Local shell commands
+
+In the embedded TUI, an editor submission beginning with `!` or `！` after leading whitespace takes the local Shell path before model admission. The editor shows `bash` mode and skips file-mention completion and context injection. Gateway TUI does not run these commands.
+
+The SDK runs the command in the Agent working directory using `$SHELL` (or `/bin/sh`) and reuses [managed Bash capture](design-sdk.md#bash-output-capture). This is a host-authorized action, not a model tool call. The TUI shows one collapsible `!` block and retains it across live history recovery. Neither the command nor the result enters editor history, the Session Transcript, or model context.
+
+Ctrl+b opens the foreground command selector for passive handoff; Ctrl+Shift+b (resume policy) does not apply to local Shell. After handoff, the execution appears in Activities and its result updates the same `!` block without generating model feedback or resuming an Agent turn.
+
+A future version may pass a user-entered Shell command to the model as a user message rather than as a tool call.
 
 ### Prompt and Agent tool settings
 

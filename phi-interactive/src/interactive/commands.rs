@@ -1,98 +1,152 @@
 use super::state::{MenuKind, PickerKind, PickerState, UiState};
-use phi_tui::{BlockRole, BlockStatus, NotifyKind, SelectItem};
+use phi_tui::{BlockStatus, NotifyKind, SelectItem};
 
 use std::process::Stdio;
+
+use phi_sdk::agent_instance::{
+    AgentInstanceError, AgentInstanceId, BashExecution, BashMode, BashStatus,
+};
+use phi_sdk::tools::ToolOutputDetails;
+use tokio::task::JoinSet;
 
 use super::{MemoryAdministration, MemoryNotice};
 use crate::commands::MemoryCheckOptions;
 use crate::config::McpAuthDiagnostics;
 use crate::runtime::attachment::AgentAttachment;
 
+type ShellCompletion = (
+    AgentInstanceId,
+    String,
+    Result<(String, ToolOutputDetails), AgentInstanceError>,
+);
+
 pub(super) struct ShellCommands {
     executable: std::ffi::OsString,
+    completions: JoinSet<ShellCompletion>,
+}
+
+pub(super) fn shell_command(input: &str) -> Option<&str> {
+    input.trim_start().strip_prefix(['!', '！']).map(str::trim)
 }
 
 impl Default for ShellCommands {
     fn default() -> Self {
         Self {
             executable: std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into()),
+            completions: JoinSet::new(),
         }
     }
 }
 
 impl ShellCommands {
     pub(super) async fn execute(
-        &self,
+        &mut self,
+        command: &str,
         display: &str,
         state: &mut UiState,
         attachment: &AgentAttachment,
-    ) -> bool {
-        let Some(command) = display.strip_prefix('!') else {
-            return false;
-        };
-        let command = command.trim();
+    ) {
         if command.is_empty() {
             state.notify(NotifyKind::Warning, "empty shell command");
-            return true;
+            return;
         }
-
         if state.features.extensions
             && let Ok(Some(reason)) = attachment.extension_before_command(display).await
         {
             state.notify(NotifyKind::Warning, reason);
             let _ = attachment.extension_after_command(display, true).await;
-            return true;
+            return;
         }
+        match attachment
+            .start_shell(self.executable.clone(), command.into())
+            .await
+        {
+            Ok(run) => {
+                let owner = attachment.id().clone();
+                let id = run.execution.id.clone();
+                state.conversation.project_shell_block(&id, command);
+                state.shell_foreground = true;
+                let display = display.to_owned();
+                let attachment = attachment.clone();
+                let extensions = state.features.extensions;
+                self.completions.spawn(async move {
+                    let result = run.wait().await;
+                    if extensions {
+                        let _ = attachment.extension_after_command(&display, true).await;
+                    }
+                    (owner, id, result)
+                });
+            }
+            Err(error) => {
+                state.notify(NotifyKind::Error, error.to_string());
+                if state.features.extensions {
+                    let _ = attachment.extension_after_command(display, true).await;
+                }
+            }
+        }
+    }
 
-        state.conversation.push_text_block(BlockRole::User, display);
-        let block = state.conversation.project_tool_block("shell", command);
-        let (output, status) = match self.run(command).await {
-            Ok(output) => (blank_if_empty(output), BlockStatus::Success),
-            Err(error) => (error.to_string(), BlockStatus::Error),
+    pub(super) fn poll(&mut self, attachment: &AgentAttachment, state: &mut UiState) -> bool {
+        if self.completions.is_empty() {
+            state.shell_foreground = false;
+            return false;
+        }
+        let mut changed = false;
+        state.shell_foreground = foreground_shell(attachment).is_some();
+        while let Some(result) = self.completions.try_join_next() {
+            let Ok((owner, id, result)) = result else {
+                continue;
+            };
+            if &owner != attachment.id() {
+                continue;
+            }
+            let Some(block) = state.conversation.shell_block(&id) else {
+                continue;
+            };
+            match result {
+                Ok((output, details)) => state.conversation.set_tool_output(
+                    block,
+                    &output,
+                    BlockStatus::Success,
+                    Some(&details),
+                ),
+                Err(error) => state.conversation.set_tool_output(
+                    block,
+                    &error.to_string(),
+                    BlockStatus::Error,
+                    None,
+                ),
+            }
+            changed = true;
+        }
+        changed
+    }
+
+    pub(super) async fn stop_foreground(
+        &self,
+        attachment: &AgentAttachment,
+        state: &mut UiState,
+    ) -> bool {
+        let Some(execution) = foreground_shell(attachment) else {
+            return false;
         };
-        state
-            .conversation
-            .set_tool_output(block, &output, status, None);
-        if state.features.extensions {
-            let _ = attachment.extension_after_command(display, true).await;
+        if let Err(error) = attachment.stop_bash(&execution.id).await {
+            state.notify(NotifyKind::Error, error.to_string());
         }
         true
     }
-
-    async fn run(&self, command: &str) -> anyhow::Result<String> {
-        let output = tokio::process::Command::new(&self.executable)
-            .arg("-c")
-            .arg(command)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .await?;
-
-        let mut result = String::new();
-        result.push_str(&String::from_utf8_lossy(&output.stdout));
-        if !output.stderr.is_empty() {
-            if !result.is_empty() {
-                result.push('\n');
-            }
-            result.push_str(&String::from_utf8_lossy(&output.stderr));
-        }
-        if !output.status.success() {
-            result.push_str(&format!(
-                "\nExit code: {}",
-                output.status.code().unwrap_or(-1)
-            ));
-        }
-        Ok(result)
-    }
 }
 
-fn blank_if_empty(output: String) -> String {
-    if output.is_empty() {
-        String::from("(no output)")
-    } else {
-        output
-    }
+fn foreground_shell(attachment: &AgentAttachment) -> Option<BashExecution> {
+    attachment
+        .snapshot()
+        .bash_executions
+        .into_iter()
+        .rfind(|execution| {
+            execution.is_shell()
+                && execution.mode == BashMode::Foreground
+                && execution.status == BashStatus::Running
+        })
 }
 
 pub(super) fn handle_mcp_auth_command(
@@ -393,23 +447,6 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(std::fs::read_to_string("public.txt").unwrap(), "public");
-    }
-
-    #[tokio::test]
-    async fn shell_preserves_output_and_exit_status() {
-        let shell = super::ShellCommands {
-            executable: "/bin/sh".into(),
-        };
-        for (command, expected) in [
-            ("printf output", "output"),
-            ("printf error >&2", "error"),
-            (
-                "printf output; printf error >&2; exit 3",
-                "output\nerror\nExit code: 3",
-            ),
-        ] {
-            assert_eq!(shell.run(command).await.unwrap(), expected);
-        }
     }
 
     #[test]

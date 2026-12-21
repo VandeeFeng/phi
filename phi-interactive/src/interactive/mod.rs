@@ -380,6 +380,9 @@ async fn run(
             .conversation
             .observe_compaction(agent_instance.snapshot().live_run.as_ref())
             && subagents.active_subagent().is_none();
+        if let Some(shell) = &mut components.shell {
+            needs_render |= shell.poll(&agent_instance, &mut state);
+        }
         if let Some(sessions) = &owned_sessions {
             needs_render |= agent::project_session_notices(
                 &mut state,
@@ -827,6 +830,12 @@ async fn run(
                     needs_render = true;
                 }
                 UiAction::CancelRun => {
+                    if let Some(shell) = &components.shell
+                        && shell.stop_foreground(&agent_instance, &mut state).await
+                    {
+                        needs_render = true;
+                        break 'input;
+                    }
                     cancel_run(&agent_instance, &mut state).await;
                     needs_render = true;
                 }
@@ -994,8 +1003,10 @@ async fn run(
                     let has_attachments = !query_prompt.images.is_empty()
                         || (editor_submission.is_none()
                             && !query_prompt.injected_context.is_empty());
-                    if editor_submission.is_some() && display.starts_with('!') {
-                        let Some(shell) = &components.shell else {
+                    if editor_submission.is_some()
+                        && let Some(command) = commands::shell_command(&query_prompt.user_prompt)
+                    {
+                        let Some(shell) = &mut components.shell else {
                             state.notify(
                                 NotifyKind::Warning,
                                 "Shell commands are unavailable in this interface.",
@@ -1010,14 +1021,12 @@ async fn run(
                             needs_render = true;
                             break 'input;
                         }
-                        if shell.execute(&display, &mut state, &agent_instance).await {
-                            components::input::clear_submitted_input(&mut state);
-                            if let Some((history_entry, _)) = editor_submission {
-                                state.editor.add_history_entry(history_entry);
-                            }
-                            needs_render = true;
-                            break 'input;
-                        }
+                        shell
+                            .execute(command, &display, &mut state, &agent_instance)
+                            .await;
+                        components::input::clear_submitted_input(&mut state);
+                        needs_render = true;
+                        break 'input;
                     }
                     let command = match CommandRegistry::new(&capabilities.extension_commands)
                         .resolve(&display)
@@ -2935,6 +2944,92 @@ mod tests {
         ui.state.rebuild_history(&ui.session);
         assert_eq!(summary_count(&mut ui), 0, "fresh history projection");
 
+        ui.sessions
+            .shutdown(phi_sdk::lifecycle::SessionEndReason::Quit)
+            .await
+            .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn shell_handoff_is_visible_without_entering_session_history() {
+        use phi_sdk::agent_instance::{BashCompletion, BashMode, BashStatus};
+
+        let root = std::env::temp_dir().join(format!("phi-shell-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut ui =
+            create_test_ui(&root, listener.local_addr().unwrap(), 0, Default::default()).await;
+        let mut shell = commands::ShellCommands::default();
+        let command = "while [ ! -f release ]; do sleep 0.01; done; seq 1 12";
+        let history = ui.attachment.transcript().await.unwrap();
+        shell
+            .execute(
+                command,
+                &format!("! {command}"),
+                &mut ui.state,
+                &ui.attachment,
+            )
+            .await;
+        assert_eq!(ui.state.conversation.blocks.len(), 1);
+        let block = &ui.state.conversation.blocks[0].block;
+        assert_eq!(block.title, "!");
+        assert_eq!(
+            block.input.as_deref(),
+            Some(format!("[{command}]").as_str())
+        );
+        assert_eq!(block.output_preview, phi_tui::OutputPreview::Tail);
+        assert!(block.is_collapsible());
+        ui.drain_until(|ui| {
+            ui.attachment
+                .snapshot()
+                .bash_executions
+                .iter()
+                .any(|execution| execution.is_shell() && execution.status == BashStatus::Running)
+        })
+        .await;
+        let owner = ui.attachment.id().to_string();
+        let id = ui.attachment.snapshot().bash_executions[0].id.clone();
+        activities::background_bash(
+            &ui.attachment,
+            &owner,
+            &id,
+            BashCompletion::Passive,
+            &mut ui.state,
+        )
+        .await;
+        let active = ui.attachment.activities().await.unwrap();
+        assert!(active.bash_executions.iter().any(|(_, execution)| {
+            execution.id == id && execution.is_shell() && execution.mode == BashMode::Background
+        }));
+        assert_eq!(
+            ui.state.conversation.blocks[0].block.title_suffix[0].text(),
+            " · background"
+        );
+        std::fs::write(root.join("release"), "").unwrap();
+        ui.drain_until(|ui| {
+            ui.attachment.snapshot().bash_executions[0].status == BashStatus::Completed
+        })
+        .await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !shell.poll(&ui.attachment, &mut ui.state) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let frame = ui.paint();
+        assert!(
+            frame
+                .frame
+                .lines
+                .iter()
+                .any(|line| line.text.contains("+7 lines") && line.text.contains("expand"))
+        );
+        assert_eq!(
+            serde_json::to_value(ui.attachment.transcript().await.unwrap().entries).unwrap(),
+            serde_json::to_value(history.entries).unwrap()
+        );
         ui.sessions
             .shutdown(phi_sdk::lifecycle::SessionEndReason::Quit)
             .await
