@@ -85,6 +85,7 @@ pub(crate) enum BuiltinCommand {
     ResumePicker(Option<std::path::PathBuf>),
     RewindPicker,
     ExportSession(Option<String>),
+    Context,
     Compact(String),
     MemoryCheck(MemoryCheckOptions),
     MemoryRefresh,
@@ -386,6 +387,11 @@ const BUILTIN_COMMANDS: &[CommandSpec] = &[
     ),
     WORKFLOW_COMMAND,
     command(
+        "context",
+        "show estimated context usage",
+        CommandSyntax::NoArguments(|| BuiltinCommand::Context),
+    ),
+    command(
         "compact",
         "summarize and compact conversation context",
         CommandSyntax::Arguments {
@@ -647,6 +653,24 @@ fn mcp_servers(settings: &Settings) -> Vec<CommandArgument> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn context_takes_no_arguments() {
+        let registry = CommandRegistry::new(&[]);
+        assert_eq!(
+            registry.resolve("/context").unwrap(),
+            Some(CommandInvocation::Builtin {
+                command: BuiltinCommand::Context,
+            })
+        );
+        assert!(registry.resolve("/context extra").is_err());
+        assert!(
+            registry
+                .declarations(Vec::new(), &Settings::default())
+                .iter()
+                .any(|command| command.name == "context")
+        );
+    }
 
     #[test]
     fn export_accepts_an_optional_path() {

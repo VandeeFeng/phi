@@ -43,7 +43,8 @@ impl InteractiveFeatures {
                 | BuiltinCommand::ExportSession(_)
                 | BuiltinCommand::Reload
                 | BuiltinCommand::Tui(_)
-                | BuiltinCommand::Workflow(_) => true,
+                | BuiltinCommand::Workflow(_)
+                | BuiltinCommand::Context => true,
                 BuiltinCommand::Model(command) => self.models.command(command),
                 BuiltinCommand::RewindPicker => self.navigation,
                 BuiltinCommand::Tasks => self.activities,

@@ -1029,6 +1029,16 @@ impl AgentAttachment {
             .await
     }
 
+    pub(crate) async fn context_estimate(
+        &self,
+    ) -> anyhow::Result<Option<phi_sdk::agent_instance::ContextEstimate>> {
+        anyhow::ensure!(
+            self.gateway().is_none(),
+            "Context breakdown is not available over Gateway."
+        );
+        self.session_binding()?.context_estimate().await
+    }
+
     pub(crate) async fn transcript(&self) -> Result<Transcript, AgentInstanceError> {
         if let Some(gateway) = self.gateway() {
             return Ok(gateway.session().transcript);

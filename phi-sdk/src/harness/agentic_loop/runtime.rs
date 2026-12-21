@@ -217,8 +217,12 @@ where
         self
     }
 
-    async fn request_system_prompt(&self, tools: Option<&ToolRegistry>) -> Option<String> {
-        let mut prompt = self.system_prompt.clone()?;
+    fn request_system_prompt(
+        &self,
+        mut prompt: String,
+        tools: Option<&ToolRegistry>,
+        codemode: Option<String>,
+    ) -> String {
         crate::context::replace_prompt_section(
             &mut prompt,
             "<available_tools>",
@@ -233,9 +237,7 @@ where
                 .map(ToolRegistry::prompt_guidelines)
                 .unwrap_or_default(),
         );
-        if let Some(tools) = tools
-            && let Some(section) = tools.codemode_prompt().await
-        {
+        if let Some(section) = codemode {
             prompt.push_str("\n\n<codemode>\n");
             prompt.push_str(&section);
             prompt.push_str("\n</codemode>");
@@ -244,7 +246,49 @@ where
             prompt.push_str("\n\n");
             prompt.push_str(instruction);
         }
-        Some(prompt)
+        prompt
+    }
+
+    async fn context_tokens(
+        &self,
+        transcript: &crate::transcript::Transcript,
+        appendix: Option<&str>,
+    ) -> anyhow::Result<(u64, u64, u64, u64)> {
+        use crate::transcript::Transcript;
+        let base_prompt = match (
+            self.prompt_preparation
+                .as_ref()
+                .and_then(|prompt| prompt.prepared()),
+            self.system_prompt.as_deref(),
+            appendix,
+        ) {
+            (Some(prepared), _, _) => Some(prepared.to_owned()),
+            (None, Some(base), Some(section)) => Some(format!("{base}\n\n{section}")),
+            (None, base, section) => base.or(section).map(str::to_owned),
+        };
+        let tools = self
+            .tools()
+            .cached_request_tools(super::search::read_loaded_tools(transcript))
+            .await?;
+        let prompt = if let Some(base_prompt) = base_prompt {
+            self.request_system_prompt(
+                base_prompt,
+                Some(&tools),
+                tools.projected_codemode_prompt().await,
+            )
+        } else {
+            String::new()
+        };
+        let appendix = appendix
+            .filter(|section| prompt.contains(section))
+            .map_or(0, Transcript::estimate_tokens);
+        let system_prompt = if prompt.is_empty() {
+            0
+        } else {
+            Transcript::estimate_tokens(&prompt).saturating_sub(appendix)
+        };
+        let (system_tools, mcp_tools) = tools.declaration_tokens()?;
+        Ok((system_prompt, appendix, system_tools, mcp_tools))
     }
 
     pub(super) async fn request(
@@ -265,8 +309,12 @@ where
             .documents(self.static_context.clone())
             .tools(declarations);
 
-        if let Some(system_prompt) = self.request_system_prompt(tools).await {
-            request = request.preamble(system_prompt);
+        if let Some(prompt) = self.system_prompt.clone() {
+            let codemode = match tools {
+                Some(tools) => tools.codemode_prompt().await,
+                None => None,
+            };
+            request = request.preamble(self.request_system_prompt(prompt, tools, codemode));
         }
         if tools.is_none() {
             request = request.tool_choice(ToolChoice::None);
@@ -375,6 +423,20 @@ impl AnyRuntime {
     ) -> Self {
         map_runtime!(self, |runtime| runtime
             .defer_system_prompt(hooks, working_dir))
+    }
+
+    pub(crate) async fn context_tokens(
+        &self,
+        transcript: &crate::transcript::Transcript,
+        appendix: Option<&str>,
+    ) -> anyhow::Result<(u64, u64, u64, u64)> {
+        dispatch_runtime!(self, |runtime| runtime
+            .context_tokens(transcript, appendix)
+            .await)
+    }
+
+    pub(crate) fn output_limit(&self) -> u64 {
+        dispatch_runtime!(self, |runtime| runtime.max_tokens.unwrap_or(0))
     }
 
     pub(crate) async fn get_all_tools(&self) -> anyhow::Result<Vec<crate::tools::ToolInfo>> {

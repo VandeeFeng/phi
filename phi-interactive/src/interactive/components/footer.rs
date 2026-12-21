@@ -4,7 +4,7 @@ use phi_tui::{
     text::{display_width, truncate},
 };
 
-use super::conversation::UsageStats;
+use super::{conversation::UsageStats, format::context_usage_color};
 use crate::session::Session;
 
 pub(in crate::interactive) struct SessionFooter<'a> {
@@ -12,6 +12,7 @@ pub(in crate::interactive) struct SessionFooter<'a> {
     pub(in crate::interactive) git_branch: Option<&'a str>,
     pub(in crate::interactive) usage: &'a UsageStats,
     pub(in crate::interactive) compact_enabled: Option<bool>,
+    pub(in crate::interactive) auto_compact_window: Option<u64>,
     pub(in crate::interactive) thinking_level: Option<&'a str>,
     pub(in crate::interactive) mcp_status: Option<&'a str>,
 }
@@ -24,7 +25,10 @@ impl Widget for SessionFooter<'_> {
         let width = context.area.width;
         let columns = usize::from(width);
         let path = footer_left(self.session, self.git_branch);
-        let metrics = footer_metrics(self.session, self.usage, self.compact_enabled);
+        let window = self
+            .auto_compact_window
+            .unwrap_or(self.usage.context_window);
+        let metrics = footer_metrics(self.session, self.usage, self.compact_enabled, window);
         let mut stats = truncate_with_ellipsis(metrics, width);
         let stats_width = display_width(&stats.text);
         let available = columns.saturating_sub(stats_width + MIN_GAP);
@@ -94,33 +98,22 @@ fn footer_metrics(
     session: &Session,
     usage: &UsageStats,
     compact_enabled: Option<bool>,
+    window: u64,
 ) -> StyledLine {
-    const CONTEXT_WARNING_PERCENT: f64 = 70.0;
-    const CONTEXT_ERROR_PERCENT: f64 = 90.0;
-
     let mut context_color = ThemeColor::Dim;
     let auto = if compact_enabled == Some(true) {
         " (auto)"
     } else {
         ""
     };
-    let context = if usage.context_window == 0 {
+    let context = if window == 0 {
         format!("?/?{auto}")
     } else if let ContextUsage::Known(tokens) = usage.context_usage {
-        let percent = tokens as f64 * 100.0 / usage.context_window as f64;
-        context_color = if percent > CONTEXT_ERROR_PERCENT {
-            ThemeColor::Error
-        } else if percent > CONTEXT_WARNING_PERCENT {
-            ThemeColor::Warning
-        } else {
-            ThemeColor::Dim
-        };
-        format!(
-            "{percent:.1}%/{}{auto}",
-            format_tokens(usage.context_window)
-        )
+        let percent = tokens as f64 * 100.0 / window as f64;
+        context_color = context_usage_color(percent);
+        format!("{percent:.1}%/{}{auto}", format_tokens(window))
     } else {
-        format!("?/{}{auto}", format_tokens(usage.context_window))
+        format!("?/{}{auto}", format_tokens(window))
     };
     let tokens = if usage.input > 0 || usage.output > 0 {
         format!(
@@ -200,10 +193,10 @@ mod tests {
     #[test]
     fn footer_context_colors_follow_usage_thresholds() {
         let session =
-            crate::session::new("test", "test", 100_000, &std::env::current_dir().unwrap());
+            crate::session::new("test", "test", 128_000, &std::env::current_dir().unwrap());
         let mut usage = UsageStats {
             input: 1_000,
-            context_window: 100_000,
+            context_window: 128_000,
             ..UsageStats::default()
         };
         for (tokens, color) in [
@@ -220,6 +213,7 @@ mod tests {
                 git_branch: None,
                 usage: &usage,
                 compact_enabled: Some(true),
+                auto_compact_window: Some(100_000),
                 thinking_level: None,
                 mcp_status: None,
             };
@@ -234,8 +228,9 @@ mod tests {
                 }
             }
         }
-        usage.context_window = 0;
-        let metrics = footer_metrics(&session, &usage, None);
+        let full = footer_metrics(&session, &usage, Some(false), usage.context_window);
+        assert!(full.text.ends_with("85.9%/128k"));
+        let metrics = footer_metrics(&session, &usage, None, 0);
         assert!(metrics.text.ends_with("?/?"));
         assert!(
             metrics
@@ -251,13 +246,13 @@ mod tests {
             crate::session::new("test", "test", 128_000, &std::env::current_dir().unwrap());
         let usage = UsageStats::default();
         assert!(
-            footer_metrics(&session, &usage, Some(true))
+            footer_metrics(&session, &usage, Some(true), usage.context_window)
                 .text
                 .contains(" (auto)")
         );
         for fact in [Some(false), None] {
             assert!(
-                !footer_metrics(&session, &usage, fact)
+                !footer_metrics(&session, &usage, fact, usage.context_window)
                     .text
                     .contains(" (auto)")
             );
@@ -278,6 +273,7 @@ mod tests {
             git_branch: None,
             usage: &UsageStats::default(),
             compact_enabled: None,
+            auto_compact_window: None,
             thinking_level: Some("high"),
             mcp_status: Some("MCP connected"),
         };
@@ -322,6 +318,7 @@ mod tests {
                     git_branch: None,
                     usage: &usage,
                     compact_enabled: Some(true),
+                    auto_compact_window: Some(96_000),
                     thinking_level: Some("high"),
                     mcp_status,
                 };
@@ -337,7 +334,7 @@ mod tests {
                     assert!(
                         lines[1]
                             .text
-                            .contains("↑1.0k ↓500 R200 $0.125 0.0%/128k (auto)")
+                            .contains("↑1.0k ↓500 R200 $0.125 0.0%/96k (auto)")
                     );
                     assert!(lines[1].text.contains("(test) test • high"));
                     if has_mcp {

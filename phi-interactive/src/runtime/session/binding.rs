@@ -112,6 +112,8 @@ pub(crate) struct AgentCapabilities {
     pub(crate) agent_diagnostics: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) compact_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) auto_compact_window: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) prompt_diagnostics: Vec<crate::resources::ResourceDiagnostic>,
     pub(crate) extension_commands: Vec<phi_sdk::extension::RegisteredCommand>,
@@ -369,6 +371,7 @@ impl AgentSession {
         AgentCapabilities {
             agent_diagnostics: runtime.agent_diagnostics.clone(),
             compact_enabled: Some(runtime.compact_enabled),
+            auto_compact_window: runtime.auto_compact_window,
             prompt_diagnostics: runtime.prompt_diagnostics(),
             extension_commands: declarations.commands().to_vec(),
             extension_keybindings: declarations.keybindings().to_vec(),
@@ -657,6 +660,14 @@ impl AgentSession {
             source_settings,
             runtime,
         })
+    }
+
+    pub(crate) async fn context_estimate(
+        &self,
+    ) -> anyhow::Result<Option<phi_sdk::agent_instance::ContextEstimate>> {
+        let _transition = self.transition.lock().await;
+        let skill_index_section = self.runtime().skill_index_section();
+        Ok(self.instance.context_estimate(skill_index_section).await?)
     }
 
     pub(crate) async fn current_runtime_view(&self) -> RuntimeView {

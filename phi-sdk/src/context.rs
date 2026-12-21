@@ -848,12 +848,20 @@ impl RequestBudget {
         }
     }
 
+    pub(crate) fn reserved_output(&self, output_limit: u64) -> u64 {
+        self.reserve_tokens.max(output_limit)
+    }
+
+    pub(crate) fn input_limit(&self, output_limit: u64) -> u64 {
+        self.context_window
+            .saturating_sub(self.reserved_output(output_limit))
+    }
+
     pub(crate) fn input_room(&self, request: &CompletionRequest) -> u64 {
         if self.context_window == 0 {
             return u64::MAX;
         }
-        self.context_window
-            .saturating_sub(self.reserve_tokens.max(request.max_tokens.unwrap_or(0)))
+        self.input_limit(request.max_tokens.unwrap_or(0))
     }
 
     pub(crate) fn exceeds(&self, request: &CompletionRequest) -> anyhow::Result<bool> {
@@ -872,7 +880,7 @@ impl RequestBudget {
 }
 
 pub(crate) fn estimate_request(request: &CompletionRequest) -> anyhow::Result<u64> {
-    let mut tokens = estimate_history(&request.chat_history)?;
+    let mut tokens = estimate_history(request.chat_history.iter().map(std::sync::Arc::as_ref))?;
     tokens = tokens.saturating_add(estimate_json(&request.tools)?);
     tokens = tokens.saturating_add(estimate_json(&request.documents)?);
     if let Some(schema) = &request.output_schema {
@@ -881,10 +889,12 @@ pub(crate) fn estimate_request(request: &CompletionRequest) -> anyhow::Result<u6
     Ok(tokens)
 }
 
-pub(crate) fn estimate_history(history: &[std::sync::Arc<Message>]) -> anyhow::Result<u64> {
+pub(crate) fn estimate_history<'a>(
+    history: impl IntoIterator<Item = &'a Message>,
+) -> anyhow::Result<u64> {
     let mut tokens = 0_u64;
     for message in history {
-        let estimated = match message.as_ref() {
+        let estimated = match message {
             Message::System { content } => Transcript::estimate_tokens(content),
             Message::User { content } => {
                 let mut total = 0_u64;

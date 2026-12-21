@@ -395,6 +395,23 @@ impl InteractiveController<'_> {
                     format!("failed to load rewind history: {error}"),
                 ),
             },
+            BuiltinCommand::Context => match self.agent_instance.context_estimate().await {
+                Ok(Some(estimate)) => {
+                    let width = self
+                        .state
+                        .runtime
+                        .render_area()
+                        .map_or(80, |area| area.width);
+                    self.state.conversation.show_context(&estimate, width);
+                }
+                Ok(None) => self.state.notify(
+                    phi_tui::NotifyKind::Info,
+                    "No model is selected. Use /model to select one.",
+                ),
+                Err(error) => self
+                    .state
+                    .notify(phi_tui::NotifyKind::Warning, error.to_string()),
+            },
             BuiltinCommand::Compact(instructions) => {
                 return CommandOutcome::Compact(
                     (!instructions.trim().is_empty()).then_some(instructions),

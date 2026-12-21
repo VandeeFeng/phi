@@ -189,6 +189,11 @@ impl AgentInstanceCandidate {
         self.state.generation.resources.clone()
     }
 
+    /// Returns the automatic compaction input limit for the prepared model, when enabled.
+    pub fn auto_compact_window(&self) -> Option<u64> {
+        self.state.generation.auto_compact_window()
+    }
+
     pub fn id(&self) -> &str {
         self.state.transcript.id.as_str()
     }

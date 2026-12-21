@@ -546,6 +546,10 @@ impl SystemPromptPreparation {
             prompt: tokio::sync::OnceCell::new(),
         }
     }
+    pub(crate) fn prepared(&self) -> Option<&str> {
+        self.prompt.get().map(String::as_str)
+    }
+
     pub(crate) async fn finish(&self, hooks: &HookRegistry) -> String {
         self.prompt
             .get_or_init(|| crate::context::finalize_system_prompt(hooks, self.event.clone()))

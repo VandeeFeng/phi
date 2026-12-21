@@ -59,6 +59,48 @@ async fn runtime_replacement_invalidates_waits_for_manager_admission() {
 }
 
 #[tokio::test]
+async fn context_estimate_tracks_effective_history_without_mutating_it() {
+    let mut transcript = Transcript::new();
+    transcript.append_user_message(&"previous context ".repeat(100));
+    transcript.reset_context(Some("handoff".into())).unwrap();
+    transcript.append_user_message("new question");
+    transcript.append_tool_result(
+        "orphan",
+        &"never sent to provider ".repeat(100),
+        false,
+        None,
+    );
+    let expected =
+        Transcript::estimate_tokens("handoff") + Transcript::estimate_tokens("new question");
+    let manager = crate::harness::manager::AgentManager::new();
+    let candidate = test_prepare_agent_instance_with_transcript(Some(transcript), false).await;
+    let auto_compact_window = candidate.auto_compact_window();
+    let instance = manager.register_agent(candidate).unwrap();
+    let before = instance.transcript().await.unwrap();
+    let appendix = "Example skill index";
+    let estimate = instance
+        .context_estimate(Some(appendix.into()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(estimate.messages, expected);
+    assert_eq!(
+        estimate.prompt_appendix,
+        Transcript::estimate_tokens(appendix)
+    );
+    assert!(estimate.system_prompt > 0);
+    assert_eq!(estimate.context_window, 272_000);
+    assert_eq!(estimate.autocompact_buffer, Some(128_000));
+    assert_eq!(estimate.auto_compact_window, Some(144_000));
+    assert_eq!(estimate.auto_compact_window, auto_compact_window);
+    assert_eq!(
+        serde_json::to_value(instance.transcript().await.unwrap()).unwrap(),
+        serde_json::to_value(before).unwrap(),
+    );
+    manager.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn context_edit_is_an_idle_canonical_commit_without_runtime_replacement() {
     use crate::transcript::{ContextContent, ContextReplacement};
     let mut transcript = Transcript::new();

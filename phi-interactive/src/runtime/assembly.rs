@@ -215,6 +215,7 @@ pub(crate) struct SessionRuntime {
     memory: phi_sdk::extension::memory::MemoryConfig,
     pub(super) agent_diagnostics: Vec<String>,
     pub(super) compact_enabled: bool,
+    pub(super) auto_compact_window: Option<u64>,
     background_required: bool,
     pub(super) team_capability: phi_sdk::agent_manager::TeamCapability,
     phi: Phi,
@@ -273,6 +274,10 @@ impl SessionRuntime {
 
     pub(super) fn runtime_config(&self) -> RuntimeConfig {
         self.build_inputs.runtime_cfg.clone()
+    }
+
+    pub(super) fn skill_index_section(&self) -> Option<String> {
+        self.prompts.skill_index_section()
     }
 
     pub(crate) fn expand_prompt(
@@ -1127,6 +1132,7 @@ impl AgentRuntimeAssembler {
         .with_runtime_services(resources.sdk.clone());
         let working_dir = options.instance.working_dir.clone();
         let instance = Self::prepare_instance(&phi, options.instance, team_capability).await?;
+        let auto_compact_window = instance.auto_compact_window();
         let sdk_resources = instance.resources();
         resources.extensions = sdk_resources
             .extensions()
@@ -1152,6 +1158,7 @@ impl AgentRuntimeAssembler {
             supported_thinking_levels,
             agent_diagnostics,
             compact_enabled,
+            auto_compact_window,
             background_required,
             team_capability,
             build_inputs,

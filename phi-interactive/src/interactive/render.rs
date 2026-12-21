@@ -359,6 +359,7 @@ fn main_chrome(
         git_branch: super::workspace::git_branch(state, session),
         usage: &state.conversation.usage,
         compact_enabled: state.compact_enabled,
+        auto_compact_window: state.auto_compact_window,
         thinking_level: state.active_thinking_level.as_deref(),
         mcp_status: state.mcp_status.as_deref(),
     }
@@ -389,6 +390,7 @@ fn child_chrome(
         git_branch,
         usage: &conversation.usage,
         compact_enabled,
+        auto_compact_window: None,
         thinking_level: session.thinking_level.as_deref(),
         mcp_status: None,
     }

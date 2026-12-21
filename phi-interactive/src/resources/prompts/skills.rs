@@ -239,19 +239,7 @@ fn remove_owned_skill_symlink(
     }
 }
 
-pub(super) fn system_prompt_hook(skills: &[Skill]) -> Option<phi_sdk::hooks::Hook> {
-    let skill_prompt = format_for_prompt(skills)?;
-    Some(phi_sdk::hooks::Hook::build_system_prompt(move |event| {
-        let skill_prompt = skill_prompt.clone();
-        async move {
-            Ok(phi_sdk::lifecycle::BuildSystemPromptOutcome {
-                system_prompt: format!("{}\n\n{skill_prompt}", event.system_prompt),
-            })
-        }
-    }))
-}
-
-fn format_for_prompt(skills: &[Skill]) -> Option<String> {
+pub(super) fn prompt_section(skills: &[Skill]) -> Option<String> {
     let visible = skills
         .iter()
         .filter(|skill| !skill.disable_model_invocation)

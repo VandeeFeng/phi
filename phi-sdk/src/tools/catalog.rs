@@ -1097,16 +1097,64 @@ impl ToolRegistry {
                 .discovery_registry(McpDiscovery::Namespace(namespace))
                 .await?;
         }
-        projected.loaded_tools = tools
+        Ok(projected.with_loaded_tools(tools))
+    }
+
+    pub(crate) async fn cached_request_tools(
+        &self,
+        loaded: BTreeMap<String, Option<String>>,
+    ) -> anyhow::Result<Self> {
+        let Some(manager) = self.discovery_manager() else {
+            return Ok(self.clone().with_loaded_tools(loaded));
+        };
+        let (direct, script): (Vec<_>, Vec<_>) = manager
+            .cached_registrations(self.permission.clone())
+            .await
+            .into_iter()
+            .partition(|registration| {
+                registration.metadata.runtime.exposure == ToolExposure::Direct
+            });
+        Ok(self
+            .with_discovered_tools(script)?
+            .with_discovered_tools(direct)?
+            .with_loaded_tools(loaded))
+    }
+
+    fn with_loaded_tools(mut self, loaded: BTreeMap<String, Option<String>>) -> Self {
+        self.loaded_tools = loaded
             .into_iter()
             .filter(|(name, scope)| {
                 scope
                     .as_ref()
-                    .is_none_or(|scope| projected.tool_load_scope(name).as_ref() == Some(scope))
+                    .is_none_or(|scope| self.tool_load_scope(name).as_ref() == Some(scope))
             })
             .map(|(name, _)| name)
             .collect();
-        Ok(projected)
+        self
+    }
+
+    pub(crate) fn declaration_tokens(&self) -> anyhow::Result<(u64, u64)> {
+        let (mut system, mut mcp) = (Vec::new(), Vec::new());
+        for definition in self.provider_declarations() {
+            if self
+                .entry(&definition.name)
+                .and_then(|entry| mcp_capability(&entry.governance))
+                .is_some()
+            {
+                mcp.push(definition);
+            } else {
+                system.push(definition);
+            }
+        }
+        let tokens = |tools: Vec<ToolDefinition>| -> anyhow::Result<u64> {
+            if tools.is_empty() {
+                return Ok(0);
+            }
+            Ok(crate::transcript::Transcript::estimate_tokens(
+                &serde_json::to_string(&tools)?,
+            ))
+        };
+        Ok((tokens(system)?, tokens(mcp)?))
     }
 
     fn normalize_search_name(name: &str) -> String {
@@ -1269,10 +1317,20 @@ impl ToolRegistry {
         } else {
             None
         };
-        let registry = cached.as_ref().unwrap_or(self);
+        cached
+            .as_ref()
+            .unwrap_or(self)
+            .projected_codemode_prompt()
+            .await
+    }
+
+    pub(crate) async fn projected_codemode_prompt(&self) -> Option<String> {
+        if !self.is_declared("Codemode") {
+            return None;
+        }
         let mut groups = BTreeMap::<Option<&str>, Vec<&ResolvedTool>>::new();
-        for entry in &registry.entries {
-            if !registry.is_script_callable(&entry.name) {
+        for entry in &self.entries {
+            if !self.is_script_callable(&entry.name) {
                 continue;
             }
             let namespace = entry.namespace.as_deref();

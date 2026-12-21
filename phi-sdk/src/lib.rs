@@ -114,6 +114,7 @@ pub mod agent_instance {
     pub use crate::harness::instance::handle::AgentInstanceEvent;
     pub use crate::harness::instance::handle::AgentInstanceId;
     pub use crate::harness::instance::handle::AgentInstanceStatus;
+    pub use crate::harness::instance::handle::ContextEstimate;
     pub use crate::harness::instance::handle::LiveRunSnapshot;
     pub use crate::harness::instance::handle::LiveToolSnapshot;
     pub use crate::harness::instance::handle::ProviderRetrySnapshot;

@@ -4,7 +4,7 @@ use crate::agent::custom::{AgentCatalog, AgentDefinition};
 use crate::agent::options::AgentOptions;
 use crate::agent::tools::AgentToolRequest;
 use crate::config::RuntimeConfig;
-use crate::context::{PromptPreparation, PromptPreparationError};
+use crate::context::{PromptPreparation, PromptPreparationError, RequestBudget};
 use crate::core::event::{
     CoreEvent, CoreEventEnvelope, CoreEventScope, PhiEvent, PhiEventEnvelope,
 };
@@ -182,6 +182,16 @@ struct ModelExecution {
     descriptor: crate::models::ModelDescriptor,
 }
 
+impl ModelExecution {
+    fn history_target(&self) -> crate::context::HistoryTarget {
+        crate::context::HistoryTarget {
+            provider: self.descriptor.provider.clone(),
+            api: Some(self.descriptor.api),
+            model: self.descriptor.id.clone(),
+        }
+    }
+}
+
 pub(crate) struct AgentRuntime {
     team_capability: crate::agent_manager::TeamCapability,
     model: Option<ModelExecution>,
@@ -201,6 +211,26 @@ pub(crate) struct AgentRuntime {
     subagent_preparation: Option<Arc<dyn SubagentPreparation>>,
     child_factory: crate::factory::Phi,
     pub(crate) resources: crate::factory::AgentRuntimeResources,
+}
+
+impl AgentRuntime {
+    fn compaction_budget(&self) -> Option<(RequestBudget, u64)> {
+        let model = self.model.as_ref()?;
+        if !self.cfg.resolve_compact_enabled() {
+            return None;
+        }
+        let mut cfg = self.cfg.clone();
+        cfg.apply_compaction_override(&model.descriptor.provider, &model.descriptor.id);
+        Some((
+            RequestBudget::from_config(&cfg),
+            model.runtime.output_limit(),
+        ))
+    }
+
+    pub(super) fn auto_compact_window(&self) -> Option<u64> {
+        self.compaction_budget()
+            .map(|(budget, output_limit)| budget.input_limit(output_limit))
+    }
 }
 
 impl AgentInstanceState {
@@ -266,6 +296,38 @@ impl AgentInstanceState {
         replacement: Option<crate::transcript::ContextReplacement>,
     ) -> anyhow::Result<compact_str::CompactString> {
         self.transcript.append_context_edit(target_id, replacement)
+    }
+
+    pub(super) async fn context_estimate(
+        &mut self,
+        appendix: Option<&str>,
+    ) -> anyhow::Result<Option<super::handle::ContextEstimate>> {
+        let Some(model) = &self.generation.model else {
+            return Ok(None);
+        };
+        let descriptor = &model.descriptor;
+        let compaction = self.generation.compaction_budget();
+        let (system_prompt, prompt_appendix, system_tools, mcp_tools) = model
+            .runtime
+            .context_tokens(&self.transcript, appendix)
+            .await?;
+        let history = crate::context::convert_history_for_target(
+            &self.transcript,
+            Some(&model.history_target()),
+        )?;
+        let messages = crate::context::estimate_history(&history)?;
+        Ok(Some(super::handle::ContextEstimate {
+            model_name: descriptor.name.clone(),
+            model_id: descriptor.id.clone(),
+            context_window: self.generation.cfg.resolve_context_window(),
+            auto_compact_window: compaction.map(|(budget, output)| budget.input_limit(output)),
+            autocompact_buffer: compaction.map(|(budget, output)| budget.reserved_output(output)),
+            system_prompt,
+            prompt_appendix,
+            system_tools,
+            mcp_tools,
+            messages,
+        }))
     }
 
     pub(super) async fn get_all_tools(
@@ -379,11 +441,7 @@ impl AgentInstanceState {
             .expect("prepared turn has a model");
         let mut pipeline = EventPipeline::new(runner, scope).with_compaction(
             model.client.clone(),
-            crate::context::HistoryTarget {
-                provider: model.descriptor.provider.clone(),
-                api: Some(model.descriptor.api),
-                model: model.descriptor.id.clone(),
-            },
+            model.history_target(),
             model.descriptor.max_output_tokens,
             self.generation.cfg.clone(),
             self.generation.hooks.clone(),

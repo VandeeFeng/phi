@@ -463,6 +463,15 @@ impl ConversationView {
         )]));
     }
 
+    pub(in crate::interactive) fn show_context(
+        &mut self,
+        estimate: &phi_sdk::agent_instance::ContextEstimate,
+        width: u16,
+    ) {
+        let lines = super::super::context::render(estimate, width);
+        self.push_notify_body(BlockBody::Styled(lines));
+    }
+
     fn push_notify_body(&mut self, body: BlockBody) -> BlockId {
         let id = self.push_block(
             BlockRole::Event,

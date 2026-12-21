@@ -506,6 +506,12 @@ Switch identity/configuration comes from persisted switch definitions and branch
 
 Catalog first-run bootstrap and local-first refresh are application resource policy; background updates do not block normal picker usage. Offline without a usable store fails directly. Sources, schema, versions, refresh periods and aliases belong to [models](../phi-sdk/src/models/) and [settings](../phi-interactive/src/config/settings.rs). Picker presentation and update-result handling belong to [ModelPicker](../phi-interactive/src/interactive/components/picker/model.rs); accepted runtime selection remains with the [controller](../phi-interactive/src/interactive/controller.rs) and application runtime.
 
+### Context usage (`/context`)
+
+`/context` is a read-only command for the local interactive Session and requires a selected model. Gateway does not expose the breakdown. The SDK estimates input from the selected branch projected for the active model, the system prompt, the rendered Skill index, and provider tool declarations. It uses the prepared system prompt when available; otherwise it estimates from the base prompt and Skill index without running hooks. The command makes no provider or MCP requests and does not publish MCP capabilities. Available direct or branch-loaded MCP declarations count as MCP tools; Codemode descriptions included in the prompt count toward the system prompt.
+
+The `/context` headline sums the estimated input categories. The main footer uses [Transcript context usage](design-sdk.md#transcript-and-durable-effects), which can combine provider-observed usage with estimates for trailing messages, fall back to a content estimate, or remain unknown. Both use the accepted automatic compaction input limit when available; with compaction disabled they use the full model window. An unknown or zero limit produces no percentage. Category percentages and the grid use the full model window, showing the auto-compaction buffer and free space separately.
+
 ### Completion and search
 
 Candidate discovery, ranking and default selection are separate UI decisions. None changes command resolution, navigation or execution authority.

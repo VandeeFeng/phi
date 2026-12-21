@@ -536,6 +536,15 @@ impl McpClientManager {
         self.registrations_for(specs, Some(permission))
     }
 
+    pub(crate) async fn cached_registrations(
+        &self,
+        permission: PermissionRuntime,
+    ) -> Vec<ExtensionToolRegistration> {
+        // Observing metadata must not consume a pending catalog change.
+        let specs = self.specs_from_metadata(self.available_tool_metadata().await);
+        self.registrations_for(specs, Some(permission))
+    }
+
     async fn wait_for_startup(&self, matches: impl Fn(&str, StartupWork) -> bool) {
         if self.inner.background_started.load(Ordering::Acquire) {
             let _ = self
@@ -1625,6 +1634,10 @@ impl McpClientManager {
     async fn tool_specs(&self) -> Vec<McpToolSpec> {
         let metadata = self.available_tool_metadata().await;
         self.update_capabilities(&metadata);
+        self.specs_from_metadata(metadata)
+    }
+
+    fn specs_from_metadata(&self, metadata: Vec<(String, McpToolMetadata)>) -> Vec<McpToolSpec> {
         let mut tools = Vec::new();
         let mut seen = HashSet::new();
         let frozen = self.tool_specs.as_deref().map(Vec::as_slice).unwrap_or(&[]);
@@ -2325,6 +2338,45 @@ mod tests {
         assert_eq!(definitions.len(), 1);
         assert_eq!(definitions[0].parameters, schema);
         assert!(!manager.refresh_capabilities().await);
+    }
+
+    #[tokio::test]
+    async fn context_estimate_observes_late_mcp_without_publishing_capabilities() {
+        let config = test_config();
+        let manager = test_manager(
+            HashMap::from([("server".into(), config.clone())]),
+            McpMetadataCache::default(),
+            McpSettings::default(),
+        );
+        let mut catalog = crate::tools::ToolCatalogBuilder::new(false);
+        catalog.register(crate::extension::codemode::registration());
+        let registry = catalog
+            .build()
+            .unwrap()
+            .with_mcp_manager(Some(manager.clone()));
+        let declarations = async || {
+            registry
+                .cached_request_tools(Default::default())
+                .await
+                .unwrap()
+                .declaration_tokens()
+                .unwrap()
+                .1
+        };
+        assert_eq!(declarations().await, 0);
+        assert!(manager.inner.metadata.lock().await.set_active(
+            "server",
+            ConnectionGeneration(1),
+            &config,
+            cached(vec![test_tool("late")]),
+            cached(Vec::new()),
+            cached(Vec::new()),
+        ));
+        // Only published capabilities may contribute provider declarations.
+        assert_eq!(declarations().await, 0);
+        assert!(manager.refresh_capabilities().await);
+        assert!(declarations().await > 0);
+        assert!(!manager.inner.background_started.load(Ordering::Acquire));
     }
 
     #[tokio::test]

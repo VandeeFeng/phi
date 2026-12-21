@@ -20,6 +20,19 @@ pub(in crate::interactive) const COMPLETED_MARKER: (&str, ThemeColor) =
 pub(in crate::interactive) const FAILED_MARKER: (&str, ThemeColor) = ("[!]", ThemeColor::Error);
 pub(in crate::interactive) const STOPPED_MARKER: (&str, ThemeColor) = ("[ ]", ThemeColor::Dim);
 
+pub(super) fn context_usage_color(percent: f64) -> ThemeColor {
+    const WARNING_PERCENT: f64 = 70.0;
+    const ERROR_PERCENT: f64 = 90.0;
+
+    if percent > ERROR_PERCENT {
+        ThemeColor::Error
+    } else if percent > WARNING_PERCENT {
+        ThemeColor::Warning
+    } else {
+        ThemeColor::Dim
+    }
+}
+
 pub(in crate::interactive) fn codemode_output_body(output: &str) -> BlockBody {
     let mut sections = Vec::new();
     let mut text = String::new();

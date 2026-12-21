@@ -464,10 +464,9 @@ impl UsageAnchor {
             return Ok(None);
         }
         let tail = &request.chat_history[self.request.chat_history.len()..];
-        Ok(Some(
-            self.input_tokens
-                .saturating_add(crate::context::estimate_history(tail)?),
-        ))
+        Ok(Some(self.input_tokens.saturating_add(
+            crate::context::estimate_history(tail.iter().map(Arc::as_ref))?,
+        )))
     }
 }
 

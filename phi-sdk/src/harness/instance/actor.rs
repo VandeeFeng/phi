@@ -173,6 +173,10 @@ pub(crate) enum AgentInstanceCommand {
         event_boundary: Option<String>,
         reply: oneshot::Sender<AgentInstanceView>,
     },
+    ContextEstimate {
+        prompt_appendix: Option<String>,
+        reply: oneshot::Sender<Result<Option<super::handle::ContextEstimate>, AgentInstanceError>>,
+    },
     GetAllTools {
         reply: oneshot::Sender<Result<Vec<crate::tools::ToolInfo>, AgentInstanceError>>,
     },
@@ -477,6 +481,17 @@ impl AgentInstanceActor {
                     let _ = self.event_tx.send(AgentInstanceEvent::ViewBoundary { id });
                 }
                 let _ = reply.send(view);
+            }
+            AgentInstanceCommand::ContextEstimate {
+                prompt_appendix,
+                reply,
+            } => {
+                let result = self
+                    .state
+                    .context_estimate(prompt_appendix.as_deref())
+                    .await;
+                let _ =
+                    reply.send(result.map_err(|source| AgentInstanceError::Operation { source }));
             }
             AgentInstanceCommand::GetAllTools { reply } => {
                 let _ = reply.send(self.state.get_all_tools().await);

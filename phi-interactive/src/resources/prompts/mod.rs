@@ -10,6 +10,7 @@ pub mod skills;
 
 pub(crate) struct PromptResources {
     skills: skills::LoadSkillsResult,
+    skill_index_section: Option<String>,
     prompts: files::LoadPromptsResult,
 }
 
@@ -19,14 +20,28 @@ impl PromptResources {
         builtin_skills: &[phi_sdk::extension::BuiltinSkill],
         validate: &dyn Fn(&phi_sdk::tools::ToolRule) -> Result<(), phi_sdk::tools::ToolRuleError>,
     ) -> Self {
+        let skills = skills::load_selected(policy, builtin_skills);
         Self {
-            skills: skills::load_selected(policy, builtin_skills),
+            skill_index_section: skills::prompt_section(&skills.skills),
+            skills,
             prompts: files::load_with_validation(policy, validate),
         }
     }
 
+    pub(crate) fn skill_index_section(&self) -> Option<String> {
+        self.skill_index_section.clone()
+    }
+
     pub(crate) fn system_prompt_hook(&self) -> Option<phi_sdk::hooks::Hook> {
-        skills::system_prompt_hook(&self.skills.skills)
+        let skill_index_section = self.skill_index_section()?;
+        Some(phi_sdk::hooks::Hook::build_system_prompt(move |event| {
+            let skill_index_section = skill_index_section.clone();
+            async move {
+                Ok(phi_sdk::lifecycle::BuildSystemPromptOutcome {
+                    system_prompt: format!("{}\n\n{skill_index_section}", event.system_prompt),
+                })
+            }
+        }))
     }
 
     pub(crate) fn revalidated(
@@ -35,6 +50,7 @@ impl PromptResources {
     ) -> Self {
         Self {
             skills: self.skills.clone(),
+            skill_index_section: self.skill_index_section.clone(),
             prompts: self.prompts.revalidated(validate),
         }
     }

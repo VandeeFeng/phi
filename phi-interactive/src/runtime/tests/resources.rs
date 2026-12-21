@@ -857,6 +857,12 @@ async fn prompt_resources_follow_their_committed_generation() {
         );
         let capabilities = recovery.declarations.capabilities;
         assert_eq!(capabilities.compact_enabled, Some(true));
+        let estimate = attachment.context_estimate().await.unwrap().unwrap();
+        assert!(capabilities.auto_compact_window.is_some());
+        assert_eq!(
+            capabilities.auto_compact_window,
+            estimate.auto_compact_window
+        );
         assert_eq!(
             capabilities
                 .agent_diagnostics
@@ -943,6 +949,16 @@ async fn prompt_resources_follow_their_committed_generation() {
     assert_eq!(
         accepted.declarations.capabilities.compact_enabled,
         Some(false)
+    );
+    assert_eq!(accepted.declarations.capabilities.auto_compact_window, None);
+    assert_eq!(
+        attachment
+            .context_estimate()
+            .await
+            .unwrap()
+            .unwrap()
+            .auto_compact_window,
+        None
     );
     assert!(
         accepted

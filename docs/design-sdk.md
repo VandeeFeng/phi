@@ -127,6 +127,8 @@ Same-Session `reset_context` preserves identity, entries, branches, cumulative u
 
 Compaction uses entry-ID boundaries that preserve tool exchanges and User/Context groups. The kept suffix starts at the nearest valid cut point at or after the entry that crosses `keep_recent_tokens`: cut points are user turns and assistant replies, never tool results or injected context, so a budget crossing inside a tool batch summarizes that batch instead of retaining it whole. When the suffix starts at an assistant reply, the turn prefix is summarized separately. It summarizes the previous context preamble and newly compacted content, including reasoning, tools, Agent feedback and Context; tool results are limited and images use text placeholders. Main and specialized execution use the same request-boundary compaction path and selected execution model. Only successful, nonempty, nontruncated output commits a Compaction before the next provider request; original entries remain intact.
 
+For a known model context window, the automatic compaction input limit is the window minus the greater of the configured reserve (including any model-specific override) and the resolved request output limit, with a floor of zero. The SDK uses this calculation for request-budget checks and exposes the resolved limit for [interactive context usage](design-interactive.md#context-usage-context).
+
 Setting `compact.enabled` to `false` bypasses estimated request-budget checks used for automatic compaction and disables compaction-based overflow recovery. The request reaches the provider without automatic summarization; actual provider limits still apply. Manual `/compact` remains available.
 
 ```text

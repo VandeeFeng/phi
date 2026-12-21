@@ -519,6 +519,20 @@ impl AgentInstance {
         .await?
     }
 
+    /// Estimates current request context using committed history and cached runtime metadata.
+    /// A known prompt appendix can be counted separately. This does not run hooks or
+    /// contact providers or MCP servers. Returns None when no model is selected.
+    pub async fn context_estimate(
+        &self,
+        prompt_appendix: Option<String>,
+    ) -> Result<Option<ContextEstimate>, AgentInstanceError> {
+        self.request(|reply| AgentInstanceCommand::ContextEstimate {
+            prompt_appendix,
+            reply,
+        })
+        .await?
+    }
+
     /// Lists available tools, including deferred tools with known metadata.
     /// Does not connect to MCP servers or change the tools offered to the model.
     pub async fn get_all_tools(&self) -> Result<Vec<crate::tools::ToolInfo>, AgentInstanceError> {
@@ -1099,6 +1113,23 @@ pub struct AgentInstanceSnapshot {
     /// Current failure, cleared on turn start, abort or runtime replacement.
     pub latest_error: Option<crate::PhiFailure>,
     pub revision: u64,
+}
+
+/// Estimated input categories and budget for the current model.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct ContextEstimate {
+    pub model_name: String,
+    pub model_id: String,
+    pub context_window: u64,
+    pub autocompact_buffer: Option<u64>,
+    /// Input limit before automatic compaction, if enabled. Zero has no usable denominator.
+    pub auto_compact_window: Option<u64>,
+    pub system_prompt: u64,
+    pub prompt_appendix: u64,
+    pub system_tools: u64,
+    pub mcp_tools: u64,
+    pub messages: u64,
 }
 
 /// Latest-value observation without consumer-held publisher locks.

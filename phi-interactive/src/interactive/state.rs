@@ -139,6 +139,7 @@ pub(crate) struct UiState {
     pub(crate) active_thinking_level: Option<String>,
     pub(super) editor_border_color: Option<phi_tui::ThemeColor>,
     pub(crate) compact_enabled: Option<bool>,
+    pub(super) auto_compact_window: Option<u64>,
     pub(crate) picker: Option<PickerState>,
     pub(super) rewind_search: super::components::picker::session::RewindSearch,
     pub(crate) model_catalog_notice: Option<ModelCatalogNotice>,
@@ -167,6 +168,7 @@ impl UiState {
             .editor_border_color
             .map(phi_tui::ThemeColor::Rgb);
         self.compact_enabled = capabilities.compact_enabled;
+        self.auto_compact_window = capabilities.auto_compact_window;
     }
 
     pub(super) fn interaction_lines(&self, context: &RenderContext<'_>) -> Option<Vec<StyledLine>> {
@@ -316,6 +318,7 @@ impl UiState {
             active_thinking_level: None,
             editor_border_color: None,
             compact_enabled: None,
+            auto_compact_window: None,
             picker: None,
             rewind_search: Default::default(),
             model_catalog_notice: None,
