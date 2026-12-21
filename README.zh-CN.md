@@ -85,7 +85,7 @@ Phi 首次运行时会初始化模型目录。设置 `PHI_OFFLINE=1` 可关闭�
 
 ## 配置
 
-Phi 加载全局配置 `~/.phi/settings.json` 和工作区根目录的 `.phi/settings.json`。项目配置通常按顶层字段覆盖全局配置；各作用域的合并规则见[配置归属](docs/design-interactive.md#settings-ownership)。`--provider`、`--model` 等 CLI 参数在适用时优先于配置文件。可通过 `PHI_CONFIG_DIR` 更改全局配置目录。配置文件必须使用严格 JSON。
+Phi 加载全局配置 `~/.phi/settings.json` 和工作区根目录的 `.phi/settings.json`。项目配置通常按顶层字段覆盖全局配置；各作用域的合并规则见[配置归属](docs/design-interactive.md#settings-ownership)。`--provider`、`--model` 等 CLI 参数在适用时优先于配置文件。`--config-dir <dir>` 覆盖本次运行的 `PHI_CONFIG_DIR`，指定全局设置、默认认证和资源的目录。`PHI_AUTH_DIR` 仍可单独覆盖认证目录。配置文件必须使用严格 JSON。
 
 没有适用的显式工具允许列表时，`defaultTools` 为内置编码、发现和任务工具提供选集，缺省值为 `Read`、`Bash`、`Edit` 和 `Write`。用 `"defaultTools": ["+Task", "+ToolSearch", "+Grep"]` 扩充继承的选集，用 `"defaultTools": ["Read", "Glob"]` 替换选集，或用 `"defaultTools": []` 不选择任何受此设置约束的工具。名称须与注册名完全一致，例如 `ToolSearch`。未选中的工具不会声明，也无法发现或调用。此设置不控制 MCP 目标、独立命名的扩展工具或 `Agent` 工具。参见[工具可用性](docs/design-tools.md#2-availability-the-execution-scope)。
 

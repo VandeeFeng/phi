@@ -161,13 +161,17 @@ fn resolve_startup(
 }
 
 fn load_context(cli: &Cli, settings: &Settings, working_dir: &std::path::Path) -> ContextFiles {
-    phi_sdk::context::load_with_options_for(
-        cli.resolve_no_context_files(settings),
-        Some(crate::config::settings::global_agents_path()),
-        crate::resources::resource_roots_for(working_dir, "agents")
+    let agent_roots = match &cli.agents_dir {
+        Some(directory) => vec![directory.clone()],
+        None => crate::resources::resource_roots_for(working_dir, "agents")
             .into_iter()
             .map(|(_, path)| path)
             .collect(),
+    };
+    phi_sdk::context::load_with_options_for(
+        cli.resolve_no_context_files(settings),
+        Some(crate::config::settings::global_agents_path()),
+        agent_roots,
         working_dir,
     )
 }

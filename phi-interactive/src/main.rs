@@ -96,9 +96,38 @@ impl<'a> From<&'a cli::Cli> for Request<'a> {
     }
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
     let cli = cli::parse()?;
+    // Share directory overrides between the application and SDK.
+    for (key, directory) in [
+        ("PHI_CONFIG_DIR", &cli.config_dir),
+        ("PHI_SESSION_DIR", &cli.session_dir),
+    ] {
+        if let Some(directory) = directory {
+            let root = resolve_directory(directory)
+                .map_err(|error| anyhow::anyhow!("{}: {error}", directory.display()))?;
+            // SAFETY: Still single-threaded, before starting Tokio or any services.
+            unsafe { std::env::set_var(key, root) };
+        }
+    }
+    run(cli)
+}
+
+fn resolve_directory(path: &std::path::Path) -> std::io::Result<PathBuf> {
+    let absolute = std::path::absolute(path)?;
+    // Resolve through the last `..`, leaving a potentially nonexistent suffix alone.
+    let Some(prefix) = absolute
+        .ancestors()
+        .find(|path| path.components().next_back() == Some(std::path::Component::ParentDir))
+    else {
+        return Ok(absolute);
+    };
+    let suffix = absolute.strip_prefix(prefix).expect("path ancestor");
+    Ok(prefix.canonicalize()?.join(suffix))
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn run(cli: cli::Cli) -> anyhow::Result<()> {
     if matches!(
         cli.command,
         Some(cli::Command::Config {
@@ -420,6 +449,23 @@ mod tests {
     use clap::Parser;
 
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_override_resolves_parent() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let nested = root.join("nested/target");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::os::unix::fs::symlink(nested, root.join("link")).unwrap();
+        assert_eq!(
+            resolve_directory(&root.join("link/../new root")).unwrap(),
+            root.join("nested/new root")
+        );
+
+        std::fs::write(root.join("file"), "").unwrap();
+        assert!(resolve_directory(&root.join("file/../new root")).is_err());
+    }
 
     #[test]
     fn workflow_cli_enables_without_mutating_settings() {

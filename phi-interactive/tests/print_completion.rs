@@ -11,10 +11,20 @@ use tokio::sync::Notify;
 const PROCESS_TIMEOUT: Duration = Duration::from_secs(10);
 const HTTP_STATUS_OK: &str = "200 OK";
 const HTTP_STATUS_UNAUTHORIZED: &str = "401 Unauthorized";
+const PROJECT_AGENT_PROMPT: &str = "Perform the delegated task.";
 
 enum Completion {
     Success,
     Failure,
+}
+
+fn write_probe(agents: &std::path::Path, prompt: &str) {
+    std::fs::create_dir_all(agents).unwrap();
+    std::fs::write(
+        agents.join("probe.md"),
+        format!("---\nname: probe\ndescription: inspect\nmodel: child\n---\n{prompt}"),
+    )
+    .unwrap();
 }
 
 struct TestDirectory(PathBuf);
@@ -26,12 +36,7 @@ impl TestDirectory {
         let config = directory.0.join("config");
         let agents = directory.0.join("project/.phi/agents");
         std::fs::create_dir_all(&config).unwrap();
-        std::fs::create_dir_all(&agents).unwrap();
-        std::fs::write(
-            agents.join("probe.md"),
-            "---\nname: probe\ndescription: inspect\nmodel: child\n---\nPerform the delegated task.",
-        )
-        .unwrap();
+        write_probe(&agents, PROJECT_AGENT_PROMPT);
         std::fs::write(config.join("settings.json"), settings.to_string()).unwrap();
         let providers = [
             ("openai", "openai-responses"),
@@ -333,47 +338,133 @@ async fn print_applies_cli_tool_selection_and_exclusion() {
 }
 
 #[tokio::test]
-async fn print_uses_named_agent() {
+async fn print_uses_named_agent_and_directory_overrides() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let directory = TestDirectory::new(
         listener.local_addr().unwrap(),
         json!({"defaultProvider":"local","defaultModel":"test","memory":{"enabled":false}}),
     );
-    let child = directory
-        .print_command()
-        .args(["--agent", "probe"])
-        .spawn()
-        .unwrap();
-    let (mut connection, _) = tokio::time::timeout(PROCESS_TIMEOUT, listener.accept())
-        .await
-        .unwrap()
-        .unwrap();
-    let request = tokio::time::timeout(PROCESS_TIMEOUT, read_request(&mut connection))
-        .await
-        .unwrap();
-    assert_eq!(request["model"], "child");
-    let system = request["messages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|message| message["role"] == "system")
-        .unwrap();
+    let env_agents = directory.0.join("environment agents");
+    let env_prompt = "Use the environment Agent directory.";
+    let cli_prompt = "Use the CLI Agent directory.";
+    write_probe(&env_agents, env_prompt);
+    write_probe(&directory.0.join("custom agents"), cli_prompt);
+
+    let env_config = directory.0.join("unused config");
+    std::fs::create_dir(&env_config).unwrap();
+    std::fs::write(env_config.join("settings.json"), "invalid JSON").unwrap();
+
+    let session_dir = "../custom sessions";
+    let default_config = directory.0.join("config");
+    for (prompt, config, agents, args) in [
+        (
+            PROJECT_AGENT_PROMPT,
+            &default_config,
+            None,
+            &["--no-session"][..],
+        ),
+        (
+            env_prompt,
+            &default_config,
+            Some(&env_agents),
+            &["--no-session"][..],
+        ),
+        (
+            cli_prompt,
+            &env_config,
+            Some(&env_agents),
+            &[
+                "--config-dir",
+                "../config",
+                "--agents-dir",
+                "../custom agents",
+                "--session-dir",
+                session_dir,
+            ][..],
+        ),
+    ] {
+        let mut command = directory.print_command();
+        if let Some(agents) = agents {
+            command.env("PHI_AGENTS_DIR", agents);
+        }
+        let child = command
+            .env("PHI_CONFIG_DIR", config)
+            .args(["--agent", "probe"])
+            .args(args)
+            .spawn()
+            .unwrap();
+        let request = tokio::time::timeout(PROCESS_TIMEOUT, async {
+            let (mut connection, _) = listener.accept().await.unwrap();
+            let request = read_request(&mut connection).await;
+            reply_text(&mut connection, "child", "done").await;
+            request
+        });
+        let (request, output) = tokio::join!(
+            request,
+            tokio::time::timeout(PROCESS_TIMEOUT, child.wait_with_output()),
+        );
+        let output = output.unwrap().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let request = request.unwrap();
+        assert_eq!(request["model"], "child");
+        assert!(
+            request["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|message| {
+                    message["role"] == "system" && message["content"].to_string().contains(prompt)
+                })
+        );
+    }
+
+    let empty_agents = directory.0.join("empty agents");
+    std::fs::create_dir(&empty_agents).unwrap();
+    let output = tokio::time::timeout(
+        PROCESS_TIMEOUT,
+        directory
+            .print_command()
+            .env("PHI_AGENTS_DIR", env_agents)
+            .args(["--agent", "probe", "--agents-dir"])
+            .arg(empty_agents)
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        system["content"]
-            .to_string()
-            .contains("Perform the delegated task.")
+        stderr.contains("unknown or invalid agent \"probe\""),
+        "{stderr}"
     );
 
-    reply_text(&mut connection, "child", "done").await;
-    let output = tokio::time::timeout(PROCESS_TIMEOUT, child.wait_with_output())
+    for (args, expected) in [
+        (&["list"][..], "(none)"),
+        (
+            &["list", "--session-dir", session_dir][..],
+            "delegate inspection",
+        ),
+    ] {
+        let output = tokio::time::timeout(
+            PROCESS_TIMEOUT,
+            directory.process_command().args(args).output(),
+        )
         .await
         .unwrap()
         .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(stdout.contains(expected), "{stdout}");
+    }
 }
 
 #[tokio::test]

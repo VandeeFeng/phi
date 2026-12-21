@@ -44,15 +44,16 @@ use crate::interactive::{
     after_help = concat!(
         "\x1b[1mExamples:\x1b[0m\n  # Interactive mode\n  phi\n\n  # Start with a prompt\n  phi \"Explain this repository\"\n\n  # Start with an existing Agent definition\n  phi --agent reviewer \"Review the staged changes\"\n\n  # Attach a text file and an image\n  phi @prompt.md @image.png \"Does the screenshot match the notes?\"\n\n  # Print a response and exit\n  phi -p \"Summarize this repository\"\n\n  # Allow only specific tools\n  phi --tools read,grep,glob -p \"Review the code in src/\"\n\n  # Exclude specific tools\n  phi --exclude-tools bash,edit \"Review this design\"\n\n  # Set the startup thinking level\n  phi --thinking high \"Analyze the trade-offs of this design\"\n\n  # Prompt beginning with a dash\n  phi -p -- \"- Summarize these points\"\n\n  # Continue the most recent session\n  phi --continue\n\n  # Start a named session\n  phi --name \"Review phi staged files\"\n\n  # Machine control over stdin/stdout\n  phi --rpc\n\n",
         "\x1b[1mEnvironment Variables:\x1b[0m\n",
+        "  PHI_AGENTS_DIR       Custom Agent definitions directory (overridden by --agents-dir)\n",
         "  PHI_AUTH_DIR         Provider auth directory (default: <config dir>/auth)\n",
-        "  PHI_CLEAR_ON_SHRINK  Set to 1 to redraw the TUI on shrink (default: off)\n",
-        "  PHI_CONFIG_DIR       Global config directory (default: ~/.phi)\n",
+        "  PHI_CLEAR_ON_SHRINK  Full redraw when TUI content shrinks (default: 0; 1 = force a full redraw; 0 = don't force a redraw)\n",
+        "  PHI_CONFIG_DIR       Global config directory (default: ~/.phi; overridden by --config-dir)\n",
         "  PHI_GATEWAY_DIR      Gateway directory (default: <config dir>/gateway)\n",
-        "  PHI_GLOB_HIDDEN      Set to 0 to exclude hidden files (default: included)\n",
-        "  PHI_GLOB_NO_IGNORE   Set to 1 to bypass ignore rules (default: respected)\n",
-        "  PHI_HYPERLINKS       OSC 8 links: 1 to enable, 0 to disable (default: auto)\n",
+        "  PHI_GLOB_HIDDEN      Hidden files in glob results (default: 1; 1 = include; 0 = exclude)\n",
+        "  PHI_GLOB_NO_IGNORE   Ignore rules for glob searches (default: 0; 1 = bypass; 0 = respect)\n",
+        "  PHI_HYPERLINKS       OSC 8 hyperlinks (default: unset, auto-detect; 1 = enable; 0 = disable)\n",
         "  PHI_OFFLINE          Disable online model discovery and updates: 1/true/yes/on\n",
-        "  PHI_SESSION_DIR      Session storage root (default: <config dir>/projects)",
+        "  PHI_SESSION_DIR      Session storage root (default: <config dir>/projects; overridden by --session-dir)",
     )
 )]
 pub struct Cli {
@@ -61,11 +62,29 @@ pub struct Cli {
 
     #[arg(
         long,
+        global = true,
+        value_name = "dir",
+        help = "Global config directory for settings, auth, and resources (overrides PHI_CONFIG_DIR)"
+    )]
+    pub(crate) config_dir: Option<PathBuf>,
+
+    #[arg(
+        long,
         value_name = "name",
         conflicts_with_all = ["resume", "continue_session", "session", "rpc", "web", "gateway"],
         help = "Start a new local session as a named agent"
     )]
     pub agent: Option<String>,
+
+    #[arg(
+        long,
+        global = true,
+        value_name = "dir",
+        env = "PHI_AGENTS_DIR",
+        hide_env = true,
+        help = "Load custom Agent definitions only from this directory (overrides PHI_AGENTS_DIR)"
+    )]
+    pub(crate) agents_dir: Option<PathBuf>,
 
     #[arg(
         long = "provider",
@@ -139,6 +158,14 @@ pub struct Cli {
         help = "Use specific session file or ID in standalone mode"
     )]
     pub session: Option<String>,
+
+    #[arg(
+        long,
+        global = true,
+        value_name = "dir",
+        help = "Session storage and lookup root (overrides PHI_SESSION_DIR)"
+    )]
+    pub(crate) session_dir: Option<PathBuf>,
 
     #[arg(long = "no-session", help = "Ephemeral mode, do not save")]
     pub no_session: bool,
@@ -1033,9 +1060,27 @@ mod tests {
                 .to_string()
                 .contains("\x1b[1mEnvironment Variables:\x1b[0m")
         );
-        assert!(help.trim_end().ends_with(
-            "PHI_SESSION_DIR      Session storage root (default: <config dir>/projects)"
-        ));
+        let (options, environment) = help.split_once("Environment Variables:\n").unwrap();
+        for (flag, variable) in [
+            ("--agents-dir", "PHI_AGENTS_DIR"),
+            ("--config-dir", "PHI_CONFIG_DIR"),
+            ("--session-dir", "PHI_SESSION_DIR"),
+        ] {
+            assert!(
+                options.lines().any(|line| {
+                    line.trim_start().starts_with(flag)
+                        && line.contains(&format!("overrides {variable}"))
+                }),
+                "missing {variable} override in {flag} help"
+            );
+            assert!(
+                environment.lines().any(|line| {
+                    line.trim_start().starts_with(variable)
+                        && line.contains(&format!("overridden by {flag}"))
+                }),
+                "missing {flag} override in {variable} help"
+            );
+        }
     }
 
     #[test]
