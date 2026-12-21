@@ -9,13 +9,14 @@ use crate::core::lifecycle::{
     PostToolUseResult, PreToolUseResult, TaskGateOutcome, TeammateIdleEvent, TeammateIdleOutcome,
 };
 use crate::hooks::{HookControl, HookMatcher, HookOptions, HookOutput, HookResponse};
+use crate::models::ThinkingLevel;
 use crate::tools::canonical_tool_name;
 use crate::transcript::TranscriptEntry;
 use crate::utils::lua::{
     create_context, isolated_lua, json_to_lua, lua_table_to_json, lua_to_json,
 };
 use mlua::{Function, Lua, RegistryKey, Table, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -38,6 +39,7 @@ pub struct LuaRuntime {
     keybindings: Vec<RegisteredKeybinding>,
     keybinding_handlers: HashMap<ExtensionKeybindingId, LuaHandler>,
     tool_displays: HashMap<String, RegistryKey>,
+    editor_border_colors: BTreeMap<ThinkingLevel, [u8; 3]>,
     sources: Vec<Arc<LuaSource>>,
     pending_notifications: Arc<Mutex<Vec<String>>>,
 }
@@ -151,6 +153,7 @@ impl LuaRuntime {
             keybindings: Vec::new(),
             keybinding_handlers: HashMap::new(),
             tool_displays: HashMap::new(),
+            editor_border_colors: BTreeMap::new(),
             sources: Vec::new(),
             pending_notifications: Arc::default(),
         })
@@ -536,7 +539,11 @@ impl LuaRuntime {
         }))
     }
 
-    fn load_source(&self, source: &LuaSource) -> mlua::Result<()> {
+    pub(super) fn editor_border_color(&self, level: ThinkingLevel) -> Option<[u8; 3]> {
+        self.editor_border_colors.get(&level).copied()
+    }
+
+    fn load_source(&mut self, source: &LuaSource) -> mlua::Result<()> {
         let registration = self.lua.create_table()?;
         registration.set("name", source.path.display().to_string())?;
         registration.set(
@@ -545,7 +552,7 @@ impl LuaRuntime {
         )?;
         self.lua
             .globals()
-            .set("__phi_current_extension", registration)?;
+            .set("__phi_current_extension", registration.clone())?;
         let result = self
             .lua
             .load(&source.content)
@@ -554,7 +561,24 @@ impl LuaRuntime {
         self.lua
             .globals()
             .set("__phi_current_extension", Value::Nil)?;
-        result
+        result?;
+        let Some(resolve) = registration.get::<Option<Function>>("editor_border_color")? else {
+            return Ok(());
+        };
+        for level in ThinkingLevel::ALL {
+            let Some(color) = resolve.call::<Option<String>>(level.as_str())? else {
+                continue;
+            };
+            let color = parse_editor_color(&color).ok_or_else(|| {
+                mlua::Error::runtime(format!(
+                    "{}: editor border color for {} must be #RRGGBB or nil",
+                    source.path.display(),
+                    level.as_str(),
+                ))
+            })?;
+            self.editor_border_colors.entry(level).or_insert(color);
+        }
+        Ok(())
     }
 
     fn collect_hooks(&mut self) -> mlua::Result<()> {
@@ -1521,7 +1545,23 @@ fn join_notifications(notifications: &[String]) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
+fn parse_editor_color(color: &str) -> Option<[u8; 3]> {
+    let hex = color.strip_prefix('#')?;
+    if hex.len() != 6 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let [_, r, g, b] = u32::from_str_radix(hex, 16).ok()?.to_be_bytes();
+    Some([r, g, b])
+}
+
 fn install_api(lua: &Lua) -> mlua::Result<()> {
+    lua.globals().set(
+        "register_editor_border_color",
+        lua.create_function(|lua, resolve: Function| {
+            let current: Table = lua.globals().get("__phi_current_extension")?;
+            current.set("editor_border_color", resolve)
+        })?,
+    )?;
     lua.globals().set(
         "register_extension",
         lua.create_function(|lua, spec: Table| {

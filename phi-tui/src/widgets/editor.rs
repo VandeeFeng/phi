@@ -603,12 +603,20 @@ mod tests {
             cursor_row: None,
         };
         let theme = crate::Theme::default();
+        let rail = ThemeColor::Rgb([0x81, 0xa2, 0xbe]);
+        assert_eq!(
+            theme.color(rail),
+            crossterm::style::Color::Rgb {
+                r: 0x81,
+                g: 0xa2,
+                b: 0xbe
+            }
+        );
         for width in 0..=80 {
             let context = RenderContext::width(width, &theme);
             let (plain, cursor) = editor.render_with_cursor(&context, 2);
-            let top =
-                StyledLine::segments([("e\u{301}", ThemeColor::Accent), ("界", ThemeColor::Muted)]);
-            let bottom = StyledLine::new("快捷界", ThemeColor::Dim);
+            let top = StyledLine::segments([("e\u{301}", rail), ("界", ThemeColor::Muted)]);
+            let bottom = StyledLine::new("快捷界", rail);
             let (custom, custom_cursor) = editor.render_with_borders(&context, 2, [top, bottom]);
             assert_eq!(custom_cursor, cursor);
             assert_eq!(custom[1..3], plain[1..3]);
@@ -617,8 +625,10 @@ mod tests {
             }
             if width >= 6 {
                 assert_eq!(custom[0].text.trim_end(), "e\u{301}界");
-                assert_eq!(custom[0].segments[0].color(), ThemeColor::Accent);
+                assert_eq!(custom[0].segments[0].color(), rail);
+                assert_eq!(custom[0].segments[1].color(), ThemeColor::Muted);
                 assert_eq!(custom[3].text.trim_end(), "快捷界");
+                assert_eq!(custom[3].fg, rail);
             }
         }
     }

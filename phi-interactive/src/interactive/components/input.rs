@@ -1197,10 +1197,14 @@ pub(in crate::interactive) fn render_editor(
         cursor: Some(state.editor.cursor()),
         cursor_row: state.editor.cursor_row(),
     };
+    let color = state.editor_border_color.unwrap_or(EDITOR_BORDER);
     let (mut lines, (col, row)) = editor.render_with_borders(
         &RenderContext::width(width, theme),
         0,
-        [run_border(state, width), switch_border(switch, width)],
+        [
+            run_border(state, width, color),
+            switch_border(switch, width, color),
+        ],
     );
     let first_line_scrolled = editor_visual_rows > lines.len().saturating_sub(2);
     highlight_bang_command(&mut lines, editor_text, width, first_line_scrolled);
@@ -1237,42 +1241,45 @@ pub(in crate::interactive) fn render_editor(
 
 const EDITOR_BORDER: ThemeColor = ThemeColor::BorderMuted;
 
-fn border_rail(width: usize) -> StyledLine {
-    StyledLine::new("─".repeat(width), EDITOR_BORDER)
+fn border_rail(width: usize, color: ThemeColor) -> StyledLine {
+    StyledLine::new("─".repeat(width), color)
 }
 
-fn run_border(state: &UiState, width: u16) -> StyledLine {
+fn run_border(state: &UiState, width: u16, color: ThemeColor) -> StyledLine {
     const PREFIX: &str = "── ";
     const MIN_TAIL: usize = 2; // space and one border cell
     let width = usize::from(width);
     let prefix_width = display_width(PREFIX);
     let room = width.saturating_sub(prefix_width + MIN_TAIL);
-    if room == 0 {
-        return border_rail(width);
+    if room > 0
+        && let Some([spinner, label]) = state.conversation.run_status_view().label_segments(room)
+    {
+        let tail = room + MIN_TAIL - display_width(spinner.text()) - display_width(label.text());
+        StyledLine::rich_segments([
+            StyledSegment::new(PREFIX, color),
+            spinner,
+            label,
+            StyledSegment::new(format!(" {}", "─".repeat(tail - 1)), color),
+        ])
+    } else {
+        border_rail(width, color)
     }
-    let status = state.conversation.run_status_view();
-    let Some([spinner, label]) = status.label_segments(room) else {
-        return border_rail(width);
-    };
-    let tail = width - prefix_width - display_width(spinner.text()) - display_width(label.text());
-    StyledLine::rich_segments([
-        StyledSegment::new(PREFIX, EDITOR_BORDER),
-        spinner,
-        label,
-        StyledSegment::new(format!(" {}", "─".repeat(tail - 1)), EDITOR_BORDER),
-    ])
 }
 
-fn switch_border(switch: &str, width: u16) -> StyledLine {
+fn switch_border(switch: &str, width: u16, color: ThemeColor) -> StyledLine {
     const SUFFIX: &str = " ──";
     let width = usize::from(width);
     let overhead = display_width(SUFFIX) + 1; // space before the name
     let switch = truncate(switch, width.saturating_sub(overhead + 1));
     if switch.is_empty() {
-        return border_rail(width);
+        return border_rail(width, color);
     }
     let fill = "─".repeat(width - display_width(&switch) - overhead);
-    StyledLine::new(format!("{fill} {switch}{SUFFIX}"), EDITOR_BORDER)
+    StyledLine::rich_segments([
+        StyledSegment::new(fill, color),
+        StyledSegment::new(format!(" {switch}"), EDITOR_BORDER),
+        StyledSegment::new(SUFFIX, color),
+    ])
 }
 
 fn highlight_bang_command(
@@ -1352,6 +1359,33 @@ mod tests {
     use crate::commands::{CommandArgument, CommandArguments, CommandRegistry};
     use crate::interactive::components::permission::{ConfirmState, InteractionPrompt};
     use crate::interactive::state::PickerState;
+
+    #[test]
+    fn editor_rails_use_committed_border_color() {
+        use crate::runtime::attachment::AgentCapabilities;
+
+        let mut state = UiState::default();
+        let theme = Theme::default();
+        state.conversation.project_main_run_started();
+        for rgb in [Some([0x86, 0xaf, 0x80]), None] {
+            state.install_capabilities(&AgentCapabilities {
+                editor_border_color: rgb,
+                ..Default::default()
+            });
+            let expected = rgb.map_or(ThemeColor::BorderMuted, ThemeColor::Rgb);
+            let (lines, _) = render_editor(&mut state, "plan", 24, &theme);
+            let top = &lines[0].segments;
+            assert_eq!(top[0].color(), expected);
+            assert_eq!(top[1].color(), ThemeColor::Accent);
+            assert_eq!(top[2].color(), ThemeColor::Muted);
+            assert_eq!(top[3].color(), expected);
+            let bottom = &lines.last().unwrap().segments;
+            assert_eq!(bottom[0].color(), expected);
+            assert_eq!(bottom[1].text(), " plan");
+            assert_eq!(bottom[1].color(), ThemeColor::BorderMuted);
+            assert_eq!(bottom[2].color(), expected);
+        }
+    }
 
     fn resolved_input(state: &UiState, context: InputContext, key: KeyInput) -> PromptInput {
         match state.runtime.key_bindings().resolve(context, &key) {

@@ -30,6 +30,7 @@ pub enum ThemeColor {
     MdHr,
     MdListBullet,
     SelectedBg,
+    Rgb([u8; 3]),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,6 +106,9 @@ impl Theme {
     }
 
     pub fn color(&self, token: ThemeColor) -> Color {
+        if let ThemeColor::Rgb([r, g, b]) = token {
+            return rgb(r, g, b);
+        }
         self.colors
             .get(&token)
             .or_else(|| {

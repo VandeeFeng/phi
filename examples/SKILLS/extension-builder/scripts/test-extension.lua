@@ -10,6 +10,7 @@ local registrations = {
   tools = {},
 }
 local current_extension = candidate
+local editor_border_color
 
 local function expect(value, expected, field)
   assert(type(value) == expected, field .. " must be " .. expected)
@@ -72,6 +73,11 @@ environment.register_extension = function(spec)
       end
     end
   end
+end
+
+environment.register_editor_border_color = function(resolve)
+  expect(resolve, "function", "editor border color resolver")
+  editor_border_color = resolve
 end
 
 environment.on = function(event, handler)
@@ -137,6 +143,14 @@ end
 
 local chunk = assert(loadfile(candidate, "t", environment))
 chunk()
+
+if editor_border_color then
+  for _, level in ipairs({ "off", "minimal", "low", "medium", "high", "xhigh", "max" }) do
+    local color = editor_border_color(level)
+    assert(color == nil or (type(color) == "string" and #color == 7 and color:match("^#%x+$")),
+      "editor border color for " .. level .. " must be #RRGGBB or nil")
+  end
+end
 
 local hook_count = 0
 for _, count in pairs(registrations.hooks) do hook_count = hook_count + count end

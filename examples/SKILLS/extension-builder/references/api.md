@@ -32,6 +32,10 @@ register_extension({
 
 Process capability is the intersection of exact declarations, trusted source, normal command permission, and sandbox policy. Process execution is trusted only from the global Phi config root; use a global extension for process-backed behavior.
 
+### `register_editor_border_color(resolve)`
+
+Register a function from thinking level (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`) to `#RRGGBB` or `nil`. Phi evaluates it once per level when loading each runtime generation, not while rendering. An unset thinking level uses `off`. For each level, the first non-`nil` color wins in load order; otherwise the default remains. Only the standalone editor rails change. See [the example](../../../extensions/custom-editor-border-color.lua).
+
 ### `on(event_name, handler)`
 
 Register a lifecycle hook. The handler is `function(event, ctx)` where:

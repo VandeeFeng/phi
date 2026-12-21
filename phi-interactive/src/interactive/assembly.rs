@@ -144,6 +144,7 @@ impl InteractiveFeatures {
             });
         if !self.extensions {
             declarations.capabilities.extension_keybindings.clear();
+            declarations.capabilities.editor_border_color = None;
         }
         declarations
     }

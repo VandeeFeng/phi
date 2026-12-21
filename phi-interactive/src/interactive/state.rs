@@ -137,6 +137,7 @@ pub(crate) struct UiState {
     pub(super) workspace: Option<crate::runtime::WorkspaceView>,
     pub(crate) naming_switch: bool,
     pub(crate) active_thinking_level: Option<String>,
+    pub(super) editor_border_color: Option<phi_tui::ThemeColor>,
     pub(crate) compact_enabled: Option<bool>,
     pub(crate) picker: Option<PickerState>,
     pub(super) rewind_search: super::components::picker::session::RewindSearch,
@@ -161,6 +162,9 @@ impl UiState {
             self.notify(NotifyKind::Warning, bindings.diagnostics.join("\n"));
         }
         self.active_thinking_level = capabilities.thinking_level.clone();
+        self.editor_border_color = capabilities
+            .editor_border_color
+            .map(phi_tui::ThemeColor::Rgb);
         self.compact_enabled = capabilities.compact_enabled;
     }
 
@@ -309,6 +313,7 @@ impl UiState {
             workspace: None,
             naming_switch: false,
             active_thinking_level: None,
+            editor_border_color: None,
             compact_enabled: None,
             picker: None,
             rewind_search: Default::default(),

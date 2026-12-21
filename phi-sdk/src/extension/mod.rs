@@ -171,6 +171,10 @@ impl AdapterDeclarations<'_> {
         self.runtime.keybindings()
     }
 
+    pub fn editor_border_color(&self, level: crate::models::ThinkingLevel) -> Option<[u8; 3]> {
+        self.runtime.lua.as_ref()?.editor_border_color(level)
+    }
+
     pub fn skills(&self) -> &[BuiltinSkill] {
         self.runtime.registry.skills()
     }
@@ -729,6 +733,58 @@ mod tests {
     use crate::permission::checker::PermissionChecker;
     use crate::permission::runtime::PermissionRuntime;
     use crate::permission::{PermissionConfig, PermissionMode};
+
+    #[test]
+    fn editor_border_color_load_order() -> anyhow::Result<()> {
+        use crate::models::ThinkingLevel;
+
+        let example = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../examples/extensions/custom-editor-border-color.lua");
+        let mut sources = ExtensionSources::capture(vec![example])?;
+        let path = PathBuf::from("editor-border-override.lua");
+        sources.sources.insert(
+            0,
+            Arc::new(LuaSource {
+                path: path.clone(),
+                canonical_path: path,
+                content: r##"register_editor_border_color(function(level)
+                if level == "high" then return "#abcdef" end
+            end)"##
+                    .into(),
+            }),
+        );
+        let runtime = sources.load(ExtensionRuntimeServices::new())?;
+        for level in ThinkingLevel::ALL {
+            let color = match level {
+                ThinkingLevel::Off | ThinkingLevel::Minimal | ThinkingLevel::Low => [0x50; 3],
+                ThinkingLevel::Medium => [0x81, 0xa2, 0xbe],
+                ThinkingLevel::High => [0xab, 0xcd, 0xef],
+                ThinkingLevel::Xhigh | ThinkingLevel::Max => [0xe8, 0xae, 0x5b],
+            };
+            assert_eq!(
+                runtime.adapter_declarations().editor_border_color(level),
+                Some(color)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn editor_border_color_rejects_invalid_rgb() {
+        let path = PathBuf::from("invalid-editor-border.lua");
+        let sources = ExtensionSources {
+            sources: vec![Arc::new(LuaSource {
+                path: path.clone(),
+                canonical_path: path,
+                content: r##"register_editor_border_color(function() return "#+0abcd" end)"##
+                    .into(),
+            })],
+        };
+        let Err(error) = sources.load(ExtensionRuntimeServices::new()) else {
+            panic!("accepted invalid RGB");
+        };
+        assert!(error.to_string().contains("must be #RRGGBB or nil"));
+    }
 
     #[tokio::test]
     async fn lifecycle_process_capability_controls_tool_input() {

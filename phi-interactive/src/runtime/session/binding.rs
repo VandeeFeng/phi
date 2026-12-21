@@ -116,6 +116,8 @@ pub(crate) struct AgentCapabilities {
     pub(crate) prompt_diagnostics: Vec<crate::resources::ResourceDiagnostic>,
     pub(crate) extension_commands: Vec<phi_sdk::extension::RegisteredCommand>,
     pub(crate) extension_keybindings: Vec<phi_sdk::extension::RegisteredKeybinding>,
+    #[serde(skip)]
+    pub(crate) editor_border_color: Option<[u8; 3]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) thinking_level: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -370,6 +372,13 @@ impl AgentSession {
             prompt_diagnostics: runtime.prompt_diagnostics(),
             extension_commands: declarations.commands().to_vec(),
             extension_keybindings: declarations.keybindings().to_vec(),
+            editor_border_color: declarations.editor_border_color(
+                runtime
+                    .thinking_level
+                    .as_deref()
+                    .and_then(phi_sdk::models::ThinkingLevel::parse)
+                    .unwrap_or(phi_sdk::models::ThinkingLevel::Off),
+            ),
             thinking_level: runtime.thinking_level.clone(),
             supported_thinking_levels: runtime.supported_thinking_levels.clone(),
         }

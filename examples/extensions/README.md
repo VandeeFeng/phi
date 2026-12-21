@@ -2,6 +2,10 @@
 
 Lua extensions run without ambient OS, I/O, package-loading, or file-loading APIs. Host operations must use an explicitly scoped capability or typed effect. Candidate generations evaluate captured sources in independent VMs without rereading files; mutable Lua state is not inherited from the loading template or another candidate. Within a generation, hooks, commands, keybindings, display handlers, and `register_tool` declarations share the same runtime and state. SDK execution and application operations use that generation's matching permissions.
 
+## Editor border color
+
+[custom-editor-border-color.lua](custom-editor-border-color.lua) colors the editor’s two horizontal rails based on the active thinking level. Copy it to `${PHI_CONFIG_DIR:-$HOME/.phi}/extensions/` and run `/reload` in standalone Phi.
+
 ## Process capability
 
 Lifecycle hooks and commands declare exact executables per handler context:

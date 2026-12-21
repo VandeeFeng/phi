@@ -604,7 +604,10 @@ async fn runtime_changes_respect_refresh_boundaries() {
     }
     std::fs::write(
         &extension,
-        "register_command('accepted', {handler = function() end})",
+        r##"register_command('accepted', {handler = function() end})
+        register_editor_border_color(function(level)
+            if level == "high" then return "#86af80" end
+        end)"##,
     )
     .unwrap();
     std::fs::write(
@@ -748,7 +751,9 @@ async fn runtime_changes_respect_refresh_boundaries() {
             }
         );
         let runtime = agent.runtime();
+        let border_color = accepted.declarations.capabilities.editor_border_color;
         if accepted.session.current_switch == "review" {
+            assert_eq!(border_color, Some([0x86, 0xaf, 0x80]));
             assert_eq!(runtime.thinking_level.as_deref(), Some("high"));
             assert_eq!(runtime.runtime_config().agent_mode.as_str(), "plan");
             assert_eq!(
@@ -756,6 +761,7 @@ async fn runtime_changes_respect_refresh_boundaries() {
                 Some("loaded review instructions")
             );
         } else {
+            assert_eq!(border_color, None);
             assert_eq!(runtime.runtime_config().agent_mode.as_str(), "default");
             assert!(runtime.runtime_config().mode_prompt_override.is_none());
         }
@@ -800,11 +806,12 @@ async fn runtime_changes_respect_refresh_boundaries() {
         "register_command('reloaded', {handler = function() end})",
     )
     .unwrap();
-    test_runtime
+    let reloaded = test_runtime
         .preparation
         .reload_resources(&test_runtime.sessions.session_access(agent.instance().id()))
         .await
         .unwrap();
+    assert_eq!(reloaded.declarations.capabilities.editor_border_color, None);
     assert_eq!(agent.session().await.model, "test");
     assert_eq!(agent.runtime().thinking_level.as_deref(), Some("high"));
     assert_eq!(agent.runtime().runtime_config().temperature, Some(0.75));
