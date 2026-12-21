@@ -177,10 +177,10 @@ Settings retain event -> matcher group -> handlers. This complete example belong
 
 Replace the workspace paths and provide the example scripts. Commands run through `bash -c` in the generation's working directory, receive event JSON on stdin, and return JSON/plain output or an exit status. Script files are not auto-discovered. `/reload` applies declaration changes; script contents are read when executed. See [command input/output](../phi-interactive/README.md#command-hooks) for fields and exit-code conversion.
 
-Lua retains `on(event, callback)` and also accepts individual handler declarations or matcher groups:
+During source loading, `phi.register_hook` accepts callbacks, individual handler declarations, or matcher groups. The host invokes handlers with `(event, ctx)` and supplies the hook's capabilities through `ctx`:
 
 ```lua
-on("PromptContext", { once = true,
+phi.register_hook("PromptContext", { once = true,
   handler = function(event, ctx)
     return { contexts = {} }
   end

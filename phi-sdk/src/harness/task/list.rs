@@ -867,11 +867,11 @@ mod tests {
         std::fs::create_dir_all(&root.0).unwrap();
         let source = root.0.join("idle.lua");
         std::fs::write(&source, r#"
-            on("TeammateIdle", function(event)
+            phi.register_hook("TeammateIdle", function(event)
                 assert(event.name == "TeammateIdle")
                 event.payload.context.list_id = "not a rewrite"
             end)
-            on("TeammateIdle", function(event)
+            phi.register_hook("TeammateIdle", function(event)
                 local mode = event.payload.context.list_id
                 assert(mode ~= "not a rewrite")
                 if mode == "allow" then return { action = "allow" } end
@@ -894,7 +894,7 @@ mod tests {
                 if mode == "function" then return { action = "continue", feedback = function() end } end
                 return nil
             end)
-            on("TeammateIdle", function(event)
+            phi.register_hook("TeammateIdle", function(event)
                 local mode = event.payload.context.list_id
                 assert(mode ~= "not a rewrite")
             end)
@@ -1769,7 +1769,7 @@ mod tests {
         std::fs::write(
             &source,
             r#"
-            on("TaskCreated", function(event)
+            phi.register_hook("TaskCreated", function(event)
                 assert(event.name == "TaskCreated")
                 assert(event.payload.context.list_id == "lua-gates")
                 assert(event.payload.context.team == nil)
@@ -1779,10 +1779,10 @@ mod tests {
                 end
                 event.payload.task.subject = "not a rewrite"
             end)
-            on("TaskCreated", function(event)
+            phi.register_hook("TaskCreated", function(event)
                 assert(event.payload.task.subject ~= "not a rewrite")
             end)
-            on("TaskCompleted", function(event)
+            phi.register_hook("TaskCompleted", function(event)
                 if event.payload.trigger == "teammate_end_turn" then
                     assert(event.payload.task.status == "in_progress")
                     return { block = true, reason = "finish review" }

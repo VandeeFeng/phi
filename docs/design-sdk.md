@@ -328,15 +328,25 @@ Builtin extensions aggregate delegated-tool restrictions through an internal ext
 
 Rust consumers compose focused builder methods. Applications inspect immutable adapter declarations and use explicit semantic boundary operations, not a generic lifecycle bus. Failed load/reload preserves active generation and bindings.
 
-Command invocations can receive a scoped `ExtensionPromptSubmitter`. Lua exposes it as `ctx.agent.send_user_message`: complete text enters ordinary Instance submission with Extension source, preserving input preparation, dispatch, tool governance and canonical User history. Application runtime binds the target and generation; Lua cannot select another instance or retain the capability after the handler exits. Default delivery starts only when idle; explicit Steer/Follow-up reuse existing Instance admission. Extension-generated text is not Tape keyword consent. See [extension authoring](../examples/extensions/README.md#submit-a-message-from-a-command).
+### Lua API design: explicit exports of Phi capabilities
+
+Lua extensions use the same Phi capability contracts as the host. Phi owns the operation, policy and lifecycle; the Lua adapter binds the capability, converts arguments and results, and invokes the existing operation.
+
+- **Export is opt-in per member.** A source-level [`lua_export!`](../phi-sdk/src/utils/lua.rs) declaration selects a method, synchronous or asynchronous callback, or constant for exposure in a specific Lua table. The declared Rust identifier supplies the Lua key. Rust visibility alone exposes nothing to Lua.
+- **The host chooses where and when an export is available.** Each source file gets `phi.register_*` while it is evaluated to declare tools, hooks, commands, keybindings and presentation. Registrations are stored in the VM's private registry; registration functions expire when that file finishes loading. The host supplies callback capabilities through the handler-specific `ctx`.
+- **Export and authorization are separate.** An export defines a Lua entry point. The host binds it to the relevant generation and invocation, and the underlying Phi operation enforces its own preconditions and policy. For example, `ctx.session.id()` uses an exported `ExtensionSessionMetadata` accessor, and `ctx.agent.submit(...)` forwards to the bound `ExtensionPromptSubmitter`.
+
+See the [Lua API reference](../examples/SKILLS/extension-builder/references/api.md) for extension API signatures.
+
+Command invocations can receive a scoped `ExtensionPromptSubmitter`. Lua exposes it as `ctx.agent.submit`: complete text enters ordinary Instance submission with Extension source, preserving input preparation, dispatch, tool governance and canonical User history. Application runtime binds the target and generation; Lua cannot select another instance or retain the capability after the handler exits. Default delivery starts only when idle; explicit Steer/Follow-up reuse existing Instance admission. Extension-generated text is not Tape keyword consent. See [extension authoring](../examples/extensions/README.md#submit-a-message-from-a-command).
 
 Extension process effects require trusted source, declared executable/context, command permission and sandbox policy together. Permission can restrict a capability, never expand it. Capabilities are invocation-scoped; display handlers stay side-effect free. See [extension implementation](../phi-sdk/src/extension/).
 
 ### Lua Session access
 
-A host can bind separate metadata and history readers to a Lua generation. Bound commands and tools opting in with `session_metadata = true` receive a metadata snapshot. AgentInstance counts canonical entries without copying the Transcript. Hooks, keybindings and unbound invocations receive no Session manager.
+A host can bind separate metadata and history readers to a Lua generation. Bound commands and tools opting in with `session_metadata = true` receive a metadata snapshot through `ctx.session`: `id()`, `name()`, `file()`, `directory()` and `entry_count()`. Missing names or files return `nil`. AgentInstance counts canonical entries without copying the Transcript. Hooks, keybindings and unbound invocations have no `ctx.session`.
 
-Only command contexts supply `getEntries()`. It reads live history on demand, and a retained getter stops working when the invocation ends or is cancelled. It returns a copy, not mutable access to the Transcript. Commands and tools share the generation VM, so already-returned Lua data is not isolated. See [extension authoring](../examples/extensions/README.md#read-the-current-session).
+Only command contexts supply `ctx.session.entries()`. It reads live history on demand, and a retained getter stops working when the invocation ends or is cancelled. It returns a copy, not mutable access to the Transcript. Commands and tools share the generation VM, so already-returned Lua data is not isolated. See [extension authoring](../examples/extensions/README.md#read-the-current-session).
 
 ## MCP
 

@@ -397,7 +397,7 @@ mod tests {
         }
         std::fs::write(
             &extension,
-            "register_command('accepted', {handler = function() end})",
+            "phi.register_command('accepted', {handler = function() end})",
         )
         .unwrap();
         std::fs::write(
@@ -567,7 +567,7 @@ mod tests {
         .unwrap();
         std::fs::write(
             &extension,
-            "register_command('reloaded', {handler = function() end})",
+            "phi.register_command('reloaded', {handler = function() end})",
         )
         .unwrap();
         test_runtime

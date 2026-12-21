@@ -1,5 +1,5 @@
 -- Inspired by https://github.com/mitsuhiko/agent-stuff/blob/main/extensions/review.ts
-register_extension({
+phi.register_extension({
   name = "review",
   capabilities = { process = { Command = { "git", "gh" } } },
 })
@@ -267,10 +267,10 @@ local function review(ctx, args)
     "Only review; do not modify files or implement fixes."
 end
 
-register_command("review", {
+phi.register_command("review", {
   description = "Review uncommitted changes, a branch, commit, PR, or folder",
   prompt = function(args, ctx)
     if not ctx.require_idle("start review") then return end
-    ctx.agent.send_user_message(review(ctx, args))
+    ctx.agent.submit(review(ctx, args))
   end,
 })

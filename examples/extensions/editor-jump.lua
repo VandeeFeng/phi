@@ -1,7 +1,7 @@
 -- Open the Write/Edit entry selected in /rewind with Emacsclient.
 -- Copy this file to ~/.phi/extensions/editor-jump.lua; emacsclient uses normal command permissions.
 
-register_extension({
+phi.register_extension({
   name = "editor-jump",
   capabilities = {
     process = {
@@ -20,7 +20,7 @@ local function absolute_path(path, working_dir)
   return working_dir:gsub("[/\\]+$", "") .. "/" .. path
 end
 
-register_keybinding("ctrl+e", {
+phi.register_keybinding("ctrl+e", {
   context = "picker.rewind",
   handler = function(event, ctx)
     if not event.selection then

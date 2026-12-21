@@ -1785,7 +1785,7 @@ mod tests {
         std::fs::create_dir_all(target.join(".phi/extensions")).unwrap();
         std::fs::write(
             target.join(".phi/extensions/target.lua"),
-            "register_command('target_directory', {handler = function() end})",
+            "phi.register_command('target_directory', {handler = function() end})",
         )
         .unwrap();
         std::fs::write(

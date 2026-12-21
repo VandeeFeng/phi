@@ -372,15 +372,15 @@ mod control_policy_tests {
         std::fs::create_dir_all(&directory).unwrap();
         let source = directory.join("control.lua");
         std::fs::write(&source, r#"
-on("PreToolUse", { matcher = "Read", hooks = {
+phi.register_hook("PreToolUse", { matcher = "Read", hooks = {
   { once = true, ["if"] = { field = "tool_input.command", equals = "run" },
     handler = function(event, ctx) ctx.ui.notify("attempt"); error("failed") end },
   { handler = function(event) assert(event.payload.tool_input.command == "run" or event.payload.tool_input.command == "skip")
     return { updated_input = { command = "sibling" } } end }
 }})
-on("command_before", { once = true, matcher = "inspect",
+phi.register_hook("command_before", { once = true, matcher = "inspect",
   handler = function() return { block = true, reason = "application gate" } end })
-on("Notification", { once = true,
+phi.register_hook("Notification", { once = true,
   handler = function() return { block = true, reason = "invalid gate" } end })
 "#).unwrap();
         let runtime = Arc::new(
@@ -606,16 +606,16 @@ mod registration_tests {
         std::fs::write(
             &source,
             r#"
-on("PreToolUse", function(event)
+phi.register_hook("PreToolUse", function(event)
   assert(event.payload.tool_input.command == "original")
   return { updated_input = { command = "lua" }, additional_context = "lua-context" }
 end)
-on("PostToolUseFailure", function(event)
+phi.register_hook("PostToolUseFailure", function(event)
   assert(event.payload.is_interrupt == true)
   assert(event.payload.error == "original-error")
   return { updated_output = "lua-error" }
 end)
-on("UserPromptExpansion", function(event)
+phi.register_hook("UserPromptExpansion", function(event)
   assert(event.payload.command_name == "review")
   assert(event.payload.prompt == "/review main")
   return { hookSpecificOutput = { additionalContext = "lua-expansion" } }
@@ -730,7 +730,7 @@ end)
         std::fs::write(
             &source,
             r#"
-on("PromptContext", function(event)
+phi.register_hook("PromptContext", function(event)
   assert(event.payload.memory_accepted == nil)
   return { contexts = {{ source = "hook", content = "lua" }},
     notices = {{ kind = "info", message = "lua" }} }
@@ -827,7 +827,7 @@ end)
         std::fs::write(
             &source,
             r#"
-on("PreToolUse", function(event)
+phi.register_hook("PreToolUse", function(event)
   return { hookSpecificOutput = {
     updatedInput = event.payload.tool_input,
     additionalContext = "checked",
@@ -868,7 +868,7 @@ end)
             &source,
             r#"
 local calls = 0
-on("Stop", function(event)
+phi.register_hook("Stop", function(event)
   calls = calls + 1
   if calls == 1 then return { block = true, reason = "check again" } end
   assert(calls == 2)

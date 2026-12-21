@@ -1088,18 +1088,18 @@ async fn extension_bindings_use_only_their_candidate_permissions() {
     std::fs::write(
         &path,
         r#"
-register_extension({ name = "probe", capabilities = { process = {
+phi.register_extension({ name = "probe", capabilities = { process = {
   Command = { "printf" }, SessionStart = { "printf" },
 } } })
 local starts = 0
-on("SessionStart", function(_event, ctx)
+phi.register_hook("SessionStart", function(_event, ctx)
   ctx.process.run("printf", { "seed" })
   starts = starts + 1
 end)
-register_command("probe", { prompt = function(args, ctx)
+phi.register_command("probe", { prompt = function(args, ctx)
   ctx.process.run("printf", { args })
 end })
-register_tool("starts", { description = "starts", handler = function() return starts end })
+phi.register_tool("starts", { description = "starts", handler = function() return starts end })
 "#,
     )
     .unwrap();

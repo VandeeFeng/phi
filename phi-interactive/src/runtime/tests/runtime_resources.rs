@@ -604,8 +604,8 @@ async fn runtime_changes_respect_refresh_boundaries() {
     }
     std::fs::write(
         &extension,
-        r##"register_command('accepted', {handler = function() end})
-        register_editor_border_color(function(level)
+        r##"phi.register_command('accepted', {handler = function() end})
+        phi.register_editor_border_color(function(level)
             if level == "high" then return "#86af80" end
         end)"##,
     )
@@ -803,7 +803,7 @@ async fn runtime_changes_respect_refresh_boundaries() {
     std::fs::write(&path, r#"{"defaultProvider":"local","defaultModel":"test","temperature":0.75,"switches":[{"name":"default","model":"test","thinkingLevel":"high"}]}"#).unwrap();
     std::fs::write(
         &extension,
-        "register_command('reloaded', {handler = function() end})",
+        "phi.register_command('reloaded', {handler = function() end})",
     )
     .unwrap();
     let reloaded = test_runtime
@@ -1325,10 +1325,10 @@ async fn workspace_hook_trust_gates_startup_and_rebuilds() {
     std::fs::create_dir_all(&extensions).unwrap();
     let extension_path = extensions.join("startup.lua");
     let extension_source = r#"
-register_extension({name = "startup", capabilities = {process = {SessionStart = {"bash"}}}})
-on("SessionStart", function(_, ctx) ctx.process.run("bash", {"-c", "touch lua-started"}) end)
-on("resources_discover", function(event, ctx) ctx.ui.notify(event.payload.cwd) end)
-register_command("available", {handler = function() end})
+phi.register_extension({name = "startup", capabilities = {process = {SessionStart = {"bash"}}}})
+phi.register_hook("SessionStart", function(_, ctx) ctx.process.run("bash", {"-c", "touch lua-started"}) end)
+phi.register_hook("resources_discover", function(event, ctx) ctx.ui.notify(event.payload.cwd) end)
+phi.register_command("available", {handler = function() end})
 "#;
     let mut session =
         crate::session::new("local", "test", 128_000, &std::env::current_dir().unwrap());
@@ -1457,7 +1457,7 @@ async fn session_candidates_resolve_directory_bound_resources() {
         std::fs::create_dir_all(&extensions).unwrap();
         std::fs::write(
             extensions.join("target.lua"),
-            "register_command('target-only', {handler = function() end})",
+            "phi.register_command('target-only', {handler = function() end})",
         )
         .unwrap();
     }

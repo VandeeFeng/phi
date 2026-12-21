@@ -105,7 +105,7 @@ mod tests {
             &path,
             r#"
 local count = 0
-register_tool("counter", {
+phi.register_tool("counter", {
   description = "counter",
   handler = function()
     count = count + 1

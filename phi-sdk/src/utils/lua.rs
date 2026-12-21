@@ -3,6 +3,39 @@ use std::sync::{Arc, Mutex};
 use mlua::{Lua, LuaOptions, StdLib, Table, Value};
 use serde_json::Map;
 
+// Only members declared here cross the Lua boundary. Derive the Lua key from
+// the Rust identifier; never enumerate public Rust methods at runtime.
+macro_rules! lua_export {
+    ($lua:expr, $table:expr, fn $name:ident = $callback:expr) => {
+        $table.raw_set(stringify!($name), $lua.create_function($callback)?)
+    };
+    ($lua:expr, $table:expr, async fn $name:ident = $callback:expr) => {
+        $table.raw_set(stringify!($name), $lua.create_async_function($callback)?)
+    };
+    ($lua:expr, $table:expr, const $name:ident = $value:expr) => {
+        $table.raw_set(stringify!($name), $value)
+    };
+    (impl $type:ident { $(fn $name:ident(&$this:ident $(, $arg:ident: $arg_ty:ty)*) -> $ret:ty $body:block)* }) => {
+        impl $type {
+            $(fn $name(&$this $(, $arg: $arg_ty)*) -> $ret $body)*
+
+            fn into_lua(self, lua: &::mlua::Lua) -> ::mlua::Result<::mlua::Table> {
+                let table = lua.create_table()?;
+                let capability = ::std::sync::Arc::new(self);
+                $({
+                    let capability = capability.clone();
+                    lua_export!(lua, table, fn $name = move |_, ($($arg,)*): ($($arg_ty,)*)| {
+                        Ok(capability.$name($($arg),*))
+                    })?;
+                })*
+                Ok(table)
+            }
+        }
+    };
+}
+
+pub(crate) use lua_export;
+
 pub(crate) fn isolated_lua() -> mlua::Result<Lua> {
     let lua = Lua::new_with(
         StdLib::COROUTINE | StdLib::TABLE | StdLib::STRING | StdLib::UTF8 | StdLib::MATH,
@@ -12,9 +45,7 @@ pub(crate) fn isolated_lua() -> mlua::Result<Lua> {
     globals.set("dofile", Value::Nil)?;
     globals.set("loadfile", Value::Nil)?;
     let tostring: mlua::Function = globals.get("tostring")?;
-    globals.set(
-        "print",
-        lua.create_function(move |_, values: mlua::Variadic<Value>| {
+    lua_export!(lua, globals, fn print = move |_, values: mlua::Variadic<Value>| {
             let message = values
                 .into_iter()
                 .map(|value| {
@@ -26,8 +57,7 @@ pub(crate) fn isolated_lua() -> mlua::Result<Lua> {
                 .join("\t");
             tracing::info!(source = "lua.print", "{message}");
             Ok(())
-        })?,
-    )?;
+    })?;
     drop(globals);
     Ok(lua)
 }
@@ -125,9 +155,7 @@ pub(crate) fn create_context(
 ) -> mlua::Result<Table> {
     let ctx = lua.create_table()?;
     let ui = lua.create_table()?;
-    ui.set(
-        "notify",
-        lua.create_function(move |_, text: String| {
+    lua_export!(lua, ui, fn notify = move |_, text: String| {
             if !text.trim().is_empty() {
                 notifications
                     .lock()
@@ -135,8 +163,7 @@ pub(crate) fn create_context(
                     .push(text);
             }
             Ok(())
-        })?,
-    )?;
+    })?;
     ctx.set("ui", ui)?;
     Ok(ctx)
 }

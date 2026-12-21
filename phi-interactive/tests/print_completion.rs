@@ -152,10 +152,10 @@ async fn print_keeps_sdk_diagnostics_separate_from_failure_output() {
     std::fs::create_dir_all(&extensions).unwrap();
     std::fs::write(
         extensions.join("notify.lua"),
-        r#"on("AgentStart", function(_, ctx)
+        r#"phi.register_hook("AgentStart", function(_, ctx)
   ctx.ui.notify("explicit extension notification")
 end)
-on("SessionEnd", function(_, ctx)
+phi.register_hook("SessionEnd", function(_, ctx)
   ctx.ui.notify("finalization notification")
   error("finalization observer failed")
 end)"#,
@@ -602,9 +602,9 @@ async fn print_process_waits_for_child_and_reports_final_parent_outcome() {
         std::fs::write(
             extensions.join("notify.lua"),
             r#"
-on("SessionStart", function(_, ctx) ctx.ui.notify("session started") end)
-on("SessionEnd", function(_, ctx) ctx.ui.notify("session ended") end)
-on("PromptContext", function()
+phi.register_hook("SessionStart", function(_, ctx) ctx.ui.notify("session started") end)
+phi.register_hook("SessionEnd", function(_, ctx) ctx.ui.notify("session ended") end)
+phi.register_hook("PromptContext", function()
   return { notices = {{ kind = "warning", message = "prompt hook report" }} }
 end)
 "#,

@@ -13,7 +13,7 @@ use crate::models::ThinkingLevel;
 use crate::tools::canonical_tool_name;
 use crate::transcript::TranscriptEntry;
 use crate::utils::lua::{
-    create_context, isolated_lua, json_to_lua, lua_table_to_json, lua_to_json,
+    create_context, isolated_lua, json_to_lua, lua_export, lua_table_to_json, lua_to_json,
 };
 use mlua::{Function, Lua, RegistryKey, Table, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -139,7 +139,9 @@ impl LuaRuntime {
 
     fn new(services: ExtensionRuntimeServices) -> mlua::Result<Self> {
         let lua = isolated_lua()?;
-        install_api(&lua)?;
+        for key in ["hooks", "commands", "tools", "keybindings", "tool_displays"] {
+            lua.set_named_registry_value(key, lua.create_table()?)?;
+        }
         Ok(Self {
             lua,
             runtime_id: NEXT_RUNTIME_ID.fetch_add(1, Ordering::Relaxed),
@@ -411,7 +413,7 @@ impl LuaRuntime {
             .unwrap_or(serde_json::Value::String(args));
         let ctx = create_context(&self.lua, self.pending_notifications.clone())?;
         if let Some(session) = session {
-            ctx.set("sessionManager", session.into_lua(&self.lua)?)?;
+            ctx.set("session", session.into_lua(&self.lua)?)?;
         }
         let output: Value = handler.call((json_to_lua(&self.lua, &args)?, ctx))?;
         Ok(match lua_to_json(output)? {
@@ -526,7 +528,7 @@ impl LuaRuntime {
             let session = (readers.metadata)().await.map_err(mlua::Error::external)?;
             let manager = session.into_lua(&self.lua)?;
             readers.install_history(&self.lua, &manager, capability_lease.active.clone())?;
-            ctx.set("sessionManager", manager)?;
+            ctx.set("session", manager)?;
         }
         let call = handler.call_async::<()>((args.to_string(), ctx)).await;
         drop(capability_lease);
@@ -550,17 +552,17 @@ impl LuaRuntime {
             "source",
             source.canonical_path.to_string_lossy().to_string(),
         )?;
+        let api = registration_api(&self.lua, &registration)?;
+        self.lua.globals().raw_set("phi", api)?;
         self.lua
-            .globals()
-            .set("__phi_current_extension", registration.clone())?;
+            .set_named_registry_value("current_extension", registration.clone())?;
         let result = self
             .lua
             .load(&source.content)
             .set_name(source.path.display().to_string())
             .exec();
-        self.lua
-            .globals()
-            .set("__phi_current_extension", Value::Nil)?;
+        self.lua.unset_named_registry_value("current_extension")?;
+        self.lua.globals().raw_set("phi", Value::Nil)?;
         result?;
         let Some(resolve) = registration.get::<Option<Function>>("editor_border_color")? else {
             return Ok(());
@@ -582,7 +584,7 @@ impl LuaRuntime {
     }
 
     fn collect_hooks(&mut self) -> mlua::Result<()> {
-        let registered: Table = self.lua.globals().get("__phi_hooks")?;
+        let registered: Table = self.lua.named_registry_value("hooks")?;
         let mut all_controls = Vec::new();
         for pair in registered.pairs::<String, Table>() {
             let (event, specs) = pair?;
@@ -624,7 +626,7 @@ impl LuaRuntime {
     }
 
     fn collect_commands(&mut self) -> mlua::Result<()> {
-        let registered: Table = self.lua.globals().get("__phi_commands")?;
+        let registered: Table = self.lua.named_registry_value("commands")?;
         for pair in registered.pairs::<String, Table>() {
             let (name, spec) = pair?;
             let command = collect_command(&self.lua, &spec)
@@ -635,7 +637,7 @@ impl LuaRuntime {
     }
 
     fn collect_tools(&mut self) -> mlua::Result<()> {
-        let registered: Table = self.lua.globals().get("__phi_tools")?;
+        let registered: Table = self.lua.named_registry_value("tools")?;
         for pair in registered.pairs::<String, Table>() {
             let (name, spec) = pair?;
             let parameters = match spec.get::<Option<Table>>("parameters")? {
@@ -665,7 +667,7 @@ impl LuaRuntime {
     }
 
     fn collect_keybindings(&mut self) -> mlua::Result<()> {
-        let registered: Table = self.lua.globals().get("__phi_keybindings")?;
+        let registered: Table = self.lua.named_registry_value("keybindings")?;
         for (index, spec) in registered.sequence_values::<Table>().enumerate() {
             let spec = spec?;
             let id = ExtensionKeybindingId::new(self.runtime_id, index as u64);
@@ -681,7 +683,7 @@ impl LuaRuntime {
     }
 
     fn collect_tool_displays(&mut self) -> mlua::Result<()> {
-        let registered: Table = self.lua.globals().get("__phi_tool_displays")?;
+        let registered: Table = self.lua.named_registry_value("tool_displays")?;
         for pair in registered.pairs::<String, Function>() {
             let (name, handler) = pair?;
             self.tool_displays
@@ -831,7 +833,7 @@ impl LuaRuntime {
     ) -> mlua::Result<(Table, CapabilityLease)> {
         let ctx = create_context(&self.lua, notifications)?;
         let hooks = self.lua.create_table()?;
-        hooks.set("enabled", self.services.hooks_enabled())?;
+        lua_export!(self.lua, hooks, const enabled = self.services.hooks_enabled())?;
         ctx.set("hooks", hooks)?;
         let capability_lease = CapabilityLease::new();
         if !registration.process_programs.is_empty() {
@@ -876,33 +878,17 @@ impl ExtensionSessionMetadata {
             directory,
         }
     }
+}
 
-    fn into_lua(self, lua: &Lua) -> mlua::Result<Table> {
-        let manager = lua.create_table()?;
-        let id = self.id;
-        manager.set(
-            "getSessionId",
-            lua.create_function(move |_, ()| Ok(id.clone()))?,
-        )?;
-        manager.set(
-            "getSessionName",
-            lua.create_function(move |_, ()| Ok(self.name.clone()))?,
-        )?;
-        let file = self.file.map(|path| path.to_string_lossy().into_owned());
-        manager.set(
-            "getSessionFile",
-            lua.create_function(move |_, ()| Ok(file.clone()))?,
-        )?;
-        let directory = self.directory.to_string_lossy().into_owned();
-        manager.set(
-            "getSessionDir",
-            lua.create_function(move |_, ()| Ok(directory.clone()))?,
-        )?;
-        manager.set(
-            "getEntryCount",
-            lua.create_function(move |_, ()| Ok(self.entry_count))?,
-        )?;
-        Ok(manager)
+lua_export! {
+    impl ExtensionSessionMetadata {
+        fn id(&self) -> String { self.id.clone() }
+        fn name(&self) -> Option<String> { self.name.clone() }
+        fn file(&self) -> Option<String> {
+            self.file.as_ref().map(|path| path.to_string_lossy().into_owned())
+        }
+        fn directory(&self) -> String { self.directory.to_string_lossy().into_owned() }
+        fn entry_count(&self) -> usize { self.entry_count }
     }
 }
 
@@ -923,9 +909,7 @@ impl SessionReaders {
         active: Arc<AtomicBool>,
     ) -> mlua::Result<()> {
         let history = self.history.clone();
-        manager.set(
-            "getEntries",
-            lua.create_async_function(move |lua, ()| {
+        lua_export!(lua, manager, async fn entries = move |lua, ()| {
                 let history = history.clone();
                 let active = active.clone();
                 async move {
@@ -940,8 +924,7 @@ impl SessionReaders {
                     let value = serde_json::to_value(entries).map_err(mlua::Error::external)?;
                     json_to_lua(&lua, &value)
                 }
-            })?,
-        )
+        })
     }
 }
 
@@ -1122,47 +1105,44 @@ fn add_agent_context(
     rejected: Arc<AtomicBool>,
 ) -> mlua::Result<()> {
     let agent = lua.create_table()?;
-    agent.set(
-        "send_user_message",
-        lua.create_async_function(move |lua, (prompt, options): (Value, Option<Table>)| {
-            let submitter = submitter.clone();
-            let active = active.clone();
-            let notifications = notifications.clone();
-            let rejected = rejected.clone();
-            async move {
-                if !active.load(Ordering::Acquire) {
-                    return Err(mlua::Error::runtime(
-                        "command submission capability has expired",
-                    ));
-                }
-                let Value::String(prompt) = prompt else {
-                    return Err(mlua::Error::runtime("message must be a string"));
-                };
-                let prompt = prompt.to_str()?.to_string();
-                if prompt.trim().is_empty() {
-                    return Err(mlua::Error::runtime("message must not be empty"));
-                }
-                let dispatch = match options {
-                    Some(options) => message_dispatch(options)?,
-                    None => None,
-                };
-                let receipt = submitter
-                    .submit(prompt, dispatch)
-                    .await
-                    .map_err(mlua::Error::external)?;
-                if let crate::turn::SubmissionDisposition::Handled { reason } = &receipt {
-                    rejected.store(true, Ordering::Release);
-                    if let Some(reason) = reason {
-                        notifications
-                            .lock()
-                            .map_err(|_| mlua::Error::runtime("notification lock poisoned"))?
-                            .push(reason.clone());
-                    }
-                }
-                json_to_lua(&lua, &submission_receipt(receipt))
+    lua_export!(lua, agent, async fn submit = move |lua, (prompt, options): (Value, Option<Table>)| {
+        let submitter = submitter.clone();
+        let active = active.clone();
+        let notifications = notifications.clone();
+        let rejected = rejected.clone();
+        async move {
+            if !active.load(Ordering::Acquire) {
+                return Err(mlua::Error::runtime(
+                    "command submission capability has expired",
+                ));
             }
-        })?,
-    )?;
+            let Value::String(prompt) = prompt else {
+                return Err(mlua::Error::runtime("message must be a string"));
+            };
+            let prompt = prompt.to_str()?.to_string();
+            if prompt.trim().is_empty() {
+                return Err(mlua::Error::runtime("message must not be empty"));
+            }
+            let dispatch = match options {
+                Some(options) => message_dispatch(options)?,
+                None => None,
+            };
+            let receipt = submitter
+                .submit(prompt, dispatch)
+                .await
+                .map_err(mlua::Error::external)?;
+            if let crate::turn::SubmissionDisposition::Handled { reason } = &receipt {
+                rejected.store(true, Ordering::Release);
+                if let Some(reason) = reason {
+                    notifications
+                        .lock()
+                        .map_err(|_| mlua::Error::runtime("notification lock poisoned"))?
+                        .push(reason.clone());
+                }
+            }
+            json_to_lua(&lua, &submission_receipt(receipt))
+        }
+    })?;
     ctx.set("agent", agent)
 }
 
@@ -1212,34 +1192,28 @@ fn add_idle_controls(
     rejected: Arc<AtomicBool>,
 ) -> mlua::Result<()> {
     let waiting = idle.clone();
-    ctx.set(
-        "wait_for_idle",
-        lua.create_async_function(move |_, ()| {
-            let mut idle = waiting.clone();
-            async move {
-                while !*idle.borrow_and_update() {
-                    idle.changed()
-                        .await
-                        .map_err(|_| mlua::Error::external("idle state is unavailable"))?;
-                }
-                Ok(())
+    lua_export!(lua, ctx, async fn wait_for_idle = move |_, ()| {
+        let mut idle = waiting.clone();
+        async move {
+            while !*idle.borrow_and_update() {
+                idle.changed()
+                    .await
+                    .map_err(|_| mlua::Error::external("idle state is unavailable"))?;
             }
-        })?,
-    )?;
-    ctx.set(
-        "require_idle",
-        lua.create_function(move |_, operation: String| {
-            if !*idle.borrow() {
-                rejected.store(true, Ordering::Release);
-                notifications
-                    .lock()
-                    .map_err(|_| mlua::Error::external("notification lock poisoned"))?
-                    .push(format!("Cannot {operation} while the agent is running."));
-                return Ok(false);
-            }
-            Ok(true)
-        })?,
-    )
+            Ok(())
+        }
+    })?;
+    lua_export!(lua, ctx, fn require_idle = move |_, operation: String| {
+        if !*idle.borrow() {
+            rejected.store(true, Ordering::Release);
+            notifications
+                .lock()
+                .map_err(|_| mlua::Error::external("notification lock poisoned"))?
+                .push(format!("Cannot {operation} while the agent is running."));
+            return Ok(false);
+        }
+        Ok(true)
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -1259,65 +1233,60 @@ fn create_process_context(
     active: Arc<AtomicBool>,
 ) -> mlua::Result<Table> {
     let process = lua.create_table()?;
-    process.set(
-        "run",
-        lua.create_async_function(
-            move |lua, (program, args, options): (String, Table, Option<Table>)| {
-                let extension = extension.clone();
-                let source = source.clone();
-                let context = context.clone();
-                let allowed_programs = allowed_programs.clone();
-                let services = services.clone();
-                let active = active.clone();
-                async move {
-                    if !active.load(Ordering::Acquire) {
-                        return Err(mlua::Error::external(
-                            "extension process capability is no longer active",
-                        ));
-                    }
-                    if !allowed_programs.contains(&program) {
-                        return Err(mlua::Error::external(format!(
-                            "extension '{extension}' is not allowed to run '{program}' in {context}"
-                        )));
-                    }
-                    if !services.source_trusted(&source) {
-                        return Err(mlua::Error::external(format!(
-                            "extension '{extension}' source is not trusted for process execution"
-                        )));
-                    }
-                    let runner = services.process_runner_ref().cloned().ok_or_else(|| {
-                        mlua::Error::external("extension process capability is unavailable")
-                    })?;
-                    let args = args
-                        .sequence_values::<String>()
-                        .collect::<mlua::Result<Vec<_>>>()?;
-                    if matches!(invocation, ProcessInvocation::Command) {
-                        services
-                            .authorize_process(&extension, &context, &program, &args)
-                            .await
-                            .map_err(mlua::Error::external)?;
-                    }
-                    let timeout_ms = options
-                        .and_then(|options| options.get::<u64>("timeout_ms").ok())
-                        .unwrap_or(DEFAULT_PROCESS_TIMEOUT_MS);
-                    let request = ExtensionProcessRequest {
-                        extension,
-                        source: source.to_string_lossy().to_string(),
-                        context,
-                        program,
-                        args,
-                        timeout_ms,
-                    };
-                    let execution = match invocation {
-                        ProcessInvocation::Hook => runner.run_hook(request),
-                        ProcessInvocation::Command => runner.run(request),
-                    };
-                    let output = execution.await.map_err(mlua::Error::external)?;
-                    process_output_to_lua(&lua, output)
-                }
-            },
-        )?,
-    )?;
+    lua_export!(lua, process, async fn run = move |lua, (program, args, options): (String, Table, Option<Table>)| {
+        let extension = extension.clone();
+        let source = source.clone();
+        let context = context.clone();
+        let allowed_programs = allowed_programs.clone();
+        let services = services.clone();
+        let active = active.clone();
+        async move {
+            if !active.load(Ordering::Acquire) {
+                return Err(mlua::Error::external(
+                    "extension process capability is no longer active",
+                ));
+            }
+            if !allowed_programs.contains(&program) {
+                return Err(mlua::Error::external(format!(
+                    "extension '{extension}' is not allowed to run '{program}' in {context}"
+                )));
+            }
+            if !services.source_trusted(&source) {
+                return Err(mlua::Error::external(format!(
+                    "extension '{extension}' source is not trusted for process execution"
+                )));
+            }
+            let runner = services.process_runner_ref().cloned().ok_or_else(|| {
+                mlua::Error::external("extension process capability is unavailable")
+            })?;
+            let args = args
+                .sequence_values::<String>()
+                .collect::<mlua::Result<Vec<_>>>()?;
+            if matches!(invocation, ProcessInvocation::Command) {
+                services
+                    .authorize_process(&extension, &context, &program, &args)
+                    .await
+                    .map_err(mlua::Error::external)?;
+            }
+            let timeout_ms = options
+                .and_then(|options| options.get::<u64>("timeout_ms").ok())
+                .unwrap_or(DEFAULT_PROCESS_TIMEOUT_MS);
+            let request = ExtensionProcessRequest {
+                extension,
+                source: source.to_string_lossy().to_string(),
+                context,
+                program,
+                args,
+                timeout_ms,
+            };
+            let execution = match invocation {
+                ProcessInvocation::Hook => runner.run_hook(request),
+                ProcessInvocation::Command => runner.run(request),
+            };
+            let output = execution.await.map_err(mlua::Error::external)?;
+            process_output_to_lua(&lua, output)
+        }
+    })?;
     Ok(process)
 }
 
@@ -1348,36 +1317,33 @@ fn create_keybinding_context(
     let sandboxed = services.effects_sandboxed();
     let services = services.clone();
     let process = lua.create_table()?;
-    process.set(
-        "spawn",
-        lua.create_function(move |_, (program, args): (String, Table)| {
-            if !declared_programs.contains(&program) {
-                return Err(mlua::Error::external(format!(
-                    "extension '{extension}' is not allowed to run '{program}' in Keybinding"
-                )));
-            }
-            if !services.source_trusted(&source) {
-                return Err(mlua::Error::external(format!(
-                    "extension '{extension}' source is not trusted for process execution"
-                )));
-            }
-            let args = args
-                .sequence_values::<String>()
-                .collect::<mlua::Result<Vec<_>>>()?;
-            effects
-                .lock()
-                .map_err(|_| mlua::Error::external("effect lock poisoned"))?
-                .push(ExtensionEffect::SpawnProcess {
-                    extension: extension.clone(),
-                    source: source.to_string_lossy().to_string(),
-                    context: "Keybinding".to_string(),
-                    program,
-                    args,
-                    sandboxed,
-                });
-            Ok(())
-        })?,
-    )?;
+    lua_export!(lua, process, fn spawn = move |_, (program, args): (String, Table)| {
+        if !declared_programs.contains(&program) {
+            return Err(mlua::Error::external(format!(
+                "extension '{extension}' is not allowed to run '{program}' in Keybinding"
+            )));
+        }
+        if !services.source_trusted(&source) {
+            return Err(mlua::Error::external(format!(
+                "extension '{extension}' source is not trusted for process execution"
+            )));
+        }
+        let args = args
+            .sequence_values::<String>()
+            .collect::<mlua::Result<Vec<_>>>()?;
+        effects
+            .lock()
+            .map_err(|_| mlua::Error::external("effect lock poisoned"))?
+            .push(ExtensionEffect::SpawnProcess {
+                extension: extension.clone(),
+                source: source.to_string_lossy().to_string(),
+                context: "Keybinding".to_string(),
+                program,
+                args,
+                sandboxed,
+            });
+        Ok(())
+    })?;
     ctx.set("process", process)?;
     Ok(ctx)
 }
@@ -1554,26 +1520,33 @@ fn parse_editor_color(color: &str) -> Option<[u8; 3]> {
     Some([r, g, b])
 }
 
-fn install_api(lua: &Lua) -> mlua::Result<()> {
-    lua.globals().set(
-        "register_editor_border_color",
-        lua.create_function(|lua, resolve: Function| {
-            let current: Table = lua.globals().get("__phi_current_extension")?;
-            current.set("editor_border_color", resolve)
-        })?,
-    )?;
-    lua.globals().set(
-        "register_extension",
-        lua.create_function(|lua, spec: Table| {
-            let current: Table = lua.globals().get("__phi_current_extension")?;
-            current.set("name", spec.get::<String>("name")?)?;
-            current.set("capabilities", spec.get::<Option<Table>>("capabilities")?)
-        })?,
-    )?;
+fn registration_api(lua: &Lua, registration: &Table) -> mlua::Result<Table> {
+    let api = lua.create_table()?;
+    macro_rules! register {
+        (fn $name:ident = |$lua:ident, $args:tt: $input:ty| $body:block) => {{
+            let registration = registration.clone();
+            lua_export!(lua, api, fn $name = move |$lua, $args: $input| {
+                let active: Option<Table> = $lua.named_registry_value("current_extension")?;
+                if active.as_ref().map(Table::to_pointer) != Some(registration.to_pointer()) {
+                    return Err(mlua::Error::runtime("extension registration has ended"));
+                }
+                $body
+            })?;
+        }};
+    }
 
-    let hooks = lua.create_table()?;
-    lua.globals().set("__phi_hooks", hooks.clone())?;
-    let on = lua.create_function(move |lua, (event, declaration): (String, Value)| {
+    register!(fn register_editor_border_color = |lua, resolve: Function| {
+        let current: Table = lua.named_registry_value("current_extension")?;
+        current.set("editor_border_color", resolve)
+    });
+    register!(fn register_extension = |lua, spec: Table| {
+        let current: Table = lua.named_registry_value("current_extension")?;
+        current.set("name", spec.get::<String>("name")?)?;
+        current.set("capabilities", spec.get::<Option<Table>>("capabilities")?)
+    });
+
+    let hooks: Table = lua.named_registry_value("hooks")?;
+    register!(fn register_hook = |lua, (event, declaration): (String, Value)| {
         HookControl::from_options("lua", &event, HookOptions::default(), None)
             .map_err(mlua::Error::external)?;
         let list: Table = match hooks.get(event.clone()) {
@@ -1586,7 +1559,7 @@ fn install_api(lua: &Lua) -> mlua::Result<()> {
         };
         match declaration {
             Value::Function(handler) => {
-                let spec = registration_spec(&lua, &event, handler)?;
+                let spec = registration_spec(lua, &event, handler)?;
                 list.raw_set(list.raw_len() + 1, spec)
             }
             Value::Table(spec) => {
@@ -1621,78 +1594,62 @@ fn install_api(lua: &Lua) -> mlua::Result<()> {
                         }
                         handler.set("matcher", matcher.clone())?;
                         let _: Function = handler.get("handler")?;
-                        attach_registration(&lua, &handler, &event)?;
+                        attach_registration(lua, &handler, &event)?;
                         list.raw_set(list.raw_len() + 1, handler)?;
                     }
                     Ok(())
                 } else {
                     let _: Function = spec.get("handler")?;
-                    attach_registration(&lua, &spec, &event)?;
+                    attach_registration(lua, &spec, &event)?;
                     list.raw_set(list.raw_len() + 1, spec)
                 }
             }
             _ => Err(mlua::Error::runtime(
-                "on expects a callback or handler declaration",
+                "register_hook expects a callback or handler declaration",
             )),
         }
-    })?;
-    lua.globals().set("on", on)?;
+    });
 
-    let commands = lua.create_table()?;
-    lua.globals().set("__phi_commands", commands.clone())?;
-    let register_command = lua.create_function(move |lua, (name, spec): (String, Table)| {
-        attach_registration(&lua, &spec, "Command")?;
+    let commands: Table = lua.named_registry_value("commands")?;
+    register!(fn register_command = |lua, (name, spec): (String, Table)| {
+        attach_registration(lua, &spec, "Command")?;
         commands.set(name, spec)
-    })?;
-    lua.globals().set("register_command", register_command)?;
+    });
 
-    let keybindings = lua.create_table()?;
-    lua.globals()
-        .set("__phi_keybindings", keybindings.clone())?;
-    let register_keybinding = lua.create_function(move |lua, (key, spec): (String, Table)| {
+    let keybindings: Table = lua.named_registry_value("keybindings")?;
+    register!(fn register_keybinding = |lua, (key, spec): (String, Table)| {
         let handler: Function = spec.get("handler")?;
         let _: String = spec.get("context")?;
-        attach_registration(&lua, &spec, "Keybinding")?;
+        attach_registration(lua, &spec, "Keybinding")?;
         spec.set("handler", handler)?;
         spec.set("key", key.to_ascii_lowercase())?;
         keybindings.raw_set(keybindings.raw_len() + 1, spec)
-    })?;
-    lua.globals()
-        .set("register_keybinding", register_keybinding)?;
+    });
 
-    let tool_displays = lua.create_table()?;
-    lua.globals()
-        .set("__phi_tool_displays", tool_displays.clone())?;
-    let register_tool_display =
-        lua.create_function(move |_, (name, handler): (String, Function)| {
-            tool_displays.set(name, handler)
-        })?;
-    lua.globals()
-        .set("register_tool_display", register_tool_display)?;
+    let tool_displays: Table = lua.named_registry_value("tool_displays")?;
+    register!(fn register_tool_display = |lua, (name, handler): (String, Function)| {
+        tool_displays.set(name, handler)
+    });
 
-    let tools = lua.create_table()?;
-    lua.globals().set("__phi_tools", tools.clone())?;
-    lua.globals().set(
-        "register_tool",
-        lua.create_function(move |lua, (name, spec): (String, Table)| {
-            let _: Function = spec.get("handler")?;
-            let _: String = spec.get("description")?;
-            if let Some(parameters) = spec.get::<Option<Table>>("parameters")? {
-                validate_tool_schema(lua_table_to_json(&parameters)?)?;
-            }
-            let name = canonical_tool_name(name);
-            let override_existing = spec.get::<bool>("override").unwrap_or(false);
-            if tools.contains_key(name.clone())? && !override_existing {
-                return Err(mlua::Error::runtime(format!(
-                    "tool '{name}' is already registered; set override = true to replace it"
-                )));
-            }
-            attach_registration(lua, &spec, "Tool")?;
-            spec.set("__phi_override", override_existing)?;
-            tools.set(name, spec)
-        })?,
-    )?;
-    Ok(())
+    let tools: Table = lua.named_registry_value("tools")?;
+    register!(fn register_tool = |lua, (name, spec): (String, Table)| {
+        let _: Function = spec.get("handler")?;
+        let _: String = spec.get("description")?;
+        if let Some(parameters) = spec.get::<Option<Table>>("parameters")? {
+            validate_tool_schema(lua_table_to_json(&parameters)?)?;
+        }
+        let name = canonical_tool_name(name);
+        let override_existing = spec.get::<bool>("override").unwrap_or(false);
+        if tools.contains_key(name.clone())? && !override_existing {
+            return Err(mlua::Error::runtime(format!(
+                "tool '{name}' is already registered; set override = true to replace it"
+            )));
+        }
+        attach_registration(lua, &spec, "Tool")?;
+        spec.set("__phi_override", override_existing)?;
+        tools.set(name, spec)
+    });
+    Ok(api)
 }
 
 fn registration_spec(lua: &Lua, context: &str, handler: Function) -> mlua::Result<Table> {
@@ -1703,7 +1660,7 @@ fn registration_spec(lua: &Lua, context: &str, handler: Function) -> mlua::Resul
 }
 
 fn attach_registration(lua: &Lua, spec: &Table, context: &str) -> mlua::Result<()> {
-    let current: Table = lua.globals().get("__phi_current_extension")?;
+    let current: Table = lua.named_registry_value("current_extension")?;
     spec.set("__phi_extension", current.get::<String>("name")?)?;
     spec.set("__phi_source", current.get::<String>("source")?)?;
     let programs = current
@@ -1729,18 +1686,75 @@ mod tests {
     use crate::permission::{PermissionConfig, PermissionMode};
 
     #[test]
+    fn bundled_extensions_load_with_the_host_api() -> mlua::Result<()> {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../examples/extensions");
+        let runtime = LuaRuntime::load(vec![root])?;
+        assert!(!runtime.commands.is_empty());
+        assert!(!runtime.keybindings().is_empty());
+        assert!(!runtime.tools.is_empty());
+        assert!(runtime.editor_border_color(ThinkingLevel::Off).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn lua_registration_is_scoped_to_its_source() -> mlua::Result<()> {
+        let mut runtime = LuaRuntime::new(ExtensionRuntimeServices::new())?;
+        for (name, content) in [
+            (
+                "first.lua",
+                r#"
+                assert(register_command == nil and on == nil and __phi_commands == nil)
+                saved = phi.register_tool_display
+                phi.register_tool_display("first", function()
+                    assert(phi == nil)
+                    assert(not pcall(saved, "late", function() end))
+                    return "first"
+                end)
+            "#,
+            ),
+            (
+                "second.lua",
+                r#"
+                assert(not pcall(saved, "wrong_source", function() end))
+                phi.register_tool_display("second", function() return "second" end)
+            "#,
+            ),
+        ] {
+            let path = PathBuf::from(name);
+            runtime.load_source(&LuaSource {
+                canonical_path: path.clone(),
+                path,
+                content: content.into(),
+            })?;
+        }
+        runtime.collect_registrations()?;
+        for name in ["first", "second"] {
+            assert_eq!(
+                runtime
+                    .format_tool_display(name, "{}")
+                    .unwrap()
+                    .unwrap()
+                    .title
+                    .as_deref(),
+                Some(name)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn hook_declarations_reject_unsupported_policy_before_loading() {
         for declaration in [
-            r#"on("missing", function() end)"#,
-            r#"on("Stop", { matcher = "Read", handler = function() end })"#,
-            r#"on("PreToolUse", { matcher = { regex = "[" }, handler = function() end })"#,
-            r#"on("PreToolUse", { execution = "background_observation", handler = function() end })"#,
-            r#"on("SessionStart", { start_mode = "before_first_prompt", handler = function() end })"#,
-            r#"on("PreToolUse", { timeout = 0, handler = function() end })"#,
-            r#"on("PreToolUse", { unknown = true, handler = function() end })"#,
-            r#"on("PreToolUse", { ["if"] = {field = "source", equals = "sdk"}, handler = function() end })"#,
-            r#"on("Stop", { matcher = "unsupported", hooks = {} })"#,
-            r#"on("PreToolUse", { hooks = {
+            r#"phi.register_hook("missing", function() end)"#,
+            r#"phi.register_hook("Stop", { matcher = "Read", handler = function() end })"#,
+            r#"phi.register_hook("PreToolUse", { matcher = { regex = "[" }, handler = function() end })"#,
+            r#"phi.register_hook("PreToolUse", { execution = "background_observation", handler = function() end })"#,
+            r#"phi.register_hook("SessionStart", { start_mode = "before_first_prompt", handler = function() end })"#,
+            r#"phi.register_hook("PreToolUse", { timeout = 0, handler = function() end })"#,
+            r#"phi.register_hook("PreToolUse", { unknown = true, handler = function() end })"#,
+            r#"phi.register_hook("PreToolUse", { ["if"] = {field = "source", equals = "sdk"}, handler = function() end })"#,
+            r#"phi.register_hook("Stop", { matcher = "unsupported", hooks = {} })"#,
+            r#"phi.register_hook("PreToolUse", { hooks = {
                 { id = "duplicate", once = true, handler = function() end },
                 { id = "duplicate", once = true, handler = function() end }
             } })"#,
@@ -1833,19 +1847,19 @@ mod tests {
     async fn prompt_hooks_preserve_each_structured_contribution() -> mlua::Result<()> {
         let runtime = runtime_from_source(
             r#"
-on("UserPromptSubmit", function(event)
+phi.register_hook("UserPromptSubmit", function(event)
   return { action = "transform", prompt = event.payload.prompt .. "-first",
     injected_context = {{ source = "hook", content = "first" }} }
 end)
-on("UserPromptSubmit", function(event)
+phi.register_hook("UserPromptSubmit", function(event)
   assert(event.payload.prompt == "input")
   return { action = "transform", prompt = event.payload.prompt .. "-second",
     injected_context = {{ source = { extension = { name = "builtin:memory", kind = "graph" } }, content = "second" }} }
 end)
-on("PromptContext", function()
+phi.register_hook("PromptContext", function()
   return { contexts = {{ source = "hook", content = "prepared-first" }} }
 end)
-on("PromptContext", function()
+phi.register_hook("PromptContext", function()
   return { contexts = {{ source = { extension = {
     name = "project-index", kind = "overview"
   } }, content = "prepared-second" }} }
@@ -1896,16 +1910,16 @@ end)
     async fn turn_end_hooks_keep_all_context_edits_in_registration_order() -> mlua::Result<()> {
         let runtime = runtime_from_source(
             r#"
-on("AgentTurnEnd", function()
+phi.register_hook("AgentTurnEnd", function()
   return { context_edits = {{ target_id = "source", replacement = { content = "replacement" } }} }
 end)
-on("AgentTurnEnd", function()
+phi.register_hook("AgentTurnEnd", function()
   return { context_edits = {{ target_id = "source", replacement = { content = {} } }} }
 end)
-on("AgentTurnEnd", function()
+phi.register_hook("AgentTurnEnd", function()
   return { context_edits = {{ target_id = "source", replacement = nil }} }
 end)
-on("AgentTurnEnd", function()
+phi.register_hook("AgentTurnEnd", function()
   return { context_edits = {} }
 end)
 "#,
@@ -1934,10 +1948,10 @@ end)
     async fn prompt_hooks_accept_empty_context_lists() -> mlua::Result<()> {
         let runtime = runtime_from_source(
             r#"
-on("UserPromptSubmit", function()
+phi.register_hook("UserPromptSubmit", function()
   return { injected_context = {} }
 end)
-on("PromptContext", function()
+phi.register_hook("PromptContext", function()
   return { contexts = {}, notices = {} }
 end)
 "#,
@@ -1968,7 +1982,7 @@ end)
     async fn prompt_hooks_reject_untyped_context_strings() -> mlua::Result<()> {
         let runtime = runtime_from_source(
             r#"
-on("UserPromptSubmit", function()
+phi.register_hook("UserPromptSubmit", function()
   return { injected_context = "not a typed contribution" }
 end)
 "#,
@@ -1994,7 +2008,7 @@ end)
     async fn command_context_waits_for_idle_signal() -> mlua::Result<()> {
         let runtime = Arc::new(runtime_from_source(
             r#"
-register_command("settled", {
+phi.register_command("settled", {
   handler = function(_, ctx)
     ctx.wait_for_idle()
     ctx.ui.notify("idle")
@@ -2045,20 +2059,20 @@ register_command("settled", {
     async fn command_validates_and_submits_messages_with_explicit_dispatch() -> mlua::Result<()> {
         let runtime = runtime_from_source(
             r#"
-register_command("review", {
+phi.register_command("review", {
   prompt = function(args, ctx)
     for _, prompt in ipairs({ "   ", 123, { prompt = "review" } }) do
-      assert(not pcall(ctx.agent.send_user_message, prompt))
+      assert(not pcall(ctx.agent.submit, prompt))
     end
     for _, options in ipairs({
       { deliver_as = "invalid" }, { deliver_as = 123 }, { unknown = true },
     }) do
-      assert(not pcall(ctx.agent.send_user_message, "review", options))
+      assert(not pcall(ctx.agent.submit, "review", options))
     end
-    local receipt = ctx.agent.send_user_message("review " .. args, {})
+    local receipt = ctx.agent.submit("review " .. args, {})
     assert(receipt.status == "started" and receipt.turn_id == "turn")
-    ctx.agent.send_user_message("next", { deliver_as = "follow_up" })
-    ctx.agent.send_user_message("correction", { deliver_as = "steer" })
+    ctx.agent.submit("next", { deliver_as = "follow_up" })
+    ctx.agent.submit("correction", { deliver_as = "steer" })
   end,
 })
 "#,
@@ -2095,8 +2109,8 @@ register_command("review", {
         let runtime = runtime_from_source(
             r#"
 local send
-register_command("save", { handler = function(_, ctx) send = ctx.agent.send_user_message end })
-register_command("reuse", { handler = function() send("late message") end })
+phi.register_command("save", { handler = function(_, ctx) send = ctx.agent.submit end })
+phi.register_command("reuse", { handler = function() send("late message") end })
 "#,
             ExtensionRuntimeServices::new(),
         )?;
@@ -2277,8 +2291,8 @@ register_command("reuse", { handler = function() send("late message") end })
         let runtime = runtime_from_source(
             r#"
 local count = 0
-on("SessionStart", function() count = count + 1 end)
-register_tool("counter", {
+phi.register_hook("SessionStart", function() count = count + 1 end)
+phi.register_tool("counter", {
   description = "Count shared runtime calls",
   handler = function()
     count = count + 1
@@ -2315,7 +2329,7 @@ register_tool("counter", {
         ))));
         let observed = permission.clone();
         let lua = runtime_from_source(
-            r#"register_tool("scope_probe", { description = "scope", handler = function() return scope_size() end })"#,
+            r#"phi.register_tool("scope_probe", { description = "scope", handler = function() return scope_size() end })"#,
             ExtensionRuntimeServices::new(),
         )?;
         lua.lua.globals().set(
@@ -2361,8 +2375,8 @@ register_tool("counter", {
     fn duplicate_tool_registration_requires_explicit_override() -> mlua::Result<()> {
         let result = runtime_from_source(
             r#"
-register_tool("echo", { description = "first", handler = function() end })
-register_tool("echo", { description = "second", handler = function() end })
+phi.register_tool("echo", { description = "first", handler = function() end })
+phi.register_tool("echo", { description = "second", handler = function() end })
 "#,
             ExtensionRuntimeServices::new(),
         );
@@ -2376,8 +2390,8 @@ register_tool("echo", { description = "second", handler = function() end })
     fn explicit_tool_override_replaces_canonical_registration() -> mlua::Result<()> {
         let runtime = runtime_from_source(
             r#"
-register_tool("Bash", { description = "first", handler = function() end })
-register_tool("bash", {
+phi.register_tool("Bash", { description = "first", handler = function() end })
+phi.register_tool("bash", {
   override = true,
   description = "second",
   handler = function() return "second" end,
@@ -2398,7 +2412,7 @@ register_tool("bash", {
     fn malformed_tool_schema_rejects_extension_candidate() -> mlua::Result<()> {
         let result = runtime_from_source(
             r#"
-register_tool("broken", {
+phi.register_tool("broken", {
   description = "broken",
   parameters = "not a schema",
   handler = function() end,
@@ -2417,11 +2431,11 @@ register_tool("broken", {
         let (services, requests) = fake_process_services("");
         let runtime = runtime_from_source(
             r#"
-register_extension({name = "disabled", capabilities = {process = {SessionStart = {"rtk"}, Command = {"rtk"}}}})
-on("SessionStart", function(_, ctx) ctx.process.run("rtk", {}) end)
-on("AgentStart", function(_, ctx) ctx.ui.notify("must not run") end)
-on("resources_discover", function(_, ctx) ctx.ui.notify("must not run") end)
-register_command("check", {handler = function(_, ctx) ctx.process.run("rtk", {}) end})
+phi.register_extension({name = "disabled", capabilities = {process = {SessionStart = {"rtk"}, Command = {"rtk"}}}})
+phi.register_hook("SessionStart", function(_, ctx) ctx.process.run("rtk", {}) end)
+phi.register_hook("AgentStart", function(_, ctx) ctx.ui.notify("must not run") end)
+phi.register_hook("resources_discover", function(_, ctx) ctx.ui.notify("must not run") end)
+phi.register_command("check", {handler = function(_, ctx) ctx.process.run("rtk", {}) end})
 "#,
             services.hook_policy(super::super::ExtensionHookPolicy::Disabled),
         )?;
@@ -2464,15 +2478,15 @@ register_command("check", {handler = function(_, ctx) ctx.process.run("rtk", {})
         );
         let runtime = runtime_from_source(
             r#"
-register_extension({
+phi.register_extension({
   name = "boundary",
   capabilities = {process = {SessionStart = {"bash"}, Command = {"bash"}}},
 })
-on("SessionStart", function(_, ctx)
+phi.register_hook("SessionStart", function(_, ctx)
   local output = ctx.process.run("bash", {"-c", "cat ../host-input > hook-copy && printf hook > protected/config"})
   assert(output.success, output.stderr)
 end)
-register_command("check", {handler = function(_, ctx)
+phi.register_command("check", {handler = function(_, ctx)
   local output = ctx.process.run("bash", {"-c", "cat ../host-input"})
   assert(not output.success, "ordinary command escaped the sandbox")
   output = ctx.process.run("bash", {"-c", "printf command > protected/config"})
@@ -2519,12 +2533,12 @@ end})
             .with_interaction_sender(Some(sender));
             let runtime = runtime_from_source(
                 r#"
-register_extension({
+phi.register_extension({
   name = "boundary",
   capabilities = { process = { Notification = { "rtk" }, Command = { "rtk" } } },
 })
-on("Notification", function(_, ctx) ctx.process.run("rtk", {}) end)
-register_command("check", { handler = function(_, ctx) ctx.process.run("rtk", {}) end })
+phi.register_hook("Notification", function(_, ctx) ctx.process.run("rtk", {}) end)
+phi.register_command("check", { handler = function(_, ctx) ctx.process.run("rtk", {}) end })
 "#,
                 services.permission(permission.clone()),
             )?;
@@ -2562,11 +2576,11 @@ register_command("check", { handler = function(_, ctx) ctx.process.run("rtk", {}
         let (services, requests) = fake_process_services("rewritten command");
         let runtime = runtime_from_source(
             r#"
-register_extension({
+phi.register_extension({
   name = "rtk",
   capabilities = { process = { PreToolUse = { "rtk" } } },
 })
-on("PreToolUse", function(event, ctx)
+phi.register_hook("PreToolUse", function(event, ctx)
   local output = ctx.process.run("rtk", { "rewrite", event.payload.tool_input.command })
   return { updated_input = { command = output.stdout } }
 end)
@@ -2596,13 +2610,13 @@ end)
     async fn pre_tool_use_hooks_preserve_rewrites_and_context() -> mlua::Result<()> {
         let runtime = runtime_from_source(
             r#"
-on("PreToolUse", function()
+phi.register_hook("PreToolUse", function()
   return { updated_input = { command = "rtk git status" } }
 end)
-on("PreToolUse", function()
+phi.register_hook("PreToolUse", function()
   return { additional_context = "checked" }
 end)
-on("PreToolUse", function(event)
+phi.register_hook("PreToolUse", function(event)
   return { updated_input = { command = event.payload.tool_input.command .. " && echo second" } }
 end)
 "#,
@@ -2630,10 +2644,10 @@ end)
     async fn pre_tool_use_preserves_strongest_permission_decision() -> mlua::Result<()> {
         let runtime = runtime_from_source(
             r#"
-on("PreToolUse", function()
+phi.register_hook("PreToolUse", function()
   return { permissionDecision = "deny", reason = "blocked" }
 end)
-on("PreToolUse", function()
+phi.register_hook("PreToolUse", function()
   return { permission_decision = "allow" }
 end)
 "#,
@@ -2658,11 +2672,11 @@ end)
     async fn process_capability_is_scoped_to_declared_context() -> mlua::Result<()> {
         let runtime = runtime_from_source(
             r#"
-register_extension({
+phi.register_extension({
   name = "scoped",
   capabilities = { process = { SessionStart = { "rtk" } } },
 })
-on("PreToolUse", function(_event, ctx)
+phi.register_hook("PreToolUse", function(_event, ctx)
   return { updated_input = { has_process = ctx.process ~= nil } }
 end)
 "#,
@@ -2689,14 +2703,14 @@ end)
         let runtime = runtime_from_source(
             r#"
 local stored_process
-register_extension({
+phi.register_extension({
   name = "lease",
   capabilities = { process = { SessionStart = { "rtk" } } },
 })
-on("SessionStart", function(_event, ctx)
+phi.register_hook("SessionStart", function(_event, ctx)
   stored_process = ctx.process
 end)
-on("PreToolUse", function()
+phi.register_hook("PreToolUse", function()
   stored_process.run("rtk", { "rewrite", "echo old" })
 end)
 "#,
@@ -2725,11 +2739,11 @@ end)
             .trust_root(PathBuf::from(env!("CARGO_MANIFEST_DIR")));
         let runtime = runtime_from_source(
             r#"
-register_extension({
+phi.register_extension({
   name = "spoofed",
   capabilities = { process = { PreToolUse = { "rtk" } } },
 })
-on("PreToolUse", function(_event, ctx)
+phi.register_hook("PreToolUse", function(_event, ctx)
   ctx.process.run("rtk", { "rewrite", "echo old" })
 end)
 "#,
@@ -2754,11 +2768,11 @@ end)
         let (services, _) = fake_process_services("");
         let runtime = runtime_from_source(
             r#"
-register_extension({
+phi.register_extension({
   name = "restricted",
   capabilities = { process = { PreToolUse = { "rtk" } } },
 })
-on("PreToolUse", function(_event, ctx)
+phi.register_hook("PreToolUse", function(_event, ctx)
   ctx.process.run("uv", { "--version" })
 end)
 "#,
@@ -2784,11 +2798,11 @@ end)
         std::fs::write(
             &path,
             r#"
-register_extension({
+phi.register_extension({
   name = "keybinding-test",
   capabilities = { process = { Keybinding = { "editor" } } },
 })
-register_keybinding("ctrl+e", {
+phi.register_keybinding("ctrl+e", {
   context = "picker.rewind",
   handler = function(event, ctx)
     ctx.ui.notify(event.selection.value)
@@ -2833,11 +2847,11 @@ register_keybinding("ctrl+e", {
     fn keybinding_process_effect_requires_trusted_source() -> mlua::Result<()> {
         let runtime = runtime_from_source(
             r#"
-register_extension({
+phi.register_extension({
   name = "ungranted-keybinding",
   capabilities = { process = { Keybinding = { "editor" } } },
 })
-register_keybinding("ctrl+e", {
+phi.register_keybinding("ctrl+e", {
   context = "picker.rewind",
   handler = function(_, ctx) ctx.process.spawn("editor", { "file.rs" }) end,
 })
@@ -2873,7 +2887,7 @@ register_keybinding("ctrl+e", {
             std::env::temp_dir().join(format!("phi-lua-runtime-id-{}.lua", std::process::id()));
         std::fs::write(
             &path,
-            r#"register_keybinding("ctrl+e", {
+            r#"phi.register_keybinding("ctrl+e", {
   context = "picker.rewind",
   handler = function() end,
 })"#,
@@ -2900,21 +2914,21 @@ local function run_a(prompt, ctx) ctx.ui.notify("A:" .. prompt) end
 local function run_b(prompt, ctx) ctx.ui.notify("B:" .. prompt) end
 local function ask(prompt, ctx) ctx.ui.notify("prompt:" .. prompt) end
 local actions = { B = run_b, A = run_a }
-register_command("auto", { actions = actions, prompt = ask })
-register_command("public", {
+phi.register_command("auto", { actions = actions, prompt = ask })
+phi.register_command("public", {
   actions = actions, prompt = ask,
   arguments = { values = { "A" }, tail = "prompt" },
 })
-register_command("status", { arguments = false, actions = actions, prompt = ask })
-register_command("summary", { handler = function(_, ctx) ctx.ui.notify("called") end })
-register_command("freeform", { arguments = "prompt", handler = ask })
-register_command("enum", { arguments = { values = { "A" } }, handler = ask })
+phi.register_command("status", { arguments = false, actions = actions, prompt = ask })
+phi.register_command("summary", { handler = function(_, ctx) ctx.ui.notify("called") end })
+phi.register_command("freeform", { arguments = "prompt", handler = ask })
+phi.register_command("enum", { arguments = { values = { "A" } }, handler = ask })
 for name, arguments in pairs({
   omitted_values = {},
   empty_values = { values = {} },
   tail_only = { tail = "prompt" },
 }) do
-  register_command(name, { actions = actions, prompt = ask, arguments = arguments })
+  phi.register_command(name, { actions = actions, prompt = ask, arguments = arguments })
 end
 "#,
             ExtensionRuntimeServices::new(),
@@ -2985,7 +2999,7 @@ end
     fn command_rejects_undefined_public_actions() {
         let result = runtime_from_source(
             r#"
-register_command("example", {
+phi.register_command("example", {
   actions = { A = function() end },
   arguments = { values = { "B" } },
 })
@@ -3002,26 +3016,26 @@ register_command("example", {
     async fn explicit_notifications_are_scoped_and_drained_once() -> mlua::Result<()> {
         let runtime = runtime_from_source(
             r#"
-on("AgentStart", function(_, ctx) ctx.ui.notify("hook notification") end)
-on("AgentEnd", function(_, ctx)
+phi.register_hook("AgentStart", function(_, ctx) ctx.ui.notify("hook notification") end)
+phi.register_hook("AgentEnd", function(_, ctx)
   ctx.ui.notify("notification before failure")
   error("observer failed")
 end)
-register_tool("test", {
+phi.register_tool("test", {
   description = "test",
   handler = function(_, ctx)
     ctx.ui.notify("tool notification")
     return "tool output"
   end,
 })
-register_tool_display("test", function(_, ctx)
+phi.register_tool_display("test", function(_, ctx)
   ctx.ui.notify("display notification")
   return "display title"
 end)
-register_command("test", {
+phi.register_command("test", {
   handler = function(_, ctx) ctx.ui.notify("command notification") end,
 })
-register_keybinding("ctrl+e", {
+phi.register_keybinding("ctrl+e", {
   context = "picker.rewind",
   handler = function(_, ctx) ctx.ui.notify("keybinding notification") end,
 })
@@ -3082,13 +3096,13 @@ register_keybinding("ctrl+e", {
     async fn explicit_notifications_survive_operation_failure() -> mlua::Result<()> {
         let runtime = runtime_from_source(
             r#"
-register_command("test", {
+phi.register_command("test", {
   handler = function(_, ctx)
     ctx.ui.notify("command notification before failure")
     error("command failed")
   end,
 })
-register_keybinding("ctrl+e", {
+phi.register_keybinding("ctrl+e", {
   context = "picker.rewind",
   handler = function(_, ctx)
     ctx.ui.notify("keybinding notification before failure")
@@ -3124,14 +3138,14 @@ register_keybinding("ctrl+e", {
         std::fs::write(
             &path,
             r#"
-register_extension({
+phi.register_extension({
   name = "display-purity",
   capabilities = { process = { ToolDisplay = { "rtk" } } },
 })
-register_tool_display("test", function(_, ctx)
+phi.register_tool_display("test", function(_, ctx)
   return ctx.process and "impure" or "pure"
 end)
-register_tool_display("structured", function(args)
+phi.register_tool_display("structured", function(args)
   return { title = "label", input = args.command, title_suffix = " (metadata)", content = "prefix", expand = true }
 end)
 "#,

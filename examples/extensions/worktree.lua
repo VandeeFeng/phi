@@ -1,7 +1,7 @@
 -- Example phi Lua extension: git worktree commands.
 -- Copy this file to ~/.phi/extensions/worktree.lua; process calls use normal command permissions.
 
-register_extension({
+phi.register_extension({
   name = "worktree",
   capabilities = {
     process = {
@@ -38,7 +38,7 @@ local function create_worktree(args, ctx)
   run_git(ctx, { "worktree", "add", "-b", branch, "../" .. branch })
 end
 
-register_command("worktree", {
+phi.register_command("worktree", {
   description = "show git worktree status or run `worktree new <branch>`",
   arguments = { values = { "new" }, tail = "prompt" },
   actions = { new = create_worktree },
@@ -51,7 +51,7 @@ register_command("worktree", {
   end,
 })
 
-register_command("worktree-new", {
+phi.register_command("worktree-new", {
   description = "create a git worktree branch",
   prompt = create_worktree,
 })

@@ -380,12 +380,12 @@ fn explicit_notifications_and_hook_reports_are_not_failures() {
     std::fs::write(
         extensions.join("notify.lua"),
         r#"
-on("AgentStart", function(_, ctx) ctx.ui.notify("explicit notification") end)
-on("SessionEnd", function(_, ctx)
+phi.register_hook("AgentStart", function(_, ctx) ctx.ui.notify("explicit notification") end)
+phi.register_hook("SessionEnd", function(_, ctx)
   ctx.ui.notify("finalization notification")
   error("finalization observer failed")
 end)
-on("PromptContext", function()
+phi.register_hook("PromptContext", function()
   return { contexts = {}, notices = {{ kind = "info", message = "hook informational report" }} }
 end)
 "#,

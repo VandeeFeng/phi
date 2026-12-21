@@ -19,7 +19,7 @@ Read [references/api.md](references/api.md) before writing an extension. Use onl
    Tailor the questions to the request; do not ask irrelevant or duplicate questions. Wait for the answers before continuing.
 2. Propose a descriptive lowercase kebab-case plugin name based on the answers, or restate the user's requested name. Explicitly ask the user to confirm it. Do not create the candidate until the name is confirmed.
 3. Choose the smallest matching extension surface and create one candidate at `/tmp/<confirmed-plugin-name>.lua`. Never write the first version directly into a loaded extension directory.
-4. Keep all state local to the file. Set `register_extension.name` to the confirmed plugin name; declare only exact process executables and callback contexts that are required.
+4. Keep all state local to the file. Set `name` in `phi.register_extension` to the confirmed plugin name; declare only exact process executables and callback contexts that are required.
 5. Run:
 
    ```bash
@@ -40,16 +40,16 @@ Read [references/api.md](references/api.md) before writing an extension. Use onl
 ## Base format
 
 ```lua
-register_extension({ name = "example" })
+phi.register_extension({ name = "example" })
 
 local state = {}
 
-on("SessionStart", function(event, ctx)
+phi.register_hook("SessionStart", function(event, ctx)
   state.started_for = event.payload.reason
   ctx.ui.notify("example loaded")
 end)
 
-register_command("example", {
+phi.register_command("example", {
   description = "show example status",
   prompt = function(args, ctx)
     if not ctx.require_idle("show example status") then return end

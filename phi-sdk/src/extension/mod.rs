@@ -747,7 +747,7 @@ mod tests {
             Arc::new(LuaSource {
                 path: path.clone(),
                 canonical_path: path,
-                content: r##"register_editor_border_color(function(level)
+                content: r##"phi.register_editor_border_color(function(level)
                 if level == "high" then return "#abcdef" end
             end)"##
                     .into(),
@@ -776,7 +776,7 @@ mod tests {
             sources: vec![Arc::new(LuaSource {
                 path: path.clone(),
                 canonical_path: path,
-                content: r##"register_editor_border_color(function() return "#+0abcd" end)"##
+                content: r##"phi.register_editor_border_color(function() return "#+0abcd" end)"##
                     .into(),
             })],
         };
@@ -795,11 +795,11 @@ mod tests {
         std::fs::write(
             &path,
             r#"
-register_extension({
+phi.register_extension({
   name = "tool-control",
   capabilities = { process = { PreToolUse = { "printf" } } },
 })
-on("PreToolUse", function(_event, ctx)
+phi.register_hook("PreToolUse", function(_event, ctx)
   local output = ctx.process.run("printf", { "rewritten" })
   return { updated_input = { command = output.stdout } }
 end)

@@ -875,10 +875,10 @@ mod tests {
             &path,
             r#"
 local count = 0
-on("SessionStart", function() count = count + 1 end)
-register_command("captured", {handler = function() end})
-register_tool_display("counter", function() return "captured display" end)
-register_tool("counter", {
+phi.register_hook("SessionStart", function() count = count + 1 end)
+phi.register_command("captured", {handler = function() end})
+phi.register_tool_display("counter", function() return "captured display" end)
+phi.register_tool("counter", {
   description = "counter",
   handler = function() return { count = count } end,
 })
@@ -936,12 +936,12 @@ register_tool("counter", {
             &path,
             r#"
 local count = 0
-on("SessionStart", function()
+phi.register_hook("SessionStart", function()
   count = count + 1
   return { active = true }
 end)
-register_tool_display("counter", function() return "shared" end)
-register_tool("counter", {
+phi.register_tool_display("counter", function() return "shared" end)
+phi.register_tool("counter", {
   description = "counter",
   handler = function() return { count = count } end,
 })

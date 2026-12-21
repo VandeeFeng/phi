@@ -13,12 +13,14 @@ Files inside each directory are sorted. The runtime exposes coroutine, table, st
 
 ## Registration API
 
-### `register_extension(spec)`
+`phi.register_*` is available only while loading the current file. Callbacks use scoped methods on `ctx` instead.
+
+### `phi.register_extension(spec)`
 
 Set extension identity and capabilities for registrations that follow it in the same file.
 
 ```lua
-register_extension({
+phi.register_extension({
   name = "my-extension",
   capabilities = {
     process = {
@@ -32,11 +34,11 @@ register_extension({
 
 Process capability is the intersection of exact declarations, trusted source, normal command permission, and sandbox policy. Process execution is trusted only from the global Phi config root; use a global extension for process-backed behavior.
 
-### `register_editor_border_color(resolve)`
+### `phi.register_editor_border_color(resolve)`
 
 Register a function from thinking level (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`) to `#RRGGBB` or `nil`. Phi evaluates it once per level when loading each runtime generation, not while rendering. An unset thinking level uses `off`. For each level, the first non-`nil` color wins in load order; otherwise the default remains. Only the standalone editor rails change. See [the example](../../../extensions/custom-editor-border-color.lua).
 
-### `on(event_name, handler)`
+### `phi.register_hook(event_name, handler)`
 
 Register a lifecycle hook. The handler is `function(event, ctx)` where:
 
@@ -47,10 +49,10 @@ Register a lifecycle hook. The handler is `function(event, ctx)` where:
 
 Hooks run in load/registration order. Return `nil` for no change. Common control fields are `block = true`, `cancel = true`, and `reason = "..."`.
 
-### `register_command(name, spec)`
+### `phi.register_command(name, spec)`
 
 ```lua
-register_command("hello", {
+phi.register_command("hello", {
   description = "say hello",
   prompt = function(args, ctx)
     if not ctx.require_idle("say hello") then return end
@@ -62,7 +64,7 @@ register_command("hello", {
 The slash command is `/<name>`. `description` is optional. Phi derives its public arguments from `actions` (a map of names to callbacks) and `prompt` (a free-form prompt callback). A plain `handler` is used for empty input; it does not expose arguments automatically.
 
 ```lua
-register_command("example", {
+phi.register_command("example", {
   actions = { A = run_a, B = run_b },
   prompt = run_prompt,
   arguments = { values = { "A" }, tail = "prompt" },
@@ -79,11 +81,13 @@ Callbacks receive `(args, ctx)` and can use:
 - `ctx.require_idle(operation)` — return false and reject when the agent is busy.
 - `ctx.wait_for_idle()` — await idle state when delayed execution is intentional.
 - `ctx.process.run(...)` — available only when declared under `Command`.
+- `ctx.agent.submit(text, options)` — submit to the bound agent, when available.
+- `ctx.session` — metadata and on-demand `entries()` when bound to a Session. See [Session access](../../../extensions/README.md#read-the-current-session).
 
-### `register_tool(name, spec)`
+### `phi.register_tool(name, spec)`
 
 ```lua
-register_tool("word_count", {
+phi.register_tool("word_count", {
   description = "Count whitespace-delimited words",
   parameters = {
     type = "object",
@@ -101,22 +105,22 @@ register_tool("word_count", {
 
 Tool names `read`, `write`, `edit`, `bash`, `grep`, `glob`, `agent`, and `mcp` canonicalize to Phi's built-in capitalization. Replacing any existing canonical tool requires `override = true`. A replacement owns the complete contract and does not inherit built-in permission, sandbox, timeout, finalization, or output behavior. Prefer `PreToolUse` for input policy/rewrites.
 
-### `register_tool_display(name, handler)`
+### `phi.register_tool_display(name, handler)`
 
 Customize a tool-call display without changing execution:
 
 ```lua
-register_tool_display("word_count", function(input, _ctx)
+phi.register_tool_display("word_count", function(input, _ctx)
   return { title = "Count words", expand = false, content = input.text }
 end)
 ```
 
 Return a title string, `{ title?, expand?, content? }`, or `nil` for fallback display. Display handlers have no process API.
 
-### `register_keybinding(key, spec)`
+### `phi.register_keybinding(key, spec)`
 
 ```lua
-register_keybinding("ctrl+e", {
+phi.register_keybinding("ctrl+e", {
   context = "picker.rewind",
   handler = function(event, ctx)
     ctx.ui.notify(event.selection and event.selection.label or "no selection")

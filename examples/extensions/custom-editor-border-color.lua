@@ -1,4 +1,4 @@
-register_extension({ name = "custom-editor-border-color" })
+phi.register_extension({ name = "custom-editor-border-color" })
 
 local colors = {
   off = "#505050",
@@ -10,6 +10,6 @@ local colors = {
   max = "#E8AE5B",
 }
 
-register_editor_border_color(function(thinking_level)
+phi.register_editor_border_color(function(thinking_level)
   return colors[thinking_level]
 end)

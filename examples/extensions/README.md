@@ -1,6 +1,8 @@
 # Lua extensions
 
-Lua extensions run without ambient OS, I/O, package-loading, or file-loading APIs. Host operations must use an explicitly scoped capability or typed effect. Candidate generations evaluate captured sources in independent VMs without rereading files; mutable Lua state is not inherited from the loading template or another candidate. Within a generation, hooks, commands, keybindings, display handlers, and `register_tool` declarations share the same runtime and state. SDK execution and application operations use that generation's matching permissions.
+Lua extensions run without ambient OS, I/O, package-loading, or file-loading APIs. Host operations must use an explicitly scoped capability or typed effect. Candidate generations evaluate captured sources in independent VMs without rereading files; mutable Lua state is not inherited from the loading template or another candidate. Within a generation, hooks, commands, keybindings, display handlers, and tools share the same runtime and state. SDK execution and application operations use that generation's matching permissions.
+
+Call `phi.register_*` at the top level of the plugin file. Once loading ends, registrations close; callbacks use only the capabilities supplied in `ctx`. There are no legacy global registration functions.
 
 ## Editor border color
 
@@ -11,7 +13,7 @@ Lua extensions run without ambient OS, I/O, package-loading, or file-loading API
 Lifecycle hooks and commands declare exact executables per handler context:
 
 ```lua
-register_extension({
+phi.register_extension({
   name = "command-policy",
   capabilities = {
     process = {
@@ -42,7 +44,7 @@ When no rule matches, the active permission mode decides whether Phi asks, allow
 A declared and permitted handler can await a process result:
 
 ```lua
-on("PreToolUse", function(event, ctx)
+phi.register_hook("PreToolUse", function(event, ctx)
   local result = ctx.process.run("rtk", {
     "rewrite",
     event.payload.tool_input.command,
@@ -71,7 +73,7 @@ Handler contexts expose `ctx.hooks.enabled`, the generation's effective Hook pol
 `UserPromptSubmit` runs before input admission, including internal reports and Agent messages. Its payload includes `original_prompt`, the latest transformed `prompt`, `source` and resolved `dispatch` (`immediate`, `steer`, or `follow_up`). `original_prompt` remains unchanged across transforms; Internal/Extension text is not human approval. Hooks may transform or handle input and add structured context, but cannot change dispatch or control queues. Each transform sees the preceding result. `injected_context` is a list of `{ source, content }` values, not a string.
 
 ```lua
-on("UserPromptSubmit", function(event)
+phi.register_hook("UserPromptSubmit", function(event)
   if event.payload.dispatch == "steer" then
     return { injected_context = {{ source = "hook", content = "Keep the active response concise." }} }
   end
@@ -81,7 +83,7 @@ end)
 `PromptContext` runs after all input transforms. Its payload contains `original_prompt`, transformed `prompt`, `source`, `dispatch`, a Transcript snapshot, `working_dir` and `delegated_child`. Return a contribution, not a prompt rewrite:
 
 ```lua
-on("PromptContext", function(event)
+phi.register_hook("PromptContext", function(event)
   if event.payload.delegated_child then return end
   return {
     contexts = {{ source = "hook", content = "Check the project conventions before editing." }},
@@ -106,7 +108,7 @@ Each prepared Lua callback has its own 10-second timeout by default, configurabl
 Slash commands execute immediately, including while the main agent is streaming. Reject interactive operations that require an idle agent:
 
 ```lua
-register_command("safe-update", {
+phi.register_command("safe-update", {
   prompt = function(args, ctx)
     if not ctx.require_idle("apply the update") then return end
     ctx.ui.notify("applying " .. args)
@@ -121,16 +123,16 @@ register_command("safe-update", {
 Command handlers receive an invocation-scoped Agent capability. It submits a complete prompt to the bound Agent using the normal input preparation, execution, and Transcript path:
 
 ```lua
-register_command("review", {
+phi.register_command("review", {
   description = "Review code changes",
   prompt = function(args, ctx)
     if not ctx.require_idle("start review") then return end
-    ctx.agent.send_user_message("Review changes against " .. args)
+    ctx.agent.submit("Review changes against " .. args)
   end,
 })
 ```
 
-`ctx.agent.send_user_message(text, options)` awaits submission acceptance, not completion. The receipt has `status` (`started`, `queued`, or `handled`) and the applicable `turn_id`, `submission_id`, `dispatch`, `prompt`, or `reason` fields. A handled submission is reported as a rejected command; invalid input and submission failures raise errors.
+`ctx.agent.submit(text, options)` awaits submission acceptance, not completion. The receipt has `status` (`started`, `queued`, or `handled`) and the applicable `turn_id`, `submission_id`, `dispatch`, `prompt`, or `reason` fields. A handled submission is reported as a rejected command; invalid input and submission failures raise errors.
 
 By default, an idle Agent starts a turn and a busy Agent handles the request without starting it. Explicit `{ deliver_as = "steer" }` joins active work; `{ deliver_as = "follow_up" }` queues a new turn. Both start immediately when idle. Queue order and cancellation belong to AgentInstance.
 
@@ -142,9 +144,9 @@ The [review example](review.lua) registers `/review` and submits its generated p
 
 ## Read the current Session
 
-Lua command handlers bound to a Session receive a read-only metadata snapshot at invocation. Use dot syntax: `ctx.sessionManager.getSessionId()`, `getSessionName()`, `getSessionFile()`, `getSessionDir()`, and `getEntryCount()`. Missing name or file returns `nil`.
+Lua command handlers bound to a Session receive a read-only metadata snapshot at invocation. Use dot syntax: `ctx.session.id()`, `ctx.session.name()`, `ctx.session.file()`, `ctx.session.directory()`, and `ctx.session.entry_count()`. Missing name or file returns `nil`.
 
-Commands can call `ctx.sessionManager.getEntries()` to read live history on demand. The getter expires when the command ends. The returned table is a copy and can still be retained by the extension; command and tool handlers share Lua state.
+Commands can call `ctx.session.entries()` to read live history on demand. The getter expires when the command ends. The returned table is a copy and can still be retained by the extension; command and tool handlers share Lua state.
 
 Tools opt in with `session_metadata = true` and receive only the metadata getters. Hooks, keybindings, and unbound invocations do not receive the manager. The [session-info example](session-info.lua) registers the model-callable `session_info` tool.
 
@@ -153,7 +155,7 @@ Tools opt in with `session_metadata = true` and receive only the metadata getter
 New tool names register normally. Reusing a canonical name such as `Bash` or `bash` requires explicit replacement intent:
 
 ```lua
-register_tool("Bash", {
+phi.register_tool("Bash", {
   override = true,
   description = "Provide a complete custom Bash contract",
   parameters = {
@@ -178,7 +180,7 @@ Lua tool handlers currently have no process capability. Process-backed Bash repl
 Keybindings request fire-and-forget interactive effects instead of awaiting process output. They must declare the executable under `Keybinding`:
 
 ```lua
-register_extension({
+phi.register_extension({
   name = "editor-jump",
   capabilities = {
     process = { Keybinding = { "emacsclient" } },

@@ -7,7 +7,7 @@
 -- Phi authorizes both the original command and the rewritten result, so an RTK
 -- transport cannot hide a configured rule such as `git -C ** push **`.
 
-register_extension({
+phi.register_extension({
   name = "command-integration",
   capabilities = {
     process = {
@@ -115,7 +115,7 @@ local function rewrite_command(ctx, original)
   return original
 end
 
-on("PreToolUse", function(event, ctx)
+phi.register_hook("PreToolUse", function(event, ctx)
   local tool_name = event.payload.tool_name or ""
   if tool_name ~= "Bash" and tool_name ~= "bash" then
     return nil
@@ -147,7 +147,7 @@ on("PreToolUse", function(event, ctx)
   return { updated_input = input }
 end)
 
-register_tool_display("Bash", function(input, _ctx)
+phi.register_tool_display("Bash", function(input, _ctx)
   if type(input) ~= "table" or type(input.command) ~= "string" then
     return nil
   end
@@ -156,7 +156,7 @@ register_tool_display("Bash", function(input, _ctx)
   end
 end)
 
-register_command("rtk-stats", {
+phi.register_command("rtk-stats", {
   description = "show RTK command rewrite statistics",
   handler = function(_args, ctx)
     local lines = {

@@ -57,8 +57,9 @@ local environment = {
   xpcall = xpcall,
 }
 environment._G = environment
+environment.phi = {}
 
-environment.register_extension = function(spec)
+environment.phi.register_extension = function(spec)
   expect(spec, "table", "extension")
   expect(spec.name, "string", "extension.name")
   current_extension = spec.name
@@ -75,18 +76,18 @@ environment.register_extension = function(spec)
   end
 end
 
-environment.register_editor_border_color = function(resolve)
+environment.phi.register_editor_border_color = function(resolve)
   expect(resolve, "function", "editor border color resolver")
   editor_border_color = resolve
 end
 
-environment.on = function(event, handler)
+environment.phi.register_hook = function(event, handler)
   expect(event, "string", "event")
   expect(handler, "function", "handler")
   registrations.hooks[event] = (registrations.hooks[event] or 0) + 1
 end
 
-environment.register_command = function(name, spec)
+environment.phi.register_command = function(name, spec)
   expect(name, "string", "command name")
   expect(spec, "table", "registration")
   if spec.handler ~= nil then expect(spec.handler, "function", "handler") end
@@ -105,20 +106,20 @@ environment.register_command = function(name, spec)
   registrations.commands[name] = current_extension
 end
 
-environment.register_keybinding = function(key, spec)
+environment.phi.register_keybinding = function(key, spec)
   expect(key, "string", "keybinding key")
   expect_handler(spec)
   expect(spec.context, "string", "keybinding context")
   table.insert(registrations.keybindings, key:lower())
 end
 
-environment.register_tool_display = function(name, handler)
+environment.phi.register_tool_display = function(name, handler)
   expect(name, "string", "tool display name")
   expect(handler, "function", "tool display handler")
   registrations.tool_displays[name] = current_extension
 end
 
-environment.register_tool = function(name, spec)
+environment.phi.register_tool = function(name, spec)
   expect(name, "string", "tool name")
   expect_handler(spec)
   expect(spec.description, "string", "tool description")
@@ -143,6 +144,7 @@ end
 
 local chunk = assert(loadfile(candidate, "t", environment))
 chunk()
+environment.phi = nil
 
 if editor_border_color then
   for _, level in ipairs({ "off", "minimal", "low", "medium", "high", "xhigh", "max" }) do

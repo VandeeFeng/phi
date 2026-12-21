@@ -516,11 +516,11 @@ async fn extension_commands_submit_and_wait_through_direct_attachment() {
     std::fs::write(
         &extension,
         r#"
-register_command("send", {
+phi.register_command("send", {
   prompt = function(args, ctx)
     local options
     if args == "queued" then options = { deliver_as = "follow_up" } end
-    local receipt = ctx.agent.send_user_message(args, options)
+    local receipt = ctx.agent.submit(args, options)
     if args == "queued" then
       assert(receipt.status == "queued" and receipt.submission_id and receipt.dispatch == "follow_up")
     elseif args == "busy" or args == "blocked" then
@@ -530,22 +530,22 @@ register_command("send", {
     end
   end,
 })
-register_command("wait", {
+phi.register_command("wait", {
   prompt = function(args, ctx)
     ctx.wait_for_idle()
-    ctx.agent.send_user_message(args)
+    ctx.agent.submit(args)
   end,
 })
 local read_entries
-register_command("entry-count", {
+phi.register_command("entry-count", {
   handler = function(_, ctx)
-    read_entries = ctx.sessionManager.getEntries
+    read_entries = ctx.session.entries
     local count = #read_entries()
-    assert(count == ctx.sessionManager.getEntryCount())
+    assert(count == ctx.session.entry_count())
     assert(count > 0)
   end,
 })
-register_command("check-expired", {
+phi.register_command("check-expired", {
   handler = function(_, ctx)
     local ok, err = pcall(read_entries)
     assert(not ok and tostring(err):find("history capability has expired", 1, true))
