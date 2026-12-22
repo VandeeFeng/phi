@@ -1113,9 +1113,6 @@ where
             let batch = self
                 .execute_tool_batch(&tool_calls, &event_tx, &control)
                 .await;
-            for item in &batch {
-                let _ = event_tx.send(item.event()).await;
-            }
 
             let batch_result = emit_post_tool_batch(
                 &self.hooks,

@@ -604,7 +604,7 @@ fn project_tool_exchanges(messages: Vec<Message>, target: &HistoryTarget) -> Vec
         .collect::<std::collections::HashSet<_>>();
     let mut projected_ids = std::collections::HashMap::<CallId, CallId>::new();
     let mut completed = Vec::with_capacity(messages.len());
-    let mut pending = Vec::<ToolCall>::new();
+    let mut exchange = Vec::<(ToolCall, Option<ToolResult>)>::new();
     let mut held_system = Vec::new();
     for mut message in messages {
         if let Message::User { content } = &mut message {
@@ -617,7 +617,10 @@ fn project_tool_exchanges(messages: Vec<Message>, target: &HistoryTarget) -> Vec
             }
         }
         match &mut message {
-            Message::System { .. } if !pending.is_empty() || !held_system.is_empty() => {
+            Message::System { .. }
+                if !held_system.is_empty()
+                    || exchange.iter().any(|(_, result)| result.is_none()) =>
+            {
                 held_system.push(message);
                 continue;
             }
@@ -626,21 +629,21 @@ fn project_tool_exchanges(messages: Vec<Message>, target: &HistoryTarget) -> Vec
                     .iter()
                     .all(|block| matches!(block, UserContent::ToolResult(_))) =>
             {
-                content.retain_mut(|block| {
-                    let UserContent::ToolResult(result) = block else {
+                for block in content.drain(..) {
+                    let UserContent::ToolResult(mut result) = block else {
                         unreachable!();
                     };
-                    let Some(index) = pending.iter().position(|call| call.id == result.call) else {
-                        return false;
-                    };
-                    result.call = pending.remove(index).id;
-                    true
-                });
-                if content.is_empty() {
-                    continue;
+                    if let Some((call, slot)) = exchange
+                        .iter_mut()
+                        .find(|(call, slot)| slot.is_none() && call.id == result.call)
+                    {
+                        result.call = call.id.clone();
+                        *slot = Some(result);
+                    }
                 }
+                continue;
             }
-            _ => finish_tool_exchange(&mut completed, &mut pending, &mut held_system),
+            _ => finish_tool_exchange(&mut completed, &mut exchange, &mut held_system),
         }
         if let Message::Assistant(reply) = &mut message {
             for block in &mut reply.content {
@@ -665,22 +668,32 @@ fn project_tool_exchanges(messages: Vec<Message>, target: &HistoryTarget) -> Vec
                         call.id = CallId::from_wire(id);
                     }
                     projected_ids.insert(original_id, call.id.clone());
-                    pending.push(call.clone());
+                    exchange.push((call.clone(), None));
                 }
             }
         }
         completed.push(message);
     }
-    finish_tool_exchange(&mut completed, &mut pending, &mut held_system);
+    finish_tool_exchange(&mut completed, &mut exchange, &mut held_system);
     completed
 }
 
 fn finish_tool_exchange(
     messages: &mut Vec<Message>,
-    pending: &mut Vec<ToolCall>,
+    exchange: &mut Vec<(ToolCall, Option<ToolResult>)>,
     held_system: &mut Vec<Message>,
 ) {
-    for call in pending.drain(..) {
+    // Replay completed results in call order before filling missing results.
+    exchange.retain_mut(|(_, result)| {
+        let Some(result) = result.take() else {
+            return true;
+        };
+        messages.push(Message::User {
+            content: vec![UserContent::ToolResult(result)],
+        });
+        false
+    });
+    for (call, _) in exchange.drain(..) {
         messages.push(Message::User {
             content: vec![UserContent::ToolResult(
                 call.result(vec![ToolResultContent::text("No result provided")]),
@@ -2711,14 +2724,20 @@ mod tests {
                     model: "model".into(),
                 },
             );
-            assert_eq!(projected, messages);
-            let Message::User { content } = &projected[1] else {
-                panic!("missing results")
+            let [reply, first, second] = projected.as_slice() else {
+                panic!("expected the reply and two results");
             };
-            assert!(
-                matches!(&content[0], UserContent::ToolResult(result) if result.call == provider)
-            );
-            assert!(matches!(&content[1], UserContent::ToolResult(result) if result.call == local));
+            assert_eq!(reply, &messages[0]);
+            for (message, call, output) in [(first, local, "local"), (second, provider, "provider")]
+            {
+                let Message::User { content } = message else {
+                    panic!("missing result");
+                };
+                assert!(
+                    matches!(content.as_slice(), [UserContent::ToolResult(result)]
+                    if result.call == call && matches!(result.content.as_slice(), [ToolResultContent::Text(text)] if text.text == output))
+                );
+            }
         }
 
         #[test]

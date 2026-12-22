@@ -2067,6 +2067,117 @@ async fn bash_spills_output_before_canonical_commit_and_provider_request() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[tokio::test]
+async fn parallel_tools_publish_individual_results() {
+    use crate::tools::{PortableDynamicTool, ToolDeclaration, ToolOutput};
+
+    let root = std::env::temp_dir().join(format!("phi-parallel-tools-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = instance_for_provider(&root, listener.local_addr().unwrap(), false).await;
+    let (sender, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(mock_provider(listener, sender, |request| {
+        if request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| message["role"] == "tool")
+        {
+            return completion(request);
+        }
+        json!({"id":"parallel", "model":"test", "choices":[{"delta":{"tool_calls":[
+            {"index":0,"id":"slow-call","type":"function","function":{"name":"probe","arguments":"{\"wait\":true}"}},
+            {"index":1,"id":"fast-call","type":"function","function":{"name":"probe","arguments":"{\"wait\":false}"}}
+        ]},"finish_reason":"tool_calls"}]})
+    }));
+    let release_slow = Arc::new(tokio::sync::Notify::new());
+    let mut phi = base.phi.clone();
+    phi.tool_declarations
+        .push(ToolDeclaration::dynamic(PortableDynamicTool::new(
+            "probe",
+            "Wait or fail immediately",
+            json!({"type":"object","properties":{"wait":{"type":"boolean"}},"required":["wait"]}),
+            {
+                let release_slow = release_slow.clone();
+                move |args| {
+                    let release_slow = release_slow.clone();
+                    Box::pin(async move {
+                        if args["wait"] == true {
+                            release_slow.notified().await;
+                            Ok(ToolOutput::text("slow result"))
+                        } else {
+                            Err(rig::tool::ToolExecutionError::other("fast failure"))
+                        }
+                    })
+                }
+            },
+        )));
+    let instance = base
+        .manager
+        .register_agent(
+            phi.agent_instance_builder()
+                .working_dir(root.clone())
+                .build()
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+    let mut events = instance.subscribe();
+    instance
+        .submit(TurnPrompt {
+            prompt: "run both tools".into(),
+            source: UserPromptSubmitSource::Sdk,
+            images: Vec::new(),
+            injected_context: Vec::new(),
+            tool_policy: Default::default(),
+        })
+        .await
+        .unwrap();
+
+    async fn next_result(
+        events: &mut tokio::sync::broadcast::Receiver<AgentInstanceEvent>,
+    ) -> (String, bool) {
+        loop {
+            if let AgentInstanceEvent::Phi(envelope) = events.recv().await.unwrap()
+                && let crate::PhiEvent::ToolCallFinished { id, is_error, .. } = envelope.event
+            {
+                return (id, is_error);
+            }
+        }
+    }
+    let (id, is_error) = tokio::time::timeout(Duration::from_secs(5), next_result(&mut events))
+        .await
+        .expect("fast tool must publish while the first tool is still blocked");
+    assert_eq!((id.as_str(), is_error), ("fast-call", true));
+    requests.try_recv().unwrap();
+    assert!(requests.try_recv().is_err());
+
+    release_slow.notify_one();
+    let (id, is_error) = tokio::time::timeout(Duration::from_secs(5), next_result(&mut events))
+        .await
+        .unwrap();
+    assert_eq!((id.as_str(), is_error), ("slow-call", false));
+    tokio::time::timeout(Duration::from_secs(5), instance.wait_for_quiescence(None))
+        .await
+        .unwrap()
+        .unwrap();
+    let continuation = requests.try_recv().unwrap();
+    let result_ids: Vec<_> = continuation["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .map(|message| message["tool_call_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(result_ids, ["slow-call", "fast-call"]);
+    assert!(!std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(event,
+        AgentInstanceEvent::Phi(envelope) if matches!(envelope.event, crate::PhiEvent::ToolCallFinished { .. })
+    )));
+    base.manager.shutdown().await.unwrap();
+    server.abort();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 fn codemode_response(request: &serde_json::Value, code: &str) -> serde_json::Value {
     let messages = request["messages"].as_array().unwrap();
     let latest_user = messages

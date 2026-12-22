@@ -57,7 +57,12 @@ impl ToolBatchItem {
         })
     }
 
-    pub(super) fn event(&self) -> AgentEvent {
+    async fn publish(self, events: &mpsc::Sender<AgentEvent>) -> Self {
+        let _ = events.send(self.event()).await;
+        self
+    }
+
+    fn event(&self) -> AgentEvent {
         AgentEvent::ToolResult {
             id: CompactString::new(tool_item_id(&self.call)),
             entry_id: self.entry_id.clone(),
@@ -91,19 +96,19 @@ where
         {
             let error =
                 "directed delegation requires exactly one Agent call; no other tools were executed";
-            return tool_calls
-                .iter()
-                .map(|call| {
-                    tool_batch_item(
-                        call,
-                        Transcript::new_entry_id(),
-                        &call.function.arguments_value(),
-                        ToolOutput::text(error),
-                        true,
-                        None,
-                    )
-                })
-                .collect();
+            let mut results = Vec::with_capacity(tool_calls.len());
+            for call in tool_calls {
+                let item = tool_batch_item(
+                    call,
+                    Transcript::new_entry_id(),
+                    &call.function.arguments_value(),
+                    ToolOutput::text(error),
+                    true,
+                    None,
+                );
+                results.push(item.publish(events).await);
+            }
+            return results;
         }
         ToolExecutor {
             tools: self.runtime.tools().clone(),
@@ -226,7 +231,7 @@ impl ToolExecutor {
         let mut results = Vec::with_capacity(tool_calls.len());
         for call in tool_calls {
             results.push(
-                self.execute_prepared(self.prepare_tool_call(call).await, None)
+                self.execute_and_publish(self.prepare_tool_call(call).await)
                     .await,
             );
         }
@@ -239,10 +244,20 @@ impl ToolExecutor {
             prepared.push(self.prepare_tool_call(call).await);
         }
 
-        futures::stream::iter(prepared)
-            .map(|call| self.execute_prepared(call, None))
-            .buffered(TOOL_EXECUTION_CONCURRENCY)
+        let mut results: Vec<_> = futures::stream::iter(prepared.into_iter().enumerate())
+            .map(|(index, call)| async move { (index, self.execute_and_publish(call).await) })
+            .buffer_unordered(TOOL_EXECUTION_CONCURRENCY)
             .collect()
+            .await;
+        // Only the batch consumer needs call order; completion events have already been sent.
+        results.sort_unstable_by_key(|(index, _)| *index);
+        results.into_iter().map(|(_, item)| item).collect()
+    }
+
+    async fn execute_and_publish(&self, call: PreparedToolCall) -> ToolBatchItem {
+        self.execute_prepared(call, None)
+            .await
+            .publish(&self.events)
             .await
     }
 
