@@ -728,7 +728,7 @@ impl Tool for MemorySyncTool {
             })?
             .authorize_tool("memory_sync", args.action.as_str(), None, None)
             .await
-            .map_err(|error| ToolError::Msg(error.to_string()))?;
+            .map_err(ToolError::from)?;
         match args.action {
             MemorySyncAction::Status => {
                 let result = self.git.status().map_err(to_tool_error)?;

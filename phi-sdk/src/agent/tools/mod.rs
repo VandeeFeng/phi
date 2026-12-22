@@ -35,13 +35,15 @@ use tokio::sync::Mutex;
 
 use serde::Deserialize;
 
-use crate::permission::runtime::PermissionRuntime;
+use crate::permission::runtime::{PermissionRejection, PermissionRuntime};
 pub const MAX_GREP_RESULTS: usize = 200;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ToolError {
     #[error("{0}")]
     Msg(String),
+    #[error("{0}")]
+    Permission(#[source] PermissionRejection),
     #[error("Could not start Bash process: {0}")]
     BashSpawn(#[source] io::Error),
 }
@@ -195,7 +197,7 @@ pub async fn check_bash_perm(
     permission
         .authorize_bash(command, original.as_deref())
         .await
-        .map_err(to_tool_error)
+        .map_err(ToolError::from)
 }
 
 pub async fn check_perm_path(
@@ -209,7 +211,7 @@ pub async fn check_perm_path(
     permission
         .authorize_path(tool, path, None)
         .await
-        .map_err(to_tool_error)
+        .map_err(ToolError::from)
 }
 
 pub async fn check_perm_path_with_preview<F, Fut>(
@@ -230,7 +232,7 @@ where
             preview().await.map_err(anyhow::Error::new)
         })
         .await
-        .map_err(to_tool_error)
+        .map_err(ToolError::from)
 }
 
 async fn search_metadata(path: &Path) -> Result<std::fs::Metadata, ToolError> {
@@ -282,8 +284,13 @@ fn search_glob(root: &Path, pattern: &str) -> Result<ignore::overrides::Override
         .map_err(|error| ToolError::Msg(error.to_string()))
 }
 
-fn to_tool_error(error: anyhow::Error) -> ToolError {
-    ToolError::Msg(error.to_string())
+impl From<anyhow::Error> for ToolError {
+    fn from(error: anyhow::Error) -> Self {
+        match error.downcast::<PermissionRejection>() {
+            Ok(rejection) => Self::Permission(rejection),
+            Err(error) => Self::Msg(error.to_string()),
+        }
+    }
 }
 
 #[cfg(test)]

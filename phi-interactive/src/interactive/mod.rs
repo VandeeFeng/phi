@@ -55,7 +55,7 @@ use assembly::InteractiveComponents;
 use assembly::InteractiveFeatures;
 pub(crate) use assembly::run_gateway;
 pub use assembly::run_interactive;
-use components::input::{UiAction, handle_terminal_event};
+use components::input::{PermissionChoice, UiAction, handle_terminal_event};
 use components::permission::answer_mcp_elicitation;
 use components::permission::{answer_permission, drain_permission_requests};
 #[cfg(test)]
@@ -891,36 +891,21 @@ async fn run(
                     activities::open_bash_output(&agent_instance, &owner, &id, &mut state).await;
                     needs_render = true;
                 }
-                UiAction::PermissionAllowOnce => {
+                UiAction::Permission(choice) => {
+                    let decision = match choice {
+                        PermissionChoice::AllowOnce => PermissionDecision::AllowOnce,
+                        PermissionChoice::AllowAlways => PermissionDecision::AllowAlways(
+                            pending_permission_pattern(&pending_interaction),
+                        ),
+                        PermissionChoice::Deny => PermissionDecision::Deny,
+                        PermissionChoice::Cancel => PermissionDecision::Cancel,
+                    };
                     answer_permission(
                         &interaction_owner,
                         &mut pending_interaction,
                         &mut state,
                         session,
-                        PermissionDecision::AllowOnce,
-                    )
-                    .await;
-                    needs_render = true;
-                }
-                UiAction::PermissionAllowAlways => {
-                    let pattern = pending_permission_pattern(&pending_interaction);
-                    answer_permission(
-                        &interaction_owner,
-                        &mut pending_interaction,
-                        &mut state,
-                        session,
-                        PermissionDecision::AllowAlways(pattern),
-                    )
-                    .await;
-                    needs_render = true;
-                }
-                UiAction::PermissionDeny => {
-                    answer_permission(
-                        &interaction_owner,
-                        &mut pending_interaction,
-                        &mut state,
-                        session,
-                        PermissionDecision::Deny,
+                        decision,
                     )
                     .await;
                     needs_render = true;
@@ -1524,7 +1509,7 @@ async fn verify_subagent_permission(
     state.runtime.dispatch_key(KeyInput::Right);
     assert_eq!(
         state.runtime.dispatch_key(KeyInput::Enter),
-        phi_tui::InputOutcome::Action(UiAction::PermissionAllowAlways)
+        phi_tui::InputOutcome::Action(UiAction::Permission(PermissionChoice::AllowAlways))
     );
     assert_eq!(pending.as_ref().unwrap().request_id, request_id);
     answer_permission(

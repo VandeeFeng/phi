@@ -671,6 +671,7 @@ struct MessageRequest {
     agent_id: Option<String>,
     message: String,
 }
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct PermissionRequest {
@@ -684,6 +685,7 @@ enum PermissionAnswer {
     AllowOnce,
     AllowAlways,
     Deny,
+    Cancel,
 }
 
 fn validate_message(message: &str) -> anyhow::Result<()> {
@@ -761,6 +763,9 @@ fn permission_response(
         (InteractionRequest::Permission(_), PermissionAnswer::Deny) => {
             InteractionResponse::Permission(PermissionDecision::Deny)
         }
+        (InteractionRequest::Permission(_), PermissionAnswer::Cancel) => {
+            InteractionResponse::Permission(PermissionDecision::Cancel)
+        }
         (InteractionRequest::McpElicitation(_), PermissionAnswer::Deny) => {
             InteractionResponse::McpElicitation(McpElicitationResponse::Cancel)
         }
@@ -827,38 +832,61 @@ mod tests {
 
     #[test]
     fn permission_answers_require_a_current_fully_visible_request() {
-        let request = || {
-            serde_json::from_value::<PermissionRequest>(json!({
-                "agentId":"root", "requestId":"question", "decision":"allow_once"
-            }))
-            .unwrap()
+        use crate::wire::permission_payload;
+
+        let cases = [
+            (PermissionDecision::AllowOnce, "allow_once", true),
+            (
+                PermissionDecision::AllowAlways("unsent pattern".into()),
+                "allow_always",
+                true,
+            ),
+            (PermissionDecision::Deny, "deny", false),
+            (PermissionDecision::Cancel, "cancel", false),
+        ];
+        let request = |decision| {
+            let payload = permission_payload("root", "question", decision);
+            serde_json::from_value::<PermissionRequest>(payload).unwrap()
         };
-        assert!(permission_response(request(), &[]).is_err());
-        let mut pending = vec![InteractionEnvelope {
+        let input = "touch /tmp/permission-test";
+        let mut pending = [InteractionEnvelope {
             request_id: "question".into(),
             emitted_at: chrono::Utc::now(),
             scope: Default::default(),
             request: InteractionRequest::Permission(phi_sdk::interaction::PermissionInteraction {
                 tool: "bash".into(),
-                input: "touch /tmp/permission-test".into(),
+                input: input.into(),
                 preview: None,
                 origin: None,
             }),
         }];
-        assert!(permission_response(request(), &pending).is_ok());
-        let always = || {
-            serde_json::from_value::<PermissionRequest>(
-                json!({"agentId":"root","requestId":"question","decision":"allow_always"}),
-            )
-            .unwrap()
-        };
-        let (_, response) = permission_response(always(), &pending).unwrap();
-        assert!(matches!(
-            response,
-            InteractionResponse::Permission(PermissionDecision::AllowAlways(input))
-                if input == "touch /tmp/permission-test"
-        ));
-        assert!(permission_response(always(), &[]).is_err());
+        for (decision, name, _) in &cases {
+            assert_eq!(
+                permission_payload("root", "question", decision.clone()),
+                json!({"agentId":"root", "requestId":"question", "decision":name})
+            );
+            assert!(permission_response(request(decision.clone()), &[]).is_err());
+            let (_, response) = permission_response(request(decision.clone()), &pending).unwrap();
+            match (decision, response) {
+                (
+                    PermissionDecision::AllowAlways(_),
+                    InteractionResponse::Permission(PermissionDecision::AllowAlways(pattern)),
+                ) => assert_eq!(pattern, input),
+                (
+                    PermissionDecision::AllowOnce,
+                    InteractionResponse::Permission(PermissionDecision::AllowOnce),
+                )
+                | (
+                    PermissionDecision::Deny,
+                    InteractionResponse::Permission(PermissionDecision::Deny),
+                )
+                | (
+                    PermissionDecision::Cancel,
+                    InteractionResponse::Permission(PermissionDecision::Cancel),
+                ) => {}
+                _ => panic!("wrong response for {name}"),
+            }
+        }
         for length in [
             APPROVAL_DISPLAY_BYTES - 1,
             APPROVAL_DISPLAY_BYTES,
@@ -877,24 +905,18 @@ mod tests {
                         length <= APPROVAL_DISPLAY_BYTES
                     );
                 }
-                assert_eq!(
-                    permission_response(request(), &pending).is_ok(),
-                    length <= APPROVAL_DISPLAY_BYTES
-                );
-                assert_eq!(
-                    permission_response(always(), &pending).is_ok(),
-                    length <= APPROVAL_DISPLAY_BYTES
-                );
-                let deny = serde_json::from_value(json!({
-                    "agentId":"root", "requestId":"question", "decision":"deny"
-                }))
-                .unwrap();
-                assert!(permission_response(deny, &pending).is_ok());
+                for (decision, name, approval) in &cases {
+                    assert_eq!(
+                        permission_response(request(decision.clone()), &pending).is_ok(),
+                        !approval || length <= APPROVAL_DISPLAY_BYTES,
+                        "{name}: {field} with {length} bytes"
+                    );
+                }
             }
         }
         if let InteractionRequest::Permission(permission) = &mut pending[0].request {
             permission.input = "界".repeat(APPROVAL_DISPLAY_BYTES);
         }
-        assert!(permission_response(request(), &pending).is_err());
+        assert!(permission_response(request(PermissionDecision::AllowOnce), &pending).is_err());
     }
 }

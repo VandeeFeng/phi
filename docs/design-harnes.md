@@ -147,7 +147,7 @@ Execution facts, model context and model wakeup are independent decisions. An ev
 | --- | --- | --- |
 | Admission/delivery receipts, status, progress, output growth, mode handoff, save/cleanup progress, UI/desktop notifications | No automatic prompt; handled by deterministic control/observation paths | None |
 | Workflow launch / background Agent creation acceptance | Canonical ToolResult; not a terminal execution result | Successful sole/all-terminating batch ends the launching turn without an extra provider request; queued Steers take precedence |
-| Permission request/answer | Interaction protocol, not a new task prompt; denial or failure returns through the original ToolResult | Settle the existing call |
+| Permission request/answer | Interaction protocol, not a new task prompt; denial, cancellation or failure returns through the original ToolResult | Settle the existing call |
 | Foreground Bash/Agent completion, failure or cancellation | Existing ToolResult | Continue the current turn; no extra feedback turn |
 | Initial background subagent completion, unexpected failure, timeout or interruption | Terminal result with provenance and outcome facts | Queue a later turn, never inject into an active turn |
 | Background Bash terminal result | Completion-policy-specific context; see [Bash completion feedback](#bash-completion-feedback) | Normal provider-request boundary or policy-controlled later turn; never Steer injection |

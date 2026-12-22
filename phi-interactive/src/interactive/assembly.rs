@@ -95,9 +95,7 @@ impl InteractiveFeatures {
             | UiAction::PasteClipboard
             | UiAction::Submit { .. }
             | UiAction::ToggleAllBlocksExpanded
-            | UiAction::PermissionAllowOnce
-            | UiAction::PermissionAllowAlways
-            | UiAction::PermissionDeny
+            | UiAction::Permission(_)
             | UiAction::McpElicitationDecline
             | UiAction::McpElicitationCancel
             | UiAction::CancelRun

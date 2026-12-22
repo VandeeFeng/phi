@@ -138,17 +138,10 @@ impl PluginClient {
         request: &str,
         decision: phi_sdk::interaction::PermissionDecision,
     ) -> anyhow::Result<Value> {
-        let decision = match decision {
-            phi_sdk::interaction::PermissionDecision::AllowOnce => "allow_once",
-            phi_sdk::interaction::PermissionDecision::AllowAlways(_) => "allow_always",
-            phi_sdk::interaction::PermissionDecision::Deny => "deny",
-        };
         self.gateway
             .post(
                 &session_path(session, "permission")?,
-                json!({
-                    "agentId":agent,"requestId":request,"decision":decision,
-                }),
+                crate::wire::permission_payload(agent, request, decision),
             )
             .await
     }

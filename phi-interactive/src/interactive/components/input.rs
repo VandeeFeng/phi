@@ -238,6 +238,14 @@ pub(crate) fn mount_input_surface(runtime: &mut TuiRuntime<UiAction>) -> InputSu
     ))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PermissionChoice {
+    AllowOnce,
+    AllowAlways,
+    Deny,
+    Cancel,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum UiAction {
     None,
@@ -284,9 +292,7 @@ pub(crate) enum UiAction {
         id: String,
     },
     OpenTaskOwner(String),
-    PermissionAllowOnce,
-    PermissionAllowAlways,
-    PermissionDeny,
+    Permission(PermissionChoice),
     McpElicitationSubmit(Option<serde_json::Value>),
     McpElicitationDecline,
     McpElicitationCancel,
@@ -2405,7 +2411,7 @@ mod tests {
         }
         assert_eq!(
             state.runtime.dispatch_key(KeyInput::Enter),
-            InputOutcome::Action(UiAction::PermissionAllowOnce)
+            InputOutcome::Action(UiAction::Permission(PermissionChoice::AllowOnce))
         );
 
         assert_eq!(
@@ -2421,17 +2427,17 @@ mod tests {
         state.runtime.dispatch_key(KeyInput::Left);
         assert_eq!(
             state.runtime.dispatch_key(KeyInput::Enter),
-            InputOutcome::Action(UiAction::PermissionDeny)
+            InputOutcome::Action(UiAction::Permission(PermissionChoice::Deny))
         );
         state.runtime.dispatch_key(KeyInput::Tab);
         state.runtime.dispatch_key(KeyInput::Right);
         assert_eq!(
             state.runtime.dispatch_key(KeyInput::Enter),
-            InputOutcome::Action(UiAction::PermissionAllowAlways)
+            InputOutcome::Action(UiAction::Permission(PermissionChoice::AllowAlways))
         );
         assert_eq!(
             state.runtime.dispatch_key(KeyInput::Esc),
-            InputOutcome::Action(UiAction::PermissionDeny)
+            InputOutcome::Action(UiAction::Permission(PermissionChoice::Cancel))
         );
         assert!(state.interaction.is_some());
 
@@ -2447,7 +2453,7 @@ mod tests {
         );
         assert_eq!(
             state.runtime.dispatch_key(KeyInput::Enter),
-            InputOutcome::Action(UiAction::PermissionAllowAlways)
+            InputOutcome::Action(UiAction::Permission(PermissionChoice::AllowAlways))
         );
 
         super::super::super::overlays::open_tasks(&mut state);

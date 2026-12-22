@@ -9,6 +9,14 @@ use crate::permission::Action;
 use crate::permission::checker::{CheckResult, PermCheck};
 use crate::permission::command::CommandPermissionRequest;
 
+#[derive(Debug, Clone, Copy, thiserror::Error)]
+pub(crate) enum PermissionRejection {
+    #[error("Permission denied by user")]
+    Denied,
+    #[error("Tool call cancelled by user")]
+    Cancelled,
+}
+
 #[derive(Clone)]
 pub struct PermissionRuntime {
     checker: PermCheck,
@@ -263,7 +271,9 @@ impl PermissionRuntime {
                     .add_session_allowlist(tool.to_string(), &pattern);
                 Ok(())
             }
-            _ => anyhow::bail!("Permission denied by user"),
+            Ok(PermissionDecision::Deny) => Err(PermissionRejection::Denied.into()),
+            Ok(PermissionDecision::Cancel) => Err(PermissionRejection::Cancelled.into()),
+            Err(_) => anyhow::bail!("Permission request closed without a decision"),
         }
     }
 }

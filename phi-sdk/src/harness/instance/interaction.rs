@@ -116,9 +116,7 @@ impl InteractionBroker {
     pub(crate) fn deny_all(&mut self) {
         for (_, request) in self.pending.drain() {
             match request {
-                PendingInteraction::Permission(request) => {
-                    let _ = request.reply.send(PermissionDecision::Deny);
-                }
+                PendingInteraction::Permission(_) => {}
                 PendingInteraction::McpElicitation(request) => {
                     let _ = request.reply.send(McpElicitationResponse::Cancel);
                 }
@@ -179,6 +177,7 @@ async fn answer_permission_request(
             "permission allowed always"
         }
         PermissionDecision::Deny => "permission denied",
+        PermissionDecision::Cancel => "permission request cancelled",
     };
     if matches!(decision, PermissionDecision::Deny) {
         emit_permission_denied(hooks, &request.permission.tool, &request.permission.input).await;
@@ -211,10 +210,23 @@ mod permission_tests {
             Confirmed,
             Lost,
         }
-        for decision in [
-            PermissionDecision::AllowOnce,
-            PermissionDecision::AllowAlways("printf".into()),
-            PermissionDecision::Deny,
+        for (decision, status, allowance) in [
+            (
+                PermissionDecision::AllowOnce,
+                "permission allowed once",
+                None,
+            ),
+            (
+                PermissionDecision::AllowAlways("printf".into()),
+                "permission allowed always",
+                Some(("bash".into(), "printf".into())),
+            ),
+            (PermissionDecision::Deny, "permission denied", None),
+            (
+                PermissionDecision::Cancel,
+                "permission request cancelled",
+                None,
+            ),
         ] {
             for application in [Application::Confirmed, Application::Lost] {
                 let (sender, receiver) = mpsc::channel(1);
@@ -258,14 +270,6 @@ mod permission_tests {
                     Application::Confirmed => {
                         applied.send(()).unwrap();
                         let answer = answer.await.unwrap();
-                        let (status, allowance) = match &decision {
-                            PermissionDecision::AllowOnce => ("permission allowed once", None),
-                            PermissionDecision::AllowAlways(pattern) => (
-                                "permission allowed always",
-                                Some(("bash".into(), pattern.clone())),
-                            ),
-                            PermissionDecision::Deny => ("permission denied", None),
-                        };
                         assert_eq!(answer.status, status);
                         assert_eq!(answer.allow_always, allowance);
                     }
@@ -411,10 +415,7 @@ mod tests {
                 ));
             }
             drop(broker);
-            assert!(matches!(
-                permission_response.await.unwrap(),
-                PermissionDecision::Deny
-            ));
+            assert!(permission_response.await.is_err());
             assert_eq!(mcp_response.await.unwrap(), McpElicitationResponse::Cancel);
         }
     }

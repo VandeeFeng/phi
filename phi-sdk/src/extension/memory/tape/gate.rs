@@ -109,7 +109,7 @@ impl TapeMutationGate {
             })?
             .authorize_tool_with_exact_consent("tape_anchor", name, consent.as_deref())
             .await
-            .map_err(|error| ToolError::Msg(error.to_string()))?;
+            .map_err(ToolError::from)?;
         Ok(resolved)
     }
 
@@ -140,7 +140,7 @@ impl TapeMutationGate {
             })?
             .authorize_tool(tool, input, None, None)
             .await
-            .map_err(|error| ToolError::Msg(error.to_string()))
+            .map_err(ToolError::from)
     }
 }
 

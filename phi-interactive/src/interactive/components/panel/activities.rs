@@ -2061,7 +2061,9 @@ mod tests {
         );
         assert_eq!(
             state.runtime.dispatch_key(KeyInput::Enter),
-            InputOutcome::Action(UiAction::PermissionAllowOnce)
+            InputOutcome::Action(UiAction::Permission(
+                crate::interactive::components::input::PermissionChoice::AllowOnce
+            ))
         );
         assert_eq!(
             state.bash_selector.map(|handle| handle.id()),

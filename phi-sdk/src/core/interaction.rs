@@ -44,6 +44,7 @@ pub enum PermissionDecision {
     AllowOnce,
     AllowAlways(String),
     Deny,
+    Cancel,
 }
 
 pub struct InteractionAnswer {

@@ -4,7 +4,7 @@ use phi_tui::{
 };
 
 use super::super::state::UiState;
-use super::input::UiAction;
+use super::input::{PermissionChoice, UiAction};
 use super::panel::mcp::ElicitationState;
 use crate::runtime::attachment::AgentAttachment;
 use crate::session::Session;
@@ -65,15 +65,18 @@ impl Widget for ConfirmState {
     }
 
     fn handle_input(&mut self, key: &KeyInput) -> InputOutcome<UiAction> {
+        if *key == KeyInput::Esc {
+            return InputOutcome::Action(UiAction::Permission(PermissionChoice::Cancel));
+        }
         match self.choice.handle_input(key) {
             InputOutcome::Action(ChoiceAction::Selected(1)) => {
-                InputOutcome::Action(UiAction::PermissionAllowAlways)
+                InputOutcome::Action(UiAction::Permission(PermissionChoice::AllowAlways))
             }
             InputOutcome::Action(ChoiceAction::Selected(2) | ChoiceAction::Cancelled) => {
-                InputOutcome::Action(UiAction::PermissionDeny)
+                InputOutcome::Action(UiAction::Permission(PermissionChoice::Deny))
             }
             InputOutcome::Action(ChoiceAction::Selected(_)) => {
-                InputOutcome::Action(UiAction::PermissionAllowOnce)
+                InputOutcome::Action(UiAction::Permission(PermissionChoice::AllowOnce))
             }
             InputOutcome::Consumed => InputOutcome::Consumed,
             InputOutcome::Ignored => InputOutcome::Ignored,

@@ -1,9 +1,25 @@
 //! HTTP contracts and adapters for supported client operations.
 
 use anyhow::ensure;
+use phi_sdk::interaction::PermissionDecision;
 use phi_sdk::transcript::{ContextSource, ImageSource};
 use phi_sdk::turn::{ImageInput, SubmissionDispatch, TurnPrompt};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+pub(crate) fn permission_payload(
+    agent: &str,
+    request: &str,
+    decision: PermissionDecision,
+) -> Value {
+    let decision = match decision {
+        PermissionDecision::AllowOnce => "allow_once",
+        PermissionDecision::AllowAlways(_) => "allow_always",
+        PermissionDecision::Deny => "deny",
+        PermissionDecision::Cancel => "cancel",
+    };
+    json!({"agentId": agent, "requestId": request, "decision": decision})
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]

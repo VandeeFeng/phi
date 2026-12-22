@@ -81,8 +81,26 @@ impl ToolSet {
         .await;
         match result {
             Ok(output) => ToolResult::success(output),
-            Err(error) => ToolResult::failed(error),
+            Err(error) => ToolResult::failed(classify_tool_error(error)),
         }
+    }
+}
+
+fn classify_tool_error(error: ToolExecutionError) -> ToolExecutionError {
+    use crate::permission::runtime::PermissionRejection;
+    use std::error::Error;
+
+    let rejection = std::iter::successors(error.source(), |source| (*source).source())
+        .find_map(|source| source.downcast_ref::<PermissionRejection>())
+        .copied();
+    match rejection {
+        Some(rejection @ PermissionRejection::Denied) => {
+            ToolExecutionError::permission_denied(rejection.to_string()).with_source(error)
+        }
+        Some(rejection @ PermissionRejection::Cancelled) => {
+            ToolExecutionError::cancelled(rejection.to_string()).with_source(error)
+        }
+        None => error,
     }
 }
 

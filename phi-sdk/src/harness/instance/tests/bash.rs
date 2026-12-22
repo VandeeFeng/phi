@@ -101,11 +101,19 @@ async fn bash_spawn_failure_reaches_model_and_ui() {
 async fn bash_timing_excludes_permission_waiting_and_unstarted_calls() {
     use crate::interaction::{InteractionResponse, PermissionDecision};
     use crate::permission::{Action, PermissionConfig, ToolPerm};
+    use crate::transcript::{AgentMessage, ContentBlock, TranscriptEntryKind};
 
-    for decision in [
-        Some(PermissionDecision::AllowOnce),
-        Some(PermissionDecision::Deny),
-        None,
+    for (decision, expected) in [
+        (Some(PermissionDecision::AllowOnce), None),
+        (
+            Some(PermissionDecision::Deny),
+            Some("Permission denied by user"),
+        ),
+        (
+            Some(PermissionDecision::Cancel),
+            Some("Tool call cancelled by user"),
+        ),
+        (None, None),
     ] {
         let root = std::path::PathBuf::from("/tmp")
             .join(format!("phi-bash-timing-{}", uuid::Uuid::new_v4()));
@@ -136,7 +144,7 @@ async fn bash_timing_excludes_permission_waiting_and_unstarted_calls() {
         let instance = fixture.manager.register_agent(candidate).unwrap();
         let mut events = instance.subscribe();
         let mut snapshots = instance.subscribe_snapshots();
-        let (requests, _received) = mpsc::unbounded_channel();
+        let (requests, mut received) = mpsc::unbounded_channel();
         let server = tokio::spawn(mock_provider(listener, requests, |request| {
             let tool_called = request["messages"]
                 .as_array()
@@ -235,6 +243,29 @@ async fn bash_timing_excludes_permission_waiting_and_unstarted_calls() {
             assert!(timings[1].2.is_some());
         } else {
             assert!(timings.is_empty());
+        }
+        if let Some(expected) = expected {
+            let transcript = instance.transcript().await.unwrap();
+            assert!(transcript.entries.iter().any(|entry| matches!(
+                &entry.kind,
+                TranscriptEntryKind::Message {
+                    message: AgentMessage::ToolResult { tool_call_id, is_error: true, content, .. }
+                } if tool_call_id.as_str() == "timed-bash" && matches!(content.as_slice(),
+                    [ContentBlock::Text { text, .. }] if text.as_str() == expected)
+            )));
+            assert!(
+                std::iter::from_fn(|| received.try_recv().ok()).any(|request| {
+                    request["messages"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|message| {
+                            message["role"] == "tool"
+                                && message["tool_call_id"] == "timed-bash"
+                                && message["content"] == expected
+                        })
+                })
+            );
         }
         fixture.manager.shutdown().await.unwrap();
         server.abort();

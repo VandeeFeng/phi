@@ -5,7 +5,7 @@ use phi_tui::{InputContext, KeyBindingResolver, KeyInput};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::components::input::UiAction;
+use super::components::input::{PermissionChoice, UiAction};
 
 pub(super) const SLASH_MENU: InputContext = InputContext::custom("slash_menu");
 pub(super) const FILE_MENTIONS: InputContext = InputContext::custom("file_mentions");
@@ -114,10 +114,15 @@ const ACTIONS: &[ActionSpec] = &{
         spec(
             "permission:allowOnce",
             GLOBAL,
-            A::PermissionAllowOnce,
+            A::Permission(PermissionChoice::AllowOnce),
             Fixed,
         ),
-        spec("permission:deny", GLOBAL, A::PermissionDeny, Fixed),
+        spec(
+            "permission:deny",
+            GLOBAL,
+            A::Permission(PermissionChoice::Deny),
+            Fixed,
+        ),
         spec(
             "bash:background",
             GLOBAL,
@@ -150,8 +155,12 @@ const DEFAULT_BINDINGS: &[(&[InputContext], KeyInput, UiAction)] = &{
         (GLOBAL, K::CtrlDown, A::CycleSwitch(1)),
         (GLOBAL, K::CtrlLeft, A::AdjustThinkingLevel(-1)),
         (GLOBAL, K::CtrlRight, A::AdjustThinkingLevel(1)),
-        (GLOBAL, K::Ctrl('y'), A::PermissionAllowOnce),
-        (GLOBAL, K::Ctrl('d'), A::PermissionDeny),
+        (
+            GLOBAL,
+            K::Ctrl('y'),
+            A::Permission(PermissionChoice::AllowOnce),
+        ),
+        (GLOBAL, K::Ctrl('d'), A::Permission(PermissionChoice::Deny)),
         (GLOBAL, passive_key, A::BackgroundRunningBash(passive)),
         (GLOBAL, resume_key, A::BackgroundRunningBash(resume)),
     ]
@@ -586,11 +595,11 @@ mod tests {
         );
         assert_eq!(
             bindings.resolve(InputContext::Editor, &KeyInput::Ctrl('d')),
-            Some(UiAction::PermissionDeny)
+            Some(UiAction::Permission(PermissionChoice::Deny))
         );
         assert_eq!(
             bindings.resolve(InputContext::Editor, &KeyInput::Ctrl('y')),
-            Some(UiAction::PermissionAllowOnce)
+            Some(UiAction::Permission(PermissionChoice::AllowOnce))
         );
     }
 }

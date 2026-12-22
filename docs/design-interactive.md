@@ -175,7 +175,7 @@ These are implemented combinations, not the only valid ones. Collaborator availa
 | Assembly | Local (embedded) | Gateway client |
 | --- | --- | --- |
 | Application access | In-process attachment | Gateway attachment to service-owned Sessions |
-| Shared capabilities | Session/runtime selection, reload and Prompt/Skill expansion using accepted resources; permission and MCP prompt presentation | Same; transport allows MCP elicitation decline/cancel, not approval |
+| Shared capabilities | Session/runtime selection, reload and Prompt/Skill expansion using accepted resources; permission and MCP prompt presentation | Same; transport supports MCP elicitation cancellation only |
 | Optional capabilities | MCP configuration, Memory administration, authentication, Activities, extension handlers, shell, Agent mentions, Workflow observation and queue editing | Omitted |
 | Picker capabilities | Catalog updates, Switch editing and Session deletion are injected separately | Runtime catalog and saved-Session discovery without those operations or placeholder configuration |
 | Resume choices | Local saved Session discovery | Service-side saved histories only; unsaved hosted Sessions remain absent after switching away |
@@ -464,6 +464,7 @@ Configurable shortcuts below are shown with their [default keys](#keybinding-des
 | Bash output Ctrl+b/B | Background the selected foreground Bash with passive/resume respectively |
 | Tasks overlay Escape / Ctrl+T / Ctrl+C | Dismiss, not cancel |
 | Child Escape | Return to main, not stop |
+| Permission prompt Escape | Cancel the pending tool call without aborting the turn |
 | Main cancellation | Abort main turn; accepted children continue |
 | Child invocation cancellation | Cancel initial execution, retaining the accepted instance with automatic activation suspended |
 | Ctrl+O | Classic: toggle expandable blocks. Fullscreen: open or close Transcript Viewer. |
