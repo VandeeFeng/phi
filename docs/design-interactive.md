@@ -418,7 +418,11 @@ Codemode displays JavaScript source without abbreviating HOME paths to `~`. When
 
 `TurnFailed` and SDK `PumpFailed` request coherent recovery. ConversationView projects Failure entries through the same typed mapping for live recovery, replay and reopen; neither live events nor `snapshot.latest_error` duplicate the provider error. Provider notices preserve usable diagnostics and use kind-specific fallback text for empty or recognized raw errors. Terminal provider unavailability is an error even if no retry was admitted. A recorded retry count appears before the diagnostic. Live `retry_cancelled` adds a transient error notice with the retry count when available; replay shows only the original provider error. Local transport/save notices remain ephemeral.
 
-ConversationView projects `ProviderRecovery` into a transient backoff countdown or context recovery status. On reconnect or event loss, it restores any active backoff from the live snapshot without restarting the countdown. While the view projects a provider retry, Esc on the editor, slash menu, or file mentions requests cancellation of the current backoff through the attachment, even if the countdown has reached zero. No active backoff means no action, not a run abort. Ctrl+C keeps its run interrupt behavior where enabled.
+ConversationView projects `ProviderRecovery` into a transient backoff countdown or context recovery status. On reconnect or event loss, it restores any active backoff from the live snapshot without restarting the countdown.
+
+Esc dismisses the active slash menu, file completion, or argument hint without changing the draft. When the editor has no completion to dismiss, Esc stops the identified foreground user shell without interrupting the Agent, cancels a projected provider backoff, or interrupts the observed Agent turn, in that order. Ctrl+C targets the foreground user shell or observed turn, without cancelling backoff separately. A projected backoff remains the Esc target at zero; if the selected target is no longer eligible, the request has no effect. Background Bash remains available for explicit stop in `/tasks`.
+
+**Open design:** During backoff, Esc cancels the backoff while Ctrl+C interrupts the turn. This distinction may be revised.
 
 Footer usage accumulates per-assistant usage, not cumulative turn usage again. Status, tool timing and notifications are transient. Only the selected view advances display clocks. Bash shows `Elapsed` after SDK reports a successful spawn. On completion or cancellation the UI stops the clock and removes `Elapsed`; only an SDK duration produces `Took`, even if it arrives later. A live snapshot can restore `Elapsed`, but transcript replay does not reconstruct `Took`. See [Bash execution timing](design-sdk.md#bash-execution-timing). Clock updates request Animation rendering, child observations request Background rendering, and input/resize retain higher priorities. Failure presentation branches on typed kind, not text. Exact labels/timer periods belong to UI code.
 
@@ -465,7 +469,7 @@ Configurable shortcuts below are shown with their [default keys](#keybinding-des
 | Tasks overlay Escape / Ctrl+T / Ctrl+C | Dismiss, not cancel |
 | Child Escape | Return to main, not stop |
 | Permission prompt Escape | Cancel the pending tool call without aborting the turn |
-| Main cancellation | Abort main turn; accepted children continue |
+| Main turn interruption | Stop the observed turn and its foreground Bash; accepted children continue |
 | Child invocation cancellation | Cancel initial execution, retaining the accepted instance with automatic activation suspended |
 | Ctrl+O | Classic: toggle expandable blocks. Fullscreen: open or close Transcript Viewer. |
 

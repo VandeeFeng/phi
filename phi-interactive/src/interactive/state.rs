@@ -149,7 +149,7 @@ pub(crate) struct UiState {
     pub(crate) subagent_views: Vec<SubagentView>,
     pub(super) activity_agents: Vec<SubagentView>,
     pub(super) bash_views: Vec<BashView>,
-    pub(super) shell_foreground: bool,
+    pub(super) shell_foreground: Option<String>,
     pub(super) workflows: WorkflowStatusView,
     pub(super) tasks_resume: Option<TasksOverlayResume>,
 }
@@ -329,7 +329,7 @@ impl UiState {
             subagent_views: Vec::new(),
             activity_agents: Vec::new(),
             bash_views: Vec::new(),
-            shell_foreground: false,
+            shell_foreground: None,
             workflows: WorkflowStatusView::default(),
             tasks_resume: None,
         }

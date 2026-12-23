@@ -192,6 +192,7 @@ pub(in crate::interactive) struct ConversationView {
     usage_key: Option<UsageStatsKey>,
     run_active: bool,
     // Terminal progress can arrive after the live display has been cleared.
+    active_turn_id: Option<String>,
     turn_summary: Option<TurnSummary>,
     turn_summary_block_to_turn: HashMap<BlockId, String>,
     compacting: bool,
@@ -227,6 +228,7 @@ impl Default for ConversationView {
             usage: UsageStats::default(),
             usage_key: None,
             run_active: false,
+            active_turn_id: None,
             turn_summary: None,
             turn_summary_block_to_turn: HashMap::new(),
             compacting: false,
@@ -285,6 +287,7 @@ impl ConversationView {
             }
             PhiEvent::TurnStarted { .. } => {
                 self.project_main_run_started();
+                self.active_turn_id = turn.map(|(id, _)| id.to_owned());
                 self.turn_summary = turn.map(|(id, session)| TurnSummary {
                     id: id.to_owned(),
                     provider: session.provider.clone(),
@@ -512,7 +515,8 @@ impl ConversationView {
         {
             self.turn_summary = None;
         }
-        if snapshot.active_turn_id.is_some() {
+        self.active_turn_id = snapshot.active_turn_id.clone();
+        if self.active_turn_id.is_some() {
             self.restore_live_content(snapshot.live_run.as_ref());
             if let Some(retry) = snapshot
                 .live_run
@@ -694,6 +698,11 @@ impl ConversationView {
         self.clear_live_run();
         self.provider_recovery = None;
         self.run_active = false;
+        self.active_turn_id = None;
+    }
+
+    pub(in crate::interactive) fn active_turn_id(&self) -> Option<&str> {
+        self.active_turn_id.as_deref()
     }
 
     pub(in crate::interactive) fn run_active_projection(&self) -> bool {

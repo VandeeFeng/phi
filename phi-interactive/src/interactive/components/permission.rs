@@ -65,15 +65,15 @@ impl Widget for ConfirmState {
     }
 
     fn handle_input(&mut self, key: &KeyInput) -> InputOutcome<UiAction> {
-        if *key == KeyInput::Esc {
-            return InputOutcome::Action(UiAction::Permission(PermissionChoice::Cancel));
-        }
         match self.choice.handle_input(key) {
             InputOutcome::Action(ChoiceAction::Selected(1)) => {
                 InputOutcome::Action(UiAction::Permission(PermissionChoice::AllowAlways))
             }
-            InputOutcome::Action(ChoiceAction::Selected(2) | ChoiceAction::Cancelled) => {
+            InputOutcome::Action(ChoiceAction::Selected(2)) => {
                 InputOutcome::Action(UiAction::Permission(PermissionChoice::Deny))
+            }
+            InputOutcome::Action(ChoiceAction::Cancelled) => {
+                InputOutcome::Action(UiAction::Permission(PermissionChoice::Cancel))
             }
             InputOutcome::Action(ChoiceAction::Selected(_)) => {
                 InputOutcome::Action(UiAction::Permission(PermissionChoice::AllowOnce))

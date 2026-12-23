@@ -3,9 +3,7 @@ use phi_tui::{BlockStatus, NotifyKind, SelectItem};
 
 use std::process::Stdio;
 
-use phi_sdk::agent_instance::{
-    AgentInstanceError, AgentInstanceId, BashExecution, BashMode, BashStatus,
-};
+use phi_sdk::agent_instance::{AgentInstanceError, AgentInstanceId, BashMode, BashStatus};
 use phi_sdk::tools::ToolOutputDetails;
 use tokio::task::JoinSet;
 
@@ -65,7 +63,7 @@ impl ShellCommands {
                 let owner = attachment.id().clone();
                 let id = run.execution.id.clone();
                 state.conversation.project_shell_block(&id, command);
-                state.shell_foreground = true;
+                state.shell_foreground = Some(id.clone());
                 let display = display.to_owned();
                 let attachment = attachment.clone();
                 let extensions = state.features.extensions;
@@ -88,17 +86,35 @@ impl ShellCommands {
 
     pub(super) fn poll(&mut self, attachment: &AgentAttachment, state: &mut UiState) -> bool {
         if self.completions.is_empty() {
-            state.shell_foreground = false;
+            state.shell_foreground = None;
             return false;
         }
         let mut changed = false;
-        state.shell_foreground = foreground_shell(attachment).is_some();
+        let executions = attachment.snapshot().bash_executions;
+        // A shell returned by start_shell may not yet be visible in snapshots.
+        if state
+            .shell_foreground
+            .as_ref()
+            .is_none_or(|id| executions.iter().any(|entry| &entry.id == id))
+        {
+            state.shell_foreground = executions
+                .into_iter()
+                .rfind(|entry| {
+                    entry.is_shell()
+                        && entry.mode == BashMode::Foreground
+                        && entry.status == BashStatus::Running
+                })
+                .map(|entry| entry.id);
+        }
         while let Some(result) = self.completions.try_join_next() {
             let Ok((owner, id, result)) = result else {
                 continue;
             };
             if &owner != attachment.id() {
                 continue;
+            }
+            if state.shell_foreground.as_ref() == Some(&id) {
+                state.shell_foreground = None;
             }
             let Some(block) = state.conversation.shell_block(&id) else {
                 continue;
@@ -121,32 +137,6 @@ impl ShellCommands {
         }
         changed
     }
-
-    pub(super) async fn stop_foreground(
-        &self,
-        attachment: &AgentAttachment,
-        state: &mut UiState,
-    ) -> bool {
-        let Some(execution) = foreground_shell(attachment) else {
-            return false;
-        };
-        if let Err(error) = attachment.stop_bash(&execution.id).await {
-            state.notify(NotifyKind::Error, error.to_string());
-        }
-        true
-    }
-}
-
-fn foreground_shell(attachment: &AgentAttachment) -> Option<BashExecution> {
-    attachment
-        .snapshot()
-        .bash_executions
-        .into_iter()
-        .rfind(|execution| {
-            execution.is_shell()
-                && execution.mode == BashMode::Foreground
-                && execution.status == BashStatus::Running
-        })
 }
 
 pub(super) fn handle_mcp_auth_command(

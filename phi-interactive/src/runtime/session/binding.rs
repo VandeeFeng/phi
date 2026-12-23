@@ -1708,7 +1708,8 @@ pub(in crate::runtime) mod tests {
             );
             assert_eq!(after.pending_submission_ids, before.pending_submission_ids);
         }
-        attachment.abort().await.unwrap();
+        let turn_id = before.snapshot.instance.active_turn_id.unwrap();
+        assert!(attachment.abort_turn(turn_id).await.unwrap());
         attachment.reset_context(None).await.unwrap();
         assert_eq!(requests.load(Ordering::Relaxed), 1);
         test_runtime

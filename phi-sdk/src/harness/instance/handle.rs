@@ -397,6 +397,15 @@ impl AgentInstance {
         .await?
     }
 
+    /// Signals the specified host shell only if it is still running in the foreground.
+    pub async fn stop_shell(&self, execution_id: String) -> Result<(), AgentInstanceError> {
+        self.request(|reply| AgentInstanceCommand::StopShell {
+            execution_id,
+            reply,
+        })
+        .await
+    }
+
     pub async fn stop_bash(
         &self,
         execution_id: impl Into<String>,

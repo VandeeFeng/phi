@@ -407,7 +407,7 @@ mod recovery_tests {
         assert_eq!(stopped.id.as_str(), attachment.id().as_str());
         assert!(attachment.recovery().await.is_err());
         assert!(attachment.transcript().await.is_err());
-        assert!(attachment.abort().await.is_err());
+        assert!(attachment.abort_turn("closed-turn".into()).await.is_err());
         assert!(attachment.subscribe_mcp().is_err());
         assert!(attachment.pending_interactions().await.unwrap().is_empty());
         assert!(matches!(
@@ -815,6 +815,14 @@ impl AgentAttachment {
         Ok(())
     }
 
+    pub(crate) async fn stop_shell(&self, id: String) -> Result<(), AgentInstanceError> {
+        self.session_binding()
+            .map_err(operation_error)?
+            .instance()
+            .stop_shell(id)
+            .await
+    }
+
     pub(crate) async fn stop_bash(&self, id: &str) -> Result<(), AgentInstanceError> {
         self.session_binding()
             .map_err(operation_error)?
@@ -854,19 +862,10 @@ impl AgentAttachment {
         Ok(())
     }
 
-    pub(crate) async fn abort(&self) -> Result<(), AgentInstanceError> {
-        if let Some(gateway) = self.gateway() {
-            gateway.abort().await.map_err(operation_error)?;
-            return Ok(());
-        }
-        self.session_binding()
-            .map_err(operation_error)?
-            .instance()
-            .abort()
-            .await
-    }
-
     pub(crate) async fn abort_turn(&self, turn_id: String) -> Result<bool, AgentInstanceError> {
+        if let Some(gateway) = self.gateway() {
+            return gateway.abort_turn(&turn_id).await.map_err(operation_error);
+        }
         self.session_binding()
             .map_err(operation_error)?
             .instance()

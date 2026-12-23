@@ -113,7 +113,7 @@ impl InteractionBroker {
         self.pending.contains_key(request_id)
     }
 
-    pub(crate) fn deny_all(&mut self) {
+    pub(crate) fn close_pending_interactions(&mut self) {
         for (_, request) in self.pending.drain() {
             match request {
                 PendingInteraction::Permission(_) => {}
@@ -141,7 +141,7 @@ impl InteractionBroker {
 
 impl Drop for InteractionBroker {
     fn drop(&mut self) {
-        self.deny_all();
+        self.close_pending_interactions();
     }
 }
 

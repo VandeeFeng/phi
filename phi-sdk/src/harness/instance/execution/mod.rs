@@ -788,14 +788,13 @@ impl AgentInstanceState {
     }
 
     pub(crate) fn abort(&mut self) -> Vec<PhiEventEnvelope> {
+        self.abort_execution(None)
+    }
+
+    pub(super) fn abort_execution(&mut self, turn_id: Option<&str>) -> Vec<PhiEventEnvelope> {
         self.pending_internal_prompt = None;
         if let Some(pending) = self.pending_message_prompt.take() {
             pending.message.release_admission();
-        }
-        if self.bash_owner_mode == DelegationMode::Foreground {
-            self.bash_executions.cancel_all();
-        } else {
-            self.bash_executions.cancel_foreground();
         }
         self.service_agent_tool_requests();
         self.progress_child_workers();
@@ -805,6 +804,13 @@ impl AgentInstanceState {
         self.cancel_pending_admissions();
         self.finalize_agent_admissions();
         let mut events = self.abort_main();
+        // Retire the runner before a stopped Bash can return a tool result to it.
+        match turn_id {
+            None if self.bash_owner_mode == DelegationMode::Foreground => {
+                self.bash_executions.cancel_all();
+            }
+            turn_id => self.bash_executions.cancel_foreground(turn_id),
+        }
         self.retire_submission_events(&events);
         self.queued_steer_submissions.clear();
         for submission in self.follow_up_submissions.drain(..) {

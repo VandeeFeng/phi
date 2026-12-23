@@ -165,6 +165,10 @@ pub(crate) enum AgentInstanceCommand {
         completion: Option<super::bash::BashCompletion>,
         reply: oneshot::Sender<Result<super::bash::BashExecution, AgentInstanceError>>,
     },
+    StopShell {
+        execution_id: String,
+        reply: oneshot::Sender<()>,
+    },
     StopBash {
         execution_id: String,
         reply: oneshot::Sender<Result<(), AgentInstanceError>>,
@@ -463,6 +467,14 @@ impl AgentInstanceActor {
                 let _ = reply.send(result);
                 self.publish_snapshot(None);
             }
+            AgentInstanceCommand::StopShell {
+                execution_id,
+                reply,
+            } => {
+                self.state.stop_shell(&execution_id);
+                self.publish_snapshot(None);
+                let _ = reply.send(());
+            }
             AgentInstanceCommand::StopBash {
                 execution_id,
                 reply,
@@ -719,7 +731,7 @@ impl AgentInstanceActor {
         }
         self.cancel_preparations();
         self.observe_initial_cancellation();
-        let events = self.state.abort();
+        let events = self.state.abort_execution(expected_turn_id);
         self.publish_phi_events(events);
         if self.state.is_delegated_agent() && !self.completion.is_complete() {
             self.completion_failure.get_or_insert_with(|| {
@@ -943,7 +955,7 @@ impl AgentInstanceActor {
             ExecutionStatus::Cancelled,
             Some(crate::CancellationReason::AgentStopped),
         );
-        self.state.deny_pending_interactions();
+        self.state.close_pending_interactions();
         self.close_all_interactions();
         while self.state.has_child_workers() {
             self.state.progress_child_workers();
@@ -1065,7 +1077,7 @@ impl AgentInstanceActor {
         self.completion_failure.get_or_insert(failure);
         let events = self.state.abort();
         self.publish_phi_events(events);
-        self.state.deny_pending_interactions();
+        self.state.close_pending_interactions();
         self.close_all_interactions();
         self.finish_progress(status, reason);
         self.clear_active_turn();

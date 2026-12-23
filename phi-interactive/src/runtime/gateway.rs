@@ -320,9 +320,8 @@ impl GatewayAttachment {
         self.client.cancel_retry(self.id.as_str()).await
     }
 
-    pub(super) async fn abort(&self) -> anyhow::Result<()> {
-        self.client.cancel(self.id.as_str()).await?;
-        Ok(())
+    pub(super) async fn abort_turn(&self, turn_id: &str) -> anyhow::Result<bool> {
+        self.client.cancel_turn(self.id.as_str(), turn_id).await
     }
 
     pub(super) fn id(&self) -> &AgentInstanceId {
@@ -1755,7 +1754,14 @@ mod tests {
         assert_eq!(after.active_turn_id, before.active_turn_id);
         assert_eq!(after.revision, before.revision);
         assert_eq!(std::fs::read_to_string(&settings_path).unwrap(), settings);
-        binding.instance().abort().await.unwrap();
+        assert!(!client.cancel_turn(&id, "previous-turn").await.unwrap());
+        let turn_id = after.active_turn_id.unwrap();
+        assert_eq!(
+            binding.instance().snapshot().active_turn_id.as_ref(),
+            Some(&turn_id)
+        );
+        assert!(client.cancel_turn(&id, &turn_id).await.unwrap());
+        assert!(!client.cancel_turn(&id, &turn_id).await.unwrap());
         provider_task.abort();
         proxy_task.abort();
         client.stop().await.unwrap();

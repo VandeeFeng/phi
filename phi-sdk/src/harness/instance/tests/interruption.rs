@@ -279,11 +279,39 @@ async fn preparation_preserves_input_order_and_stop_cancels_waits() {
 }
 
 #[tokio::test]
-async fn abort_turn_ignores_stale_target() {
+async fn interruptions_use_exact_targets() {
     let (instance, _events) = test_running_instance().await;
     let turn_id = String::from("active-turn");
-    let mut observer = instance.subscribe();
+    let stopped = instance
+        .start_shell("/bin/sh".into(), "sleep 30".into())
+        .await
+        .unwrap();
+    let stopped_id = stopped.execution.id.clone();
+    instance.stop_shell(stopped_id.clone()).await.unwrap();
+    let error = tokio::time::timeout(Duration::from_secs(5), stopped.wait())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("cancelled by the user"),
+        "{error}"
+    );
 
+    let mut observer = instance.subscribe();
+    let release =
+        std::path::Path::new("/tmp").join(format!("phi-release-{}", uuid::Uuid::new_v4()));
+    let shell = instance
+        .start_shell(
+            "/bin/sh".into(),
+            format!(
+                "while ! test -f '{}'; do sleep 0.02; done; printf survived",
+                release.display()
+            ),
+        )
+        .await
+        .unwrap();
+
+    instance.stop_shell(stopped_id).await.unwrap();
     assert!(!instance.abort_turn("previous-turn".into()).await.unwrap());
     assert_eq!(
         instance.view().await.unwrap().snapshot.status,
@@ -299,6 +327,10 @@ async fn abort_turn_ignores_stale_target() {
         })
         .collect::<Vec<_>>();
     assert_eq!(cancelled, [Some(turn_id)]);
+    std::fs::write(&release, "").unwrap();
+    let output = tokio::time::timeout(Duration::from_secs(5), shell.wait()).await;
+    std::fs::remove_file(release).unwrap();
+    assert_eq!(output.unwrap().unwrap().0, "survived");
     instance.stop().await.unwrap();
 }
 

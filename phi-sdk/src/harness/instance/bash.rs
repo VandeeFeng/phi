@@ -90,9 +90,9 @@ impl ShellRun {
 }
 
 impl BashExecution {
-    /// A shell entered directly by the host has no model turn.
+    /// The host-shell projection uses its execution ID in place of a tool call ID.
     pub fn is_shell(&self) -> bool {
-        self.turn_id.is_empty()
+        self.turn_id.is_empty() && self.tool_call_id == self.id
     }
 }
 
@@ -143,7 +143,14 @@ pub(crate) struct BashOutcome {
     pub(crate) stop_reason: Option<BashStopReason>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BashSource {
+    HostShell,
+    AgentTool,
+}
+
 struct Execution {
+    source: BashSource,
     view: BashExecution,
     scope: CoreEventScope,
     started_at: Option<(chrono::DateTime<chrono::Utc>, Instant)>,
@@ -254,7 +261,7 @@ impl BashExecutions {
             let _ = request.reply.send(Err(ToolError::Msg(error.into())));
             return;
         }
-        self.launch(request);
+        self.launch(BashSource::AgentTool, request);
     }
 
     pub(super) fn start_shell(
@@ -268,16 +275,19 @@ impl BashExecutions {
         }
         let (reply, result) = oneshot::channel();
         let execution = self
-            .launch(BashRequest {
-                command,
-                description,
-                scope,
-                mode: BashMode::Foreground,
-                completion: BashCompletion::Passive,
-                timeout: None,
-                lifetime: BashLifetime::Interactive,
-                reply,
-            })
+            .launch(
+                BashSource::HostShell,
+                BashRequest {
+                    command,
+                    description,
+                    scope,
+                    mode: BashMode::Foreground,
+                    completion: BashCompletion::Passive,
+                    timeout: None,
+                    lifetime: BashLifetime::Interactive,
+                    reply,
+                },
+            )
             .clone();
         Ok(ShellRun { execution, result })
     }
@@ -293,18 +303,20 @@ impl BashExecutions {
             .then_some("Bash execution limit reached")
     }
 
-    fn launch(&mut self, request: BashRequest) -> &BashExecution {
+    fn launch(&mut self, source: BashSource, request: BashRequest) -> &BashExecution {
         let id = uuid::Uuid::new_v4().to_string();
         let scope = request.scope;
-        let turn_id = scope
-            .turn_id
-            .as_ref()
-            .map(ToString::to_string)
-            .unwrap_or_default();
-        let tool_call_id = scope
-            .parent_tool_call_id
-            .as_ref()
-            .map_or_else(|| id.clone(), ToString::to_string);
+        let (turn_id, tool_call_id) = match source {
+            BashSource::HostShell => (String::new(), id.clone()),
+            BashSource::AgentTool => (
+                scope.turn_id.as_deref().expect("validated turn").to_owned(),
+                scope
+                    .parent_tool_call_id
+                    .as_deref()
+                    .expect("validated tool call")
+                    .to_owned(),
+            ),
+        };
         let (cancellation, cancelled) = watch::channel(None);
         let output_tail = BashOutputTail::default();
         let spill_sender = self.sender.clone();
@@ -349,6 +361,7 @@ impl BashExecutions {
         &self
             .executions
             .push_back_mut(Execution {
+                source,
                 scope,
                 started_at: None,
                 view,
@@ -407,7 +420,7 @@ impl BashExecutions {
         self.executions
             .iter()
             .filter(|entry| {
-                !entry.view.is_shell()
+                entry.source == BashSource::AgentTool
                     && entry.started_at.is_some()
                     && entry.view.mode == BashMode::Background
                     && entry.view.status == BashStatus::Running
@@ -478,17 +491,27 @@ impl BashExecutions {
         Ok(entry.view.clone())
     }
 
+    pub(crate) fn stop_shell(&mut self, id: &str) {
+        self.stop_matching(id, |entry| {
+            entry.source == BashSource::HostShell && entry.view.mode == BashMode::Foreground
+        });
+    }
+
     pub(crate) fn stop(&mut self, id: &str) -> Result<(), String> {
+        self.stop_matching(id, |_| true)
+            .then_some(())
+            .ok_or_else(|| "Bash execution is unavailable".to_owned())
+    }
+
+    fn stop_matching(&mut self, id: &str, eligible: impl FnOnce(&Execution) -> bool) -> bool {
         self.poll();
-        let entry = self
-            .executions
-            .iter_mut()
-            .find(|entry| entry.view.id == id)
-            .ok_or_else(|| "Bash execution is unavailable".to_owned())?;
-        if entry.view.status == BashStatus::Running {
+        let Some(entry) = self.executions.iter_mut().find(|entry| entry.view.id == id) else {
+            return false;
+        };
+        if entry.view.status == BashStatus::Running && eligible(entry) {
             entry.cancel(BashStopReason::UserCancelled);
         }
-        Ok(())
+        true
     }
 
     pub(crate) fn discard_outcomes(&mut self) {
@@ -528,9 +551,15 @@ impl BashExecutions {
         }
     }
 
-    pub(crate) fn cancel_foreground(&mut self) {
+    pub(crate) fn cancel_foreground(&mut self, turn_id: Option<&str>) {
         for entry in &mut self.executions {
-            if entry.view.mode == BashMode::Foreground && entry.view.status == BashStatus::Running {
+            if entry.view.mode == BashMode::Foreground
+                && entry.view.status == BashStatus::Running
+                && turn_id.is_none_or(|id| {
+                    entry.source == BashSource::AgentTool
+                        && entry.scope.turn_id.as_deref() == Some(id)
+                })
+            {
                 entry.cancel(BashStopReason::InvocationInterrupted);
             }
         }
@@ -637,7 +666,7 @@ impl BashExecutions {
             if entry.view.status != BashStatus::Running {
                 continue;
             }
-            if !entry.view.is_shell()
+            if entry.source == BashSource::AgentTool
                 && entry.reply.as_ref().is_some_and(oneshot::Sender::is_closed)
             {
                 entry.cancel(BashStopReason::InvocationInterrupted);
@@ -673,7 +702,7 @@ fn acknowledge_background(
     completion: Option<BashCompletion>,
     timing_events: &mut Vec<CoreEventEnvelope>,
 ) -> Result<(), String> {
-    if entry.view.is_shell() {
+    if entry.source == BashSource::HostShell {
         // Host commands retain their terminal reply across handoff and never generate Agent feedback.
         entry.view.mode = BashMode::Background;
     } else if let Some(reply) = entry.reply.take() {
@@ -864,6 +893,30 @@ mod tests {
         assert!(fixture.executions.take_outcomes().is_empty());
     }
 
+    #[test]
+    fn legacy_projection_preserves_execution_source() {
+        let shell: BashExecution = serde_json::from_value(serde_json::json!({
+            "id": "execution",
+            "turn_id": "",
+            "tool_call_id": "execution",
+            "command": "true",
+            "mode": "background",
+            "completion": "passive",
+            "status": "completed",
+        }))
+        .unwrap();
+        assert!(shell.is_shell());
+
+        let agent = BashExecution {
+            tool_call_id: "call".into(),
+            ..shell
+        };
+        assert!(
+            !agent.is_shell(),
+            "a historical tool receipt can lack a turn ID"
+        );
+    }
+
     proptest::proptest! {
         #[test]
         fn feedback_batches_preserve_outcomes(
@@ -940,6 +993,7 @@ mod tests {
                     BashStatus::Completed
                 };
                 executions.executions.push_back(Execution {
+                    source: BashSource::AgentTool,
                     scope: CoreEventScope::default(),
                     started_at: (!starting).then(|| (chrono::Utc::now(), Instant::now())),
                     view: BashExecution {
@@ -1096,6 +1150,7 @@ mod tests {
             fixture.executions.read_output(&initial.id).as_deref(),
             Some("ready")
         );
+        fixture.executions.stop_shell(&initial.id);
         let background = fixture.executions.background(&initial.id, None).unwrap();
         let timing = fixture.executions.take_timing_events();
         let [start, handoff] = timing.as_slice() else {
@@ -1124,7 +1179,7 @@ mod tests {
             result.await.unwrap().unwrap(),
             BashReply::Background(_)
         ));
-        fixture.executions.cancel_foreground();
+        fixture.executions.cancel_foreground(Some(&initial.turn_id));
         assert_eq!(
             fixture.executions.snapshots()[0].status,
             BashStatus::Running

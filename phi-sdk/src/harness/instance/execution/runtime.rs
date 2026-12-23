@@ -312,8 +312,8 @@ impl AgentInstanceState {
             .await
     }
 
-    pub(crate) fn deny_pending_interactions(&mut self) {
-        self.generation.interactions.deny_all();
+    pub(crate) fn close_pending_interactions(&mut self) {
+        self.generation.interactions.close_pending_interactions();
     }
 
     pub(crate) fn tool_display(&self) -> &ToolDisplayRegistry {

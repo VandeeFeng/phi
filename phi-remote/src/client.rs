@@ -248,18 +248,31 @@ impl RemoteClient {
     }
 
     pub async fn cancel_retry(&self, id: &str) -> anyhow::Result<()> {
-        self.post::<Value>(
-            &format!("api/sessions/{}/cancel", session_segment(id)?),
-            serde_json::json!({"target": "retry"}),
-        )
-        .await?;
+        self.request_cancel(id, serde_json::json!({"target": "retry"}))
+            .await?;
         Ok(())
     }
 
+    /// Interrupts only the specified active turn, returning false if it has ended.
+    pub async fn cancel_turn(&self, id: &str, turn_id: &str) -> anyhow::Result<bool> {
+        let response = self
+            .request_cancel(id, serde_json::json!({"turn_id": turn_id}))
+            .await?;
+        match response["status"].as_str() {
+            Some("interrupted") => Ok(true),
+            Some("turn_not_active") => Ok(false),
+            _ => anyhow::bail!("unexpected turn cancellation status"),
+        }
+    }
+
     pub async fn cancel(&self, id: &str) -> anyhow::Result<Value> {
+        self.request_cancel(id, serde_json::json!({})).await
+    }
+
+    async fn request_cancel(&self, id: &str, body: Value) -> anyhow::Result<Value> {
         self.post(
             &format!("api/sessions/{}/cancel", session_segment(id)?),
-            serde_json::json!({}),
+            body,
         )
         .await
     }

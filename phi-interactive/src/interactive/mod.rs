@@ -829,14 +829,14 @@ async fn run(
                     }
                     needs_render = true;
                 }
-                UiAction::CancelRun => {
-                    if let Some(shell) = &components.shell
-                        && shell.stop_foreground(&agent_instance, &mut state).await
-                    {
-                        needs_render = true;
-                        break 'input;
+                UiAction::StopShell(id) => {
+                    if let Err(error) = agent_instance.stop_shell(id).await {
+                        state.notify(NotifyKind::Error, error.to_string());
                     }
-                    cancel_run(&agent_instance, &mut state).await;
+                    needs_render = true;
+                }
+                UiAction::InterruptTurn(id) => {
+                    interrupt_turn(&agent_instance, &mut state, id).await;
                     needs_render = true;
                 }
                 UiAction::EditQueuedMessages => {
@@ -1538,8 +1538,8 @@ async fn verify_subagent_permission(
     );
 }
 
-async fn cancel_run(agent_instance: &AgentAttachment, state: &mut state::UiState) {
-    if let Err(error) = agent_instance.abort().await {
+async fn interrupt_turn(agent_instance: &AgentAttachment, state: &mut state::UiState, id: String) {
+    if let Err(error) = agent_instance.abort_turn(id).await {
         state.notify(NotifyKind::Error, format!("failed to cancel run: {error}"));
     }
 }
@@ -2459,6 +2459,11 @@ mod tests {
     }
 
     impl CancellationUi {
+        async fn interrupt_turn(&mut self) {
+            let id = self.state.conversation.active_turn_id().unwrap().to_owned();
+            interrupt_turn(&self.attachment, &mut self.state, id).await;
+        }
+
         async fn submit(&mut self, text: &str) {
             self.state.editor.clear();
             submit_prompt(
@@ -2764,7 +2769,7 @@ mod tests {
             ui.state.queued_submissions[0].dispatch,
             phi_sdk::turn::SubmissionDispatch::Steer
         );
-        cancel_run(&ui.attachment, &mut ui.state).await;
+        ui.interrupt_turn().await;
         ui.drain_until(|ui| {
             !ui.state.conversation.run_status_view().active
                 && ui.state.queued_submissions.is_empty()
@@ -2806,10 +2811,15 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut ui =
             create_test_ui(&root, listener.local_addr().unwrap(), 0, Default::default()).await;
-        let call = |index, id, command, mode| {
+        let call = move |index, id, command, mode| {
+            let completion = if outcome == ExecutionStatus::Cancelled {
+                "passive"
+            } else {
+                "resume"
+            };
             json!({"index": index, "id": id, "type": "function", "function": {
                 "name": "Bash", "arguments": json!({
-                    "command": command, "background": mode == BashMode::Background, "completion": "resume"
+                    "command": command, "background": mode == BashMode::Background, "completion": completion
                 }).to_string()
             }})
         };
@@ -2859,6 +2869,28 @@ mod tests {
                 })
         })
         .await;
+        assert!(ui.state.conversation.run_active_projection());
+        if outcome == ExecutionStatus::Cancelled {
+            ui.interrupt_turn().await;
+            ui.drain_until(|ui| {
+                !ui.state.conversation.run_active_projection()
+                    && ui
+                        .attachment
+                        .snapshot()
+                        .bash_executions
+                        .iter()
+                        .any(|execution| {
+                            execution.command == FOREGROUND
+                                && execution.status == BashStatus::Stopped
+                        })
+            })
+            .await;
+            assert!(
+                !provider.is_finished(),
+                "interrupted turn must not call the model again"
+            );
+            provider.abort();
+        }
         std::fs::write(root.join("release_background"), "").unwrap();
         ui.drain_until(|ui| {
             ui.attachment
@@ -2871,10 +2903,7 @@ mod tests {
                 })
         })
         .await;
-        assert!(ui.state.conversation.run_active_projection());
         if outcome == ExecutionStatus::Cancelled {
-            cancel_run(&ui.attachment, &mut ui.state).await;
-            provider.abort();
             assert!(provider.await.unwrap_err().is_cancelled());
         } else {
             std::fs::write(root.join("release_foreground"), "").unwrap();
@@ -2987,6 +3016,8 @@ mod tests {
         assert!(active.bash_executions.iter().any(|(_, execution)| {
             execution.id == id && execution.is_shell() && execution.mode == BashMode::Background
         }));
+        // A pending Esc must not stop a shell handed off in the meantime.
+        ui.attachment.stop_shell(id.clone()).await.unwrap();
         assert_eq!(
             ui.state.conversation.blocks[0].block.title_suffix[0].text(),
             " · background"
@@ -3519,7 +3550,7 @@ mod tests {
                 assert!(ids.len() < history);
             }
 
-            cancel_run(&ui.attachment, &mut ui.state).await;
+            ui.interrupt_turn().await;
             assert_eq!(
                 ui.state.conversation.live_assistant_block(),
                 Some(assistant)
@@ -3651,7 +3682,7 @@ mod tests {
                 dispatch: phi_sdk::turn::SubmissionDispatch::FollowUp,
             });
 
-        cancel_run(&ui.attachment, &mut ui.state).await;
+        interrupt_turn(&ui.attachment, &mut ui.state, "unavailable-turn".into()).await;
 
         assert!(ui.state.conversation.run_active_projection());
         assert_eq!(ui.state.conversation.live_assistant_block(), block);

@@ -722,7 +722,7 @@ phi.register_command("check-expired", {
             .await
             .is_err()
     );
-    attachment.abort().await.unwrap();
+    agent_session.instance().abort().await.unwrap();
     assert_eq!(
         tokio::time::timeout(Duration::from_secs(2), command)
             .await

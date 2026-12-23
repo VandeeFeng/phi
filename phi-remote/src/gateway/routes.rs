@@ -640,14 +640,28 @@ async fn cancel<H: RemoteHost>(
         .await
         .map_err(|_| ErrorCode::Unauthenticated)?;
     let id = AgentInstanceId::new(id);
-    if matches!(request.target, CancelTarget::Retry) {
-        let cancelled = state.manager.get(&id)?.cancel_retry().await?;
-        return Ok(Json(
-            json!({"status": if cancelled { "retry_cancelled" } else { "retry_not_waiting" }}),
-        ));
-    }
-    state.manager.interrupt(&id).await?;
-    Ok(Json(json!({"status":"interrupted"})))
+    let status = match (request.target, request.turn_id) {
+        (CancelTarget::Retry, None) => {
+            if state.manager.get(&id)?.cancel_retry().await? {
+                "retry_cancelled"
+            } else {
+                "retry_not_waiting"
+            }
+        }
+        (CancelTarget::Run, Some(turn_id)) => {
+            if state.manager.get(&id)?.abort_turn(turn_id).await? {
+                "interrupted"
+            } else {
+                "turn_not_active"
+            }
+        }
+        (CancelTarget::Run, None) => {
+            state.manager.interrupt(&id).await?;
+            "interrupted"
+        }
+        (CancelTarget::Retry, Some(_)) => return Err(ErrorCode::InvalidRequest.into()),
+    };
+    Ok(Json(json!({"status": status})))
 }
 
 #[derive(Deserialize)]
@@ -655,6 +669,7 @@ async fn cancel<H: RemoteHost>(
 struct CancelRequest {
     #[serde(default)]
     target: CancelTarget,
+    turn_id: Option<String>,
 }
 
 #[derive(Default, Deserialize)]

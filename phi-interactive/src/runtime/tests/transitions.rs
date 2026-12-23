@@ -383,10 +383,14 @@ async fn session_transition_waiters_do_not_own_committed_lifecycle() {
         tokio::time::timeout(Duration::from_secs(2), entered.notified())
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(2), bystander.abort())
-            .await
-            .expect("pending transition blocked unrelated control")
-            .unwrap();
+        let interrupted = tokio::time::timeout(
+            Duration::from_secs(2),
+            bystander.abort_turn("inactive-turn".into()),
+        )
+        .await
+        .expect("pending transition blocked unrelated control")
+        .unwrap();
+        assert!(!interrupted);
         if resume {
             assert!(
                 crate::session::storage::lock_session_path(&crate::session::storage::session_path(

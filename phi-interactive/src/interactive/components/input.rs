@@ -297,7 +297,8 @@ pub(crate) enum UiAction {
     McpElicitationDecline,
     McpElicitationCancel,
     McpElicitationOpenUrl(String),
-    CancelRun,
+    InterruptTurn(String),
+    StopShell(String),
     CancelRetry,
     EditQueuedMessages,
     CancelSubagent(String),
@@ -438,48 +439,39 @@ fn route_surface_key(
         surface,
         InputSurfaceKind::Editor | InputSurfaceKind::SlashMenu | InputSurfaceKind::FileMentions
     ) {
-        match key {
-            KeyInput::Ctrl('v') => return Ok(UiAction::PasteClipboard),
-            KeyInput::Esc if state.conversation.projected_retry().is_some() => {
-                return Ok(UiAction::CancelRetry);
-            }
-            _ => {}
+        if key == KeyInput::Ctrl('v') {
+            return Ok(UiAction::PasteClipboard);
+        }
+        if let Some(action) = handle_clear_text_key(state, &key, last_ctrl_c, agents) {
+            return Ok(action);
         }
     }
+    if surface == InputSurfaceKind::Editor
+        && key == KeyInput::Esc
+        && state.file_mentions.awaiting_paths()
+    {
+        state.file_mentions.close();
+        return Ok(UiAction::None);
+    }
+    let allow_global = match surface {
+        InputSurfaceKind::SlashMenu => key != KeyInput::Esc,
+        InputSurfaceKind::Editor => input_hint(state).is_none(),
+        _ => false,
+    };
+    if allow_global && let Some(action) = handle_global_key(state, &key, last_ctrl_c) {
+        return Ok(action);
+    }
     match surface {
-        InputSurfaceKind::Picker => Ok(handle_picker_key(state, key)),
         InputSurfaceKind::FileMentions => {
-            if let Some(action) = handle_clear_text_key(state, &key, last_ctrl_c, agents) {
-                return Ok(action);
-            }
             route_file_mentions(state, key, agents).map(outcome_action)
         }
         InputSurfaceKind::SlashMenu => {
-            if let Some(action) = handle_clear_text_key(state, &key, last_ctrl_c, agents)
-                .or_else(|| handle_global_key(state, &key, last_ctrl_c))
-            {
-                return Ok(action);
-            }
             route_slash_input(state, PromptInput::Key(key), agents).map(outcome_action)
         }
         InputSurfaceKind::Editor => {
-            if key == KeyInput::Esc && state.file_mentions.awaiting_paths() {
-                state.file_mentions.close();
-                return Ok(UiAction::None);
-            }
-            if let Some(action) =
-                handle_clear_text_key(state, &key, last_ctrl_c, agents).or_else(|| {
-                    if input_hint(state).is_some() {
-                        None
-                    } else {
-                        handle_global_key(state, &key, last_ctrl_c)
-                    }
-                })
-            {
-                return Ok(action);
-            }
             route_editor_input(state, PromptInput::Key(key), agents).map(outcome_action)
         }
+        InputSurfaceKind::Picker => Ok(handle_picker_key(state, key)),
         InputSurfaceKind::Subagent => Ok(UiAction::None),
     }
 }
@@ -648,12 +640,21 @@ fn handle_global_key(
     last_ctrl_c: &mut Option<Instant>,
 ) -> Option<UiAction> {
     Some(match key {
-        KeyInput::Esc | KeyInput::Ctrl('c')
-            if state.shell_foreground || state.conversation.run_active_projection() =>
-        {
-            UiAction::CancelRun
+        KeyInput::Esc | KeyInput::Ctrl('c') => {
+            if let Some(id) = &state.shell_foreground {
+                UiAction::StopShell(id.clone())
+            } else if *key == KeyInput::Esc && state.conversation.projected_retry().is_some() {
+                UiAction::CancelRetry
+            } else if let Some(id) = state.conversation.active_turn_id() {
+                UiAction::InterruptTurn(id.to_owned())
+            } else if matches!(key, KeyInput::Ctrl('c'))
+                && !state.conversation.run_active_projection()
+            {
+                handle_ctrl_c(state, last_ctrl_c)
+            } else {
+                return None;
+            }
         }
-        KeyInput::Ctrl('c') => handle_ctrl_c(state, last_ctrl_c),
         _ => return None,
     })
 }
@@ -2435,10 +2436,27 @@ mod tests {
             state.runtime.dispatch_key(KeyInput::Enter),
             InputOutcome::Action(UiAction::Permission(PermissionChoice::AllowAlways))
         );
-        assert_eq!(
-            state.runtime.dispatch_key(KeyInput::Esc),
-            InputOutcome::Action(UiAction::Permission(PermissionChoice::Cancel))
+        let session = crate::session::new("local", "test", 1_000, std::path::Path::new("/tmp"));
+        state.conversation.project_main_event(
+            phi_sdk::PhiEvent::TurnStarted {
+                submission_id: None,
+                prompt: "test".into(),
+                source: "interactive".into(),
+            },
+            Some(("active-turn", &session)),
         );
+        for key in [KeyInput::Esc, KeyInput::Ctrl('c')] {
+            assert_eq!(
+                handle_terminal_event(
+                    &mut state,
+                    &mut None,
+                    &AgentCatalog::default(),
+                    RuntimeEvent::Key(key),
+                )
+                .unwrap(),
+                UiAction::Permission(PermissionChoice::Cancel)
+            );
+        }
         assert!(state.interaction.is_some());
 
         state.runtime.set_key_bindings(key_bindings().bind(
@@ -2471,6 +2489,16 @@ mod tests {
         state.clear_interaction();
         sync_input_surface(&mut state);
         assert_eq!(state.runtime.input_context(), InputContext::Editor);
+        assert_eq!(
+            handle_terminal_event(
+                &mut state,
+                &mut None,
+                &AgentCatalog::default(),
+                RuntimeEvent::Key(KeyInput::Esc),
+            )
+            .unwrap(),
+            UiAction::InterruptTurn("active-turn".into())
+        );
         state.input_surface.activate(
             &mut state.runtime,
             InputSurfaceKind::Subagent,
@@ -2576,37 +2604,67 @@ mod tests {
     }
 
     #[test]
-    fn escape_keeps_retry_intent_after_countdown() {
-        for delay_ms in [60_000, 0] {
+    fn escape_dismisses_completion_before_interrupting() {
+        let agents = AgentCatalog::new(vec![crate::resources::AgentDefinitionView {
+            name: "reviewer".into(),
+            description: String::new(),
+        }]);
+        let session = crate::session::new("local", "test", 1_000, std::path::Path::new("/tmp"));
+        for (draft, context, delay_ms) in [
+            ("/insp", SLASH_MENU, Some(60_000)),
+            ("@rev", FILE_MENTIONS, Some(0)),
+            ("/inspect", InputContext::Editor, None),
+        ] {
             let mut state = UiState::default();
-            state.conversation.project_main_run_started();
-            state
-                .conversation
-                .project_event(phi_sdk::PhiEvent::ProviderRecovery {
-                    recovery: phi_sdk::ProviderRecovery {
-                        reason: phi_sdk::RecoveryReason::ProviderRetry,
-                        attempt: 1,
-                        max_attempts: 3,
-                        delay_ms,
-                        provider: "local".into(),
-                        model: "test".into(),
-                    },
-                });
-            for surface in [
-                InputSurfaceKind::Editor,
-                InputSurfaceKind::SlashMenu,
-                InputSurfaceKind::FileMentions,
-            ] {
-                let action = route_surface_key(
-                    &mut state,
-                    surface,
-                    KeyInput::Esc,
-                    &mut None,
-                    &AgentCatalog::default(),
-                )
-                .unwrap();
-                assert_eq!(action, UiAction::CancelRetry);
+            let mut command = SlashCommand::extension("inspect", "test");
+            command.arguments = Some(CommandArguments::new("<mode>", &["fast", "full"]));
+            state.slash_commands = vec![command];
+            state.editor.set_text(draft);
+            update_completion_menus(&mut state, &agents);
+            sync_input_surface(&mut state);
+            assert_eq!(state.runtime.input_context(), context);
+            if context == InputContext::Editor {
+                assert!(input_hint(&state).is_some());
             }
+            state.conversation.project_main_event(
+                phi_sdk::PhiEvent::TurnStarted {
+                    submission_id: None,
+                    prompt: "test".into(),
+                    source: "interactive".into(),
+                },
+                Some(("turn", &session)),
+            );
+            if let Some(delay_ms) = delay_ms {
+                state
+                    .conversation
+                    .project_event(phi_sdk::PhiEvent::ProviderRecovery {
+                        recovery: phi_sdk::ProviderRecovery {
+                            reason: phi_sdk::RecoveryReason::ProviderRetry,
+                            attempt: 1,
+                            max_attempts: 3,
+                            delay_ms,
+                            provider: "local".into(),
+                            model: "test".into(),
+                        },
+                    });
+            }
+            let escape = |state: &mut UiState| {
+                handle_terminal_event(state, &mut None, &agents, RuntimeEvent::Key(KeyInput::Esc))
+                    .unwrap()
+            };
+            assert_eq!(escape(&mut state), UiAction::None, "{draft}, {delay_ms:?}");
+            assert_eq!(state.editor.text(), draft);
+            assert!(!slash_menu_open(&state));
+            assert!(!state.file_mentions.is_open());
+            assert!(input_hint(&state).is_none());
+            assert_eq!(
+                escape(&mut state),
+                if delay_ms.is_some() {
+                    UiAction::CancelRetry
+                } else {
+                    UiAction::InterruptTurn("turn".into())
+                }
+            );
         }
     }
 
@@ -2652,17 +2710,51 @@ mod tests {
     }
 
     #[test]
-    fn escape_and_ctrl_c_cancel_an_active_run() {
+    fn shell_owns_interrupt_while_a_turn_is_active() {
+        let mut state = UiState::default();
+        let session = crate::session::new("local", "test", 1_000, std::path::Path::new("/tmp"));
+        state.conversation.project_main_event(
+            phi_sdk::PhiEvent::TurnStarted {
+                submission_id: None,
+                prompt: "test".into(),
+                source: "interactive".into(),
+            },
+            Some(("active-turn", &session)),
+        );
+        state
+            .conversation
+            .project_event(phi_sdk::PhiEvent::ProviderRecovery {
+                recovery: phi_sdk::ProviderRecovery {
+                    reason: phi_sdk::RecoveryReason::ProviderRetry,
+                    attempt: 1,
+                    max_attempts: 3,
+                    delay_ms: 0,
+                    provider: "local".into(),
+                    model: "test".into(),
+                },
+            });
+        let press = |state: &mut UiState, key| {
+            handle_terminal_event(
+                state,
+                &mut None,
+                &AgentCatalog::default(),
+                RuntimeEvent::Key(key),
+            )
+            .unwrap()
+        };
+        state.shell_foreground = Some("host-shell".into());
         for key in [KeyInput::Esc, KeyInput::Ctrl('c')] {
-            let mut state = UiState::default();
-            let mut last_ctrl_c = None;
-            state.conversation.project_main_run_started();
-
             assert_eq!(
-                handle_global_key(&mut state, &key, &mut last_ctrl_c),
-                Some(UiAction::CancelRun)
+                press(&mut state, key),
+                UiAction::StopShell("host-shell".into())
             );
         }
+        state.shell_foreground = None;
+        assert_eq!(press(&mut state, KeyInput::Esc), UiAction::CancelRetry);
+        assert_eq!(
+            press(&mut state, KeyInput::Ctrl('c')),
+            UiAction::InterruptTurn("active-turn".into())
+        );
     }
 
     #[test]

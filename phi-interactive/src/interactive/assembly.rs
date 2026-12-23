@@ -98,7 +98,8 @@ impl InteractiveFeatures {
             | UiAction::Permission(_)
             | UiAction::McpElicitationDecline
             | UiAction::McpElicitationCancel
-            | UiAction::CancelRun
+            | UiAction::InterruptTurn(_)
+            | UiAction::StopShell(_)
             | UiAction::CancelRetry
             | UiAction::CloseActiveOverlay
             | UiAction::Quit => true,

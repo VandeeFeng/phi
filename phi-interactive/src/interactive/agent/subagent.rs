@@ -2038,7 +2038,8 @@ mod tests {
             state.conversation.restore_live_run(&attachment.snapshot());
             let mut events = attachment.subscribe();
             if phase == PermissionPhase::InitialForeground {
-                attachment.abort().await.unwrap();
+                let turn_id = attachment.snapshot().active_turn_id.unwrap();
+                assert!(attachment.abort_turn(turn_id).await.unwrap());
             } else {
                 projection
                     .cancel(creation.instance_id().as_str(), &attachment)

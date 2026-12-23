@@ -199,6 +199,10 @@ impl AgentInstanceState {
         result
     }
 
+    pub(in crate::harness::instance) fn stop_shell(&mut self, id: &str) {
+        self.bash_executions.stop_shell(id);
+    }
+
     pub(crate) fn stop_bash(&mut self, id: &str) -> Result<(), AgentInstanceError> {
         self.bash_executions.stop(id).map_err(bash_error)
     }
