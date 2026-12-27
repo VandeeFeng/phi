@@ -8,11 +8,9 @@ use anyhow::Context;
 
 use rig::completion::{CompletionRequest, CompletionResponse};
 use rig::error::ProviderError as CompletionError;
+use rig::providers::auth::{DeviceCodeHandler, MemoryTokenStore, TokenStore};
 use rig::providers::chatgpt;
-use rig::providers::chatgpt::auth::{
-    AuthSource, Authenticator, DeviceCodeHandler, MemoryTokenStore, SignInMethod, SignInPrompt,
-    TokenStore,
-};
+use rig::providers::chatgpt::auth::{AuthSource, Authenticator, SignInMethod, SignInPrompt};
 use rig::streaming::CompletionStream;
 
 use super::LoginPrompt;
@@ -999,20 +997,15 @@ mod tests {
     struct LoginTransport(Arc<std::sync::Mutex<Vec<rig::http_client::Request<bytes::Bytes>>>>);
 
     impl rig::http_client::HttpClientExt for LoginTransport {
-        fn send<T, U>(
+        fn send(
             &self,
-            request: rig::http_client::Request<T>,
+            request: rig::http_client::Request<bytes::Bytes>,
         ) -> impl Future<
             Output = rig::http_client::Result<
-                rig::http_client::Response<rig::http_client::LazyBody<U>>,
+                rig::http_client::Response<rig::http_client::LazyBody>,
             >,
         > + Send
-        + 'static
-        where
-            T: Into<bytes::Bytes> + Send,
-            U: From<bytes::Bytes> + Send + 'static,
-        {
-            let request = request.map(Into::into);
+        + 'static {
             let response = match request.uri().path() {
                 "/api/accounts/deviceauth/usercode" => serde_json::json!({
                     "device_auth_id": "device", "user_code": "TEST-CODE", "interval": 1
@@ -1028,33 +1021,27 @@ mod tests {
             self.0.lock().unwrap().push(request);
             async move {
                 let bytes = bytes::Bytes::from(serde_json::to_vec(&response).unwrap());
-                let body: rig::http_client::LazyBody<U> =
-                    Box::pin(async move { Ok(U::from(bytes)) });
+                let body: rig::http_client::LazyBody = Box::pin(async move { Ok(bytes) });
                 Ok(rig::http_client::Response::new(body))
             }
         }
 
-        fn send_multipart<U>(
+        fn send_multipart(
             &self,
             _request: rig::http_client::Request<rig::http_client::MultipartForm>,
         ) -> impl Future<
             Output = rig::http_client::Result<
-                rig::http_client::Response<rig::http_client::LazyBody<U>>,
+                rig::http_client::Response<rig::http_client::LazyBody>,
             >,
         > + Send
-        + 'static
-        where
-            U: From<bytes::Bytes> + Send + 'static,
-        {
+        + 'static {
             async { panic!("authentication must not use multipart") }
         }
 
-        fn send_streaming<T>(
+        fn send_streaming(
             &self,
-            _request: rig::http_client::Request<T>,
+            _request: rig::http_client::Request<bytes::Bytes>,
         ) -> impl Future<Output = rig::http_client::Result<rig::http_client::StreamingResponse>> + Send
-        where
-            T: Into<bytes::Bytes> + Send,
         {
             async { panic!("authentication must not use a streaming response") }
         }

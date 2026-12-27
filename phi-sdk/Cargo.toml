@@ -1,6 +1,6 @@
 [package]
 name = "phi-sdk"
-version = "0.0.5"
+version = "0.0.6"
 edition = "2024"
 license = "MIT"
 
@@ -8,8 +8,8 @@ license = "MIT"
 notify = "8"
 phi-codemode = { path = "../phi-codemode" }
 tokio-util = { version = "0.7", features = ["rt"] }
-rig-tungstenite = "0.46.0"
-rig = { version = "0.46.0", default-features = false, features = ["reqwest", "rustls", "websocket"] }
+rig-tungstenite = "0.47.2"
+rig = { version = "0.47.2", default-features = false, features = ["reqwest", "rustls"] }
 rmcp = { version = "3.1", default-features = false, features = [
     "client",
     "transport-child-process",

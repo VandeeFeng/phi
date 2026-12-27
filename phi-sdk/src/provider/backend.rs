@@ -1012,6 +1012,39 @@ mod tests {
         assert_eq!(result["cache_control"], json!({"type": "ephemeral"}));
     }
 
+    #[test]
+    fn anthropic_accepts_tool_schema_with_root_alternatives() {
+        use rig::completion::{CompletionRequest, ToolDefinition};
+        use rig::message::ToolName;
+        use rig::wire::{Body, Mode, Operation, Wire};
+        use serde_json::{Value, json};
+
+        let wire = AnthropicCacheWire(
+            anthropic::AnthropicConfig::new("test-key").completion("claude-sonnet-4-5"),
+        );
+        let alternatives = json!([
+            {"type": "object", "required": ["path"], "properties": {"path": {"type": "string"}}},
+            {"type": "object", "required": ["query"], "properties": {"query": {"type": "string"}}}
+        ]);
+        let request = CompletionRequest::new("Inspect.")
+            .max_tokens(1024)
+            .tools(vec![ToolDefinition::new(
+                ToolName::new("Lookup").unwrap(),
+                "Look up a path or query",
+                json!({"oneOf": alternatives}),
+            )]);
+        let request = Completion::prepare(request, &wire.describe()).unwrap();
+        let encoded = wire.encode(request, Mode::Streaming).unwrap();
+        let Body::Bytes(bytes) = encoded.request.into_body() else {
+            panic!("expected JSON request");
+        };
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        let schema = &body["tools"][0]["input_schema"];
+        assert_eq!(schema["type"], "object");
+        assert!(schema.get("oneOf").is_none());
+        assert_eq!(schema["not"]["not"]["oneOf"], alternatives);
+    }
+
     #[tokio::test]
     async fn responses_sends_explicit_agent_strict_false() {
         use rig::completion::ToolDefinition;

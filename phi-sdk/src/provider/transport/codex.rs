@@ -61,10 +61,11 @@ fn normalize_codex_sse(response: http_client::StreamingResponse) -> http_client:
     let (mut parts, body) = response.into_parts();
     parts.headers.remove(http::header::CONTENT_LENGTH);
     let mut framer = Framing::Sse.framer().unwrap();
-    let body = body.filter_map(move |chunk| {
-        let chunk = chunk.map(|chunk| {
-            let mut output = Vec::new();
+    let body = body.flat_map(move |chunk| {
+        let mut output = Vec::new();
+        let result = chunk.and_then(|chunk| {
             for frame in framer.push(&chunk) {
+                let frame = frame.map_err(http_client::Error::permanent)?;
                 let payload = frame.as_str();
                 let normalized = serde_json::from_str::<Value>(&payload)
                     .ok()
@@ -80,9 +81,14 @@ fn normalize_codex_sse(response: http_client::StreamingResponse) -> http_client:
                 }
                 output.push(b'\n');
             }
-            Bytes::from(output)
+            Ok(())
         });
-        std::future::ready(Some(chunk).filter(|chunk| !chunk.as_ref().is_ok_and(Bytes::is_empty)))
+        futures::stream::iter(
+            (!output.is_empty())
+                .then(|| Ok(Bytes::from(output)))
+                .into_iter()
+                .chain(result.err().map(Err)),
+        )
     });
     Response::from_parts(parts, Box::pin(body))
 }
@@ -339,7 +345,7 @@ impl CodexTransport {
         scope: Option<&ResponseScope>,
     ) -> http_client::Result<SocketTurn> {
         let body: Value =
-            serde_json::from_slice(request.body()).map_err(http_client::Error::instance)?;
+            serde_json::from_slice(request.body()).map_err(http_client::Error::permanent)?;
         let uri = request
             .uri()
             .to_string()
@@ -357,7 +363,7 @@ impl CodexTransport {
             .as_str()
             .unwrap_or(&self.0.request_id);
         let request_id =
-            http::HeaderValue::from_str(request_id).map_err(http_client::Error::instance)?;
+            http::HeaderValue::from_str(request_id).map_err(http_client::Error::permanent)?;
         headers.insert("session-id", request_id.clone());
         headers.insert("x-client-request-id", request_id);
         loop {
@@ -370,7 +376,7 @@ impl CodexTransport {
             )
             .await
             .unwrap_or_else(|_| {
-                Err(http_client::Error::instance(std::io::Error::new(
+                Err(http_client::Error::transient(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
                     "WebSocket write timed out",
                 )))
@@ -386,7 +392,7 @@ impl CodexTransport {
                 continue;
             }
             if code == Some(CONNECTION_LIMIT) {
-                return Err(http_client::Error::instance(ConnectionLimitReached));
+                return Err(http_client::Error::transient(ConnectionLimitReached));
             }
             cached.body = body;
             return Ok(SocketTurn {
@@ -509,7 +515,7 @@ impl CodexTransport {
                     let payload = event.to_string();
                     let rejection = rejection_kind(&event);
                     if let Some(kind) = rejection.filter(|_| is_codex_origin(turn.request.uri())) {
-                        return Err(http_client::Error::instance(CodexRejection(
+                        return Err(http_client::Error::permanent(CodexRejection(
                             rig::error::ProviderError::from_provider_body(payload),
                             kind,
                         )));
@@ -544,7 +550,7 @@ impl CodexTransport {
             return source;
         }
         self.record_failure(request, phase, &source);
-        http_client::Error::instance(CodexTransportError { phase, source })
+        http_client::Error::transient(CodexTransportError { phase, source })
     }
 }
 
@@ -573,7 +579,7 @@ pub(in crate::provider) fn codex_rejection(
     let rig::error::ProviderError::Http(error) = error else {
         return None;
     };
-    let http_client::Error::Instance(source) = error.as_ref() else {
+    let http_client::Error::Permanent(source) = error.as_ref() else {
         return None;
     };
     source
@@ -661,7 +667,7 @@ struct CodexTransportError {
 pub(in crate::provider) fn websocket_failure(
     error: &http_client::Error,
 ) -> Option<(&'static str, &http_client::Error)> {
-    let http_client::Error::Instance(source) = error else {
+    let http_client::Error::Transient(source) = error else {
         return None;
     };
     source
@@ -674,7 +680,7 @@ pub(in crate::provider) fn websocket_failure(
 struct CodexProtocolError(String);
 
 pub(in crate::provider) fn is_protocol_error(error: &http_client::Error) -> bool {
-    matches!(error, http_client::Error::Instance(source) if source.is::<CodexProtocolError>())
+    matches!(error, http_client::Error::Permanent(source) if source.is::<CodexProtocolError>())
 }
 
 #[derive(Debug)]
@@ -699,13 +705,13 @@ impl std::fmt::Display for SocketClosed {
 }
 
 fn is_response_limit(error: &http_client::Error) -> bool {
-    matches!(error, http_client::Error::Instance(source) if source.is::<ResponseLimit>())
+    matches!(error, http_client::Error::Permanent(source) if source.is::<ResponseLimit>())
 }
 
 fn prevents_fallback(error: &http_client::Error) -> bool {
     is_protocol_error(error)
         || is_response_limit(error)
-        || matches!(error, http_client::Error::Instance(source) if source.downcast_ref::<CodexTransportError>()
+        || matches!(error, http_client::Error::Transient(source) if source.downcast_ref::<CodexTransportError>()
             .is_some_and(|error| matches!(error.phase, SocketFailurePhase::Writing)))
 }
 
@@ -721,15 +727,15 @@ async fn next_event(
                 Some(Frame::Ping(bytes)) => socket.send(Frame::Pong(bytes)).await?,
                 Some(Frame::Pong(_)) => {}
                 Some(Frame::Close(frame)) => {
-                    return Err(http_client::Error::instance(SocketClosed(frame)));
+                    return Err(http_client::Error::transient(SocketClosed(frame)));
                 }
-                None => return Err(http_client::Error::instance(SocketClosed(None))),
+                None => return Err(http_client::Error::transient(SocketClosed(None))),
             }
         }
     })
     .await
     .map_err(|_| {
-        http_client::Error::instance(std::io::Error::new(
+        http_client::Error::transient(std::io::Error::new(
             std::io::ErrorKind::TimedOut,
             "WebSocket idle timeout",
         ))
@@ -742,7 +748,7 @@ fn decode_event(payload: &[u8], scope: Option<&ResponseScope>) -> http_client::R
         scope.charge(payload.len())?;
     }
     serde_json::from_slice(payload)
-        .map_err(|error| http_client::Error::instance(CodexProtocolError(error.to_string())))
+        .map_err(|error| http_client::Error::permanent(CodexProtocolError(error.to_string())))
 }
 
 #[cfg(test)]
@@ -1051,7 +1057,7 @@ mod tests {
             };
             tokio::time::resume();
             server.abort();
-            assert!(matches!(&error, http_client::Error::Instance(source)
+            assert!(matches!(&error, http_client::Error::Transient(source)
                 if source.downcast_ref::<reqwest::Error>().is_some_and(reqwest::Error::is_timeout)));
             let facts = error::error_facts(&error.into());
             assert!(facts.retryable);
@@ -1078,7 +1084,7 @@ mod tests {
             let scope = ResponseScope::new(128);
             let result = owner.open(&request(json!([])), Some(scope.clone())).await;
             assert!(
-                matches!(result, Err(http_client::Error::Instance(source)) if source.is::<ResponseLimit>())
+                matches!(result, Err(http_client::Error::Permanent(source)) if source.is::<ResponseLimit>())
             );
             assert_eq!(scope.exceeded_status(), Some(None));
             assert_eq!(sent.lock().unwrap().len(), 1);
@@ -1190,6 +1196,33 @@ mod tests {
             );
             assert!(stream.next().await.is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn terminal_without_id_ends_turn_without_continuation() {
+        let (owner, sent) = fixture(vec![
+            json!({"type":"response.done", "response":{"status":"completed"}}),
+            json!({"type":"response.completed", "response":{"id":"next"}}),
+        ]);
+        for input in [
+            json!(["user", "assistant", "followup"]),
+            json!(["next prompt"]),
+        ] {
+            let mut stream = owner
+                .open(&request(input), None)
+                .await
+                .unwrap()
+                .unwrap()
+                .into_body();
+            let chunk = stream.next().await.unwrap().unwrap();
+            assert!(String::from_utf8_lossy(&chunk).contains("response.completed"));
+            assert!(stream.next().await.is_none());
+        }
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent[0]["previous_response_id"], "previous");
+        assert!(sent[1].get("previous_response_id").is_none());
+        assert_eq!(sent[1]["input"], json!(["next prompt"]));
+        assert!(!owner.0.fallback.load(Ordering::Relaxed));
     }
 
     #[tokio::test]
@@ -1762,7 +1795,7 @@ mod tests {
             )]);
             let baseline = close_frame.map(|frame| {
                 events.push_back(Frame::Close(Some(frame.clone())));
-                let error = http_client::Error::instance(SocketClosed(Some(frame))).into();
+                let error = http_client::Error::transient(SocketClosed(Some(frame))).into();
                 error::error_facts(&error)
             });
             let (owner, sent) = fixture(vec![]);

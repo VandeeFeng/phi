@@ -62,7 +62,7 @@ impl ResponseScope {
         let mut budget = budget.lock().unwrap();
         if budget.exceeded || bytes > budget.remaining {
             budget.exceeded = true;
-            return Err(http_client::Error::Instance(Box::new(ResponseLimit)));
+            return Err(http_client::Error::permanent(ResponseLimit));
         }
         budget.remaining -= bytes;
         Ok(())
@@ -74,17 +74,12 @@ impl ResponseScope {
 struct ResponseLimit;
 
 impl HttpClientExt for ProviderTransport {
-    fn send<T, U>(
+    fn send(
         &self,
-        request: Request<T>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody<U>>>> + Send + 'static
-    where
-        T: Into<Bytes> + Send,
-        U: From<Bytes> + Send + 'static,
-    {
+        request: Request<Bytes>,
+    ) -> impl Future<Output = http_client::Result<Response<LazyBody>>> + Send + 'static {
         let scope = RESPONSE_SCOPE.try_with(Clone::clone).ok();
         let transport = self.clone();
-        let request = request.map(Into::into);
         async move {
             let Some(scope) = scope else {
                 return http_client::ReqwestClient::from(transport.client)
@@ -93,24 +88,21 @@ impl HttpClientExt for ProviderTransport {
             };
             let response = transport.bounded_response(request, scope).await?;
             let (parts, mut stream) = response.into_parts();
-            let body: LazyBody<U> = Box::pin(async move {
+            let body: LazyBody = Box::pin(async move {
                 let mut bytes = Vec::new();
                 while let Some(chunk) = stream.next().await {
                     bytes.extend_from_slice(&chunk?);
                 }
-                Ok(U::from(Bytes::from(bytes)))
+                Ok(Bytes::from(bytes))
             });
             Ok(Response::from_parts(parts, body))
         }
     }
 
-    fn send_multipart<U>(
+    fn send_multipart(
         &self,
         request: Request<MultipartForm>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody<U>>>> + Send + 'static
-    where
-        U: From<Bytes> + Send + 'static,
-    {
+    ) -> impl Future<Output = http_client::Result<Response<LazyBody>>> + Send + 'static {
         let scoped = RESPONSE_SCOPE.try_with(|_| ()).is_ok();
         let transport = http_client::ReqwestClient::from(self.client.clone());
         async move {
@@ -121,15 +113,11 @@ impl HttpClientExt for ProviderTransport {
         }
     }
 
-    fn send_streaming<T>(
+    fn send_streaming(
         &self,
-        request: Request<T>,
-    ) -> impl Future<Output = http_client::Result<http_client::StreamingResponse>> + Send
-    where
-        T: Into<Bytes> + Send,
-    {
+        request: Request<Bytes>,
+    ) -> impl Future<Output = http_client::Result<http_client::StreamingResponse>> + Send {
         let scope = RESPONSE_SCOPE.try_with(Clone::clone).ok();
-        let request = request.map(Into::into);
         async move {
             if let Some(codex) = &self.codex {
                 return codex.stream(self, request, scope).await;
@@ -220,7 +208,7 @@ impl ProviderTransport {
             .body(body)
             .send()
             .await
-            .map_err(|error| http_client::Error::Instance(Box::new(error)))?;
+            .map_err(http_client::Error::transient)?;
         let status = response.status();
         scope.record_status(status);
         let has_budget = scope.0.is_some();
@@ -234,7 +222,7 @@ impl ProviderTransport {
                 let chunk = response
                     .chunk()
                     .await
-                    .map_err(|error| http_client::Error::Instance(Box::new(error)))?;
+                    .map_err(http_client::Error::transient)?;
                 match chunk {
                     Some(chunk) => {
                         scope.charge(chunk.len())?;

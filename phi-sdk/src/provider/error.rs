@@ -561,7 +561,7 @@ fn retryable_transport(transport: &rig::http_client::Error) -> bool {
     }
     match transport {
         rig::http_client::Error::StreamEnded => true,
-        rig::http_client::Error::Instance(source) => {
+        rig::http_client::Error::Transient(source) | rig::http_client::Error::Permanent(source) => {
             let Some(reqwest) = source.downcast_ref::<reqwest::Error>() else {
                 return retryable_text(&source.to_string());
             };
@@ -1161,9 +1161,8 @@ mod tests {
             ),
         ] {
             let source = client.get(url).send().await.unwrap_err();
-            let error = CompletionError::from_transport_error(rig::http_client::Error::Instance(
-                Box::new(source),
-            ));
+            let error =
+                CompletionError::from_transport_error(rig::http_client::Error::transient(source));
             let facts = error_facts(&error);
             assert_eq!(facts.kind, ProviderErrorKind::Unavailable);
             let message = failure_message(&error, &facts, "openai", None);
@@ -1220,9 +1219,8 @@ mod tests {
             .send()
             .await
             .unwrap_err();
-        let error = CompletionError::from_transport_error(rig::http_client::Error::Instance(
-            Box::new(source),
-        ));
+        let error =
+            CompletionError::from_transport_error(rig::http_client::Error::transient(source));
         let original = io::Error::from_raw_os_error(libc::ETIMEDOUT);
         assert_eq!(
             failure_message(&error, &error_facts(&error), "openai", None),
@@ -1255,9 +1253,8 @@ mod tests {
             .await
             .unwrap_err();
         server.await.unwrap();
-        let error = CompletionError::from_transport_error(rig::http_client::Error::Instance(
-            Box::new(source),
-        ));
+        let error =
+            CompletionError::from_transport_error(rig::http_client::Error::transient(source));
         let facts = error_facts(&error);
         assert_eq!(facts.kind, ProviderErrorKind::Unavailable);
         assert_eq!(
