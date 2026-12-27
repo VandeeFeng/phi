@@ -837,9 +837,12 @@ mod tests {
         let call = NestedToolCall {
             id: "nested".into(),
             parent_tool_call_id: "outer".into(),
-            name: "read".into(),
+            name: "Edit".into(),
             status: phi_sdk::tools::NestedCallStatus::Ok,
             arguments: Some(json!({"path":"README.md"})),
+            argument_omission: Some(phi_sdk::tools::NestedArgumentOmission::TotalLimit {
+                limit_bytes: 32 * 1024,
+            }),
             duration_ms: 12,
             error: None,
             details: None,

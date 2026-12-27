@@ -110,6 +110,13 @@ pub enum NestedCallStatus {
     Cancelled,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum NestedArgumentOmission {
+    CallLimit { limit_bytes: usize },
+    TotalLimit { limit_bytes: usize },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NestedToolCall {
     pub id: String,
@@ -118,6 +125,8 @@ pub struct NestedToolCall {
     pub status: NestedCallStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arguments: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub argument_omission: Option<NestedArgumentOmission>,
     pub duration_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,

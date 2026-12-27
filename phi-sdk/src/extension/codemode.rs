@@ -1,4 +1,6 @@
-use crate::core::event::{NestedCallStatus, NestedCalls, NestedToolCall, ToolResultDetails};
+use crate::core::event::{
+    NestedArgumentOmission, NestedCallStatus, NestedCalls, NestedToolCall, ToolResultDetails,
+};
 use crate::tools::{
     DEFAULT_TOOL_SEARCH_LIMIT, ToolAuthorization, ToolMetadata, ToolOwner, ToolPromptMetadata,
     ToolRegistration, ToolRegistry,
@@ -82,23 +84,42 @@ struct CallRecorder {
 impl CallRecorder {
     fn start(&mut self, parent: &str, name: &str, args: &Value) -> NestedToolCall {
         self.next_id += 1;
-        let bytes = serde_json::to_vec(args)
-            .expect("tool arguments are JSON")
-            .len();
-        let arguments = if bytes <= MAX_ARGUMENT_BYTES
-            && self.argument_bytes + bytes <= MAX_TOTAL_ARGUMENT_BYTES
-        {
-            self.argument_bytes += bytes;
+        let mut reserve = |args: &Value| {
+            let bytes = serde_json::to_vec(args)
+                .expect("tool arguments are JSON")
+                .len();
+            if bytes > MAX_ARGUMENT_BYTES {
+                Err(NestedArgumentOmission::CallLimit {
+                    limit_bytes: MAX_ARGUMENT_BYTES,
+                })
+            } else if self.argument_bytes + bytes > MAX_TOTAL_ARGUMENT_BYTES {
+                Err(NestedArgumentOmission::TotalLimit {
+                    limit_bytes: MAX_TOTAL_ARGUMENT_BYTES,
+                })
+            } else {
+                self.argument_bytes += bytes;
+                Ok(())
+            }
+        };
+        let argument_omission = reserve(args).err();
+        let arguments = if argument_omission.is_none() {
             Some(args.clone())
+        } else if name == "Edit" {
+            args.get("path")
+                .and_then(Value::as_str)
+                .filter(|path| !path.trim().is_empty())
+                .map(|path| json!({ "path": path }))
+                .filter(|args| reserve(args).is_ok())
         } else {
-            self.incomplete = true;
             None
         };
+        self.incomplete |= argument_omission.is_some();
         let call = NestedToolCall {
             id: format!("{parent}/{}", self.next_id),
             parent_tool_call_id: parent.into(),
             name: name.into(),
             arguments,
+            argument_omission,
             status: NestedCallStatus::Running,
             duration_ms: 0,
             error: None,
@@ -931,6 +952,45 @@ mod tests {
             if let Some(path) = path {
                 std::fs::remove_file(path).unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn nested_edit_keeps_path_when_arguments_exceed_budget() {
+        for (used_bytes, edit_bytes, reason) in [
+            (
+                0,
+                MAX_ARGUMENT_BYTES,
+                NestedArgumentOmission::CallLimit {
+                    limit_bytes: MAX_ARGUMENT_BYTES,
+                },
+            ),
+            (
+                MAX_TOTAL_ARGUMENT_BYTES - 64,
+                64,
+                NestedArgumentOmission::TotalLimit {
+                    limit_bytes: MAX_TOTAL_ARGUMENT_BYTES,
+                },
+            ),
+        ] {
+            let mut recorder = CallRecorder {
+                argument_bytes: used_bytes,
+                ..CallRecorder::default()
+            };
+            let args = json!({
+                "path": "src/render/surface.cpp",
+                "edits": [{"old_text": "old", "new_text": "x".repeat(edit_bytes)}],
+            });
+            let mut call = recorder.start("script", "Edit", &args);
+            call.status = NestedCallStatus::Ok;
+            recorder.finish(&call);
+            let summary = recorder.snapshot().unwrap();
+            assert_eq!(
+                summary.calls[0].arguments,
+                Some(json!({"path": "src/render/surface.cpp"}))
+            );
+            assert_eq!(summary.calls[0].argument_omission, Some(reason));
+            assert!(!summary.complete);
         }
     }
 

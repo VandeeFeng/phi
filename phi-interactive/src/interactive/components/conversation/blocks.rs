@@ -2,8 +2,8 @@ use std::time::{Duration, Instant};
 
 use phi_sdk::PhiUsage;
 use phi_sdk::tools::{
-    NestedCallStatus, NestedToolCall, ToolDisplay, ToolOutputDetails, ToolOutputTruncation,
-    ToolResultDetails,
+    NestedArgumentOmission, NestedCallStatus, NestedToolCall, ToolDisplay, ToolOutputDetails,
+    ToolOutputTruncation, ToolResultDetails,
 };
 use phi_tui::{
     BlockBody, BlockExpansion, BlockRole, BlockStatus, BlockText, DiffView, ImageBlock, InputLink,
@@ -298,53 +298,85 @@ impl ConversationView {
         else {
             return false;
         };
-        let id = if let Some(id) = self.nested_tool_block(parent, &call.id) {
-            id
-        } else {
-            let start = self.blocks.len();
-            let args = call
-                .arguments
-                .as_ref()
-                .map(ToString::to_string)
-                .unwrap_or_default();
-            let (block, meta) = self.build_tool_block(call.name.clone(), args, None);
-            let id = self.push_tool_block(with_line_disclosure(block), meta);
-            if let Some(block) = self.touch_block(id) {
-                block.tool_call_id = Some(call.id.clone());
-                if call.arguments.is_none() {
-                    block
-                        .block
-                        .set_input(Some("[arguments unavailable]".into()));
-                }
-            }
-            self.nest_agent_blocks(parent, start);
-            id
-        };
+        let id = self
+            .nested_tool_block(parent, &call.id)
+            .unwrap_or_else(|| self.push_nested_tool_block(parent, call));
         let status = match call.status {
             NestedCallStatus::Running => BlockStatus::Running,
             NestedCallStatus::Ok => BlockStatus::Success,
             NestedCallStatus::Error | NestedCallStatus::Cancelled => BlockStatus::Error,
         };
         self.set_block_status(id, status);
-        if !matches!(call.status, NestedCallStatus::Running) {
-            if self.is_bash_block(id) {
-                self.stop_bash_timer(id);
-            } else {
-                let prefix = if matches!(call.status, NestedCallStatus::Cancelled) {
-                    "Cancelled · Took"
-                } else {
-                    "Took"
-                };
-                self.set_tool_footer(
-                    id,
-                    Some(format!(
-                        "{prefix} {:.1}s",
-                        Duration::from_millis(call.duration_ms).as_secs_f64()
-                    )),
-                );
-            }
+        if matches!(call.status, NestedCallStatus::Running) {
+            return true;
         }
+        if self.is_bash_block(id) {
+            self.stop_bash_timer(id);
+            return true;
+        }
+
+        let prefix = if matches!(call.status, NestedCallStatus::Cancelled) {
+            "Cancelled · Took"
+        } else {
+            "Took"
+        };
+        let seconds = Duration::from_millis(call.duration_ms).as_secs_f64();
+        self.set_tool_footer(id, Some(format!("{prefix} {seconds:.1}s")));
         true
+    }
+
+    fn push_nested_tool_block(&mut self, parent: BlockId, call: &NestedToolCall) -> BlockId {
+        let start = self.blocks.len();
+        let args = call
+            .arguments
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_default();
+        let (mut block, meta) = self.build_tool_block(call.name.clone(), args, None);
+        if call.name == "Edit" {
+            let missing_path = call
+                .arguments
+                .as_ref()
+                .and_then(|args| args.get("path"))
+                .and_then(serde_json::Value::as_str)
+                .is_none_or(|path| path.trim().is_empty() || path.chars().any(char::is_control));
+            if missing_path {
+                block.input = Some("[ ]".into());
+                block.input_link = None;
+            }
+
+            let limit = match call.argument_omission {
+                Some(NestedArgumentOmission::CallLimit { limit_bytes }) => {
+                    Some((limit_bytes, "call"))
+                }
+                Some(NestedArgumentOmission::TotalLimit { limit_bytes }) => {
+                    Some((limit_bytes, "script"))
+                }
+                None => None,
+            };
+            let notice = match limit {
+                Some((bytes, scope)) => {
+                    let kib = bytes as f64 / BYTES_PER_KILOBYTE;
+                    Some(format!(
+                        "Argument preview omitted: exceeds {kib:.0} KiB per {scope}"
+                    ))
+                }
+                None if missing_path => Some("File path not recorded".into()),
+                None => None,
+            };
+            block.output_notice =
+                notice.map(|text| (format!("{BLOCK_DETAIL_PREFIX}{text}"), ThemeColor::Dim));
+        } else if call.arguments.is_none() {
+            block.input = Some("[arguments unavailable]".into());
+            block.input_link = None;
+        }
+
+        let id = self.push_tool_block(with_line_disclosure(block), meta);
+        if let Some(block) = self.touch_block(id) {
+            block.tool_call_id = Some(call.id.clone());
+        }
+        self.nest_agent_blocks(parent, start);
+        id
     }
 
     fn finish_nested_calls(&mut self, parent: BlockId) {
@@ -1661,6 +1693,7 @@ mod tests {
             name: "Write".into(),
             status: NestedCallStatus::Running,
             arguments: Some(serde_json::json!({"path": "notes.txt", "content": "file body"})),
+            argument_omission: None,
             duration_ms: 0,
             error: None,
             details: None,
@@ -1710,6 +1743,78 @@ mod tests {
     }
 
     #[test]
+    fn nested_edit_renders_recorded_path_or_dim_notice() {
+        for replay in [false, true] {
+            let mut view = ConversationView::default();
+            view.project_tool_call_started("script", "Codemode", "{}", None);
+            let with_path = NestedToolCall {
+                id: "script/1".into(),
+                parent_tool_call_id: "script".into(),
+                name: "Edit".into(),
+                status: NestedCallStatus::Ok,
+                arguments: Some(serde_json::json!({"path": "README.md"})),
+                argument_omission: Some(NestedArgumentOmission::CallLimit {
+                    limit_bytes: 8 * 1024,
+                }),
+                duration_ms: 0,
+                error: None,
+                details: None,
+            };
+            let without_path = NestedToolCall {
+                id: "script/2".into(),
+                arguments: None,
+                argument_omission: None,
+                ..with_path.clone()
+            };
+            let calls = vec![with_path, without_path];
+            if replay {
+                assert!(view.project_tool_call_finished(
+                    "script",
+                    "",
+                    false,
+                    Some(&ToolResultDetails {
+                        nested_calls: Some(phi_sdk::tools::NestedCalls {
+                            calls,
+                            complete: false
+                        }),
+                        ..ToolResultDetails::default()
+                    }),
+                ));
+            } else {
+                for call in &calls {
+                    assert!(view.project_nested_tool_call(call));
+                }
+            }
+            let with_path = &view.blocks[1].block;
+            assert_eq!(with_path.input.as_deref(), Some("[README.md]"));
+            assert_eq!(
+                with_path.output_notice,
+                Some((
+                    "└╴ Argument preview omitted: exceeds 8 KiB per call".into(),
+                    ThemeColor::Dim,
+                ))
+            );
+            let without_path = &view.blocks[2].block;
+            assert_eq!(
+                without_path.output_notice,
+                Some(("└╴ File path not recorded".into(), ThemeColor::Dim))
+            );
+            let rendered = view.materialize(phi_tui::TranscriptRenderRequest {
+                width: 80,
+                row_budget: 128,
+                projection_revision: view.projection_revision,
+                theme_revision: 0,
+                expansion_key_hint: Some("ctrl+o"),
+                text_expansion_row_limit: None,
+            });
+            assert!(rendered.lines.windows(2).any(|rows| {
+                rows[0].text.trim_end().ends_with("Edit [ ]")
+                    && rows[1].text.contains("└╴ File path not recorded")
+            }));
+        }
+    }
+
+    #[test]
     fn nested_calls_keep_identity_status_and_visibility_under_collapsed_script() {
         let mut state = ConversationView::default();
         let parent = state.project_tool_call_started(
@@ -1724,6 +1829,7 @@ mod tests {
             name: "Read".into(),
             status: NestedCallStatus::Running,
             arguments: Some(serde_json::json!({"path": "README.md"})),
+            argument_omission: None,
             duration_ms: 0,
             error: None,
             details: None,
@@ -2206,6 +2312,7 @@ mod tests {
             name: "Bash".into(),
             status: NestedCallStatus::Running,
             arguments: None,
+            argument_omission: None,
             duration_ms: 0,
             error: None,
             details: None,
