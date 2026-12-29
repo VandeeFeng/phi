@@ -399,10 +399,7 @@ See [command hooks](phi-interactive/README.md#command-hooks) for event fields, s
       "anchor": {
         "labelPrefix": "anchor: ", // Display prefix for anchor labels.
         "mode": "auto", // "manual" routes mutations through permission checks.
-        "keywords": {
-          "global": ["checkpoint"],
-          "project": [] // Keywords suggest anchors; they do not force creation.
-        }
+        "keywords": ["checkpoint"] // Keywords suggest anchors; they do not force creation.
       }
     }
   },
@@ -417,6 +414,8 @@ See [command hooks](phi-interactive/README.md#command-hooks) for event fields, s
 ```
 
 For `codemode`, `memory`, `memory.tape`, and `sandbox`: `{}` disables, options enable by default, and explicit `enabled` wins. Omitted blocks retain their defaults; CLI overrides and extension exclusions still apply.
+
+Tape matches keywords from both global and project `.phi/settings.json` files. Put project-only keywords in the project file.
 
 In RPC, missing settings files keep their parent directory read-only until created locally and the runtime is prepared again. Neither permissions nor the basic Sandbox fully isolates trusted code or Git hooks.
 

@@ -36,7 +36,7 @@ pub use tape::reader::set_activity_cache_limit;
 pub use tape::{
     GitCheckpoint, KeywordAnchorInstruction, SmartTapePrecompute, TapeAnchor, TapeAnchorConfig,
     TapeAnchorMeta, TapeAnchorMode, TapeAnchorType, TapeConfig, TapeContextConfig,
-    TapeContextStrategy, TapeKeywordConfig, TapeQuery, TapeService,
+    TapeContextStrategy, TapeQuery, TapeService,
 };
 pub use tools::MemoryToolDisplayFormatter;
 pub use types::{MemoryContextKind, MemoryDirSettings, MemoryInjectionMode, MemorySettings};

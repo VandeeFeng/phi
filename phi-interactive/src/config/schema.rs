@@ -514,7 +514,21 @@ impl Settings {
             .max_provider_http_retries
             .or(self.max_provider_http_retries);
         self.telemetry_guard = project.telemetry_guard.or(self.telemetry_guard);
-        self.memory = project.memory.or(self.memory);
+        if let Some(mut memory) = project.memory {
+            if let Some(tape) = &mut memory.tape
+                && let Some(inherited) = self.memory.take().and_then(|m| m.tape?.anchor?.keywords)
+            {
+                let keywords = tape
+                    .anchor
+                    .get_or_insert_default()
+                    .keywords
+                    .get_or_insert_default();
+                keywords.extend(inherited);
+                keywords.sort_unstable();
+                keywords.dedup();
+            }
+            self.memory = Some(memory);
+        }
         self.permission = project.permission.or(self.permission);
         self.sandbox = project.sandbox.or(self.sandbox);
         self.show_tool_details = project.show_tool_details.or(self.show_tool_details);
@@ -664,6 +678,45 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::{Settings, SwitchConfig};
+
+    #[test]
+    fn tape_keywords_merge_across_settings_scopes() {
+        use serde_json::json;
+
+        let settings = |value| serde_json::from_value::<Settings>(value).unwrap();
+        let global = settings(json!({
+            "memory": {"tape": {"onlyGit": false, "anchor": {"keywords": ["checkpoint"]}}}
+        }));
+        for (project, expected, only_git) in [
+            (json!({}), vec!["checkpoint"], Some(false)),
+            (
+                json!({"memory": {"tape": {"anchor": {"keywords": ["release", "checkpoint"]}}}}),
+                vec!["checkpoint", "release"],
+                None,
+            ),
+            (
+                json!({"memory": {"tape": {"anchor": {"keywords": []}}}}),
+                vec!["checkpoint"],
+                None,
+            ),
+            (
+                json!({"memory": {"tape": {"enabled": true}}}),
+                vec!["checkpoint"],
+                None,
+            ),
+        ] {
+            let merged = global.clone().merge_project(settings(project));
+            let tape = merged.effective_memory().unwrap().tape.unwrap();
+            assert_eq!(tape.only_git, only_git);
+            assert_eq!(tape.anchor.unwrap().keywords.unwrap(), expected);
+        }
+        for memory in [json!({}), json!({"tape": {}})] {
+            let merged = global
+                .clone()
+                .merge_project(settings(json!({"memory": memory})));
+            assert!(!merged.effective_memory().unwrap().tape_enabled());
+        }
+    }
 
     #[test]
     fn compact_settings_merge_by_field() {

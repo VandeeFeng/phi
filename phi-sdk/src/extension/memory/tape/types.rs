@@ -109,14 +109,6 @@ pub struct ContextSelection {
     pub reason: String,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct TapeKeywordConfig {
-    #[serde(default)]
-    pub global: Vec<String>,
-    #[serde(default)]
-    pub project: Vec<String>,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TapeAnchorMode {
@@ -154,5 +146,5 @@ pub struct TapeContextConfig {
 pub struct TapeAnchorConfig {
     pub label_prefix: Option<String>,
     pub mode: Option<TapeAnchorMode>,
-    pub keywords: Option<TapeKeywordConfig>,
+    pub keywords: Option<Vec<String>>,
 }

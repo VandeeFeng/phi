@@ -86,10 +86,7 @@ async fn prompt_preparation_preserves_generation_and_raw_tape_evidence() {
             enabled: Some(true),
             only_git: Some(false),
             anchor: Some(phi_sdk::extension::memory::TapeAnchorConfig {
-                keywords: Some(phi_sdk::extension::memory::TapeKeywordConfig {
-                    global: vec!["remember".into()],
-                    project: Vec::new(),
-                }),
+                keywords: Some(vec!["remember".into()]),
                 ..Default::default()
             }),
             ..Default::default()

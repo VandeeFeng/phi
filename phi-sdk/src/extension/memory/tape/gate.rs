@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::agent::tools::ToolError;
 use crate::extension::memory::tape::anchor::{TapeAnchor, TapeAnchorTrigger};
-use crate::extension::memory::tape::types::{TapeAnchorMode, TapeConfig, TapeKeywordConfig};
+use crate::extension::memory::tape::types::{TapeAnchorMode, TapeConfig};
 use crate::extension::memory::types::MemorySettings;
 use crate::extension::memory::utils::format_time_suffix;
 use crate::permission::runtime::PermissionRuntime;
@@ -274,129 +274,68 @@ pub fn resolve_tape_gate(cwd: &str, tape: Option<&TapeConfig>) -> anyhow::Result
     })
 }
 
-pub fn normalize_tape_keywords(config: Option<&TapeKeywordConfig>) -> TapeKeywordConfig {
-    TapeKeywordConfig {
-        global: normalize_keyword_list(config.map(|config| config.global.as_slice())),
-        project: normalize_keyword_list(config.map(|config| config.project.as_slice())),
-    }
-}
-
-pub fn detect_keyword_anchor(
+pub(crate) fn detect_keyword_anchor(
+    state: &TapeMutationState,
     prompt: &str,
-    config: Option<&TapeKeywordConfig>,
-) -> Option<KeywordAnchorInstruction> {
-    let normalized_prompt = prompt.trim();
-    if normalized_prompt.len() < MIN_KEYWORD_PROMPT_LENGTH
-        || normalized_prompt.len() > MAX_KEYWORD_PROMPT_LENGTH
-    {
+    keywords: &[String],
+) -> Option<KeywordAnchorCandidate> {
+    if !(MIN_KEYWORD_PROMPT_LENGTH..=MAX_KEYWORD_PROMPT_LENGTH).contains(&prompt.trim().len()) {
         return None;
     }
 
-    let normalized_prompt_lowercase = normalized_prompt.to_lowercase();
-    let keywords = config
-        .map(|config| [config.global.as_slice(), config.project.as_slice()].concat())
-        .unwrap_or_default();
-    let mut matched = normalize_keyword_list(Some(&keywords))
-        .into_iter()
-        .filter(|keyword| matches_keyword(&normalized_prompt_lowercase, keyword))
+    let prompt = prompt.to_lowercase();
+    let mut matched = keywords
+        .iter()
+        .map(|keyword| keyword.trim().to_lowercase())
+        .filter(|keyword| !keyword.is_empty())
         .collect::<Vec<_>>();
-    matched.sort_by(|left, right| right.len().cmp(&left.len()).then_with(|| left.cmp(right)));
+    matched
+        .sort_unstable_by(|left, right| right.len().cmp(&left.len()).then_with(|| left.cmp(right)));
     matched.dedup();
 
+    let mut signatures = HashSet::new();
+    matched.retain(|keyword| {
+        let mut found = false;
+        for (start, end) in keyword_occurrences(&prompt, keyword) {
+            found = true;
+            signatures.insert(keyword_context_signature(&prompt, keyword, start, end));
+        }
+        found
+    });
     let primary = matched.first()?.clone();
-    let anchor_name = format!(
-        "anchor/keyword-{}-{}",
-        slugify_keyword(&primary),
-        format_time_suffix()
-    );
-    let message = build_keyword_anchor_message_text(&primary, &anchor_name);
-    Some(KeywordAnchorInstruction {
-        primary,
-        matched,
-        anchor_name,
-        message,
-    })
-}
-
-pub(crate) fn detect_unseen_keyword_context(
-    state: &TapeMutationState,
-    prompt: &str,
-    config: Option<&TapeKeywordConfig>,
-) -> Option<KeywordAnchorCandidate> {
-    let instruction = detect_keyword_anchor(prompt, config)?;
-    let signatures = keyword_context_signatures(prompt, &instruction.matched);
     if signatures
         .iter()
         .all(|signature| state.seen_keyword_contexts.contains(signature))
     {
         return None;
     }
+
+    let anchor_name = format!(
+        "anchor/keyword-{}-{}",
+        slugify_keyword(&primary),
+        format_time_suffix()
+    );
+    let message = format!(
+        "Keyword detected: {primary}.\n\n\
+         Before continuing, call tape_anchor with:\n\
+         - name: \"{anchor_name}\"\n\
+         - summary: \"<brief intent summary of the user's current prompt in the user's language>\"\n\
+         - purpose: \"<1-2 word label for the anchor's purpose>\"\n\n\
+         Constraints:\n\
+         - Make the summary specific to the actual task.\n\
+         - Do not use a generic keyword-only summary.\n\
+         - Keep the summary under 18 words.\n\n\
+         Then continue the user's task normally."
+    );
     Some(KeywordAnchorCandidate {
-        instruction,
+        instruction: KeywordAnchorInstruction {
+            primary,
+            matched,
+            anchor_name,
+            message,
+        },
         signatures,
     })
-}
-
-pub fn build_keyword_anchor_message(
-    prompt: &str,
-    config: Option<&TapeKeywordConfig>,
-) -> Option<String> {
-    detect_keyword_anchor(prompt, config).map(|instruction| instruction.message)
-}
-
-fn build_keyword_anchor_message_text(primary: &str, anchor_name: &str) -> String {
-    [
-        format!("Keyword detected: {primary}."),
-        String::new(),
-        "Before continuing, call tape_anchor with:".to_string(),
-        format!("- name: \"{anchor_name}\""),
-        "- summary: \"<brief intent summary of the user's current prompt in the user's language>\""
-            .to_string(),
-        "- purpose: \"<1-2 word label for the anchor's purpose>\"".to_string(),
-        String::new(),
-        "Constraints:".to_string(),
-        "- Make the summary specific to the actual task.".to_string(),
-        "- Do not use a generic keyword-only summary.".to_string(),
-        "- Keep the summary under 18 words.".to_string(),
-        String::new(),
-        "Then continue the user's task normally.".to_string(),
-    ]
-    .join("\n")
-}
-
-fn normalize_keyword_list(keywords: Option<&[String]>) -> Vec<String> {
-    let mut keywords = keywords
-        .unwrap_or_default()
-        .iter()
-        .map(|keyword| keyword.trim().to_lowercase())
-        .filter(|keyword| !keyword.is_empty())
-        .collect::<Vec<_>>();
-    keywords.sort();
-    keywords.dedup();
-    keywords
-}
-
-fn matches_keyword(prompt: &str, keyword: &str) -> bool {
-    keyword_occurrences(prompt, keyword).next().is_some()
-}
-
-fn keyword_context_signatures(
-    prompt: &str,
-    keywords: &[String],
-) -> HashSet<KeywordContextSignature> {
-    let normalized_prompt = prompt.to_lowercase();
-    let mut signatures = HashSet::new();
-    for keyword in keywords {
-        for (start, end) in keyword_occurrences(&normalized_prompt, keyword) {
-            signatures.insert(keyword_context_signature(
-                &normalized_prompt,
-                keyword,
-                start,
-                end,
-            ));
-        }
-    }
-    signatures
 }
 
 fn keyword_occurrences<'a>(
@@ -532,54 +471,45 @@ mod tests {
         .unwrap()
     }
 
-    fn keyword_config(keyword: &str) -> TapeKeywordConfig {
-        TapeKeywordConfig {
-            global: vec![keyword.to_string()],
-            project: Vec::new(),
+    #[test]
+    fn keyword_context_uses_han_characters_words_and_punctuation() {
+        for (prompt, left) in [
+            ("请看看 tape.md 文件", ["看", "看"]),
+            ("please look at tape.md now", ["look", "at"]),
+        ] {
+            let candidate =
+                detect_keyword_anchor(&TapeMutationState::default(), prompt, &["tape".into()])
+                    .unwrap();
+            let signature = candidate.signatures.iter().next().unwrap();
+            assert_eq!(signature.left, left);
+            assert_eq!(signature.right, [".", "md"]);
         }
     }
 
     #[test]
-    fn keyword_context_uses_han_characters_words_and_punctuation() {
-        let chinese = keyword_context_signatures("请看看 tape.md 文件", &["tape".to_string()])
-            .into_iter()
-            .next()
-            .unwrap();
-        assert_eq!(chinese.left, ["看", "看"]);
-        assert_eq!(chinese.right, [".", "md"]);
-
-        let english =
-            keyword_context_signatures("please look at tape.md now", &["tape".to_string()])
-                .into_iter()
-                .next()
-                .unwrap();
-        assert_eq!(english.left, ["look", "at"]);
-        assert_eq!(english.right, [".", "md"]);
-    }
-
-    #[test]
-    fn keyword_detection_accepts_non_ascii_boundaries() {
-        let config = keyword_config("tape");
-
-        assert!(detect_keyword_anchor("这个项目的tape是干嘛的", Some(&config)).is_some());
-        assert!(detect_keyword_anchor("这个项目的 tape 是干嘛的", Some(&config)).is_some());
-        assert!(detect_keyword_anchor("这个项目的TaPe是干嘛的", Some(&config)).is_some());
-        assert!(detect_keyword_anchor("这个项目的tapes是干嘛的", Some(&config)).is_none());
-    }
-
-    #[test]
-    fn non_ascii_keywords_keep_unicode_word_boundaries() {
-        let config = keyword_config("记忆");
-
-        assert!(detect_keyword_anchor("这个项目的 记忆 是干嘛的", Some(&config)).is_some());
-        assert!(detect_keyword_anchor("这个项目的记忆功能是干嘛的", Some(&config)).is_none());
+    fn keyword_matching_normalizes_and_checks_boundaries() {
+        let state = TapeMutationState::default();
+        let keywords = [" TaPe ".into(), "tape".into(), "记忆".into(), " ".into()];
+        for (prompt, expected) in [
+            ("这个项目的TaPe是干嘛的", &["tape"][..]),
+            ("这个项目的 tapes 和记忆功能", &[][..]),
+            ("这个项目的 tape 和 记忆 有什么区别", &["记忆", "tape"][..]),
+        ] {
+            let candidate = detect_keyword_anchor(&state, prompt, &keywords);
+            if let Some(candidate) = candidate {
+                assert_eq!(candidate.instruction.matched, expected, "{prompt}");
+                assert_eq!(candidate.instruction.primary, expected[0]);
+            } else {
+                assert!(expected.is_empty(), "{prompt}");
+            }
+        }
     }
 
     fn assert_keyword_detections(cases: &[(&str, bool)]) {
-        let config = keyword_config("tape");
+        let keywords = ["tape".to_string()];
         let mut state = TapeMutationState::default();
         for (prompt, expected) in cases {
-            let candidate = detect_unseen_keyword_context(&state, prompt, Some(&config));
+            let candidate = detect_keyword_anchor(&state, prompt, &keywords);
             assert_eq!(
                 candidate.is_some(),
                 *expected,
@@ -600,7 +530,6 @@ mod tests {
             ("what is tape.md used for", true),
         ]);
         assert_keyword_detections(&[("看 看 tape . md 文件", true), ("看看 tape.md 文件", false)]);
-        assert_keyword_detections(&[("看看 tape.md 文件", true)]);
         assert_keyword_detections(&[("看看 TAPE.md 文件", true), ("看看 TaPe.md 文件", false)]);
         assert_keyword_detections(&[
             ("看看 tape.md 再检查 tape.test", true),

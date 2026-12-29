@@ -15,5 +15,4 @@ pub use service::{TapeQuery, TapeService};
 pub(crate) use store::read_anchors;
 pub use types::{
     TapeAnchorConfig, TapeAnchorMode, TapeConfig, TapeContextConfig, TapeContextStrategy,
-    TapeKeywordConfig,
 };

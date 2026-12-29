@@ -7,7 +7,7 @@ use compact_str::CompactString;
 use super::service::MemoryService;
 use super::tape::gate::{
     KeywordAnchorCandidate, KeywordAnchorInstruction, TapeMutationState, clear_keyword_anchor,
-    detect_unseen_keyword_context, set_keyword_anchor,
+    detect_keyword_anchor, set_keyword_anchor,
 };
 use super::tools::collect_memory_tools;
 use super::{MemoryConfig, MemoryContextKind};
@@ -248,12 +248,13 @@ impl MemorySession {
             .tape
             .as_ref()
             .and_then(|tape| tape.anchor.as_ref())
-            .and_then(|anchor| anchor.keywords.as_ref());
+            .and_then(|anchor| anchor.keywords.as_deref())
+            .unwrap_or_default();
         let state = self
             .state
             .lock()
             .map_err(|_| anyhow::anyhow!("tape anchor gate is unavailable"))?;
-        Ok(detect_unseen_keyword_context(&state, prompt, keywords))
+        Ok(detect_keyword_anchor(&state, prompt, keywords))
     }
 }
 
@@ -363,9 +364,7 @@ impl MemoryDispatch {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::extension::memory::{
-        MemoryConfig, MemoryDirSettings, TapeAnchorConfig, TapeConfig, TapeKeywordConfig,
-    };
+    use crate::extension::memory::{MemoryConfig, MemoryDirSettings, TapeAnchorConfig, TapeConfig};
     use proptest::prelude::*;
 
     fn keyword_config() -> RuntimeConfig {
@@ -376,10 +375,7 @@ mod tests {
                         enabled: Some(true),
                         only_git: Some(false),
                         anchor: Some(TapeAnchorConfig {
-                            keywords: Some(TapeKeywordConfig {
-                                global: vec!["remember".into()],
-                                project: Vec::new(),
-                            }),
+                            keywords: Some(vec!["remember".into()]),
                             ..Default::default()
                         }),
                         ..Default::default()

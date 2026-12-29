@@ -823,8 +823,22 @@ impl From<SubmissionDispatch> for UserPromptDispatch {
 mod tests {
     use super::super::tests::{test_client, test_services, turn_prompt};
     use super::*;
-    use crate::extension::memory::TapeKeywordConfig;
+    use crate::extension::memory::{MemoryConfig, TapeAnchorConfig, TapeConfig};
     use crate::factory::Phi;
+
+    fn keyword_memory() -> MemoryConfig {
+        MemoryConfig {
+            tape: Some(TapeConfig {
+                only_git: Some(false),
+                anchor: Some(TapeAnchorConfig {
+                    keywords: Some(vec!["remember".into()]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
 
     async fn keyword_context(state: &mut AgentInstanceState, input: TurnPrompt) -> Option<String> {
         let mut preparation = state
@@ -997,21 +1011,9 @@ mod tests {
                 .success()
         );
         let mut state = test_client().await;
-        state.generation.cfg.extensions.memory = Some(crate::extension::memory::MemoryConfig {
-            tape: Some(crate::extension::memory::TapeConfig {
-                enabled: Some(true),
-                only_git: Some(true),
-                anchor: Some(crate::extension::memory::TapeAnchorConfig {
-                    keywords: Some(crate::extension::memory::TapeKeywordConfig {
-                        global: vec!["remember".to_string()],
-                        project: Vec::new(),
-                    }),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }),
-            ..Default::default()
-        });
+        let mut memory = keyword_memory();
+        memory.tape.as_mut().unwrap().only_git = Some(true);
+        state.generation.cfg.extensions.memory = Some(memory);
         state.generation.services.working_dir = root.clone();
         assert!(
             keyword_context(&mut state, turn_prompt("remember this"))
@@ -1019,10 +1021,16 @@ mod tests {
                 .is_none()
         );
         state.generation.services.working_dir = child;
+        let context = keyword_context(&mut state, turn_prompt("remember this"))
+            .await
+            .expect("expected keyword context inside the repository");
+        assert!(context.contains("tape_anchor"));
+        assert!(!state.transcript.has_user_message());
         assert!(
             keyword_context(&mut state, turn_prompt("remember this"))
                 .await
-                .is_some()
+                .is_some(),
+            "preparing without admission must not consume keyword evidence"
         );
         state
             .generation
@@ -1046,24 +1054,12 @@ mod tests {
             .model(crate::models::test_model("openai-codex", "gpt-5.6-sol"))
             .runtime_config(RuntimeConfig {
                 extensions: crate::extension::ExtensionConfig {
-                    memory: Some(crate::extension::memory::MemoryConfig {
-                        tape: Some(crate::extension::memory::TapeConfig {
-                            enabled: Some(true),
-                            only_git: Some(false),
-                            anchor: Some(crate::extension::memory::TapeAnchorConfig {
-                                keywords: Some(crate::extension::memory::TapeKeywordConfig {
-                                    global: vec!["remember".to_string()],
-                                    project: Vec::new(),
-                                }),
-                                ..Default::default()
-                            }),
-                            ..Default::default()
-                        }),
+                    memory: Some(MemoryConfig {
                         memory_dir: Some(crate::extension::memory::MemoryDirSettings {
                             local_path: Some(root.join("memory").display().to_string()),
                             ..Default::default()
                         }),
-                        ..Default::default()
+                        ..keyword_memory()
                     }),
                     ..Default::default()
                 },
@@ -1096,21 +1092,7 @@ mod tests {
     #[tokio::test]
     async fn rejected_context_preparation_leaves_no_tape_authority() {
         let mut state = test_client().await;
-        state.generation.cfg.extensions.memory = Some(crate::extension::memory::MemoryConfig {
-            tape: Some(crate::extension::memory::TapeConfig {
-                enabled: Some(true),
-                only_git: Some(false),
-                anchor: Some(crate::extension::memory::TapeAnchorConfig {
-                    keywords: Some(crate::extension::memory::TapeKeywordConfig {
-                        global: vec!["remember".into()],
-                        project: Vec::new(),
-                    }),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }),
-            ..Default::default()
-        });
+        state.generation.cfg.extensions.memory = Some(keyword_memory());
         let hooks = state.generation.hooks.clone();
         state
             .generation
@@ -1144,21 +1126,7 @@ mod tests {
 
         for action in ["handled", "cancelled", "rewritten", "generated"] {
             let mut state = test_client().await;
-            state.generation.cfg.extensions.memory = Some(crate::extension::memory::MemoryConfig {
-                tape: Some(crate::extension::memory::TapeConfig {
-                    enabled: Some(true),
-                    only_git: Some(false),
-                    anchor: Some(crate::extension::memory::TapeAnchorConfig {
-                        keywords: Some(TapeKeywordConfig {
-                            global: vec!["remember".into()],
-                            project: Vec::new(),
-                        }),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            });
+            state.generation.cfg.extensions.memory = Some(keyword_memory());
             let hooks = state.generation.hooks.clone();
             state
                 .generation
@@ -1226,21 +1194,7 @@ mod tests {
     #[tokio::test]
     async fn keyword_preparation_never_accepts_generated_input() {
         let mut state = test_client().await;
-        state.generation.cfg.extensions.memory = Some(crate::extension::memory::MemoryConfig {
-            tape: Some(crate::extension::memory::TapeConfig {
-                enabled: Some(true),
-                only_git: Some(false),
-                anchor: Some(crate::extension::memory::TapeAnchorConfig {
-                    keywords: Some(crate::extension::memory::TapeKeywordConfig {
-                        global: vec!["remember".into()],
-                        project: Vec::new(),
-                    }),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }),
-            ..Default::default()
-        });
+        state.generation.cfg.extensions.memory = Some(keyword_memory());
         for source in [
             UserPromptSubmitSource::Internal,
             UserPromptSubmitSource::Extension,
@@ -1324,38 +1278,5 @@ mod tests {
             assert!(state.pending_submission_ids().is_empty());
             assert!(!state.transcript.has_user_message());
         }
-    }
-
-    #[tokio::test]
-    async fn instance_input_prepares_configured_tape_keyword_anchor() {
-        let mut state = test_client().await;
-        state.generation.cfg.extensions.memory = Some(crate::extension::memory::MemoryConfig {
-            tape: Some(crate::extension::memory::TapeConfig {
-                enabled: Some(true),
-                only_git: Some(false),
-                anchor: Some(crate::extension::memory::TapeAnchorConfig {
-                    keywords: Some(crate::extension::memory::TapeKeywordConfig {
-                        global: vec!["remember".to_string()],
-                        project: Vec::new(),
-                    }),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }),
-            ..Default::default()
-        });
-        let mut generated = turn_prompt("remember this plugin instruction");
-        generated.source = UserPromptSubmitSource::Extension;
-        assert!(keyword_context(&mut state, generated).await.is_none());
-        let context = keyword_context(&mut state, turn_prompt("remember this decision"))
-            .await
-            .expect("expected keyword context");
-        assert!(context.contains("tape_anchor"));
-        assert!(!state.transcript.has_user_message());
-        assert!(
-            keyword_context(&mut state, turn_prompt("remember this decision"))
-                .await
-                .is_some()
-        );
     }
 }

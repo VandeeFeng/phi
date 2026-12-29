@@ -472,10 +472,7 @@ Tape context includes a concise instruction that Tape is enabled and that Tape t
       "anchor": {
         "labelPrefix": "⚓ ",
         "mode": "auto",
-        "keywords": {
-          "global": [],
-          "project": []
-        }
+        "keywords": ["checkpoint"]
       }
     }
   }
@@ -486,6 +483,7 @@ Tape context includes a concise instruction that Tape is enabled and that Tape t
 - `onlyGit` defaults to `true`. When enabled, tape runs only inside a Git repository; otherwise tape injection and anchor recording are skipped.
 - `excludeDirs` is a list of absolute directory paths. If `cwd` is equal to or inside any excluded directory, tape is skipped.
 - Built-in system safety excludes are also applied by default and merged with user-defined `excludeDirs`.
+- `anchor.keywords` is a string array. Active Tape matches the union of keywords from global settings and the current project’s `.phi/settings.json`. An empty list does not clear keywords from the other scope.
 
 ### Context Strategy
 
@@ -624,7 +622,7 @@ tape_read({})
 
 **Check:**
 1. [Tape activation rules](#tape-activation-rules) pass
-2. `memory.tape.anchor.keywords.global` or `project` contains the expected keyword
+2. `memory.tape.anchor.keywords` in global or project settings contains the expected keyword
 3. The user prompt length is between 10 and 300 characters
 4. The keyword is actually present in the submitted user message
 5. The same keyword and two-unit local context have not already been seen during the active in-memory session
