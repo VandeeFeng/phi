@@ -110,6 +110,21 @@ Phi loads global `~/.phi/settings.json` and the workspace root's `.phi/settings.
 
 Reload an active standalone session with `/reload` after editing settings.
 
+### Model request keyword guard
+
+Set `telemetryGuard` in global `~/.phi/settings.json` or project `.phi/settings.json`. A project block replaces the entire global block; omitted fields use defaults (`strict`, empty `keywords`).
+
+```json
+{
+  "telemetryGuard": {
+    "mode": "strict",
+    "keywords": ["INTERNAL_ONLY", "do not send"]
+  }
+}
+```
+
+The guard checks model requests before dispatch, including compaction and summary replay. Submitted prompts (including Skill and custom slash command expansions) and Agent feedback are exempt. Keywords are case-sensitive literal substrings; blank entries are ignored. `strict` (alias `on`) blocks and records the error in session history. `replace` substitutes `[redacted]` for the matched content unit, such as a text reply or tool result, and adds a model-facing warning without the keywords. Local `replace` and `warn` notices list matched keywords; `warn` leaves the request unchanged. `log` only writes a diagnostic event (use `--log-file`); `off` skips inspection. See [Telemetry Guard](docs/design-sdk.md#telemetry-guard).
+
 ### Anthropic prompt cache
 
 Anthropic Messages providers, including compatible gateways, default to automatic prompt caching with a five-minute TTL. Set `promptCache` under the provider in `~/.phi/models.json` to override it.

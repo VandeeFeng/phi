@@ -582,10 +582,7 @@ impl EventPipeline {
                             self.compacted = true;
                         }
                         Ok(RequestContext {
-                            messages: crate::context::convert_history_for_target(
-                                transcript,
-                                Some(&target),
-                            )?,
+                            messages: crate::context::project_history(transcript, Some(&target))?,
                             loaded_tools: super::search::read_loaded_tools(transcript),
                             budget: self.enabled_compaction().map(|stage| {
                                 crate::context::RequestBudget::from_config(&stage.cfg)
@@ -593,7 +590,10 @@ impl EventPipeline {
                             compaction,
                         })
                     })
-                    .map_err(failure);
+                    .map_err(|error| {
+                        crate::provider::generation::telemetry_block_failure(error.as_ref())
+                            .unwrap_or_else(|| failure(error))
+                    });
                 let _ = reply.send(result);
             }
             RoundWork::Complete { reply, worker, .. } => {

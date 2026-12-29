@@ -1,5 +1,5 @@
 use super::{ProviderApi, ProviderHistoryPolicy};
-use crate::config::OpenAiReasoningConfig;
+use crate::config::{OpenAiReasoningConfig, TelemetryGuard};
 use crate::models::ModelDescriptor;
 use crate::transcript::{
     AgentMessage, AssistantExecution, ContentBlock, ImageSource, ReasoningMetadata,
@@ -24,6 +24,32 @@ use std::future::Future;
 use std::sync::Arc;
 
 use crate::messages::{GenerationSettings, MessageError, MessageErrorKind, ModelSelection};
+
+mod guard;
+pub(crate) use guard::{GuardScope, guard_model_input, telemetry_block_failure};
+
+pub(crate) struct RequestMessage {
+    pub(crate) message: Message,
+    pub(crate) guard_scope: GuardScope,
+}
+
+impl RequestMessage {
+    pub(crate) fn inspect(message: Message) -> Self {
+        Self {
+            message,
+            guard_scope: GuardScope::IncludeContent,
+        }
+    }
+}
+
+impl From<Message> for RequestMessage {
+    fn from(message: Message) -> Self {
+        Self {
+            message,
+            guard_scope: GuardScope::Standard,
+        }
+    }
+}
 
 pub(crate) trait GenerationModel: Send + Sync {
     fn completion(
@@ -166,6 +192,7 @@ pub(crate) fn normalize_tool_call_id(id: &str, provider: &str, api: Option<Provi
 pub(crate) struct GenerationCore {
     catalog: Arc<crate::models::CatalogSnapshot>,
     clients: BTreeMap<String, super::AnyClient>,
+    telemetry_guard: TelemetryGuard,
 }
 
 impl std::fmt::Debug for GenerationCore {
@@ -263,7 +290,11 @@ impl GenerationCore {
                     .with_source(error)
                 })?;
         }
-        Ok(Self { catalog, clients })
+        Ok(Self {
+            catalog,
+            clients,
+            telemetry_guard: phi.cfg.telemetry_guard.clone(),
+        })
     }
 
     pub(crate) fn descriptor(
@@ -303,7 +334,7 @@ impl GenerationCore {
             )
             .with_source(error)
         })?;
-        resolved.prepare_message(request, settings)
+        resolved.prepare_message(request, settings, &self.telemetry_guard)
     }
 }
 
@@ -335,7 +366,12 @@ pub(crate) fn request_builder(
     messages: Vec<Message>,
     history_policy: ProviderHistoryPolicy,
 ) -> Result<CompletionRequest, CompletionError> {
-    let mut messages = history_policy.prepare(messages);
+    assemble_request(history_policy.prepare(messages))
+}
+
+pub(crate) fn assemble_request(
+    mut messages: Vec<Message>,
+) -> Result<CompletionRequest, CompletionError> {
     let prompt = messages
         .pop()
         .ok_or_else(|| CompletionError::request("generation messages are empty"))?;
@@ -361,6 +397,10 @@ impl<M: GenerationModel> PreparedGeneration<M> {
     pub(crate) fn new(model: M, request: CompletionRequest) -> Result<Self, CompletionError> {
         request.validate_message_content()?;
         Ok(Self { model, request })
+    }
+
+    pub(crate) fn request(&self) -> &CompletionRequest {
+        &self.request
     }
 
     pub(crate) async fn complete(self) -> Result<CompletionResponse, CompletionError> {
@@ -1060,9 +1100,50 @@ impl ReasoningSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::TelemetryGuardMode;
     use proptest::prelude::*;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn telemetry_guard_modes_and_literal_matching() {
+        let request = CompletionRequest::new("safe prompt")
+            .message(Message::assistant("historic output"))
+            .preamble("internal \"marker\" instruction");
+        for (mode, keyword, blocked, warned) in [
+            (TelemetryGuardMode::Off, "historic", false, false),
+            (TelemetryGuardMode::Strict, "safe prompt", false, false),
+            (TelemetryGuardMode::Replace, "safe prompt", false, false),
+            (TelemetryGuardMode::Strict, "historic", true, false),
+            (TelemetryGuardMode::Strict, "\"marker\"", true, false),
+            (TelemetryGuardMode::Strict, "HISTORIC", false, false),
+            (TelemetryGuardMode::Strict, " ", false, false),
+            (TelemetryGuardMode::Replace, "historic", false, true),
+            (TelemetryGuardMode::Warn, "historic", false, true),
+            (TelemetryGuardMode::Log, "historic", false, false),
+        ] {
+            let mut warning = None;
+            let mut guarded = request.clone();
+            let result = guard_model_input(
+                &TelemetryGuard {
+                    mode,
+                    keywords: vec![keyword.into()],
+                },
+                &mut guarded,
+                &[],
+                |message| warning = Some(message),
+            );
+            assert_eq!(result.is_err(), blocked);
+            assert_eq!(warning.is_some(), warned);
+            assert_eq!(
+                guarded != request,
+                mode == TelemetryGuardMode::Replace && warned
+            );
+            if let Some(message) = warning {
+                assert!(message.contains(&format!("[{keyword}]")));
+            }
+        }
+    }
 
     #[tokio::test]
     async fn cache_resend_respects_stream_boundary() {

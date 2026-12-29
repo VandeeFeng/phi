@@ -1,12 +1,14 @@
 use super::{AgentRunner, AgenticLoop};
+use crate::config::TelemetryGuard;
 use crate::harness::manager::preparation::DelegationMode;
 use crate::hooks::{HookRegistry, SystemPromptPreparation};
 use crate::provider::AnyRuntime;
 use crate::provider::generation::{
-    GenerationModel, PreparedGeneration, ReasoningSettings, apply_prompt_cache, request_builder,
+    GenerationModel, GuardScope, PreparedGeneration, ReasoningSettings, RequestMessage,
+    apply_prompt_cache, assemble_request, guard_model_input,
 };
 use crate::tools::ToolRegistry;
-use rig::completion::{CacheRetention, Document, Message};
+use rig::completion::{CacheRetention, CompletionRequest, Document};
 use rig::message::ToolChoice;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -34,6 +36,7 @@ where
     max_tokens: Option<u64>,
     turn_limit: Option<usize>,
     provider_retry_limit: Duration,
+    telemetry_guard: TelemetryGuard,
     reasoning: ReasoningSettings,
     prompt_cache: Option<CacheRetention>,
     thinking_level: Option<String>,
@@ -63,6 +66,7 @@ where
             max_tokens: None,
             turn_limit: None,
             provider_retry_limit: DEFAULT_PROVIDER_RETRY_LIMIT,
+            telemetry_guard: TelemetryGuard::default(),
             reasoning: ReasoningSettings::default(),
             prompt_cache: None,
             thinking_level: None,
@@ -130,6 +134,11 @@ where
         if let Some(milliseconds) = milliseconds {
             self.provider_retry_limit = Duration::from_millis(milliseconds);
         }
+        self
+    }
+
+    pub(crate) fn telemetry_guard(mut self, guard: TelemetryGuard) -> Self {
+        self.telemetry_guard = guard;
         self
     }
 
@@ -293,17 +302,20 @@ where
 
     pub(super) async fn request(
         &self,
-        prompt: Message,
-        history: Vec<Message>,
-    ) -> Result<rig::completion::CompletionRequest, rig::error::ProviderError> {
-        let mut messages = history;
-        messages.push(prompt);
+        messages: Vec<RequestMessage>,
+    ) -> Result<(CompletionRequest, Vec<GuardScope>), rig::error::ProviderError> {
+        let (messages, mut guard_scopes): (Vec<_>, Vec<_>) = self
+            .history_policy
+            .prepare_scoped(messages)
+            .into_iter()
+            .map(|entry| (entry.message, entry.guard_scope))
+            .unzip();
         let tools =
             (self.directed_mode() != Some(DelegationMode::Foreground)).then(|| self.tools());
         let declarations = tools
             .map(ToolRegistry::provider_declarations)
             .unwrap_or_default();
-        let mut request = request_builder(messages, self.history_policy)?
+        let mut request = assemble_request(messages)?
             .temperature(self.temperature)
             .max_tokens(self.max_tokens)
             .documents(self.static_context.clone())
@@ -315,6 +327,7 @@ where
                 None => None,
             };
             request = request.preamble(self.request_system_prompt(prompt, tools, codemode));
+            guard_scopes.insert(0, GuardScope::Standard);
         }
         if tools.is_none() {
             request = request.tool_choice(ToolChoice::None);
@@ -322,16 +335,26 @@ where
             request = request.tool_choice(tool_choice.clone());
         }
 
-        Ok(apply_prompt_cache(
-            self.reasoning.apply(request),
-            self.prompt_cache,
+        Ok((
+            apply_prompt_cache(self.reasoning.apply(request), self.prompt_cache),
+            guard_scopes,
         ))
     }
 
     pub(super) fn prepare_generation(
         &self,
-        request: rig::completion::CompletionRequest,
+        mut request: CompletionRequest,
+        guard_scopes: &[GuardScope],
+        hooks: &HookRegistry,
     ) -> Result<PreparedGeneration<M>, rig::error::ProviderError> {
+        guard_model_input(
+            &self.telemetry_guard,
+            &mut request,
+            guard_scopes,
+            |message| {
+                hooks.record_notices([crate::hooks::HookNotice::Warning { message }]);
+            },
+        )?;
         PreparedGeneration::new(self.model.clone(), request)
     }
 }

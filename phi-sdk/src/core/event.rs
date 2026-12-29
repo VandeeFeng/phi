@@ -12,6 +12,7 @@ pub enum PhiFailureKind {
     ProviderUnavailable,
     ProviderRejected,
     InvalidResponse,
+    TelemetryBlocked,
     MaxTurns,
     Cancelled,
     InvalidToolCall,

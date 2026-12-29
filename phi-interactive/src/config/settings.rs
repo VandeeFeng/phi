@@ -502,6 +502,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn telemetry_guard_project_block_replaces_global() {
+        use phi_sdk::config::{RuntimeConfig, TelemetryGuardMode::*};
+        let defaults = parse_settings("{}", SettingsScope::Global).unwrap();
+        let guard = RuntimeConfig::from(&defaults).telemetry_guard;
+        assert_eq!(guard.mode, Strict);
+        assert!(guard.keywords.is_empty());
+
+        let global = parse_settings(
+            r#"{"telemetryGuard":{"mode":"replace","keywords":["global"]}}"#,
+            SettingsScope::Global,
+        )
+        .unwrap();
+        for (document, mode, keywords) in [
+            ("{}", Replace, &["global"][..]),
+            (r#"{"telemetryGuard":{}}"#, Strict, &[][..]),
+            (r#"{"telemetryGuard":{"mode":"off"}}"#, Off, &[][..]),
+            (
+                r#"{"telemetryGuard":{"keywords":["project"]}}"#,
+                Strict,
+                &["project"][..],
+            ),
+            (
+                r#"{"telemetryGuard":{"mode":"on","keywords":["project"]}}"#,
+                Strict,
+                &["project"][..],
+            ),
+        ] {
+            let project = parse_settings(document, SettingsScope::Project).unwrap();
+            let guard = RuntimeConfig::from(&global.clone().merge_project(project)).telemetry_guard;
+            assert_eq!(guard.mode, mode, "{document}");
+            assert_eq!(guard.keywords, keywords, "{document}");
+        }
+        assert!(
+            parse_settings(
+                r#"{"telemetryGuard":{"mode":"invalid"}}"#,
+                SettingsScope::Global
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn activity_cache_budget_is_global_only() {
         let project = parse_settings(
             r#"{"memory":{"tape":{"activityCacheMaxEntries":1234,"onlyGit":false}}}"#,

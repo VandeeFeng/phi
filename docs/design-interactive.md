@@ -74,6 +74,7 @@ SDK `RuntimeConfig.extensions` contains builtin exclusions and typed Memory/Code
 | Setting | Scope and effect |
 | --- | --- |
 | `images.autoResize` | Global; the only image setting. Per-model limits come from the catalog. See [Read images](design-tools.md#read-images). |
+| `telemetryGuard` | A project block replaces the whole global block. Omitted fields within the selected block use SDK defaults; keyword lists are not merged. See [Telemetry Guard](design-sdk.md#telemetry-guard). |
 | `max_provider_http_retries` | Nonnegative, default `0`; enables [pre-stream HTTP status retries](design-sdk.md#http-status-retries). |
 | `max_provider_retry_delay_ms` | Nonnegative, default `60000`; caps provider-requested waits for [Agent recovery](design-harnes.md#provider-recovery). |
 | `scrollback-limit` | Global positive integer in estimated bytes, default `8000000`; captured at startup for main/child terminal history. Does not change emulator scrollback or Phi's separate resident/image budgets. |

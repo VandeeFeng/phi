@@ -589,6 +589,12 @@ async fn cancelled_manual_compaction_can_be_retried_with_auto_disabled() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut base = instance_for_provider(&root, listener.local_addr().unwrap(), false).await;
     base.phi.cfg.compact_enabled = Some(false);
+    base.phi.cfg.telemetry_guard = crate::config::TelemetryGuard {
+        mode: crate::config::TelemetryGuardMode::Replace,
+        keywords: ["manual-compact-marker", "keep the API decisions"]
+            .map(String::from)
+            .to_vec(),
+    };
     base.phi.cfg.keep_recent_tokens = Some(u64::MAX);
     base.phi.cfg.compaction_overrides.insert(
         "local/test".into(),
@@ -598,6 +604,7 @@ async fn cancelled_manual_compaction_can_be_retried_with_auto_disabled() {
         },
     );
     let mut transcript = Transcript::new();
+    transcript.append_system_instruction("manual-compact-marker");
     transcript.append_user_message(&"earlier context ".repeat(100));
     transcript.append_user_message(&"retain this context ".repeat(10_000));
     let candidate = base
@@ -618,7 +625,10 @@ async fn cancelled_manual_compaction_can_be_retried_with_auto_disabled() {
         let provider = async {
             let (mut request, _) = listener.accept().await.unwrap();
             let body = read_request(&mut request).await;
-            assert!(body.to_string().contains("keep the API decisions"));
+            let request_body = body.to_string();
+            assert!(request_body.contains("keep the API decisions"));
+            assert!(request_body.contains("[redacted]"));
+            assert!(!request_body.contains("manual-compact-marker"));
             assert_eq!(instance.view().await.unwrap().transcript.leaf_id, before.leaf_id);
             assert!(matches!(instance.reset_context(None).await, Err(AgentInstanceError::Busy)));
             cancel.send(()).unwrap();

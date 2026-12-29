@@ -201,6 +201,8 @@ pub struct Settings {
     pub(crate) activity_cache_limit: Option<usize>,
     pub max_provider_retry_delay_ms: Option<u64>,
     pub max_provider_http_retries: Option<u32>,
+    #[serde(rename = "telemetryGuard")]
+    pub telemetry_guard: Option<phi_sdk::config::TelemetryGuard>,
     #[serde(deserialize_with = "deserialize_memory")]
     pub memory: Option<MemoryConfig>,
     #[serde(deserialize_with = "deserialize_permission")]
@@ -463,6 +465,7 @@ impl From<&Settings> for phi_sdk::config::RuntimeConfig {
             compaction_overrides: settings.compact.model_overrides.clone(),
             max_provider_retry_delay_ms: settings.max_provider_retry_delay_ms,
             max_provider_http_retries: settings.max_provider_http_retries,
+            telemetry_guard: settings.telemetry_guard.clone().unwrap_or_default(),
             ..Default::default()
         }
     }
@@ -510,6 +513,7 @@ impl Settings {
         self.max_provider_http_retries = project
             .max_provider_http_retries
             .or(self.max_provider_http_retries);
+        self.telemetry_guard = project.telemetry_guard.or(self.telemetry_guard);
         self.memory = project.memory.or(self.memory);
         self.permission = project.permission.or(self.permission);
         self.sandbox = project.sandbox.or(self.sandbox);

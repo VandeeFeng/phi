@@ -1,4 +1,3 @@
-use std::fmt::Write;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -26,7 +25,9 @@ use crate::hooks::{
     emit_prompt_expansion, emit_user_prompt_submit,
 };
 use crate::provider::AnyClient;
-use crate::provider::generation::{self, ProtocolReplay, image_from_source};
+use crate::provider::generation::{
+    self, GuardScope, ProtocolReplay, RequestMessage, image_from_source,
+};
 use crate::transcript::{
     AgentMessage, ContentBlock, ContextSource, ImageSource, Transcript, TranscriptEntry,
     TranscriptEntryKind, UserContentBlock,
@@ -185,12 +186,20 @@ pub fn collect_injected_context(
         .collect()
 }
 
-pub fn render_prompt_with_context(prompt: &str, contexts: &[InjectedContext]) -> String {
-    let context = contexts
+fn render_contexts(contexts: &[InjectedContext]) -> String {
+    contexts
         .iter()
         .map(render_injected_context)
         .collect::<Vec<_>>()
-        .join("\n\n");
+        .join("\n\n")
+}
+
+pub fn render_prompt_with_context(prompt: &str, contexts: &[InjectedContext]) -> String {
+    let context = render_contexts(contexts);
+    join_prompt_context(prompt, context)
+}
+
+fn join_prompt_context(prompt: &str, context: String) -> String {
     if context.is_empty() {
         return prompt.to_string();
     }
@@ -198,13 +207,13 @@ pub fn render_prompt_with_context(prompt: &str, contexts: &[InjectedContext]) ->
 }
 
 pub fn append_dynamic_context(mut history: Vec<Message>, context: Vec<String>) -> Vec<Message> {
-    if !context.is_empty() {
-        history.push(Message::system(format!(
-            "[Dynamic context]\n{}",
-            context.join("\n")
-        )));
-    }
+    history.extend(dynamic_context_message(&context));
     history
+}
+
+pub(crate) fn dynamic_context_message(context: &[String]) -> Option<Message> {
+    (!context.is_empty())
+        .then(|| Message::system(format!("[Dynamic context]\n{}", context.join("\n"))))
 }
 
 pub fn render_context(source: ContextSource, content: &str) -> String {
@@ -470,17 +479,27 @@ pub(crate) fn convert_history_for_target(
     session: &Transcript,
     target: Option<&HistoryTarget>,
 ) -> anyhow::Result<Vec<Message>> {
+    Ok(project_history(session, target)?
+        .into_iter()
+        .map(|entry| entry.message)
+        .collect())
+}
+
+pub(crate) fn project_history(
+    session: &Transcript,
+    target: Option<&HistoryTarget>,
+) -> anyhow::Result<Vec<RequestMessage>> {
     let context = session.effective_context()?;
     let mut messages = Vec::new();
 
     if let Some(marker) = context.marker {
         match &marker.kind {
-            TranscriptEntryKind::Compaction { summary, .. } => messages.push(Message::user(
+            TranscriptEntryKind::Compaction { summary, .. } => messages.push(RequestMessage::inspect(Message::user(
                 format!("The conversation history before this point was compacted into the following summary:\n\n<summary>\n{summary}\n</summary>"),
-            )),
+            ))),
             TranscriptEntryKind::Reset {
                 handoff: Some(handoff),
-            } => messages.push(Message::user(handoff.to_string())),
+            } => messages.push(Message::user(handoff.to_string()).into()),
             _ => {}
         }
     }
@@ -553,7 +572,7 @@ pub(crate) fn convert_history_for_target(
                                     .zip(reply.tool_calls().map(|call| call.id.clone())),
                             );
                         }
-                        messages.push(message);
+                        messages.push(message.into());
                     }
                 }
                 AgentMessage::ToolResult { tool_call_id, .. } => {
@@ -569,13 +588,13 @@ pub(crate) fn convert_history_for_target(
                                 }
                             }
                         }
-                        messages.push(message);
+                        messages.push(message.into());
                     }
                 }
                 _ => {
                     if let Some(message) = convert_agent_message(message, ProtocolReplay::Preserve)
                     {
-                        messages.push(message);
+                        messages.push(message.into());
                     }
                 }
             },
@@ -590,10 +609,13 @@ pub(crate) fn convert_history_for_target(
     })
 }
 
-fn project_tool_exchanges(messages: Vec<Message>, target: &HistoryTarget) -> Vec<Message> {
+fn project_tool_exchanges(
+    messages: Vec<RequestMessage>,
+    target: &HistoryTarget,
+) -> Vec<RequestMessage> {
     let mut reserved_ids = messages
         .iter()
-        .flat_map(|message| match message {
+        .flat_map(|message| match &message.message {
             Message::Assistant(reply) => reply.content.as_slice(),
             _ => &[],
         })
@@ -606,8 +628,9 @@ fn project_tool_exchanges(messages: Vec<Message>, target: &HistoryTarget) -> Vec
     let mut completed = Vec::with_capacity(messages.len());
     let mut exchange = Vec::<(ToolCall, Option<ToolResult>)>::new();
     let mut held_system = Vec::new();
-    for mut message in messages {
-        if let Message::User { content } = &mut message {
+    for mut entry in messages {
+        let message = &mut entry.message;
+        if let Message::User { content } = message {
             for block in content {
                 if let UserContent::ToolResult(result) = block
                     && let Some(id) = projected_ids.get(&result.call)
@@ -616,12 +639,12 @@ fn project_tool_exchanges(messages: Vec<Message>, target: &HistoryTarget) -> Vec
                 }
             }
         }
-        match &mut message {
+        match message {
             Message::System { .. }
                 if !held_system.is_empty()
                     || exchange.iter().any(|(_, result)| result.is_none()) =>
             {
-                held_system.push(message);
+                held_system.push(entry);
                 continue;
             }
             Message::User { content }
@@ -645,7 +668,7 @@ fn project_tool_exchanges(messages: Vec<Message>, target: &HistoryTarget) -> Vec
             }
             _ => finish_tool_exchange(&mut completed, &mut exchange, &mut held_system),
         }
-        if let Message::Assistant(reply) = &mut message {
+        if let Message::Assistant(reply) = message {
             for block in &mut reply.content {
                 if let AssistantContent::ToolCall(call) = block {
                     let original_id = call.id.clone();
@@ -672,33 +695,39 @@ fn project_tool_exchanges(messages: Vec<Message>, target: &HistoryTarget) -> Vec
                 }
             }
         }
-        completed.push(message);
+        completed.push(entry);
     }
     finish_tool_exchange(&mut completed, &mut exchange, &mut held_system);
     completed
 }
 
 fn finish_tool_exchange(
-    messages: &mut Vec<Message>,
+    messages: &mut Vec<RequestMessage>,
     exchange: &mut Vec<(ToolCall, Option<ToolResult>)>,
-    held_system: &mut Vec<Message>,
+    held_system: &mut Vec<RequestMessage>,
 ) {
     // Replay completed results in call order before filling missing results.
     exchange.retain_mut(|(_, result)| {
         let Some(result) = result.take() else {
             return true;
         };
-        messages.push(Message::User {
-            content: vec![UserContent::ToolResult(result)],
-        });
+        messages.push(
+            Message::User {
+                content: vec![UserContent::ToolResult(result)],
+            }
+            .into(),
+        );
         false
     });
     for (call, _) in exchange.drain(..) {
-        messages.push(Message::User {
-            content: vec![UserContent::ToolResult(
-                call.result(vec![ToolResultContent::text("No result provided")]),
-            )],
-        });
+        messages.push(
+            Message::User {
+                content: vec![UserContent::ToolResult(
+                    call.result(vec![ToolResultContent::text("No result provided")]),
+                )],
+            }
+            .into(),
+        );
     }
     messages.append(held_system);
 }
@@ -708,13 +737,20 @@ fn render_user_with_context(
     branch: &[&TranscriptEntry],
     projected: &std::collections::HashMap<&str, &TranscriptEntry>,
     user_index: usize,
-) -> Option<Message> {
+) -> Option<RequestMessage> {
     let prompt = text_from_user_blocks(user_content).unwrap_or_default();
-    let contexts = following_context(branch, projected, user_index);
-    convert_user_message(
-        user_content,
-        Some(render_prompt_with_context(&prompt, &contexts)),
-    )
+    let context = render_contexts(&following_context(branch, projected, user_index));
+    let scope = if context.is_empty() {
+        GuardScope::Standard
+    } else {
+        GuardScope::ContextPrefix(context.len())
+    };
+    convert_user_message(user_content, Some(join_prompt_context(&prompt, context))).map(|message| {
+        RequestMessage {
+            message,
+            guard_scope: scope,
+        }
+    })
 }
 
 fn following_context(
@@ -1024,22 +1060,27 @@ pub(crate) async fn prepare_compaction(
     let prepared = summarize_context(&context, boundary, hooks, |part, conversation, previous| {
         let instructions = instructions.as_deref();
         async move {
-            let mut request = format!("<conversation>\n{conversation}</conversation>\n\n");
+            let mut request = vec![Message::user("<conversation>\n")];
+            request.extend(conversation);
+            request.push(Message::user("</conversation>\n\n"));
             if let Some(previous) = previous {
-                let _ = writeln!(
-                    request,
-                    "<previous-summary>\n{previous}\n</previous-summary>\n"
-                );
+                request.push(Message::system(format!(
+                    "<previous-summary>\n{previous}\n</previous-summary>\n\n"
+                )));
             }
-            request.push_str(match part {
+            request.push(Message::system(match part {
                 SummaryPart::History => crate::agent::options::COMPACTION_PROMPT,
                 SummaryPart::TurnPrefix => crate::agent::options::TURN_CHECKPOINT_PROMPT,
-            });
+            }));
             if let Some(instructions) = instructions {
-                let _ = write!(request, "\n\nAdditional focus: {instructions}");
+                request.push(Message::user(format!(
+                    "\n\nAdditional focus: {instructions}"
+                )));
             }
             client
-                .compress_conversation(model_name, cfg, max_output, request)
+                .compress_conversation(model_name, cfg, max_output, request, |message| {
+                    hooks.record_notices([crate::hooks::HookNotice::Warning { message }]);
+                })
                 .await
         }
     })
@@ -1093,8 +1134,15 @@ where
     let context = session.effective_context()?;
     let boundary = context.compaction_boundary(keep_recent_tokens);
     let mut summarize = Some(summarize);
-    summarize_context(&context, boundary, hooks, |_, text, previous| {
+    summarize_context(&context, boundary, hooks, |_, messages, previous| {
         let summarize = summarize.take().expect("one summary for this fixture");
+        let text: String = messages
+            .into_iter()
+            .map(|message| match message {
+                Message::System { content } => content,
+                message => message.rag_text().unwrap_or_default(),
+            })
+            .collect();
         async move { Ok((summarize(text, previous).await?, Default::default())) }
     })
     .await
@@ -1113,7 +1161,7 @@ async fn summarize_context<F, Fut>(
     mut summarize: F,
 ) -> anyhow::Result<Option<PreparedCompaction>>
 where
-    F: FnMut(SummaryPart, String, Option<String>) -> Fut,
+    F: FnMut(SummaryPart, Vec<Message>, Option<String>) -> Fut,
     Fut: Future<Output = anyhow::Result<(String, crate::transcript::UsageObservation)>>,
 {
     if boundary == 0 {
@@ -1182,16 +1230,22 @@ where
     }))
 }
 
-fn serialize_conversation(entries: &[&TranscriptEntry]) -> String {
-    let mut output = String::new();
-    for entry in entries {
-        let TranscriptEntryKind::Message { message } = &entry.kind else {
-            continue;
-        };
-        let (role, content) = serialize_message(message);
-        let _ = writeln!(output, "[{role}]\n{content}\n");
-    }
-    output
+fn serialize_conversation(entries: &[&TranscriptEntry]) -> Vec<Message> {
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let TranscriptEntryKind::Message { message } = &entry.kind else {
+                return None;
+            };
+            let (role, content) = serialize_message(message);
+            let text = format!("[{role}]\n{content}\n\n");
+            // Keep user-authored text separate until the request guard has run.
+            Some(match message {
+                AgentMessage::User { .. } | AgentMessage::Agent { .. } => Message::user(text),
+                _ => Message::system(text),
+            })
+        })
+        .collect()
 }
 
 fn serialize_message(message: &AgentMessage) -> (&'static str, String) {
@@ -2717,7 +2771,7 @@ mod tests {
                 },
             ];
             let projected = project_tool_exchanges(
-                messages.clone(),
+                messages.iter().cloned().map(RequestMessage::from).collect(),
                 &HistoryTarget {
                     provider: "openai".into(),
                     api: Some(crate::provider::ProviderApi::OpenAiResponses),
@@ -2727,10 +2781,10 @@ mod tests {
             let [reply, first, second] = projected.as_slice() else {
                 panic!("expected the reply and two results");
             };
-            assert_eq!(reply, &messages[0]);
+            assert_eq!(reply.message, messages[0]);
             for (message, call, output) in [(first, local, "local"), (second, provider, "provider")]
             {
-                let Message::User { content } = message else {
+                let Message::User { content } = &message.message else {
                     panic!("missing result");
                 };
                 assert!(

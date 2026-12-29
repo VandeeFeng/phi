@@ -235,6 +235,18 @@ Provider identity, adapter and wire protocol are distinct. Custom providers expl
 
 Catalog updates validate complete source candidates, atomically persist before publishing immutable snapshots, and keep last valid partitions on failure. [Models](../phi-sdk/src/models/) and [provider integration](../phi-sdk/src/provider/mod.rs) own source filters, schema versions, freshness and wire fields.
 
+### Telemetry Guard
+
+The SDK checks model requests before dispatch, not tool execution or network traffic. Keywords are case-sensitive literal substrings; blank entries are ignored. The default is `strict` with an empty list.
+
+Scope follows content provenance, not the provider role. Submitted prompts (including user-invoked Skills and custom slash command expansions), their attachments, and Agent feedback are exempt. Injected context, replayed compaction summaries, and tool results are checked even inside user-role messages. Auto and manual compaction check generated history and previous summaries before joining the prompt; submitted text, Agent feedback, and manual focus instructions remain exempt.
+
+- `strict` (alias `on`): block without retry; Agent sessions show an error and record the failure in history.
+- `replace`: replace the matched content unit (such as a text reply or tool result) with `[redacted]`, warn locally, and add a model-facing notice without the keywords. Preserve local history and unrelated request content. Block if replacement would break protocol identity.
+- `warn`: warn and send unchanged. `log`: log and send unchanged. `off`: skip inspection.
+
+Local `warn` and `replace` notices list matched keywords as `[keyword1 keyword2]`, without including request content. See [application settings precedence](design-interactive.md#settings-ownership).
+
 ### HTTP status retries
 
 Agent and standalone Messages share the SDK transport retry loop for streaming OpenAI Responses and Chat Completions, Anthropic Messages, and Codex SSE. Retries default to zero. Agent configuration uses `RuntimeConfig.max_provider_http_retries`; standalone Messages uses `MessagesOptions::with_max_http_retries`. Neither changes the [Agent recovery budget](design-harnes.md#provider-recovery).

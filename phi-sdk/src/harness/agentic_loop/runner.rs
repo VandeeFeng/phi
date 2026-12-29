@@ -15,10 +15,14 @@ use crate::hooks::{
     emit_agent_turn_start, emit_before_provider_request, emit_context, emit_post_tool_batch,
     emit_stop_failure, notify_completion,
 };
-use crate::provider::generation::{self, GenerationFinish, GenerationModel};
+use crate::provider::generation::{
+    self, GenerationFinish, GenerationModel, PreparedGeneration, RequestMessage,
+};
 use crate::transcript::{Transcript, Usage};
 use compact_str::CompactString;
-use rig::completion::{AssistantContent, CompletionRequest, Message};
+#[cfg(test)]
+use rig::completion::Message;
+use rig::completion::{AssistantContent, CompletionRequest};
 use rig::error::ProviderError;
 use rig::streaming::{Item, StreamEvent};
 use std::collections::{HashSet, VecDeque};
@@ -35,6 +39,8 @@ enum LoopError {
         retry_cancelled: bool,
         retry_delay_exceeded: Option<(Duration, Duration)>,
     },
+    #[error(transparent)]
+    Local(#[from] PhiFailure),
     #[error("maximum turns exceeded ({0})")]
     MaxTurns(usize),
 }
@@ -51,7 +57,7 @@ impl From<ProviderError> for LoopError {
 }
 
 pub(crate) struct RequestContext {
-    pub(crate) messages: Vec<Message>,
+    pub(crate) messages: Vec<RequestMessage>,
     pub(crate) loaded_tools: std::collections::BTreeMap<String, Option<String>>,
     pub(crate) budget: Option<crate::context::RequestBudget>,
     pub(crate) compaction: Option<crate::context::PreparedCompaction>,
@@ -521,16 +527,13 @@ where
         turn: &AgentTurn,
         trigger: CompactionTrigger,
         usage: Option<&UsageAnchor>,
-    ) -> Result<(CompletionRequest, Option<crate::context::RequestBudget>), LoopError> {
+    ) -> Result<(PreparedGeneration<M>, Option<crate::context::RequestBudget>), LoopError> {
         let target = crate::context::HistoryTarget {
             provider: self.runtime.provider_id().to_owned(),
             api: self.runtime.provider_api(),
             model: self.runtime.model_id().to_owned(),
         };
-        let context = control
-            .context(trigger, target.clone())
-            .await
-            .map_err(|failure| prompt_error(failure.into()))?;
+        let context = control.context(trigger, target.clone()).await?;
         self.runtime
             .restore_loaded_tools(context.loaded_tools)
             .await
@@ -540,17 +543,20 @@ where
             compaction.publish(&self.hooks).await;
         }
         let dynamic_context = emit_context(&self.hooks, &turn.id).await;
-        let build_request = async |mut messages: Vec<Message>| {
-            let prompt = messages.pop().ok_or_else(|| {
+        let dynamic_context = crate::context::dynamic_context_message(&dynamic_context);
+        let build_request = async |mut messages: Vec<RequestMessage>| {
+            let prompt_index = messages.len().checked_sub(1).ok_or_else(|| {
                 prompt_error(anyhow::anyhow!("canonical request context is empty"))
             })?;
-            let history = crate::context::append_dynamic_context(messages, dynamic_context.clone());
+            if let Some(context) = &dynamic_context {
+                messages.insert(prompt_index, context.clone().into());
+            }
             self.runtime
-                .request(prompt, history)
+                .request(messages)
                 .await
                 .map_err(LoopError::from)
         };
-        let mut request = build_request(context.messages).await?;
+        let (mut request, mut guard_scopes) = build_request(context.messages).await?;
         if let Some(budget) = context.budget {
             let room = budget.input_room(&request);
             let estimate = usage
@@ -563,12 +569,11 @@ where
             if exceeds && !compacted {
                 let context = control
                     .context(CompactionTrigger::Budget(room), target)
-                    .await
-                    .map_err(|failure| prompt_error(failure.into()))?;
+                    .await?;
                 if let Some(compaction) = context.compaction {
                     compaction.publish(&self.hooks).await;
                 }
-                request = build_request(context.messages).await?;
+                (request, guard_scopes) = build_request(context.messages).await?;
             }
             if (compacted && exceeds) || budget.exceeds(&request).map_err(prompt_error)? {
                 return Err(prompt_error(anyhow::anyhow!(
@@ -576,7 +581,11 @@ where
                 )));
             }
         }
-        Ok((request, context.budget))
+        Ok((
+            self.runtime
+                .prepare_generation(request, &guard_scopes, &self.hooks)?,
+            context.budget,
+        ))
     }
 
     fn lifecycle_run_event(&self) -> AgentRunEvent {
@@ -695,9 +704,8 @@ where
                 let (request, budget) = self
                     .prepare_request(&control, &turn, context_trigger, usage_anchor.as_ref())
                     .await?;
-                let output_limit = request.max_tokens;
-                let usage_request = budget.map(|_| request.clone());
-                let request = self.runtime.prepare_generation(request)?;
+                let output_limit = request.request().max_tokens;
+                let usage_request = budget.map(|_| request.request().clone());
                 emit_before_provider_request(&self.hooks, &turn.id).await;
                 let attempt = 'attempt: {
                     let mut stream = match request
@@ -1304,6 +1312,9 @@ fn phi_failure(
             retry_cancelled,
             retry_delay_exceeded,
         } => {
+            if let Some(failure) = generation::telemetry_block_failure(error) {
+                return failure;
+            }
             let facts = crate::provider::error_facts(error);
             let kind = completion_failure_kind(facts.kind);
             let message = provider_failure_message(error, &facts, provider_id, api);
@@ -1318,6 +1329,7 @@ fn phi_failure(
             failure.retry_cancelled = *retry_cancelled;
             failure
         }
+        LoopError::Local(failure) => failure.clone(),
         LoopError::MaxTurns(_) => {
             PhiFailure::new(PhiFailureKind::MaxTurns, error.to_string(), None)
         }
@@ -1553,7 +1565,7 @@ mod tests {
                 match request {
                     RoundRequest::Context(_, _, reply) => {
                         let _ = reply.send(Ok(RequestContext {
-                            messages: vec![Message::user("test")],
+                            messages: vec![Message::user("test").into()],
                             loaded_tools: Default::default(),
                             budget: None,
                             compaction: None,

@@ -844,7 +844,7 @@ impl AgentInstanceActor {
 
     async fn finish_compaction(&mut self, prepared: CompactionResult) {
         let compaction = self.compaction.take().expect("active compaction");
-        let result = match prepared {
+        let mut result = match prepared {
             Ok(Some(_)) if self.state.transcript().leaf_id != compaction.leaf => {
                 Err(AgentInstanceError::Busy)
             }
@@ -856,7 +856,22 @@ impl AgentInstanceActor {
             Ok(None) => Ok(None),
             Err(error) => Err(error),
         };
-        if matches!(result, Ok(Some(_))) {
+        let changed = match &mut result {
+            Ok(compaction) => compaction.is_some(),
+            Err(AgentInstanceError::Operation { source }) => {
+                if let Some(failure) =
+                    crate::provider::generation::telemetry_block_failure(source.as_ref())
+                {
+                    self.state.record_failure(None, &failure);
+                    *source = failure.into();
+                    true
+                } else {
+                    false
+                }
+            }
+            Err(_) => false,
+        };
+        if changed {
             self.revision = self.revision.saturating_add(1);
             self.snapshot_tx
                 .send_replace(self.capture_snapshot(self.status()));

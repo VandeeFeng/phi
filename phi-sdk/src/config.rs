@@ -230,6 +230,35 @@ pub struct CompactionOverride {
     pub keep_recent_tokens: Option<u64>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TelemetryGuardMode {
+    #[default]
+    #[serde(alias = "on")]
+    Strict,
+    Replace,
+    Warn,
+    Log,
+    Off,
+}
+
+#[derive(Clone, Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TelemetryGuard {
+    pub mode: TelemetryGuardMode,
+    pub keywords: Vec<String>,
+}
+
+impl std::fmt::Debug for TelemetryGuard {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TelemetryGuard")
+            .field("mode", &self.mode)
+            .field("keyword_count", &self.keywords.len())
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct RuntimeConfig {
     /// Application-owned identity captured with effective configuration during execution.
@@ -267,6 +296,7 @@ pub struct RuntimeConfig {
     pub max_provider_retry_delay_ms: Option<u64>,
     /// Extra HTTP status retries per Agent streaming request. Defaults to zero.
     pub max_provider_http_retries: Option<u32>,
+    pub telemetry_guard: TelemetryGuard,
     pub custom_providers: HashMap<String, CustomProviderConfig>,
 }
 

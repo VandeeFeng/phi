@@ -325,12 +325,19 @@ impl AgentSession {
         let agent_session = self.clone();
         tokio::spawn(async move {
             let _transition = transition;
-            if agent_session
+            let compacted = agent_session
                 .instance
                 .compact_cancellable(instructions, cancel)
-                .await?
-                .is_none()
-            {
+                .await
+                .inspect_err(|error| {
+                    if matches!(error, AgentInstanceError::Operation { source }
+                        if source.downcast_ref::<phi_sdk::PhiFailure>().is_some_and(|failure|
+                            failure.kind == phi_sdk::PhiFailureKind::TelemetryBlocked))
+                    {
+                        agent_session.request_checkpoint();
+                    }
+                })?;
+            if compacted.is_none() {
                 return Ok(None);
             }
             agent_session.request_checkpoint();

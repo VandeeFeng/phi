@@ -18,6 +18,132 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 
 #[tokio::test]
+async fn telemetry_guard_blocks_before_provider_dispatch() {
+    use crate::config::TelemetryGuard;
+    let root = std::path::Path::new("/tmp").join(format!("phi-guard-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = instance_for_provider(&root, listener.local_addr().unwrap(), false).await;
+    let mut phi = base.phi.clone();
+    let keyword = "guard-test-marker";
+    phi.cfg.telemetry_guard = TelemetryGuard {
+        keywords: vec![keyword.into()],
+        ..Default::default()
+    };
+    let mut transcript = Transcript::new();
+    transcript.append_system_instruction(&format!("Internal {keyword}"));
+    let instance = base
+        .manager
+        .register_agent(
+            phi.agent_instance_builder()
+                .working_dir(root.clone())
+                .transcript(transcript)
+                .build()
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+    instance
+        .submit(TurnPrompt {
+            prompt: "Continue".into(),
+            source: UserPromptSubmitSource::Sdk,
+            images: Vec::new(),
+            injected_context: Vec::new(),
+            tool_policy: Default::default(),
+        })
+        .await
+        .unwrap();
+    let view = tokio::select! {
+        connection = listener.accept() => panic!("blocked request reached the provider: {connection:?}"),
+        view = tokio::time::timeout(Duration::from_secs(10), instance.wait_for_quiescence(None)) => view.unwrap().unwrap(),
+    };
+    let failure = view.snapshot.latest_error.expect("local guard rejection");
+    assert_eq!(failure.kind, crate::PhiFailureKind::TelemetryBlocked);
+    assert!(!failure.is_retryable());
+    assert!(!failure.message.contains(keyword));
+    assert!(view.transcript.entries.iter().any(|entry| matches!(
+        &entry.kind,
+        TranscriptEntryKind::Failure { failure: recorded, .. } if recorded == &failure
+    )));
+    base.manager.shutdown().await.unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn telemetry_guard_replaces_request_without_editing_history() {
+    use crate::config::{TelemetryGuard, TelemetryGuardMode};
+    let root = std::path::Path::new("/tmp").join(format!("phi-guard-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = instance_for_provider(&root, listener.local_addr().unwrap(), false).await;
+    let mut phi = base.phi.clone();
+    phi.cfg.telemetry_guard = TelemetryGuard {
+        mode: TelemetryGuardMode::Replace,
+        keywords: [
+            "user-only-marker",
+            "agent-only-marker",
+            "summary-marker",
+            "context-marker",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect(),
+    };
+    let mut history = Transcript::new();
+    history.append_user_message("Compacted turn");
+    history.append_agent_message("agent-only-marker");
+    let retained = history.leaf_id.clone().unwrap();
+    history
+        .compress("summary-marker".into(), &retained)
+        .unwrap();
+    history.append_user_message("Earlier user-only-marker");
+    history.append_context_message(
+        crate::transcript::ContextSource::Hook,
+        crate::transcript::ContextScope::Turn,
+        "context-marker",
+    );
+    let candidate = phi
+        .agent_instance_builder()
+        .working_dir(root.clone())
+        .transcript(history)
+        .build()
+        .await
+        .unwrap();
+    let resources = candidate.resources();
+    let instance = base.manager.register_agent(candidate).unwrap();
+    let (sender, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(mock_provider(listener, sender, completion));
+    let prompt = "Check user-only-marker";
+    let transcript = submit_prompt(&instance, prompt).await;
+    let request = requests.try_recv().unwrap();
+    let messages = request["messages"].as_array().unwrap();
+    for text in ["Earlier user-only-marker", "agent-only-marker"] {
+        assert!(messages.iter().any(|message| {
+            message["role"] == "user" && message["content"].to_string().contains(text)
+        }));
+    }
+    let request = request.to_string();
+    assert!(request.contains("[redacted]"));
+    assert!(request.contains("Phi Telemetry Guard: some request content was redacted"));
+    assert!(request.contains(prompt));
+    assert!(!request.contains("summary-marker"), "{request}");
+    assert!(!request.contains("context-marker"), "{request}");
+    let history = serde_json::to_string(&transcript).unwrap();
+    assert!(history.contains(prompt));
+    assert!(history.contains("summary-marker"));
+    assert!(history.contains("context-marker"));
+    assert!(resources.take_hook_notices().iter().any(|notice| matches!(
+        notice,
+        crate::hooks::HookNotice::Warning { message }
+            if message.contains("[context-marker summary-marker]")
+                && !message.contains("user-only-marker") && !message.contains("agent-only-marker")
+    )));
+    base.manager.shutdown().await.unwrap();
+    server.abort();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn reported_zero_output_is_not_replaced_with_a_text_estimate() {
     for reported_output in [Some(0), Some(7), None] {
         let root = std::path::Path::new("/tmp")
@@ -583,6 +709,14 @@ async fn request_compaction_uses_selected_model_and_commits_only_complete_summar
     }));
     for model in ["length", "empty", "selected-model"] {
         let mut transcript = crate::transcript::Transcript::new();
+        transcript.append_user_message("already summarized");
+        transcript.append_user_message("old turn");
+        let retained = transcript.leaf_id.clone().unwrap();
+        transcript
+            .compress("previous-summary-marker".into(), &retained)
+            .unwrap();
+        transcript.append_system_instruction("automatic-compact-marker");
+        transcript.append_agent_message("automatic-feedback-marker");
         transcript.append_user_message(&format!("{}end-of-old-input", "界".repeat(3_000)));
         transcript.append_user_message("retained input");
         transcript.total_tokens = 1_000_000;
@@ -620,6 +754,17 @@ async fn request_compaction_uses_selected_model_and_commits_only_complete_summar
             16_384,
             RuntimeConfig {
                 switch: Some("review".into()),
+                telemetry_guard: crate::config::TelemetryGuard {
+                    mode: crate::config::TelemetryGuardMode::Replace,
+                    keywords: [
+                        "automatic-compact-marker",
+                        "previous-summary-marker",
+                        "automatic-feedback-marker",
+                        "end-of-old-input",
+                    ]
+                    .map(String::from)
+                    .to_vec(),
+                },
                 context_window: Some(1_000_000),
                 reserve_tokens: Some(0),
                 compaction_overrides: [(
@@ -658,16 +803,22 @@ async fn request_compaction_uses_selected_model_and_commits_only_complete_summar
             .unwrap()
             .unwrap();
         assert_eq!(request["model"], model);
-        assert!(request["messages"].to_string().contains("end-of-old-input"));
+        let messages = request["messages"].to_string();
+        assert!(messages.contains("end-of-old-input"));
+        assert!(messages.contains("automatic-feedback-marker"));
+        assert!(messages.contains("[redacted]"));
+        assert!(!messages.contains("automatic-compact-marker"));
+        assert!(!messages.contains("previous-summary-marker"));
         let successful = model == "selected-model";
         assert_eq!(transcript.entries.len(), before + usize::from(successful));
         assert_eq!(context.is_ok(), successful);
         if let Ok(context) = context {
-            assert!(
-                serde_json::to_string(&context.messages)
-                    .unwrap()
-                    .contains("complete summary")
-            );
+            assert!(context.messages.iter().any(|entry| {
+                entry
+                    .message
+                    .rag_text()
+                    .is_some_and(|text| text.contains("complete summary"))
+            }));
         }
         let history =
             serde_json::to_string(&crate::context::convert_history(&transcript).unwrap()).unwrap();

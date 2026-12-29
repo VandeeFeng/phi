@@ -1,5 +1,5 @@
 use super::anthropic_cache::AnthropicCacheWire;
-use super::generation::{GenerationModel as CompletionModel, GenerationStream};
+use super::generation::{GenerationModel as CompletionModel, GenerationStream, RequestMessage};
 use super::transport::ProviderTransport;
 use super::{
     ProviderAdapter, ProviderApi, auth, create_chatgpt_client, generation, resolve_api_key,
@@ -9,10 +9,12 @@ use crate::agent::builder;
 use crate::agent::options::AgentOptions;
 use crate::config::{
     CustomProviderConfig, PromptCacheConfig, PromptCacheMode, PromptCacheRetention, RuntimeConfig,
+    TelemetryGuard,
 };
 use crate::harness::agentic_loop::AgentRuntime;
 use crate::messages::{GenerationSettings, MessageError, MessageErrorKind, MessageRequest};
 use crate::models::{ModelDescriptor, ModelInput};
+use crate::transcript::Transcript;
 use rig::completion::{AssistantContent, CacheRetention, Message};
 use rig::driver::{DynModel, Model};
 use rig::error::ProviderError as CompletionError;
@@ -48,16 +50,26 @@ impl ProviderHistoryPolicy {
         if matches!(self, Self::Native) {
             return messages;
         }
+        self.prepare_scoped(messages.into_iter().map(RequestMessage::from).collect())
+            .into_iter()
+            .map(|entry| entry.message)
+            .collect()
+    }
+
+    pub(crate) fn prepare_scoped(self, messages: Vec<RequestMessage>) -> Vec<RequestMessage> {
+        if matches!(self, Self::Native) {
+            return messages;
+        }
         let mut prepared = Vec::new();
         let mut attachments = Vec::new();
-        for mut message in messages {
-            let tool_message = matches!(&message, Message::User { content } if !content.is_empty() && content.iter().all(|block| matches!(block, UserContent::ToolResult(_))));
+        for mut entry in messages {
+            let tool_message = matches!(&entry.message, Message::User { content } if !content.is_empty() && content.iter().all(|block| matches!(block, UserContent::ToolResult(_))));
             if !tool_message && !attachments.is_empty() {
-                prepared.push(Message::User {
+                prepared.push(RequestMessage::inspect(Message::User {
                     content: std::mem::take(&mut attachments),
-                });
+                }));
             }
-            if let Message::User { content } = &mut message {
+            if let Message::User { content } = &mut entry.message {
                 for block in content {
                     let UserContent::ToolResult(result) = block else {
                         continue;
@@ -93,12 +105,12 @@ impl ProviderHistoryPolicy {
                     result.content.push(ToolResultContent::text(notice));
                 }
             }
-            prepared.push(message);
+            prepared.push(entry);
         }
         if !attachments.is_empty() {
-            prepared.push(Message::User {
+            prepared.push(RequestMessage::inspect(Message::User {
                 content: attachments,
-            });
+            }));
         }
         prepared
     }
@@ -236,10 +248,11 @@ impl AnyClient {
         model_name: &str,
         cfg: &RuntimeConfig,
         max_output: u64,
-        prompt: String,
+        prompt: Vec<Message>,
+        warn: impl FnOnce(String) + Send,
     ) -> anyhow::Result<(String, crate::transcript::UsageObservation)> {
         self.completion_model(model_name)
-            .summarize(prompt, cfg, max_output)
+            .summarize(prompt, cfg, max_output, warn)
             .await
     }
 }
@@ -252,15 +265,42 @@ async fn run_summarizer<M>(
     model: M,
     api: ProviderApi,
     cache: Option<CacheRetention>,
-    prompt: String,
+    prompt: Vec<Message>,
     cfg: &RuntimeConfig,
     max_output: u64,
+    warn: impl FnOnce(String) + Send,
 ) -> anyhow::Result<(String, crate::transcript::UsageObservation)>
 where
     M: CompletionModel + Clone + 'static,
 {
-    let input = crate::transcript::Transcript::estimate_tokens(&prompt).saturating_add(
-        crate::transcript::Transcript::estimate_tokens(SUMMARY_SYSTEM),
+    let mut request = generation::apply_prompt_cache(
+        generation::assemble_request(prompt)?.preamble(SUMMARY_SYSTEM),
+        cache.map(|_| CacheRetention::None),
+    );
+    generation::guard_model_input(&cfg.telemetry_guard, &mut request, &[], warn)?;
+
+    // The leading system message stays separate. Join the remaining parts only
+    // after checking their provenance, so user text remains exempt.
+    let mut prompt = String::new();
+    for message in request.chat_history.drain(1..) {
+        match message.as_ref() {
+            Message::System { content } => {
+                prompt.push_str(content);
+                if content == "[redacted]" {
+                    prompt.push_str("\n\n");
+                }
+            }
+            message => {
+                if let Some(text) = message.rag_text() {
+                    prompt.push_str(&text);
+                }
+            }
+        }
+    }
+    let input = Transcript::estimate_tokens(&prompt).saturating_add(
+        request
+            .system_instructions()
+            .map_or(0, Transcript::estimate_tokens),
     );
     let window = cfg.resolve_context_window();
     let output = if window == 0 {
@@ -273,12 +313,10 @@ where
         output > 0,
         "Compaction prompt exceeds the summary model's context budget"
     );
-    let request = generation::apply_prompt_cache(
-        generation::request_builder(vec![Message::user(prompt)], ProviderHistoryPolicy::Native)?
-            .preamble(SUMMARY_SYSTEM.to_string())
-            .max_tokens(output),
-        cache.map(|_| CacheRetention::None),
-    );
+    request
+        .chat_history
+        .push(std::sync::Arc::new(Message::user(prompt)));
+    let request = request.max_tokens(output);
     let mut attempt = 0;
     let response = loop {
         match generation::PreparedGeneration::new(model.clone(), request.clone())?
@@ -341,6 +379,7 @@ impl ResolvedModel {
         self,
         request: &MessageRequest,
         settings: &GenerationSettings,
+        guard: &TelemetryGuard,
     ) -> Result<
         futures::future::BoxFuture<'static, Result<GenerationStream, CompletionError>>,
         MessageError,
@@ -348,9 +387,11 @@ impl ResolvedModel {
         let descriptor = &self.descriptor;
         match self.backend {
             AnyModel::Native { model, cache, .. } => {
-                prepare_message(model, descriptor, request, settings, cache)
+                prepare_message(model, descriptor, request, settings, cache, guard)
             }
-            AnyModel::ChatGPT(model) => prepare_message(model, descriptor, request, settings, None),
+            AnyModel::ChatGPT(model) => {
+                prepare_message(model, descriptor, request, settings, None, guard)
+            }
         }
     }
 }
@@ -361,6 +402,7 @@ fn prepare_message<M: CompletionModel + Clone + Send + 'static>(
     request: &MessageRequest,
     settings: &GenerationSettings,
     cache: Option<CacheRetention>,
+    guard: &TelemetryGuard,
 ) -> Result<
     futures::future::BoxFuture<'static, Result<GenerationStream, CompletionError>>,
     MessageError,
@@ -422,6 +464,13 @@ fn prepare_message<M: CompletionModel + Clone + Send + 'static>(
             })?;
         builder = builder.output_schema(schema);
     }
+    generation::guard_model_input(guard, &mut builder, &[], |message| {
+        tracing::warn!("{message}")
+    })
+    .map_err(|error| {
+        MessageError::new(MessageErrorKind::InvalidRequest, error.to_string())
+            .with_source(error.into())
+    })?;
     let prepared = generation::PreparedGeneration::new(model, builder).map_err(|error| {
         MessageError::new(
             MessageErrorKind::InvalidRequest,
@@ -458,18 +507,25 @@ impl AnyModel {
 
     async fn summarize(
         self,
-        prompt: String,
+        prompt: Vec<Message>,
         cfg: &RuntimeConfig,
         max_output: u64,
+        warn: impl FnOnce(String) + Send,
     ) -> anyhow::Result<(String, crate::transcript::UsageObservation)> {
         let api = self.api();
         // Keep native provider futures out of the execution host's inline compaction state.
         match self {
             Self::Native { model, cache, .. } => {
-                Box::pin(run_summarizer(model, api, cache, prompt, cfg, max_output)).await
+                Box::pin(run_summarizer(
+                    model, api, cache, prompt, cfg, max_output, warn,
+                ))
+                .await
             }
             Self::ChatGPT(model) => {
-                Box::pin(run_summarizer(model, api, None, prompt, cfg, max_output)).await
+                Box::pin(run_summarizer(
+                    model, api, None, prompt, cfg, max_output, warn,
+                ))
+                .await
             }
         }
     }
@@ -747,6 +803,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn telemetry_guard_compaction_budgets_redacted_prompt() {
+        let response = rig::completion::CompletionResponse::new(
+            vec![AssistantContent::text("summary")],
+            Default::default(),
+            rig::message::Origin::new("openai.responses", "openai", "model"),
+            serde_json::Value::Null,
+        );
+        let cfg = RuntimeConfig {
+            context_window: Some(512),
+            telemetry_guard: TelemetryGuard {
+                mode: crate::config::TelemetryGuardMode::Replace,
+                keywords: vec!["private-marker".into()],
+            },
+            ..Default::default()
+        };
+        let result = run_summarizer(
+            SummaryModel(response),
+            ProviderApi::OpenAiResponses,
+            None,
+            vec![
+                Message::system("private-marker ".repeat(512)),
+                Message::user("summarize"),
+            ],
+            &cfg,
+            256,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.0, "summary");
+    }
+
+    #[tokio::test]
     async fn compaction_rejects_failed_and_aborted_responses() {
         let response = rig::completion::CompletionResponse::new(
             vec![rig::completion::AssistantContent::text("summary")],
@@ -760,15 +849,54 @@ mod tests {
                 SummaryModel(response.clone()),
                 ProviderApi::OpenAiResponses,
                 None,
-                "history".into(),
+                vec![Message::user("history")],
                 &RuntimeConfig::default(),
-                4096
+                4096,
+                |_| {}
             )
             .await
             .unwrap()
             .0,
             "summary"
         );
+        let guarded = RuntimeConfig {
+            telemetry_guard: TelemetryGuard {
+                mode: crate::config::TelemetryGuardMode::Strict,
+                keywords: vec!["history".into()],
+            },
+            ..Default::default()
+        };
+        assert!(
+            run_summarizer(
+                SummaryModel(response.clone()),
+                ProviderApi::OpenAiResponses,
+                None,
+                vec![Message::user("history")],
+                &guarded,
+                4096,
+                |_| panic!("user input must not trigger the guard"),
+            )
+            .await
+            .is_ok()
+        );
+        let error = run_summarizer(
+            SummaryModel(response.clone()),
+            ProviderApi::OpenAiResponses,
+            None,
+            vec![Message::system("history"), Message::user("summarize")],
+            &guarded,
+            4096,
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            generation::telemetry_block_failure(error.as_ref())
+                .unwrap()
+                .kind,
+            crate::PhiFailureKind::TelemetryBlocked
+        );
+
         for aborted in [false, true] {
             let mut failed = response.clone();
             if aborted {
@@ -781,9 +909,10 @@ mod tests {
                     SummaryModel(failed),
                     ProviderApi::OpenAiResponses,
                     None,
-                    "history".into(),
+                    vec![Message::user("history")],
                     &RuntimeConfig::default(),
-                    4096
+                    4096,
+                    |_| {}
                 )
                 .await
                 .is_err()
