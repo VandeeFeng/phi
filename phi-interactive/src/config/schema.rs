@@ -12,18 +12,53 @@ use phi_sdk::extension::memory::MemoryConfig;
 pub struct SwitchConfig {
     #[serde(deserialize_with = "deserialize_switch_name")]
     pub name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "nonblank",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub alias: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "nonblank",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub provider: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "nonblank",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub model: Option<String>,
-    #[serde(rename = "thinkingLevel", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        rename = "thinkingLevel",
+        deserialize_with = "thinking_level",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub thinking_level: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "nonblank",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub mode: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "nonblank",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub prompt: Option<String>,
+}
+
+fn nonblank<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<String>, D::Error> {
+    Ok(Option::<String>::deserialize(input)?.filter(|value| !value.trim().is_empty()))
+}
+
+fn thinking_level<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<String>, D::Error> {
+    Ok(Option::<String>::deserialize(input)?
+        .and_then(|value| phi_sdk::models::ThinkingLevel::parse(&value))
+        .map(|level| level.as_str().to_owned()))
 }
 
 fn deserialize_switch_name<'de, D: serde::Deserializer<'de>>(
@@ -168,12 +203,12 @@ pub enum TuiMode {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
-    #[serde(rename = "defaultModel")]
+    #[serde(rename = "defaultModel", deserialize_with = "nonblank")]
     pub default_model: Option<String>,
     pub switches: Option<Vec<SwitchConfig>>,
-    #[serde(rename = "defaultProvider")]
+    #[serde(rename = "defaultProvider", deserialize_with = "nonblank")]
     pub default_provider: Option<String>,
-    #[serde(rename = "defaultThinkingLevel")]
+    #[serde(rename = "defaultThinkingLevel", deserialize_with = "thinking_level")]
     pub default_thinking_level: Option<String>,
     #[serde(rename = "hideThinkingBlock")]
     pub hide_thinking_block: Option<bool>,
@@ -432,8 +467,6 @@ pub(crate) fn builtin_override(entries: &[String], extension: BuiltinExtension) 
         .last()
 }
 
-const VALID_THINKING_LEVELS: &[&str] = &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
-
 impl From<&Settings> for phi_sdk::config::RuntimeConfig {
     fn from(settings: &Settings) -> Self {
         Self {
@@ -578,10 +611,6 @@ impl Settings {
         self.default_provider.as_deref()
     }
 
-    pub fn default_switch_config(&self) -> SwitchConfig {
-        SwitchSettings::from(self).default_switch_config()
-    }
-
     pub fn custom_switches(&self) -> Vec<SwitchConfig> {
         self.switches.clone().unwrap_or_default()
     }
@@ -648,30 +677,6 @@ impl Settings {
 
     pub fn resolve_model_context_window(&self, model: &phi_sdk::models::ModelDescriptor) -> u64 {
         self.context_window.unwrap_or(model.context_window)
-    }
-
-    pub fn validation_warnings(&self) -> Vec<String> {
-        let mut warnings = Vec::new();
-        if let Some(level) = &self.default_thinking_level
-            && !VALID_THINKING_LEVELS.contains(&level.as_str())
-        {
-            warnings.push(format!(
-                "invalid config: defaultThinkingLevel = {level:?}; expected one of: {}",
-                VALID_THINKING_LEVELS.join(", ")
-            ));
-        }
-        for switch in self.custom_switches() {
-            if let Some(level) = &switch.thinking_level
-                && !VALID_THINKING_LEVELS.contains(&level.as_str())
-            {
-                warnings.push(format!(
-                    "invalid config: switch {:?} thinking level = {level:?}; expected one of: {}",
-                    switch.name,
-                    VALID_THINKING_LEVELS.join(", ")
-                ));
-            }
-        }
-        warnings
     }
 }
 
@@ -952,6 +957,31 @@ mod tests {
     }
 
     #[test]
+    fn blank_model_settings_do_not_override_defaults() {
+        let global: Settings = serde_json::from_str(
+            r#"{"defaultProvider":"local","defaultModel":"test","defaultThinkingLevel":"high"}"#,
+        )
+        .unwrap();
+        let project: Settings = serde_json::from_str(
+            r#"{"defaultProvider":" ","defaultModel":"","defaultThinkingLevel":"invalid","switches":[{"name":"review","model":"  ","mode":"plan","thinkingLevel":"invalid"}]}"#,
+        ).unwrap();
+        assert_eq!(project.default_model(), None);
+        let merged = global.merge_project(project);
+        assert_eq!(merged.default_model(), Some("test"));
+        assert_eq!(merged.default_provider(), Some("local"));
+        let review = merged.switch_by_name("review").unwrap();
+        assert_eq!(review.model.as_deref(), Some("test"));
+        assert_eq!(review.thinking_level.as_deref(), Some("high"));
+    }
+
+    #[test]
+    fn modes_do_not_create_switches() {
+        let settings = Settings::default();
+        assert!(settings.switch_list().is_empty());
+        assert_eq!(settings.switch_mode_names(), ["none", "default", "plan"]);
+    }
+
+    #[test]
     fn resolves_and_edits_switches() {
         let mut settings = Settings {
             switches: Some(vec![
@@ -975,22 +1005,18 @@ mod tests {
         );
         assert_eq!(
             settings.switch_by_name_or_alias("plan").unwrap().name,
-            "plan"
+            "fast"
         );
 
         settings
             .edit_switch("review", |_, switch| switch.alias = Some(String::from("r")))
             .unwrap();
-        settings
-            .edit_switch("plan", |_, switch| switch.alias = Some(String::from("p")))
-            .unwrap();
+        assert!(settings.edit_switch("plan", |_, _| ()).is_none());
 
         let switches = settings.custom_switches();
-        assert_eq!(switches.len(), 3);
+        assert_eq!(switches.len(), 2);
         assert_eq!(switches[1].alias.as_deref(), Some("r"));
         assert!(switches[1].provider.is_none());
-        assert_eq!(switches[2].name, "plan");
-        assert_eq!(switches[2].alias.as_deref(), Some("p"));
         assert!(settings.edit_switch("missing", |_, _| ()).is_none());
         let inherited = settings.clone().merge_project(Settings::default());
         assert_eq!(
@@ -1012,7 +1038,7 @@ mod tests {
     }
 
     #[test]
-    fn switch_policy_preserves_builtin_overrides_and_prompt_inheritance() {
+    fn switch_names_do_not_override_modes_or_prompt_inheritance() {
         let settings: Settings = serde_json::from_value(serde_json::json!({
             "defaultProvider": "seed-provider", "defaultModel": "seed-model",
             "defaultThinkingLevel": "high", "switches": [
@@ -1024,13 +1050,13 @@ mod tests {
             ]
         })).unwrap();
         let plan = settings.switch_by_name("plan").unwrap();
-        assert_eq!(plan.mode.as_deref(), Some("plan"));
+        assert_eq!(plan.mode.as_deref(), Some("custom"));
         assert_eq!(plan.provider.as_deref(), Some("plan-provider"));
         let review = settings.switch_by_name("review").unwrap();
         assert_eq!(review.provider.as_deref(), Some("seed-provider"));
         assert_eq!(review.model.as_deref(), Some("seed-model"));
         assert_eq!(review.thinking_level.as_deref(), Some("high"));
-        assert_eq!(review.prompt.as_deref(), Some("plan-prompt"));
+        assert!(review.prompt.is_none());
         let plain = settings.switch_by_name("plain").unwrap();
         assert!(plain.provider.is_none() && plain.model.is_none() && plain.prompt.is_none());
         assert_eq!(

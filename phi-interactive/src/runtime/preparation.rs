@@ -109,7 +109,6 @@ pub(crate) struct RuntimeCatalog {
 #[derive(Clone)]
 pub(crate) struct ModelChoices {
     picker_seed: Arc<SwitchSettings>,
-    model_picker_config: Arc<phi_sdk::config::RuntimeConfig>,
     configuration: Arc<RuntimeConfiguration>,
 }
 
@@ -200,11 +199,16 @@ impl EffectiveSwitch {
         requested: StartupSwitch<'_>,
     ) -> anyhow::Result<Self> {
         let selected = match requested {
-            StartupSwitch::Default => Some(
-                settings
-                    .switch_by_name(&crate::session::default_switch())
-                    .unwrap_or_else(|| settings.default_switch_config()),
-            ),
+            StartupSwitch::Auto => {
+                let switches = settings.switch_list();
+                let preferred = switches
+                    .iter()
+                    .position(|switch| switch.name == "default")
+                    .or_else(|| {
+                        (settings.default_model().is_none() && !switches.is_empty()).then_some(0)
+                    });
+                preferred.and_then(|index| switches.into_iter().nth(index))
+            }
             StartupSwitch::Named(name) => {
                 Some(settings.switch_by_name_or_alias(name).ok_or_else(|| {
                     let available = settings
@@ -303,10 +307,12 @@ impl EffectiveSwitch {
         if session.current_switch.is_empty() {
             return Self::without_switch(&session.provider, &session.model, settings);
         }
-        let selected = settings
-            .switch_by_name(&session.current_switch)
-            .unwrap_or_else(|| settings.default_switch_config());
-        Self::from_switch(selected, &session.provider, &session.model, settings)
+        match settings.switch_by_name(&session.current_switch) {
+            Some(selected) => {
+                Self::from_switch(selected, &session.provider, &session.model, settings)
+            }
+            None => Self::without_switch(&session.provider, &session.model, settings),
+        }
     }
 
     fn from_switch(
@@ -622,15 +628,6 @@ impl ModelChoices {
     fn new(settings: &Settings, configuration: Arc<RuntimeConfiguration>) -> Self {
         Self {
             picker_seed: Arc::new(SwitchSettings::from(settings)),
-            model_picker_config: Arc::new(phi_sdk::config::RuntimeConfig {
-                custom_providers: configuration
-                    .snapshot()
-                    .model_catalog
-                    .custom_providers()
-                    .into_iter()
-                    .collect(),
-                ..Default::default()
-            }),
             configuration,
         }
     }
@@ -651,25 +648,36 @@ impl ModelChoices {
     ) -> Vec<ModelChoice> {
         let snapshot = self.configuration.snapshot();
         let catalog = snapshot.model_catalog;
-        let config = &self.model_picker_config;
+        let settings = settings.unwrap_or(&self.picker_seed);
+        let config = catalog_config(&catalog);
+        let mut providers = phi_sdk::models::available_providers(&catalog, &config, provider);
+        let declared = settings.default_provider().into_iter().chain(
+            settings
+                .switches
+                .iter()
+                .flatten()
+                .filter_map(|switch| switch.provider.as_deref()),
+        );
+        for name in declared {
+            if !providers.iter().any(|known| known == name) {
+                providers.push(name.to_owned());
+            }
+        }
+        let catalog_models = || provider_model_ids(&catalog, &providers);
         if !snapshot.cli.models.is_empty() {
-            let candidates = scope_candidates(&catalog, provider);
-            let (scope, _) = resolve_model_scope(&snapshot.cli.models, &candidates);
+            let (scope, _) = resolve_model_scope(&snapshot.cli.models, &catalog_models());
             if !scope.is_empty() {
                 return unique_model_choices(&catalog, scope);
             }
         }
         let mut models = Vec::new();
-        if !current_model.is_empty() {
+        if !current_model.trim().is_empty() && !provider.is_empty() {
             models.push((provider.to_owned(), current_model.to_owned()));
         }
-        if let Some((provider, model)) = settings.and_then(Self::default_model_pair) {
+        if let Some((provider, model)) = Self::default_model_pair(settings) {
             models.push((provider.to_owned(), model.to_owned()));
         }
-        let providers = phi_sdk::models::available_providers(&catalog, config, provider);
-        models.extend(phi_sdk::models::available_provider_model_ids(
-            &catalog, config, provider,
-        ));
+        models.extend(catalog_models());
         for provider in providers {
             models.extend(
                 catalog
@@ -699,11 +707,8 @@ impl ModelChoices {
     }
 
     pub(crate) fn switch_provider_choices(&self, current_provider: &str) -> Vec<String> {
-        phi_sdk::models::available_providers(
-            &self.configuration.snapshot().model_catalog,
-            &self.model_picker_config,
-            current_provider,
-        )
+        let catalog = self.configuration.snapshot().model_catalog;
+        phi_sdk::models::available_providers(&catalog, &catalog_config(&catalog), current_provider)
     }
 
     pub(crate) fn automatic_model_catalog_update_enabled(&self) -> bool {
@@ -722,12 +727,27 @@ impl ModelChoices {
     }
 }
 
-fn scope_candidates(catalog: &ModelCatalog, provider: &str) -> Vec<(String, String)> {
-    let config = phi_sdk::config::RuntimeConfig {
+fn catalog_config(catalog: &ModelCatalog) -> phi_sdk::config::RuntimeConfig {
+    phi_sdk::config::RuntimeConfig {
         custom_providers: catalog.custom_providers().into_iter().collect(),
         ..Default::default()
-    };
-    phi_sdk::models::available_provider_model_ids(catalog, &config, provider)
+    }
+}
+
+fn provider_model_ids(catalog: &ModelCatalog, providers: &[String]) -> Vec<(String, String)> {
+    providers
+        .iter()
+        .flat_map(|provider| {
+            catalog
+                .model_ids(provider)
+                .into_iter()
+                .map(move |model| (provider.clone(), model))
+        })
+        .collect()
+}
+
+fn scope_candidates(catalog: &ModelCatalog, provider: &str) -> Vec<(String, String)> {
+    phi_sdk::models::available_provider_model_ids(catalog, &catalog_config(catalog), provider)
 }
 
 pub(crate) fn model_scope_warnings(
@@ -1306,6 +1326,13 @@ impl RuntimePreparation {
         let settings_manager = loaded.settings_manager;
         let settings = loaded.settings;
         let mut runtime = EffectiveSwitch::for_session_switch(&session, &settings);
+        if runtime.model.is_empty() {
+            runtime.provider = settings
+                .default_provider()
+                .unwrap_or(&runtime.provider)
+                .into();
+            runtime.model = settings.default_model().unwrap_or_default().into();
+        }
         let (policy, resources) = configuration
             .prepare_resources_from(
                 settings,
@@ -1472,11 +1499,8 @@ impl RuntimeConfiguration {
                 &policy.settings,
             )?,
             None => {
-                let mut runtime = EffectiveSwitch::startup(
-                    &policy.settings,
-                    &policy.cli,
-                    StartupSwitch::Default,
-                )?;
+                let mut runtime =
+                    EffectiveSwitch::startup(&policy.settings, &policy.cli, StartupSwitch::Auto)?;
                 if params.model.is_some() {
                     if let Some(provider) = &policy.cli.provider {
                         runtime.provider.clone_from(provider);
@@ -1828,7 +1852,7 @@ pub(crate) mod tests {
         let settings_with_switch = Settings {
             default_thinking_level: Some("high".into()),
             switches: Some(vec![crate::config::SwitchConfig {
-                name: crate::session::default_switch().to_string(),
+                name: "default".into(),
                 thinking_level: Some("low".into()),
                 ..Default::default()
             }]),
@@ -1901,10 +1925,18 @@ pub(crate) mod tests {
                     .into_iter()
                     .chain(flags.iter().copied()),
             );
-            let (runtime, _) = EffectiveSwitch::startup(settings, &cli, StartupSwitch::Default)
-                .unwrap()
-                .with_cli_model(&cli, settings, &catalog, None)
-                .unwrap();
+            let (runtime, _) = EffectiveSwitch::startup(
+                settings,
+                &cli,
+                if settings.switches.is_some() {
+                    StartupSwitch::Named("default")
+                } else {
+                    StartupSwitch::Skip
+                },
+            )
+            .unwrap()
+            .with_cli_model(&cli, settings, &catalog, None)
+            .unwrap();
             assert_eq!(runtime.descriptor.unwrap().reasoning, reasoning, "{model}");
             assert_eq!(runtime.thinking_level.as_deref(), thinking, "{model}");
         }
@@ -2158,7 +2190,11 @@ pub(crate) mod tests {
             })
             .unwrap();
         assert_eq!(
-            draft.switch_by_name("plan").unwrap().model.as_deref(),
+            draft
+                .switch_by_name("startup-switch")
+                .unwrap()
+                .model
+                .as_deref(),
             Some("generated")
         );
         assert_eq!(
@@ -2203,7 +2239,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             policy.choices.picker_seed().switch_names(),
-            ["default", "plan", "startup-switch"]
+            ["startup-switch"]
         );
         assert_eq!(
             policy.choices.picker_seed().default_model(),
@@ -2555,7 +2591,7 @@ Inspect.",
                 (["--models", "missing*", "--model", "LOCAL/te:high"], "high"),
                 (["--model", "local/test:high", "--thinking", "off"], "off"),
             ] {
-                let cli = Cli::parse_from(["phi"].into_iter().chain(args));
+                let cli = Cli::parse_from(["phi", "--switch", "default"].into_iter().chain(args));
                 let mut session = crate::session::new("local", "not-selected", 128_000, &root);
                 let (resolved, _) = resolve_startup(
                     &cli,
@@ -2605,7 +2641,7 @@ Inspect.",
             .unwrap();
             let session = agent.recovery().await.unwrap().session;
             assert!(session.entries.is_empty());
-            assert_eq!(session.current_switch, "default");
+            assert!(session.current_switch.is_empty());
             assert_eq!(session.provider, "local");
             assert_eq!(session.model, "test");
             test_runtime
@@ -2641,7 +2677,7 @@ Inspect.",
                     &std::env::current_dir().unwrap(),
                 );
                 let (startup, _) = resolve_startup(
-                    &configuration.cli,
+                    &Cli::parse_from(["phi", "--switch", "default"]),
                     &configuration.settings,
                     &mut session,
                     &configuration.model_catalog,
@@ -2799,7 +2835,7 @@ Inspect.",
             use phi_sdk::config::AgentMode;
             for (args, name, thinking, mode, prompt) in [
                 (
-                    &[][..],
+                    &["--switch", "default"][..],
                     Some("default"),
                     "low",
                     AgentMode::Default,
@@ -2841,16 +2877,14 @@ Inspect.",
                 assert_eq!(config.agent_mode, mode);
                 assert_eq!(config.mode_prompt_override.as_deref(), prompt);
                 if name.is_none() {
-                    let next = EffectiveSwitch::from_runtime(&session, &config, None)
-                        .select(
-                            RuntimeSelection::Switch {
-                                name: "plan".into(),
-                            },
-                            &session,
-                            settings,
-                        )
-                        .unwrap();
-                    assert_eq!(next.switch.as_deref(), Some("plan"));
+                    let next = EffectiveSwitch::from_runtime(&session, &config, None).select(
+                        RuntimeSelection::Switch {
+                            name: "plan".into(),
+                        },
+                        &session,
+                        settings,
+                    );
+                    assert!(next.is_err());
                 }
             }
             let mut restored = crate::session::new("", "", 128_000, &root);
@@ -2863,13 +2897,51 @@ Inspect.",
             };
             assert_eq!(
                 error.to_string(),
-                "Unknown switch `1234`. Available switches: default (review), plan, review (r)."
+                "Unknown switch `1234`. Available switches: default (review), review (r)."
             );
             std::fs::remove_dir_all(root).unwrap();
         }
 
         #[test]
-        fn startup_validates_current_default_before_mutation() {
+        fn startup_uses_configured_switch_order_without_a_default_model() {
+            let (root, policy, _) = session_test_runtime();
+            let catalog = policy.configuration.snapshot().model_catalog;
+            for (switches, expected, mode) in [
+                (
+                    r#"[{"name":"review","provider":"local","model":"test","mode":"plan"},{"name":"other"}]"#,
+                    "review",
+                    "plan",
+                ),
+                (
+                    r#"[{"name":"review","provider":"local","model":"test","mode":"plan"},{"name":"default","provider":"local","model":"test"}]"#,
+                    "default",
+                    "default",
+                ),
+            ] {
+                let settings: Settings = serde_json::from_str(&format!(
+                    r#"{{"defaultModel":"  ","switches":{switches}}}"#
+                ))
+                .unwrap();
+                let mut session = crate::session::new("", "", 128_000, &root);
+                let (startup, _) = resolve_startup(
+                    &Cli::parse_from(["phi"]),
+                    &settings,
+                    &mut session,
+                    &catalog,
+                    StartupSession::New,
+                    ModelRequirement::AllowUnselected,
+                )
+                .unwrap();
+                let runtime = startup.runtime.runtime_config(&settings, &catalog);
+                assert_eq!(session.current_switch, expected);
+                assert_eq!(session.model, "test");
+                assert_eq!(runtime.agent_mode.as_str(), mode);
+            }
+            std::fs::remove_dir_all(root).unwrap();
+        }
+
+        #[test]
+        fn startup_validates_explicit_switch_before_mutation() {
             let (root, policy, _) = session_test_runtime();
             let mut configuration = policy.configuration.snapshot();
             configuration.settings.switches = Some(vec![crate::config::SwitchConfig {
@@ -2884,7 +2956,7 @@ Inspect.",
             let original = serde_json::to_value(&session).unwrap();
             assert!(
                 resolve_startup(
-                    &configuration.cli,
+                    &Cli::parse_from(["phi", "--switch", "default"]),
                     &configuration.settings,
                     &mut session,
                     &configuration.model_catalog,

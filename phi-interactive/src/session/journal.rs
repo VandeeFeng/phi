@@ -447,7 +447,7 @@ pub(super) struct SessionMetadata {
     pub(super) model: CompactString,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     thinking_level: Option<String>,
-    #[serde(default = "crate::session::default_switch")]
+    #[serde(default)]
     pub(super) current_switch: CompactString,
     pub(super) provider: CompactString,
     pub(super) working_dir: CompactString,

@@ -9,8 +9,6 @@ mod model;
 pub mod storage;
 pub(crate) mod workflow;
 
-pub(crate) use model::default_switch;
-
 pub(crate) fn new(
     provider: &str,
     model: &str,
@@ -23,7 +21,7 @@ pub(crate) fn new(
         context_window,
         model: model.into(),
         thinking_level: None,
-        current_switch: default_switch(),
+        current_switch: Default::default(),
         provider: provider.into(),
         working_dir: working_dir.to_string_lossy().as_ref().into(),
         task_list_id: None,

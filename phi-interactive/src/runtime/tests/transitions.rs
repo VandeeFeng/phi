@@ -103,7 +103,7 @@ async fn new_session_transitions_preserve_process_policy_and_lifecycle() {
         .start_new_session(crate::runtime::session::NewSessionOptions {
             provider: None,
             model: None,
-            switch: Some("default".to_string()),
+            switch: None,
             persist: true,
         }),
     )
@@ -301,7 +301,7 @@ async fn session_transition_waiters_do_not_own_committed_lifecycle() {
         .start_new_session(crate::runtime::session::NewSessionOptions {
             provider: None,
             model: None,
-            switch: Some("default".to_string()),
+            switch: None,
             persist: true,
         }),
     )
@@ -339,7 +339,7 @@ async fn session_transition_waiters_do_not_own_committed_lifecycle() {
             .start_new_session(crate::runtime::session::NewSessionOptions {
                 provider: None,
                 model: None,
-                switch: Some("default".to_string()),
+                switch: None,
                 persist: true,
             }),
         )
@@ -687,6 +687,7 @@ async fn resume_uses_current_selection_not_historical_switch() {
         .settings
         .switches = Some(vec![crate::config::SwitchConfig {
         name: "plan".into(),
+        mode: Some("plan".into()),
         thinking_level: Some("high".into()),
         prompt: Some("accepted plan instructions".into()),
         ..Default::default()
@@ -908,7 +909,7 @@ async fn resume_preserves_preparation_and_local_locators() {
             .start_new_session(crate::runtime::session::NewSessionOptions {
                 provider: None,
                 model: None,
-                switch: Some("default".to_string()),
+                switch: None,
                 persist: true,
             }),
         )

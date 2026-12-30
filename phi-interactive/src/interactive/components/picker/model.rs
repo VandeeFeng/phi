@@ -496,7 +496,7 @@ mod tests {
         let path = root.join("models.json");
         std::fs::write(
             &path,
-            r#"{"providers":{"local":{"api":"openai-completions","baseUrl":"http://localhost/v1","models":{"test":{}}},"other":{"api":"openai-codex-responses","baseUrl":"http://localhost/v1","models":{"other-model":{}}}}}"#,
+            r#"{"providers":{"local":{"api":"openai-completions","baseUrl":"http://localhost/v1","models":{"test":{}}},"other":{"api":"openai-codex-responses","baseUrl":"http://localhost/v1","models":{"other-model":{}}},"openrouter":{"api":"openai-completions","baseUrl":"https://openrouter.ai/api/v1","apiKey":"$PHI_TEST_MISSING_ROUTER_KEY","models":{"router-only":{}}}}}"#,
         )
         .unwrap();
         let catalog = phi_sdk::models::ModelCatalog::load(phi_sdk::models::ModelCatalogOptions {
@@ -588,6 +588,30 @@ mod tests {
         assert_eq!(items[0].value, "model:local:test");
         assert_eq!(items[0].description, "[local] ✔");
         assert_eq!(items.len(), 4);
+        settings.default_provider = Some("openrouter".into());
+        settings.default_model = Some("router-only".into());
+        let choices = models.model_choices("local", "test", Some(&settings));
+        update_model_completions(&mut state, &choices);
+        assert_eq!(
+            state
+                .model_arguments
+                .iter()
+                .filter(|item| item.value.starts_with("openrouter/"))
+                .map(|item| item.value.as_str())
+                .collect::<Vec<_>>(),
+            ["openrouter/router-only"]
+        );
+        settings.default_provider = None;
+        let choices = models.model_choices("local", "test", Some(&settings));
+        update_model_completions(&mut state, &choices);
+        assert!(
+            state
+                .model_arguments
+                .iter()
+                .all(|item| !item.value.starts_with("openrouter/"))
+        );
+        settings.default_provider = Some("openrouter".into());
+        let items = read_model_items(&models, &session, &settings);
         open_model_picker(&mut state, items);
         state.picker.as_mut().unwrap().query = "test".into();
         refresh_open_model_picker(&models, &mut state, &session, &settings);

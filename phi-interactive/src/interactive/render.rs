@@ -1049,7 +1049,8 @@ mod tests {
 
     #[test]
     fn main_editor_keeps_status_above_and_switch_below() {
-        let session = crate::session::new("test", "test", 0, &std::env::current_dir().unwrap());
+        let mut session = crate::session::new("test", "test", 0, &std::env::current_dir().unwrap());
+        session.current_switch = "review".into();
         let mut state = UiState::default();
         state.editor.set_text("draft");
         let theme = Theme::default();

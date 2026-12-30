@@ -728,9 +728,9 @@ mod tests {
                 .iter()
                 .map(|argument| argument.value.as_str())
                 .collect::<Vec<_>>(),
-            ["default", "plan", "coding"]
+            ["coding"]
         );
-        assert_eq!(switches.values[2].alias.as_deref(), Some("c"));
+        assert_eq!(switches.values[0].alias.as_deref(), Some("c"));
         let auth = commands
             .iter()
             .find(|command| command.name == "mcp-auth")

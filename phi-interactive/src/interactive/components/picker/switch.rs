@@ -349,10 +349,6 @@ fn update_switch_field(
     if !matches!(field, "provider" | "model" | "thinking" | "mode") {
         return;
     }
-    if field == "mode" && settings.is_builtin_switch_name(name) {
-        state.notify(NotifyKind::Error, "builtin switch cannot be changed");
-        return;
-    }
 
     let current_provider = session.provider.as_str();
     let current_model = session.model.as_str();
@@ -513,7 +509,7 @@ fn delete_switch(
         .iter()
         .any(|mode| mode.name == name)
     {
-        state.notify(NotifyKind::Error, "cannot delete builtin switch");
+        state.notify(NotifyKind::Error, "switch not found");
         return;
     }
     let modes = settings
@@ -587,7 +583,13 @@ pub(crate) fn save_switches(settings: &SwitchSettings, state: &mut UiState) {
 }
 
 pub(crate) fn cycle_switch_name(names: &[String], current: &str, direction: i32) -> String {
-    next_choice(names, "default", Some(current), direction)
+    if names.iter().any(|name| name == current) {
+        next_choice(names, "", Some(current), direction)
+    } else if direction < 0 {
+        names.last().cloned().unwrap_or_default()
+    } else {
+        names.first().cloned().unwrap_or_default()
+    }
 }
 
 fn parse_model_selection(selection: &str, session: &Session) -> (String, String) {

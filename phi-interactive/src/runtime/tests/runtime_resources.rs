@@ -631,15 +631,22 @@ async fn runtime_changes_respect_refresh_boundaries() {
     let test_runtime = Arc::new(TestRuntime::new(AgentRuntimeAssembler::new(resources)));
     configuration.model_catalog = catalog;
     configuration.settings.temperature = Some(0.2);
-    configuration.settings.switches = Some(vec![crate::config::SwitchConfig {
-        name: "review".into(),
-        alias: Some("r".into()),
-        model: Some("selected".into()),
-        thinking_level: Some("high".into()),
-        mode: Some("plan".into()),
-        prompt: Some("loaded review instructions".into()),
-        ..Default::default()
-    }]);
+    configuration.settings.switches = Some(vec![
+        crate::config::SwitchConfig {
+            name: "review".into(),
+            alias: Some("r".into()),
+            model: Some("selected".into()),
+            thinking_level: Some("high".into()),
+            mode: Some("plan".into()),
+            prompt: Some("loaded review instructions".into()),
+            ..Default::default()
+        },
+        crate::config::SwitchConfig {
+            name: "default".into(),
+            model: Some("test".into()),
+            ..Default::default()
+        },
+    ]);
     configuration
         .hooks
         .push(Hook::build_system_prompt(move |event| {

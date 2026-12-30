@@ -232,14 +232,17 @@ async fn run_local(cli: cli::Cli, startup_dir: PathBuf, mode: LocalMode) -> anyh
     let store_existed = store_path.exists();
     let model_catalog = Arc::new(phi_sdk::models::ModelCatalog::load(catalog_options)?);
     ensure_model_catalog(&model_catalog, &store_path, store_existed).await?;
-    let mut startup_warnings = settings.validation_warnings();
-    startup_warnings.extend(model_catalog.diagnostics().iter().map(|diagnostic| {
-        format!(
-            "model catalog {}: {}",
-            diagnostic.path.display(),
-            diagnostic.message
-        )
-    }));
+    let mut startup_warnings: Vec<_> = model_catalog
+        .diagnostics()
+        .iter()
+        .map(|diagnostic| {
+            format!(
+                "model catalog {}: {}",
+                diagnostic.path.display(),
+                diagnostic.message
+            )
+        })
+        .collect();
     let (resources, resource_warnings) = runtime::AgentRuntimeAssembler::startup_resources(
         &cli,
         &settings,

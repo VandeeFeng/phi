@@ -375,7 +375,7 @@ mod tests {
         .start_new_session(crate::runtime::session::NewSessionOptions {
             provider: None,
             model: None,
-            switch: Some("default".into()),
+            switch: None,
             persist: true,
         })
         .await

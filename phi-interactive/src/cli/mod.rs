@@ -105,14 +105,14 @@ pub struct Cli {
         value_name = "name|alias",
         value_parser = clap::builder::NonEmptyStringValueParser::new(),
         conflicts_with_all = ["no_switch", "rpc", "web", "gateway"],
-        help = "Select a startup switch by name or alias (default: default)"
+        help = "Select a startup switch by name or alias"
     )]
     switch: Option<String>,
 
     #[arg(
         long,
         conflicts_with_all = ["rpc", "web", "gateway"],
-        help = "Skip the startup switch and use settings defaults"
+        help = "Skip automatic Switch selection and use settings defaults"
     )]
     no_switch: bool,
 
@@ -544,7 +544,7 @@ fn screen_input_timeout<A>(runtime: &TuiRuntime<A>) -> std::time::Duration {
 }
 
 pub(crate) enum StartupSwitch<'a> {
-    Default,
+    Auto,
     Named(&'a str),
     Skip,
 }
@@ -554,7 +554,7 @@ impl Cli {
         match self.switch.as_deref() {
             Some(name) => StartupSwitch::Named(name),
             None if self.no_switch => StartupSwitch::Skip,
-            None => StartupSwitch::Default,
+            None => StartupSwitch::Auto,
         }
     }
 

@@ -79,7 +79,7 @@ Phi initializes its model catalog on first run. Set `PHI_OFFLINE=1` to disable o
 |---|---|
 | `phi` / `phi "prompt"` | Open an interactive CLI session in the current directory, optionally with an initial prompt. |
 | `phi -p "prompt"` | Print one response and exit. |
-| `phi --switch review` / `phi --no-switch` | Select a startup Switch by name or alias, or skip the default Switch. |
+| `phi --switch review` / `phi --no-switch` | Select a startup Switch by name or alias, or skip automatic Switch selection. |
 | `phi -c` / `phi -r` | Continue the latest Session or pick one to resume. |
 | `phi --rpc` | Run machine control over stdin/stdout JSONL. |
 | `phi list` | List recent saved Sessions in the current working directory. |
@@ -193,7 +193,7 @@ A switch groups a provider, model, thinking level, mode, and optional prompt ove
 
 Replace the example model ID with one in your catalog. Use `/switch` to select or edit presets, `/switch NAME` or an alias for direct selection, and Ctrl+↑/↓ to cycle in standalone interactive sessions. Picker edits save to global settings; the selected switch stays with the Session.
 
-Omitted fields retain configured or active values. Override the built-in `default` and `plan` presets by name. Plan blocks direct Write/Edit calls even with a custom prompt.
+Omitted fields retain configured or active values. `default` and `plan` are modes, not preset names. Only configured Switches are listed. Without `--switch`, startup uses a configured Switch named `default`, or the first configured Switch if `defaultModel` is unset. Plan blocks direct Write/Edit calls even with a custom prompt.
 
 While idle, Ctrl+←/→ adjusts the model's thinking level without changing settings or the active switch.
 

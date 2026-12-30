@@ -1309,7 +1309,7 @@ mod tests {
         std::fs::write(root.join("app.js"), "").unwrap();
         let settings_path = root.join(".phi/settings.json");
         std::fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
-        let settings = r#"{"defaultProvider":"local","defaultModel":"test","no_tools":true}"#;
+        let settings = r#"{"defaultProvider":"local","defaultModel":"test","no_tools":true,"switches":[{"name":"plan","mode":"plan"}]}"#;
         std::fs::write(&settings_path, settings).unwrap();
         let skill = root.join(".phi/skills/review/SKILL.md");
         std::fs::create_dir_all(skill.parent().unwrap()).unwrap();

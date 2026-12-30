@@ -178,6 +178,10 @@ async fn edited_switch_definitions_apply_without_reload_and_reject_invalid_model
         .unwrap(),
     );
     configuration.settings.default_thinking_level = Some("low".into());
+    configuration.settings.switches = Some(vec![crate::config::SwitchConfig {
+        name: "default".into(),
+        ..Default::default()
+    }]);
     let catalog = configuration.model_catalog.clone();
     let resources = RuntimeResources::new(
         phi_sdk::PhiRuntimeServices::new().model_catalog(catalog.clone()),
@@ -189,6 +193,7 @@ async fn edited_switch_definitions_apply_without_reload_and_reject_invalid_model
     policy.configuration.publish_configuration(configuration);
     policy.install(&test_runtime.preparation);
     let mut session = crate::session::new("local", "test", 128_000, &root);
+    session.current_switch = "default".into();
     session.transcript.append_user_message("preserved history");
     let agent = SessionActivation::new(
         test_runtime.sessions.clone(),

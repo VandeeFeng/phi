@@ -21,7 +21,7 @@ pub struct Session {
     pub model: CompactString,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) thinking_level: Option<String>,
-    #[serde(default = "default_switch")]
+    #[serde(default)]
     pub current_switch: CompactString,
     pub provider: CompactString,
     pub working_dir: CompactString,
@@ -352,8 +352,4 @@ impl DerefMut for Session {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.transcript
     }
-}
-
-pub(crate) fn default_switch() -> CompactString {
-    CompactString::new("default")
 }

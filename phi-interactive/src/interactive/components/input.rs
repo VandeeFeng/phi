@@ -1765,7 +1765,7 @@ mod tests {
         commands.push(example_command());
         for (input, confirmed, preview) in [
             ("/example Al", "/example Alpha ", "/example Alpha"),
-            ("/switch p", "/switch plan ", "/switch plan"),
+            ("/switch c", "/switch coding ", "/switch coding"),
             ("/switch dev", "/switch coding ", "/switch dev [coding]"),
             (
                 "/login o",

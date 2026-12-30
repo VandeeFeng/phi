@@ -1877,10 +1877,7 @@ mod tests {
             .unwrap();
         let models = policy.model_choices_owner();
         let picker_draft = Rc::new(RefCell::new(models.picker_seed()));
-        assert_eq!(
-            picker_draft.borrow().switch_names(),
-            ["default", "plan", "host-only"]
-        );
+        assert_eq!(picker_draft.borrow().switch_names(), ["host-only"]);
         let mut attachment = AgentAttachment::new(
             &agent,
             test_runtime.sessions.session_access(agent.instance().id()),
@@ -2187,7 +2184,7 @@ mod tests {
             state::PickerKind::SwitchSelect
         ));
         Box::pin(controller.select_picker_value("switch:project".into())).await;
-        assert_eq!(controller.session.current_switch, "default");
+        assert!(controller.session.current_switch.is_empty());
         assert_eq!(controller.session.model, "test");
         assert_eq!(
             picker_draft

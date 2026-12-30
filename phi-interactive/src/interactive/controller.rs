@@ -81,6 +81,9 @@ impl InteractiveController<'_> {
                 return;
             }
         };
+        if names.is_empty() {
+            return;
+        }
         self.select_switch(switch::cycle_switch_name(
             &names,
             self.session.current_switch.as_str(),
