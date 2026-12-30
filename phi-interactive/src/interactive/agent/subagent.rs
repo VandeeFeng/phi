@@ -1743,7 +1743,7 @@ mod tests {
                 let _ = connection.write_all(response.as_bytes()).await;
             }
         });
-        std::fs::write(root.join("models.json"), json!({"providers":{"local":{"api":"openai-completions","baseUrl":format!("http://{address}/v1"),"models":{"test":{"contextWindow":128000},"child":{"contextWindow":128000}}}}}).to_string()).unwrap();
+        std::fs::write(root.join("models.json"), json!({"providers":{"local":{"api":"openai-completions","baseUrl":format!("http://{address}/v1"),"models":{"test":{"contextWindow":128000,"reasoning":true},"child":{"contextWindow":128000,"reasoning":true}}}}}).to_string()).unwrap();
         let catalog = Arc::new(
             phi_sdk::models::ModelCatalog::load(phi_sdk::models::ModelCatalogOptions {
                 store_path: root.join("store.json"),

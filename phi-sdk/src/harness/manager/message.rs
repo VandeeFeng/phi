@@ -655,6 +655,7 @@ mod tests {
             name: "Test".into(),
             api: crate::provider::ProviderApi::OpenAiCodexResponses,
             reasoning: false,
+            thinking_level_map: Default::default(),
             input: vec![ModelInput::Text],
             input_limits: None,
             context_window: 128_000,

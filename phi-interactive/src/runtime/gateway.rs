@@ -1275,7 +1275,7 @@ mod tests {
             serde_json::to_vec(&serde_json::json!({"providers":{"local":{
                 "api":"openai-completions",
                 "baseUrl":format!("http://{}/v1", provider.local_addr().unwrap()),
-                "models":{"test":{"contextWindow":128000},"selected":{"contextWindow":64000}}
+                "models":{"test":{"contextWindow":128000,"reasoning":true},"selected":{"contextWindow":64000,"reasoning":true}}
             }}}))
             .unwrap(),
         )

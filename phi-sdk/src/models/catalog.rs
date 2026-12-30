@@ -16,7 +16,7 @@ use crate::provider::ProviderApi;
 const SOURCE_PROVIDERS: &[(CatalogSource, &[&str])] = &[
     (
         CatalogSource::ModelsDev,
-        &["openai", "anthropic", "google", "deepseek"],
+        &["openai", "anthropic", "google", "deepseek", "zai"],
     ),
     (CatalogSource::OpenAiCodex, &["openai-codex"]),
     (CatalogSource::OpenRouter, &["openrouter"]),
@@ -244,6 +244,7 @@ impl ModelCatalog {
         SOURCE_PROVIDERS
             .iter()
             .flat_map(|(_, providers)| providers.iter().copied())
+            .filter(|provider| *provider != "zai")
             .any(|provider| {
                 snapshot
                     .providers
@@ -407,6 +408,8 @@ pub(crate) fn store_source_sha256(store: &CatalogStore, source: &str) -> anyhow:
     let provider_ids = source_provider_ids(source)?;
     let providers = provider_ids
         .iter()
+        // Older models.dev partitions predate Z.AI; preserve their original digest.
+        .filter(|&&provider| provider != "zai" || store.providers.contains_key(provider))
         .map(|provider| {
             let models = &store
                 .providers
@@ -599,6 +602,9 @@ fn apply_override(model: &mut ModelDescriptor, patch: ModelOverride) {
     if let Some(value) = patch.reasoning {
         model.reasoning = value;
     }
+    model
+        .thinking_level_map
+        .extend(patch.thinking_level_map.unwrap_or_default());
     if let Some(value) = patch.input {
         model.input = value;
     }
@@ -642,6 +648,7 @@ fn custom_descriptor(
         id,
         api,
         reasoning,
+        thinking_level_map: patch.thinking_level_map.unwrap_or_default(),
         input: patch.input.unwrap_or_else(|| vec![ModelInput::Text]),
         input_limits: patch.input_limits,
         context_window,
@@ -829,6 +836,7 @@ fn runtime_manifest(providers: &BTreeMap<String, ProviderModels>) -> CatalogMani
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::ThinkingLevel;
 
     fn descriptor() -> ModelDescriptor {
         ModelDescriptor {
@@ -837,6 +845,7 @@ mod tests {
             name: "Model".to_string(),
             api: ProviderApi::OpenAiResponses,
             reasoning: false,
+            thinking_level_map: Default::default(),
             input: vec![ModelInput::Text],
             input_limits: None,
             context_window: 128_000,
@@ -887,6 +896,51 @@ mod tests {
         assert_eq!(
             serialized["inputLimits"]["images"]["resize"],
             serde_json::json!({"maxBytes": 1_250_000})
+        );
+    }
+
+    #[test]
+    fn thinking_level_overrides_merge_per_key_and_round_trip() {
+        let mut model = custom_descriptor(
+            "local",
+            "test".into(),
+            ProviderApi::OpenAiCompletions,
+            serde_json::from_value::<ModelOverride>(serde_json::json!({
+                "reasoning": true,
+                "thinkingLevelMap": {"off": null, "minimal": null, "max": "max"},
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            model.supported_thinking_levels(),
+            vec![
+                ThinkingLevel::Low,
+                ThinkingLevel::Medium,
+                ThinkingLevel::High,
+                ThinkingLevel::Max,
+            ]
+        );
+        let patch = serde_json::from_value::<ModelOverride>(
+            serde_json::json!({"thinkingLevelMap": {"minimal": "minimal", "max": null}}),
+        )
+        .unwrap();
+        apply_override(&mut model, patch);
+        assert_eq!(
+            model.supported_thinking_levels(),
+            vec![
+                ThinkingLevel::Minimal,
+                ThinkingLevel::Low,
+                ThinkingLevel::Medium,
+                ThinkingLevel::High,
+            ]
+        );
+        let stored = serde_json::to_value(&model).unwrap();
+        assert_eq!(stored["thinkingLevelMap"]["minimal"], "minimal");
+        assert_eq!(stored["thinkingLevelMap"]["off"], serde_json::Value::Null);
+        assert_eq!(
+            serde_json::from_value::<ModelDescriptor>(stored).unwrap(),
+            model
         );
     }
 

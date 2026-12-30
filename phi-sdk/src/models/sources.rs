@@ -2,7 +2,9 @@ use std::collections::BTreeMap;
 
 use serde::Deserialize;
 
-use super::schema::{ModelCost, ModelCostTier, ModelDescriptor, ModelInput, ProviderModels};
+use super::schema::{
+    ModelCost, ModelCostTier, ModelDescriptor, ModelInput, ProviderModels, ThinkingLevel,
+};
 use crate::provider::ProviderApi;
 
 pub const MODELS_DEV_URL: &str = "https://models.dev/api.json";
@@ -85,7 +87,12 @@ struct CodexModel {
     #[serde(default)]
     input_modalities: Vec<String>,
     #[serde(default)]
-    supported_reasoning_levels: Vec<serde::de::IgnoredAny>,
+    supported_reasoning_levels: Vec<CodexReasoningLevel>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CodexReasoningLevel {
+    effort: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -144,18 +151,21 @@ fn normalize_models_dev(
     response: BTreeMap<String, ModelsDevProvider>,
 ) -> anyhow::Result<NormalizedCatalog> {
     let mut catalog = BTreeMap::new();
-    for (source, provider, api) in [
-        ("openai", "openai", ProviderApi::OpenAiResponses),
-        ("anthropic", "anthropic", ProviderApi::AnthropicMessages),
-        ("google", "google", ProviderApi::GeminiGenerateContent),
-        ("deepseek", "deepseek", ProviderApi::DeepSeekChat),
+    for (provider, api) in [
+        ("openai", ProviderApi::OpenAiResponses),
+        ("anthropic", ProviderApi::AnthropicMessages),
+        ("google", ProviderApi::GeminiGenerateContent),
+        ("deepseek", ProviderApi::DeepSeekChat),
+        ("zai", ProviderApi::OpenAiCompletions),
     ] {
-        let source_models = response
-            .get(source)
-            .map(|entry| &entry.models)
-            .ok_or_else(|| anyhow::anyhow!("models.dev response is missing provider {source}"))?;
+        let Some(source) = response.get(provider) else {
+            if provider == "zai" {
+                continue;
+            }
+            anyhow::bail!("models.dev response is missing provider {provider}");
+        };
         let mut models = ProviderModels::new();
-        for (id, model) in source_models {
+        for (id, model) in &source.models {
             if !model.tool_call {
                 continue;
             }
@@ -165,6 +175,7 @@ fn normalize_models_dev(
                 name: model.name.clone().unwrap_or_else(|| id.clone()),
                 api,
                 reasoning: model.reasoning,
+                thinking_level_map: BTreeMap::new(),
                 input: model_inputs(
                     model
                         .modalities
@@ -187,7 +198,9 @@ fn normalize_models_dev(
             apply_corrections(&mut descriptor);
             models.insert(id.clone(), descriptor);
         }
-        catalog.insert(provider.to_string(), models);
+        if provider != "zai" || !models.is_empty() {
+            catalog.insert(provider.to_string(), models);
+        }
     }
     Ok(catalog)
 }
@@ -220,6 +233,7 @@ fn normalize_openrouter(response: OpenRouterResponse) -> anyhow::Result<Provider
             name: model.name.unwrap_or_else(|| model.id.clone()),
             api: ProviderApi::OpenAiCompletions,
             reasoning,
+            thinking_level_map: BTreeMap::new(),
             input: model_inputs(
                 model
                     .architecture
@@ -256,6 +270,7 @@ fn normalize_codex(
             name: model.display_name,
             api: ProviderApi::OpenAiCodexResponses,
             reasoning: !model.supported_reasoning_levels.is_empty(),
+            thinking_level_map: codex_thinking_level_map(&model.supported_reasoning_levels),
             input: model_inputs(
                 model
                     .input_modalities
@@ -349,9 +364,42 @@ fn has_parameter(model: &OpenRouterModel, parameter: &str) -> bool {
         .any(|item| item == parameter)
 }
 
+/// Codex lists the efforts each model takes; every other level is hidden. `none` turns
+/// reasoning off, so it maps to `off` and the listed `minimal` keeps its own word as the
+/// Codex wire already accepts it.
+fn codex_thinking_level_map(
+    listed: &[CodexReasoningLevel],
+) -> BTreeMap<ThinkingLevel, Option<String>> {
+    ThinkingLevel::ALL
+        .into_iter()
+        .map(|level| {
+            let value = if level == ThinkingLevel::Off {
+                "none"
+            } else {
+                level.as_str()
+            };
+            let offered = listed.iter().any(|entry| entry.effort == value);
+            (level, offered.then(|| value.to_owned()))
+        })
+        .collect()
+}
+
 fn apply_corrections(model: &mut ModelDescriptor) {
     if model.provider == "openai" && model.id == "gpt-5-pro" {
         model.max_output_tokens = 128_000;
+    }
+    if model.provider == "zai" && model.id == "glm-5.4" && model.reasoning {
+        model.thinking_level_map = ThinkingLevel::ALL
+            .into_iter()
+            .map(|level| {
+                let value = matches!(
+                    level,
+                    ThinkingLevel::Low | ThinkingLevel::High | ThinkingLevel::Max
+                )
+                .then(|| level.as_str().to_owned());
+                (level, value)
+            })
+            .collect();
     }
 }
 
@@ -383,7 +431,8 @@ mod tests {
             }},
             "anthropic": { "models": {} },
             "google": { "models": {} },
-            "deepseek": { "models": {} }
+            "deepseek": { "models": {} },
+            "zai": { "models": { "glm-5.4": { "tool_call": true, "reasoning": true } } }
         }))
         .unwrap();
 
@@ -395,6 +444,16 @@ mod tests {
         assert_eq!(model.max_output_tokens, 128_000);
         assert!(!catalog["openai"].contains_key("no-tools"));
         assert_eq!(catalog["google"].len(), 0);
+        let glm = &catalog["zai"]["glm-5.4"];
+        assert_eq!(glm.api, ProviderApi::OpenAiCompletions);
+        assert_eq!(
+            glm.supported_thinking_levels(),
+            [ThinkingLevel::Low, ThinkingLevel::High, ThinkingLevel::Max]
+        );
+        assert_eq!(
+            glm.clamp_thinking_level(ThinkingLevel::Medium),
+            Some(ThinkingLevel::High)
+        );
     }
 
     #[test]
@@ -430,6 +489,11 @@ mod tests {
         assert_eq!(sol.max_output_tokens, 128_000);
         assert_eq!(sol.cost.input, 4.0);
         assert!(sol.reasoning);
+        // Codex lists `low` and `max`; everything else is hidden.
+        assert_eq!(
+            sol.supported_thinking_levels(),
+            vec![ThinkingLevel::Low, ThinkingLevel::Max]
+        );
         assert!(is_supported_codex_version("gpt-6-astra"));
         assert!(!is_supported_codex_version("gpt-5.4-mini"));
     }

@@ -167,7 +167,7 @@ async fn unselected_session_transitions() {
 async fn edited_switch_definitions_apply_without_reload_and_reject_invalid_models() {
     let (root, policy, _) = session_test_runtime();
     let model_path = root.join("models.json");
-    std::fs::write(&model_path, br#"{"providers":{"local":{"api":"openai-completions","baseUrl":"http://localhost/v1","models":{"test":{"contextWindow":128000},"next":{"contextWindow":256000}}}}}"#).unwrap();
+    std::fs::write(&model_path, br#"{"providers":{"local":{"api":"openai-completions","baseUrl":"http://localhost/v1","models":{"test":{"contextWindow":128000,"reasoning":true,"thinkingLevelMap":{"max":"max"}},"next":{"contextWindow":256000,"reasoning":true}}}}}"#).unwrap();
     let mut configuration = policy.configuration.snapshot();
     configuration.model_catalog = Arc::new(
         ModelCatalog::load(phi_sdk::models::ModelCatalogOptions {
@@ -309,8 +309,10 @@ async fn temporary_thinking_and_model_selection_record_actual_switch_snapshots()
     std::fs::write(&model_path, serde_json::json!({"providers":{"local":{
         "api":"openai-completions","baseUrl":format!("http://{}/v1", listener.local_addr().unwrap()),
         "models":{
-            "test":{"contextWindow":128000,"reasoning":true},
-            "other":{"contextWindow":128000,"reasoning":true}
+            "test":{"contextWindow":128000,"reasoning":true,"thinkingLevelMap":{"xhigh":"xhigh","max":"max"}},
+            "other":{"contextWindow":128000,"reasoning":true,"thinkingLevelMap":{
+                "off":null,"minimal":null,"medium":"high","high":null
+            }}
         }
     }}}).to_string()).unwrap();
     let mut configuration = policy.configuration.snapshot();
@@ -405,7 +407,7 @@ async fn temporary_thinking_and_model_selection_record_actual_switch_snapshots()
     });
     for (index, model, level) in [
         (0, "test", ThinkingLevel::Low),
-        (1, "other", ThinkingLevel::High),
+        (1, "other", ThinkingLevel::Medium),
         (2, "test", ThinkingLevel::Low),
     ] {
         let before = agent.session().await;
@@ -447,6 +449,17 @@ async fn temporary_thinking_and_model_selection_record_actual_switch_snapshots()
             selected.session.switch_snapshots.len(),
             before.switch_snapshots.len()
         );
+        if model == "other" {
+            let capabilities = &selected.declarations.capabilities;
+            assert_eq!(
+                capabilities.supported_thinking_levels,
+                [ThinkingLevel::Low, ThinkingLevel::Medium]
+            );
+            assert_eq!(
+                serde_json::to_value(capabilities).unwrap()["resolvedThinkingLevel"],
+                "high"
+            );
+        }
         let generation = selected.snapshot.runtime_generation_id;
         attachment
             .configure_runtime(RuntimeSelection::ThinkingLevel { level })
@@ -486,10 +499,15 @@ async fn temporary_thinking_and_model_selection_record_actual_switch_snapshots()
             assert_eq!(tools.len(), 1);
             assert_eq!(tools[0]["function"]["name"], "Read");
         }
+        let different_level = if level == ThinkingLevel::Medium {
+            ThinkingLevel::Low
+        } else {
+            ThinkingLevel::Medium
+        };
         assert!(
             attachment
                 .configure_runtime(RuntimeSelection::ThinkingLevel {
-                    level: ThinkingLevel::Medium
+                    level: different_level,
                 })
                 .await
                 .is_err()

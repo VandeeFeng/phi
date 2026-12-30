@@ -1540,6 +1540,7 @@ mod tests {
             name: "Local model".into(),
             api: ProviderApi::OllamaChat,
             reasoning: false,
+            thinking_level_map: Default::default(),
             input: vec![ModelInput::Text],
             input_limits: None,
             context_window: 4096,

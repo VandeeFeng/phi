@@ -707,18 +707,18 @@ fn adjacent_thinking_level(
 ) -> Option<phi_sdk::models::ThinkingLevel> {
     use phi_sdk::models::ThinkingLevel;
 
-    if supported.len() <= 1 || direction == 0 {
-        return None;
-    }
     let current = current
         .and_then(ThinkingLevel::parse)
         .unwrap_or(ThinkingLevel::Off);
-    let index = supported
-        .iter()
-        .position(|level| *level >= current)
-        .unwrap_or(supported.len() - 1);
-    let next = index.checked_add_signed(direction.signum() as isize)?;
-    supported.get(next).copied()
+    match direction.cmp(&0) {
+        std::cmp::Ordering::Greater => supported.iter().copied().find(|level| *level > current),
+        std::cmp::Ordering::Less => supported
+            .iter()
+            .rev()
+            .copied()
+            .find(|level| *level < current),
+        std::cmp::Ordering::Equal => None,
+    }
 }
 
 #[cfg(test)]
@@ -800,6 +800,11 @@ mod tests {
                 }
             }
         }
+        let supported = [ThinkingLevel::Low, ThinkingLevel::Medium];
+        assert_eq!(
+            adjacent_thinking_level(&supported, None, 1),
+            Some(ThinkingLevel::Low)
+        );
         assert_eq!(
             adjacent_thinking_level(&ThinkingLevel::ALL, None, 1),
             Some(ThinkingLevel::Minimal)
@@ -913,7 +918,8 @@ mod tests {
             key: "ctrl+e".into(),
         };
         let mut capabilities = AgentCapabilities {
-            thinking_level: Some("old".into()),
+            thinking_level: Some("medium".into()),
+            resolved_thinking_level: Some(phi_sdk::models::ThinkingLevel::High),
             compact_enabled: Some(true),
             extension_keybindings: vec![binding.clone()],
             ..Default::default()
@@ -929,7 +935,7 @@ mod tests {
             Default::default(),
             Default::default(),
         );
-        assert_eq!(state.active_thinking_level.as_deref(), Some("old"));
+        assert_eq!(state.active_thinking_level.as_deref(), Some("high"));
         assert_eq!(state.compact_enabled, Some(true));
         assert!(
             state

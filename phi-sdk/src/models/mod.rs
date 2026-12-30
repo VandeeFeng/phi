@@ -29,6 +29,7 @@ pub(crate) fn test_model(provider: &str, id: &str) -> ModelDescriptor {
         name: id.into(),
         api,
         reasoning,
+        thinking_level_map: Default::default(),
         input: vec![ModelInput::Text],
         input_limits: None,
         context_window: if reasoning {
@@ -169,6 +170,7 @@ pub fn available_providers(
         "anthropic",
         "google",
         "deepseek",
+        "zai",
         "ollama",
     ] {
         if (catalog.provider_ids().iter().any(|known| known == provider)

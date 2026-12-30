@@ -224,7 +224,7 @@ Reuse existing `transcript::SharedText` and `models::ThinkingLevel`. `InputMessa
 | `settings` | Per-request overrides; resolve each missing field from policy defaults, then validated model defaults |
 | `max_output_tokens` | Positive generation output ceiling, not a total-token/spend budget; zero-token cache warming is outside this contract |
 | `temperature` | Finite value accepted by the selected provider/model; omission does not force an artificial universal value |
-| `thinking_level` | Existing typed intent resolved through the same Rig reasoning choices/options as Agent execution; no Phi remapping, clamping or duplicate reasoning vocabulary |
+| `thinking_level` | Phi `ThinkingLevel`, resolved by the same SDK resolver as Agent execution, including the selected model’s level map. Unsupported levels are rejected, not adjusted; Rig validates and encodes the resolved control. |
 | `output` | Explicit text or native JSON-schema expectation; Text does not forbid separate reasoning blocks |
 | `JsonSchema.schema` | A bounded validated JSON Schema document accepted by that backend; not arbitrary provider parameters or instructions masquerading as a schema |
 

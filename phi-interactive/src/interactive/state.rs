@@ -163,7 +163,9 @@ impl UiState {
         if !bindings.diagnostics.is_empty() {
             self.notify(NotifyKind::Warning, bindings.diagnostics.join("\n"));
         }
-        self.active_thinking_level = capabilities.thinking_level.clone();
+        self.active_thinking_level = capabilities
+            .resolved_thinking_level
+            .map(|level| level.as_str().to_owned());
         self.editor_border_color = capabilities
             .editor_border_color
             .map(phi_tui::ThemeColor::Rgb);

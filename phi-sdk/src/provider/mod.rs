@@ -19,6 +19,7 @@ pub(crate) use error::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderAdapter {
     OpenRouter,
+    Zai,
     OpenAI,
     ChatGPT,
     Anthropic,
@@ -67,6 +68,7 @@ impl ProviderApi {
 pub fn parse_provider_adapter(name: &str) -> Option<ProviderAdapter> {
     match name.to_lowercase().as_str() {
         "openrouter" => Some(ProviderAdapter::OpenRouter),
+        "zai" => Some(ProviderAdapter::Zai),
         "openai" => Some(ProviderAdapter::OpenAI),
         "chatgpt" | "openai-codex" => Some(ProviderAdapter::ChatGPT),
         "anthropic" => Some(ProviderAdapter::Anthropic),
@@ -108,12 +110,7 @@ pub fn resolve_provider(
 ) -> Option<Provider> {
     let custom = custom_providers.get(name);
     let (adapter, api) = match custom {
-        Some(provider) => {
-            let adapter = parse_provider_adapter(name)
-                .filter(|adapter| default_api(*adapter) == provider.api)
-                .unwrap_or_else(|| adapter_for_api(provider.api));
-            (adapter, provider.api)
-        }
+        Some(provider) => (adapter_for_api(name, provider.api), provider.api),
         None => {
             let adapter = parse_provider_adapter(name)?;
             (adapter, default_api(adapter))
@@ -129,7 +126,12 @@ pub fn resolve_provider(
     })
 }
 
-fn adapter_for_api(api: ProviderApi) -> ProviderAdapter {
+fn adapter_for_api(name: &str, api: ProviderApi) -> ProviderAdapter {
+    if let Some(adapter) =
+        parse_provider_adapter(name).filter(|adapter| default_api(*adapter) == api)
+    {
+        return adapter;
+    }
     match api {
         ProviderApi::OpenAiResponses | ProviderApi::OpenAiCompletions => ProviderAdapter::OpenAI,
         ProviderApi::OpenAiCodexResponses => ProviderAdapter::ChatGPT,
@@ -142,7 +144,7 @@ fn adapter_for_api(api: ProviderApi) -> ProviderAdapter {
 
 fn default_api(adapter: ProviderAdapter) -> ProviderApi {
     match adapter {
-        ProviderAdapter::OpenRouter => ProviderApi::OpenAiCompletions,
+        ProviderAdapter::OpenRouter | ProviderAdapter::Zai => ProviderApi::OpenAiCompletions,
         ProviderAdapter::OpenAI => ProviderApi::OpenAiResponses,
         ProviderAdapter::ChatGPT => ProviderApi::OpenAiCodexResponses,
         ProviderAdapter::Anthropic => ProviderApi::AnthropicMessages,
@@ -161,6 +163,7 @@ fn provider_env_var(adapter: ProviderAdapter) -> &'static str {
         ProviderAdapter::DeepSeek => "DEEPSEEK_API_KEY",
         ProviderAdapter::Ollama => "OLLAMA_API_KEY",
         ProviderAdapter::OpenRouter => "OPENROUTER_API_KEY",
+        ProviderAdapter::Zai => "ZAI_API_KEY",
     }
 }
 
@@ -186,48 +189,20 @@ pub fn api_key_available(provider: &str, cfg: &RuntimeConfig) -> bool {
     if matches!(provider, "chatgpt" | "openai-codex") {
         return true;
     }
-    if let Some(custom) = cfg.custom_providers.get(provider) {
+    let adapter = if let Some(custom) = cfg.custom_providers.get(provider) {
         if custom.api == ProviderApi::OpenAiCodexResponses {
             return true;
         }
-        return custom
-            .api_key
-            .as_deref()
-            .map(config_value_available)
-            .unwrap_or_else(|| api_env_var(custom.api).is_some_and(has_env_key));
-    }
-    builtin_api_env_var(provider).is_some_and(has_env_key)
-}
-
-fn builtin_api_env_var(provider: &str) -> Option<&'static str> {
-    match provider {
-        "openai" => Some("OPENAI_API_KEY"),
-        "anthropic" => Some("ANTHROPIC_API_KEY"),
-        "google" => Some("GEMINI_API_KEY"),
-        "deepseek" => Some("DEEPSEEK_API_KEY"),
-        "ollama" => Some("OLLAMA_API_KEY"),
-        "openrouter" => Some("OPENROUTER_API_KEY"),
-        _ => None,
-    }
-}
-
-fn api_env_var(api: ProviderApi) -> Option<&'static str> {
-    match api {
-        ProviderApi::OpenAiResponses | ProviderApi::OpenAiCompletions => Some("OPENAI_API_KEY"),
-        ProviderApi::OpenAiCodexResponses => None,
-        ProviderApi::AnthropicMessages => Some("ANTHROPIC_API_KEY"),
-        ProviderApi::GeminiGenerateContent => Some("GEMINI_API_KEY"),
-        ProviderApi::DeepSeekChat => Some("DEEPSEEK_API_KEY"),
-        ProviderApi::OllamaChat => Some("OLLAMA_API_KEY"),
-    }
-}
-
-fn has_env_key(name: &str) -> bool {
-    std::env::var(name).is_ok_and(|value| !value.is_empty())
-}
-
-fn config_value_available(value: &str) -> bool {
-    resolve_config_value(value).is_ok_and(|value| !value.is_empty())
+        if let Some(value) = custom.api_key.as_deref() {
+            return resolve_config_value(value).is_ok_and(|value| !value.is_empty());
+        }
+        Some(adapter_for_api(provider, custom.api))
+    } else {
+        parse_provider_adapter(provider)
+    };
+    adapter.is_some_and(|adapter| {
+        std::env::var(provider_env_var(adapter)).is_ok_and(|value| !value.is_empty())
+    })
 }
 
 fn resolve_config_value(value: &str) -> anyhow::Result<String> {
@@ -376,6 +351,7 @@ mod tests {
         ]);
 
         for (name, adapter, api) in [
+            ("zai", ProviderAdapter::Zai, ProviderApi::OpenAiCompletions),
             (
                 "openrouter",
                 ProviderAdapter::OpenRouter,

@@ -211,6 +211,7 @@ pub(crate) struct SessionRuntime {
     workflow_enabled: bool,
     pub(super) thinking_level: Option<String>,
     pub(super) supported_thinking_levels: Vec<phi_sdk::models::ThinkingLevel>,
+    pub(super) resolved_thinking_level: Option<phi_sdk::models::ThinkingLevel>,
     prompts: Arc<crate::resources::prompts::PromptResources>,
     memory: phi_sdk::extension::memory::MemoryConfig,
     pub(super) agent_diagnostics: Vec<String>,
@@ -1063,6 +1064,10 @@ impl AgentRuntimeAssembler {
             .as_ref()
             .map(|model| model.supported_thinking_levels())
             .unwrap_or_default();
+        let resolved_thinking_level = thinking_level
+            .as_deref()
+            .and_then(phi_sdk::models::ThinkingLevel::parse)
+            .and_then(|level| model.as_ref()?.resolved_thinking_level(level));
         let source_settings = options.instance.resource_settings.clone();
         let settings_manager = options.instance.settings_manager.clone();
         let hook_trust = settings_manager
@@ -1156,6 +1161,7 @@ impl AgentRuntimeAssembler {
             prompts,
             thinking_level,
             supported_thinking_levels,
+            resolved_thinking_level,
             agent_diagnostics,
             compact_enabled,
             auto_compact_window,

@@ -414,6 +414,13 @@ impl EffectiveSwitch {
             .descriptor
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("unknown model {}/{}", self.provider, self.model))?;
+        if let Some(requested) = self.thinking_level.as_deref() {
+            let level = ThinkingLevel::parse(requested)
+                .ok_or_else(|| anyhow::anyhow!("unknown thinking level `{requested}`"))?;
+            self.thinking_level = descriptor
+                .clamp_thinking_level(level)
+                .map(|level| level.as_str().to_owned());
+        }
         let context_window = settings.resolve_model_context_window(descriptor);
         self.apply_to_session(session);
         session.context_window = context_window;
@@ -1685,6 +1692,7 @@ pub(crate) mod tests {
             name: name.into(),
             api: phi_sdk::providers::ProviderApi::OpenAiCompletions,
             reasoning: false,
+            thinking_level_map: Default::default(),
             input: vec![ModelInput::Text],
             input_limits: None,
             context_window: phi_sdk::models::DEFAULT_CUSTOM_MODEL_CONTEXT_WINDOW,
@@ -1721,6 +1729,53 @@ pub(crate) mod tests {
             [&models[3]]
         );
         assert!(match_cli_models("nova-*", None, &pool, |_| false).is_empty());
+    }
+
+    #[test]
+    fn apply_validated_clamps_requested_thinking_to_the_model() {
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let path = root.path().join("models.json");
+        std::fs::write(
+            &path,
+            br#"{"providers":{
+                "openai":{"api":"openai-responses","baseUrl":"http://localhost/v1","models":{"gpt-5-pro":{"reasoning":true}}},
+                "local":{"api":"openai-completions","baseUrl":"http://localhost/v1","models":{
+                    "mapped":{"reasoning":true,"thinkingLevelMap":{"off":null,"max":"max"}},
+                    "provider-default":{"reasoning":true,"thinkingLevelMap":{"off":null,"minimal":null,"low":null,"medium":null,"high":null}},
+                    "plain":{}}}}}"#,
+        )
+        .unwrap();
+        let catalog = ModelCatalog::load(phi_sdk::models::ModelCatalogOptions {
+            store_path: root.path().join("store.json"),
+            user_paths: vec![path],
+            offline: true,
+        })
+        .unwrap();
+        let settings = Settings {
+            default_thinking_level: Some("xhigh".into()),
+            ..Default::default()
+        };
+        let apply = |provider: &str, model: &str| {
+            let mut session =
+                crate::session::new(provider, model, 128_000, std::path::Path::new("/tmp"));
+            let mut runtime = EffectiveSwitch::without_switch(provider, model, &settings);
+            runtime
+                .apply_validated(
+                    &mut session,
+                    &settings,
+                    &catalog,
+                    ModelRequirement::Required,
+                )
+                .unwrap();
+            runtime.thinking_level
+        };
+        // Rig lists `gpt-5-pro` as `high` only: nothing above, so the clamp steps down.
+        assert_eq!(apply("openai", "gpt-5-pro").as_deref(), Some("high"));
+        // A declared map offers `max`, the nearest supported level above `xhigh`.
+        assert_eq!(apply("local", "mapped").as_deref(), Some("max"));
+        assert_eq!(apply("local", "provider-default"), None);
+        // A non-reasoning model has nothing but `off`.
+        assert_eq!(apply("local", "plain").as_deref(), Some("off"));
     }
 
     #[test]
@@ -2031,7 +2086,7 @@ pub(crate) mod tests {
         let model_path = root.join("models.json");
         std::fs::write(
             &model_path,
-            br#"{"providers":{"local":{"api":"openai-completions","baseUrl":"http://localhost/v1","models":{"test":{"contextWindow":128000}}}}}"#,
+            br#"{"providers":{"local":{"api":"openai-completions","baseUrl":"http://localhost/v1","models":{"test":{"contextWindow":128000,"reasoning":true}}}}}"#,
         )
         .unwrap();
         let catalog = Arc::new(

@@ -773,6 +773,7 @@ mod tests {
             name: "GPT-5.6-Sol".to_owned(),
             api: ProviderApi::OpenAiCodexResponses,
             reasoning: true,
+            thinking_level_map: Default::default(),
             input: vec![ModelInput::Text],
             input_limits: None,
             context_window: 272_000,

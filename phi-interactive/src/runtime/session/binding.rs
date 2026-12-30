@@ -124,6 +124,8 @@ pub(crate) struct AgentCapabilities {
     pub(crate) thinking_level: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) supported_thinking_levels: Vec<phi_sdk::models::ThinkingLevel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) resolved_thinking_level: Option<phi_sdk::models::ThinkingLevel>,
 }
 
 pub(in crate::runtime) struct RuntimeConfigurationSeed {
@@ -391,6 +393,7 @@ impl AgentSession {
             ),
             thinking_level: runtime.thinking_level.clone(),
             supported_thinking_levels: runtime.supported_thinking_levels.clone(),
+            resolved_thinking_level: runtime.resolved_thinking_level,
         }
     }
 

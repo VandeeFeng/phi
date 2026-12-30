@@ -206,7 +206,7 @@ async fn prompt_policy_survives_waiter_loss_and_expires_before_followup() {
     let model_path = root.join("models.json");
     std::fs::write(&model_path, serde_json::json!({"providers":{"local":{
         "api":"openai-completions","baseUrl":format!("http://{}/v1", listener.local_addr().unwrap()),
-        "models":{"test":{"contextWindow":128000}}
+        "models":{"test":{"contextWindow":128000,"reasoning":true}}
     }}}).to_string()).unwrap();
     let catalog = Arc::new(
         ModelCatalog::load(phi_sdk::models::ModelCatalogOptions {
@@ -516,7 +516,7 @@ async fn settings_hooks_share_lifecycle_gates_without_lua() {
     let model_path = root.join("models.json");
     std::fs::write(&model_path, serde_json::json!({"providers":{"local":{
         "api":"openai-completions","baseUrl":format!("http://{}/v1", listener.local_addr().unwrap()),
-        "models":{"test":{"contextWindow":128000}}
+        "models":{"test":{"contextWindow":128000,"reasoning":true}}
     }}}).to_string()).unwrap();
     let mut configuration = policy.configuration.snapshot();
     configuration.model_catalog = Arc::new(
@@ -686,7 +686,7 @@ async fn rewind_branches_keep_history_and_current_switch_independent() {
     let model_path = root.join("models.json");
     std::fs::write(&model_path, serde_json::json!({"providers":{"local":{
         "api":"openai-completions","baseUrl":format!("http://{}/v1", listener.local_addr().unwrap()),
-        "models":{"test":{"contextWindow":128000},"selected":{"contextWindow":64000}}
+        "models":{"test":{"contextWindow":128000,"reasoning":true},"selected":{"contextWindow":64000,"reasoning":true}}
     }}}).to_string()).unwrap();
     let catalog = Arc::new(
         ModelCatalog::load(phi_sdk::models::ModelCatalogOptions {

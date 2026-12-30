@@ -801,6 +801,7 @@ fn test_model_catalog() -> Arc<crate::models::ModelCatalog> {
         name: "GPT-5.6-Sol".to_string(),
         api: crate::provider::ProviderApi::OpenAiCodexResponses,
         reasoning: true,
+        thinking_level_map: Default::default(),
         input: vec![crate::models::ModelInput::Text],
         input_limits: None,
         context_window: 272_000,

@@ -1220,8 +1220,8 @@ async fn new_session_keeps_accepted_switch_and_process_policy() {
     })];
     std::fs::write(root.join("models.json"), serde_json::to_vec(&serde_json::json!({
         "providers": {
-            "local": {"api":"openai-completions", "baseUrl":"http://localhost/v1", "models":{"test":{"contextWindow":128000}}},
-            "alternate": {"api":"openai-completions", "baseUrl":"http://localhost/v1", "models":{"next":{"contextWindow":64000}}}
+            "local": {"api":"openai-completions", "baseUrl":"http://localhost/v1", "models":{"test":{"contextWindow":128000,"reasoning":true}}},
+            "alternate": {"api":"openai-completions", "baseUrl":"http://localhost/v1", "models":{"next":{"contextWindow":64000,"reasoning":true}}}
         }
     })).unwrap()).unwrap();
     let catalog = Arc::new(

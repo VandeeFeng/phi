@@ -115,12 +115,10 @@ async fn directory_delegation_persists_child_and_parent_failure() {
     let successor_observed = successor_entered.clone();
     let successor_resume = successor_release.clone();
     let provider = tokio::spawn(async move {
-        use tokio::io::AsyncReadExt;
-        let (mut connection, _) = listener.accept().await.unwrap();
-        assert_ne!(connection.read(&mut [0; 4096]).await.unwrap(), 0);
-        observed.notify_one();
-        resume.notified().await;
-        drop(connection);
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut initial_gate = Some((observed, resume));
+        let mut successor_gate = Some((successor_observed, successor_resume));
         loop {
             let (mut connection, _) = listener.accept().await.unwrap();
             let mut bytes = Vec::new();
@@ -142,11 +140,23 @@ async fn directory_delegation_persists_child_and_parent_failure() {
                     }
                 }
             }
-            if String::from_utf8_lossy(&bytes).contains("ordinary successor") {
-                successor_observed.notify_one();
-                successor_resume.notified().await;
-                break;
+            if let Some((entered, release)) = initial_gate.take() {
+                entered.notify_one();
+                release.notified().await;
+            } else if String::from_utf8_lossy(&bytes).contains("ordinary successor")
+                && let Some((entered, release)) = successor_gate.take()
+            {
+                entered.notify_one();
+                release.notified().await;
             }
+            // Keep the endpoint bound for later turns and fail without transport retries.
+            let body =
+                r#"{"error":{"type":"invalid_request_error","message":"fixture rejection"}}"#;
+            let response = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            connection.write_all(response.as_bytes()).await.unwrap();
         }
     });
     let model_path = root.join("models.json");
@@ -508,7 +518,6 @@ async fn directory_delegation_persists_child_and_parent_failure() {
         AgentInstanceStatus::Running
     );
     successor_release.notify_one();
-    provider.await.unwrap();
     let link = wait_for_child_outcome(&agent_session, started.instance_id().as_str()).await;
     child_instance.wait_for_quiescence(None).await.unwrap();
     assert_eq!(
@@ -619,14 +628,30 @@ async fn directory_delegation_persists_child_and_parent_failure() {
     std::fs::copy(&child_path, &backup_path).unwrap();
     std::fs::remove_file(&child_path).unwrap();
     std::fs::create_dir(&child_path).unwrap();
-    test_runtime
-        .manager
-        .for_agent(agent_session.instance().id())
-        .unwrap()
-        .send_message(child_instance.id(), "inspect again")
-        .await
-        .unwrap();
-    child_instance.wait_for_quiescence(None).await.unwrap();
+    let mut receipt = tokio::time::timeout(
+        DELEGATION_FAILURE_TIMEOUT,
+        test_runtime
+            .manager
+            .for_agent(agent_session.instance().id())
+            .unwrap()
+            .send_message(child_instance.id(), "inspect again"),
+    )
+    .await
+    .expect("inspect-again admission stalled")
+    .unwrap();
+    assert!(!receipt.wait(DELEGATION_FAILURE_TIMEOUT).await.timed_out);
+    tokio::time::timeout(
+        DELEGATION_FAILURE_TIMEOUT,
+        child_instance.wait_for_quiescence(None),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "inspect-again did not settle: {:?}",
+            child_instance.snapshot()
+        )
+    })
+    .unwrap();
     assert!(
         test_runtime
             .sessions
@@ -1221,6 +1246,8 @@ async fn directory_delegation_persists_child_and_parent_failure() {
     assert!(worktree.is_dir());
     assert!(!root.join(".git").exists());
     assert!(!worktree.join(".git").exists());
+    provider.abort();
+    assert!(provider.await.unwrap_err().is_cancelled());
     std::fs::remove_dir_all(&worktree).unwrap();
     std::fs::remove_dir_all(&root).unwrap();
     std::fs::remove_file(parent_path).unwrap();

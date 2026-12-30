@@ -553,6 +553,13 @@ async fn cli_resume_uses_current_selection() {
         listener.local_addr().unwrap(),
         json!({"defaultProvider":"local", "defaultModel":"test", "memory":{"enabled":false}}),
     );
+    let models_path = directory.0.join("config/models.json");
+    let mut models: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&models_path).unwrap()).unwrap();
+    for model in ["test", "child"] {
+        models["providers"]["local"]["models"][model]["reasoning"] = json!(true);
+    }
+    std::fs::write(models_path, models.to_string()).unwrap();
     let source = directory.0.join("project");
     let target = directory.0.join("target");
     std::fs::create_dir_all(source.join(".phi")).unwrap();

@@ -5611,7 +5611,7 @@ dependencies = [
 
 [[package]]
 name = "phi-sdk"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "anyhow",
  "base64 0.23.1",

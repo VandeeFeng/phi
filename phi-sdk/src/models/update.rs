@@ -197,7 +197,10 @@ async fn refresh_source<C: CatalogSourceClient>(
             },
         );
     }
-    let request_state = if invalidate {
+    // A pre-Z.AI cache can have the current ETag without containing the new provider.
+    let missing_zai =
+        force && source == CatalogSource::ModelsDev && !store.providers.contains_key("zai");
+    let request_state = if invalidate || missing_zai {
         SourceState::default()
     } else {
         state
@@ -279,10 +282,17 @@ fn apply_source_body(
         }
         validate_provider(provider, models)?;
     }
-    for (provider, models) in providers {
-        store.providers.insert(provider, StoredProvider { models });
-    }
-    store_source_sha256(store, source.as_str())
+    let replacement = CatalogStore {
+        providers: providers
+            .into_iter()
+            .map(|(provider, models)| (provider, StoredProvider { models }))
+            .collect(),
+        ..empty_store()
+    };
+    let sha256 = store_source_sha256(&replacement, source.as_str())?;
+    remove_store_source(store, source.as_str())?;
+    store.providers.extend(replacement.providers);
+    Ok(sha256)
 }
 
 fn is_fresh(state: &SourceState, now: i64) -> bool {
@@ -518,7 +528,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn openai_refresh_rebuilds_codex_metadata_without_conditional_headers() {
+    async fn models_dev_refresh_updates_owned_catalogs() {
         let (catalog, root) = catalog();
         catalog
             .bootstrap(&FakeClient::new([
@@ -528,22 +538,57 @@ mod tests {
             ]))
             .await
             .unwrap();
+        let mut body: serde_json::Value =
+            serde_json::from_slice(&models_dev_body_with_cost(2.0)).unwrap();
+        body["zai"] = serde_json::json!({ "models": { "glm-5.4": {
+            "tool_call": true, "reasoning": true
+        } } });
         let client = FakeClient::new([
-            modified(models_dev_body_with_cost(2.0), "models-etag-2"),
+            modified(serde_json::to_vec(&body).unwrap(), "models-etag-2"),
             modified(codex_body(), "codex-etag-2"),
             FakeResponse::Ok(SourceResponse::NotModified),
         ]);
-
         catalog.update(&client, true).await.unwrap();
+        assert!(catalog.get("zai", "glm-5.4").is_some());
 
-        let requests = client.requests.lock().unwrap();
-        assert_eq!(requests[1].url, OPENAI_CODEX_MODELS_URL);
-        assert!(requests[1].etag.is_none());
-        assert!(requests[1].last_modified.is_none());
+        {
+            let requests = client.requests.lock().unwrap();
+            for (request, url) in requests
+                .iter()
+                .zip([MODELS_DEV_URL, OPENAI_CODEX_MODELS_URL])
+            {
+                assert_eq!(request.url, url);
+                assert!(request.etag.is_none());
+                assert!(request.last_modified.is_none());
+            }
+        }
         assert_eq!(
             catalog.get("openai-codex", "gpt-5.5").unwrap().cost.input,
             2.0
         );
+
+        for failed_refresh in [
+            FakeResponse::Err("models.dev temporarily unavailable"),
+            modified(b"{}".to_vec(), "invalid"),
+        ] {
+            let client = FakeClient::new([
+                failed_refresh,
+                FakeResponse::Ok(SourceResponse::NotModified),
+                FakeResponse::Ok(SourceResponse::NotModified),
+            ]);
+            let result = catalog.update(&client, true).await.unwrap();
+            assert_eq!(result.stale, ["models.dev"]);
+            assert!(catalog.get("zai", "glm-5.4").is_some());
+        }
+
+        let client = FakeClient::new([
+            modified(models_dev_body(), "models-etag-3"),
+            modified(codex_body(), "codex-etag-3"),
+            FakeResponse::Ok(SourceResponse::NotModified),
+        ]);
+        catalog.update(&client, true).await.unwrap();
+        assert!(catalog.get("zai", "glm-5.4").is_none());
+        assert!(catalog.get("openrouter", "updated/openrouter").is_some());
         std::fs::remove_dir_all(root).unwrap();
     }
 

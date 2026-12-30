@@ -24,6 +24,7 @@ use std::future::Future;
 use std::sync::Arc;
 
 use crate::messages::{GenerationSettings, MessageError, MessageErrorKind, ModelSelection};
+use crate::models::ThinkingLevel;
 
 mod guard;
 pub(crate) use guard::{GuardScope, guard_model_input, telemetry_block_failure};
@@ -790,12 +791,10 @@ fn wire_origin(provider: &str, api: ProviderApi, model: &str) -> Origin {
         ProviderApi::OpenAiResponses => ("openai.responses", openai::wire::OPENAI.name),
         ProviderApi::OpenAiCodexResponses => ("openai.responses", chatgpt::DIALECT.name),
         ProviderApi::OpenAiCompletions => {
-            let dialect = if super::parse_provider_adapter(provider)
-                == Some(super::ProviderAdapter::OpenRouter)
-            {
-                &openai::wire::OPENROUTER
-            } else {
-                &openai::wire::OPENAI
+            let dialect = match super::parse_provider_adapter(provider) {
+                Some(super::ProviderAdapter::OpenRouter) => &openai::wire::OPENROUTER,
+                Some(super::ProviderAdapter::Zai) => &openai::wire::ZAI_CODING,
+                _ => &openai::wire::OPENAI,
             };
             ("openai.chat", dialect.name)
         }
@@ -1025,29 +1024,16 @@ impl ReasoningSettings {
                 OpenAiReasoningEffort::Xhigh => Effort::XHigh.into(),
                 OpenAiReasoningEffort::Max => Effort::Max.into(),
             });
-        let reasoning = requested_level
-            .map(|level| {
-                if level == "off" {
-                    return Ok(Reasoning::Off);
-                }
-                if let Some(support) = reasoning_support(descriptor)
-                    && support.levels().is_some()
-                {
-                    return support
-                        .named(level)
-                        .map_err(CompletionError::request)
-                        .and_then(|choice| {
-                            choice.reasoning.ok_or_else(|| {
-                                CompletionError::request("an explicit thinking level is required")
-                            })
-                        });
-                }
-                serde_json::from_value::<Effort>(serde_json::Value::String(level.to_owned()))
-                    .map(Reasoning::from)
-                    .map_err(CompletionError::request)
-            })
-            .transpose()?
-            .or(configured);
+        let reasoning = if let Some(level) = requested_level {
+            let level = ThinkingLevel::parse(level).ok_or_else(|| {
+                CompletionError::request(format!("unknown thinking level `{level}`"))
+            })?;
+            descriptor
+                .resolve_thinking_level(level)
+                .map_err(CompletionError::request)?
+        } else {
+            configured
+        };
         let mut settings = Self::default();
         if let Some(reasoning) = reasoning {
             settings.options = settings.options.reasoning(reasoning);
@@ -1677,7 +1663,8 @@ mod tests {
             id: model.into(),
             name: model.into(),
             api,
-            reasoning: false,
+            reasoning: true,
+            thinking_level_map: Default::default(),
             input: vec![crate::models::ModelInput::Text],
             input_limits: None,
             context_window: 128_000,
@@ -1780,6 +1767,53 @@ mod tests {
     }
 
     #[test]
+    fn mapped_thinking_level_matches_the_wire_effort() {
+        use rig::{providers::gemini, wire::Mode};
+
+        let mut descriptor =
+            reasoning_descriptor(ProviderApi::GeminiGenerateContent, "gemini-3.1-pro");
+        descriptor
+            .thinking_level_map
+            .insert(ThinkingLevel::Medium, Some("high".into()));
+        let wire = gemini::completion::GenerateContent::new(
+            gemini::GeminiConfig::new("test-key"),
+            &descriptor.id,
+        );
+        let level = ThinkingLevel::Medium;
+        let request = ReasoningSettings::new(&descriptor, Some(level.as_str()), None)
+            .unwrap()
+            .apply(CompletionRequest::new("Inspect."));
+        let body = reasoning_wire_body(&wire, request, Mode::Streaming).unwrap();
+        let resolved = descriptor.resolved_thinking_level(level).unwrap();
+        assert_eq!(resolved, ThinkingLevel::High);
+        assert_eq!(
+            body["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            resolved.as_str()
+        );
+    }
+
+    #[test]
+    fn zai_encodes_glm_effort() {
+        use rig::{providers::openai, wire::Mode};
+
+        let mut descriptor = reasoning_descriptor(ProviderApi::OpenAiCompletions, "glm-5.4");
+        descriptor.provider = "zai".into();
+        let wire = openai::OpenAIConfig::with_key(&openai::wire::ZAI_CODING, "test-key")
+            .chat(&descriptor.id);
+        for level in ["low", "high", "max"] {
+            descriptor
+                .thinking_level_map
+                .insert(ThinkingLevel::parse(level).unwrap(), Some(level.into()));
+            let request = ReasoningSettings::new(&descriptor, Some(level), None)
+                .unwrap()
+                .apply(CompletionRequest::new("Inspect."));
+            let body = reasoning_wire_body(&wire, request, Mode::Streaming).unwrap();
+            assert_eq!(body["reasoning_effort"], level);
+            assert_eq!(body["thinking"]["type"], "enabled");
+        }
+    }
+
+    #[test]
     fn rig_resolves_named_budgets_and_rejects_unsupported_levels() {
         use rig::completion::Reasoning;
         use rig::providers::{anthropic, gemini};
@@ -1834,7 +1868,9 @@ mod tests {
     proptest! {
         #[test]
         fn typed_reasoning_never_leaks_foreign_openai_config(
-            level in proptest::sample::select(crate::models::ThinkingLevel::ALL.to_vec()),
+            level in proptest::sample::select(reasoning_descriptor(
+                ProviderApi::OpenAiCompletions, "unlisted-model",
+            ).supported_thinking_levels()),
             api in proptest::sample::select(vec![
                 ProviderApi::OpenAiCompletions, ProviderApi::AnthropicMessages,
                 ProviderApi::GeminiGenerateContent, ProviderApi::DeepSeekChat, ProviderApi::OllamaChat,

@@ -582,7 +582,7 @@ async fn runtime_changes_respect_refresh_boundaries() {
         return;
     }
     let (root, policy, _) = session_test_runtime();
-    std::fs::write(root.join("models.json"), br#"{"providers":{"local":{"api":"openai-completions","baseUrl":"http://localhost/v1","models":{"test":{"contextWindow":128000},"selected":{"contextWindow":64000}}}}}"#).unwrap();
+    std::fs::write(root.join("models.json"), br#"{"providers":{"local":{"api":"openai-completions","baseUrl":"http://localhost/v1","models":{"test":{"contextWindow":128000,"reasoning":true},"selected":{"contextWindow":64000,"reasoning":true}}}}}"#).unwrap();
     let catalog = Arc::new(
         ModelCatalog::load(phi_sdk::models::ModelCatalogOptions {
             store_path: root.join("store.json"),

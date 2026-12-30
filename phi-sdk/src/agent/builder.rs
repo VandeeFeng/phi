@@ -412,6 +412,7 @@ mod tests {
             name: "Reasoning model".into(),
             api: ProviderApi::OpenAiResponses,
             reasoning: true,
+            thinking_level_map: Default::default(),
             input: vec![crate::models::ModelInput::Text],
             input_limits: None,
             context_window: 128_000,
@@ -432,7 +433,7 @@ mod tests {
             request(&options).options.reasoning,
             Some(rig::completion::Effort::High.into())
         );
-        for level in crate::models::ThinkingLevel::ALL {
+        for level in descriptor.supported_thinking_levels() {
             options.thinking_level = Some(level.as_str().into());
             let expected = if level == crate::models::ThinkingLevel::Off {
                 rig::completion::Reasoning::Off

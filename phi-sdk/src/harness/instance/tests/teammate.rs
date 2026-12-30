@@ -115,6 +115,7 @@ impl TeamFixture {
             name: "Test".into(),
             api: crate::provider::ProviderApi::OpenAiCompletions,
             reasoning: false,
+            thinking_level_map: Default::default(),
             input: vec![crate::models::ModelInput::Text],
             input_limits: None,
             context_window: 128_000,

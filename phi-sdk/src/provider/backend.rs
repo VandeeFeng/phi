@@ -629,6 +629,9 @@ pub(crate) fn build_client(
         (ProviderAdapter::OpenAI, ProviderApi::OpenAiResponses) => {
             ClientBackend::OpenAI(openai_client(&openai::wire::OPENAI, http_retries))
         }
+        (ProviderAdapter::Zai, ProviderApi::OpenAiCompletions) => {
+            ClientBackend::OpenAICompletions(openai_client(&openai::wire::ZAI_CODING, http_retries))
+        }
         (ProviderAdapter::OpenAI, ProviderApi::OpenAiCompletions) => {
             ClientBackend::OpenAICompletions(openai_client(&openai::wire::OPENAI, http_retries))
         }
@@ -927,6 +930,7 @@ mod tests {
             name: "Test Model".to_string(),
             api,
             reasoning: false,
+            thinking_level_map: Default::default(),
             input: vec![crate::models::ModelInput::Text],
             input_limits: None,
             context_window: 128_000,
