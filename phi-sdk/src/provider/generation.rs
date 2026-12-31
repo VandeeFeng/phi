@@ -598,10 +598,26 @@ fn reasoning_metadata(content: &AssistantContent) -> Option<ReasoningMetadata> {
         parts.push(ReasoningMetadataContent::Text {
             text: reasoning.text.as_str().into(),
             signature: string("signature").or_else(|| string("thoughtSignature")),
+            field: CHAT_REASONING_FIELDS
+                .iter()
+                .find(|key| item.get(*key).is_some_and(serde_json::Value::is_string))
+                .map(|key| CompactString::new(*key)),
         });
     }
     if let Some(data) = string("encrypted_content") {
         parts.push(ReasoningMetadataContent::Encrypted { data });
+    }
+    for field in CHAT_REASONING_DETAIL_FIELDS {
+        if let Some(serde_json::Value::Array(entries)) = item.get(field) {
+            parts.push(ReasoningMetadataContent::Details {
+                field: CompactString::new(field),
+                entries: entries
+                    .iter()
+                    .filter(|entry| entry.is_object())
+                    .cloned()
+                    .collect(),
+            });
+        }
     }
     Some(ReasoningMetadata {
         id: string("id"),
@@ -613,8 +629,11 @@ fn reasoning_metadata(content: &AssistantContent) -> Option<ReasoningMetadata> {
 pub(crate) enum ProtocolReplay {
     Preserve,
     Strip,
-    StripThinking,
 }
+
+const CHAT_REASONING_FIELDS: [&str; 3] = ["reasoning_content", "reasoning", "reasoning_text"];
+
+const CHAT_REASONING_DETAIL_FIELDS: [&str; 2] = ["reasoning_details", "thinking_blocks"];
 
 pub(crate) fn history_assistant(message: &AgentMessage, replay: ProtocolReplay) -> Option<Message> {
     let AgentMessage::Assistant {
@@ -648,17 +667,13 @@ fn replay_assistant(
                 }
             },
             ContentBlock::Image { source } => AssistantContent::Image(image_from_source(source)),
-            ContentBlock::Thinking { text, .. } if replay != ProtocolReplay::Preserve => {
-                if replay == ProtocolReplay::StripThinking || text.trim().is_empty() {
-                    return None;
-                }
-                AssistantContent::text(text.to_string())
-            }
+            ContentBlock::Thinking { .. } if replay == ProtocolReplay::Strip => return None,
             ContentBlock::Thinking { text, metadata } => {
-                let mut reasoning = Reasoning::new(text.as_str());
-                reasoning.redacted = metadata.as_ref().is_some_and(|metadata| {
+                let redacted = metadata.as_ref().is_some_and(|metadata| {
                     metadata.content.iter().any(|part| matches!(part, ReasoningMetadataContent::Redacted { .. }))
                 });
+                let mut reasoning = Reasoning::new(text.as_str());
+                reasoning.redacted = redacted;
                 let reasoning = AssistantContent::Reasoning(reasoning);
                 let reasoning = match metadata {
                     Some(metadata) => replay_reasoning(reasoning, text, metadata, api),
@@ -830,7 +845,7 @@ fn replay_reasoning(
             Some(item)
         }
         Some(ProviderApi::AnthropicMessages) => metadata.content.iter().find_map(|part| match part {
-            ReasoningMetadataContent::Text { text, signature: Some(signature) }
+            ReasoningMetadataContent::Text { text, signature: Some(signature), .. }
                 if !signature.trim().is_empty() => Some(serde_json::json!({
                     "type": "thinking", "thinking": text, "signature": signature,
                 })),
@@ -839,6 +854,26 @@ fn replay_reasoning(
             },
             _ => None,
         }),
+        Some(ProviderApi::OpenAiCompletions | ProviderApi::DeepSeekChat) => {
+            let field = metadata.content.iter().find_map(|part| match part {
+                ReasoningMetadataContent::Text { field: Some(field), .. }
+                    if CHAT_REASONING_FIELDS.contains(&field.as_str()) => Some(field.as_str()),
+                _ => None,
+            });
+            let mut item = serde_json::Map::new();
+            if let Some(field) = field.filter(|_| !text.trim().is_empty()) {
+                item.insert(field.to_owned(), serde_json::json!(text));
+            }
+            for part in &metadata.content {
+                if let ReasoningMetadataContent::Details { field, entries } = part
+                    && CHAT_REASONING_DETAIL_FIELDS.contains(&field.as_str())
+                    && !entries.is_empty()
+                {
+                    item.insert(field.to_string(), serde_json::json!(entries));
+                }
+            }
+            (!item.is_empty()).then(|| serde_json::Value::Object(item))
+        }
         Some(ProviderApi::GeminiGenerateContent) => metadata.content.iter().find_map(|part| match part {
             ReasoningMetadataContent::Text { signature: Some(signature), .. } => {
                 Some(serde_json::json!({"thought": true, "text": text, "thoughtSignature": signature}))
@@ -1811,6 +1846,120 @@ mod tests {
             assert_eq!(body["reasoning_effort"], level);
             assert_eq!(body["thinking"]["type"], "enabled");
         }
+    }
+
+    #[test]
+    fn chat_reasoning_survives_history_round_trip() {
+        use rig::providers::openai;
+        use rig::wire::{Mode, WireFrame, decode_reply};
+        use serde_json::json;
+
+        let details = json!([
+            {"type": "reasoning.text", "signature": "signed-data", "id": "r1", "format": "anthropic"}
+        ]);
+        for (dialect, model, reasoning_fields) in [
+            (
+                openai::wire::ZAI_CODING,
+                "glm-5.4",
+                json!({"reasoning_content": "plan"}),
+            ),
+            (
+                openai::wire::ZAI_CODING,
+                "glm-5.4",
+                json!({"reasoning_text": "plan"}),
+            ),
+            (
+                openai::wire::OPENROUTER,
+                "anthropic/claude-sonnet-4-5",
+                json!({"reasoning": "plan", "reasoning_details": details}),
+            ),
+            (
+                openai::wire::OPENROUTER,
+                "anthropic/claude-sonnet-4-5",
+                json!({"reasoning_details": details}),
+            ),
+        ] {
+            let descriptor = reasoning_descriptor(ProviderApi::OpenAiCompletions, model);
+            let wire = openai::OpenAIConfig::with_key(&dialect, "test-key").chat(model);
+            let mut assistant = json!({"role": "assistant", "content": "answer"});
+            assistant
+                .as_object_mut()
+                .unwrap()
+                .extend(reasoning_fields.as_object().unwrap().clone());
+            let reply = json!({"choices": [{"message": assistant}]});
+            let response = decode_reply(
+                &wire,
+                &CompletionRequest::new(Message::user("")),
+                Mode::Unary,
+                [WireFrame::Bytes(serde_json::to_vec(&reply).unwrap())],
+            )
+            .unwrap();
+            let message = AgentMessage::Assistant {
+                execution: Default::default(),
+                turn_id: None,
+                content: response
+                    .choice
+                    .iter()
+                    .map(content_block)
+                    .collect::<Result<_, _>>()
+                    .unwrap(),
+                provider: dialect.name.into(),
+                api: Some(descriptor.api),
+                model: model.into(),
+                switch: None,
+                usage: Default::default(),
+                stop_reason: "stop".into(),
+                error_message: None,
+            };
+            let restored: AgentMessage =
+                serde_json::from_value(serde_json::to_value(&message).unwrap()).unwrap();
+            for (replay, expected) in [
+                (ProtocolReplay::Preserve, assistant),
+                (
+                    ProtocolReplay::Strip,
+                    json!({"role": "assistant", "content": "answer"}),
+                ),
+            ] {
+                let history = history_assistant(&restored, replay).unwrap();
+                let request = ReasoningSettings::new(&descriptor, None, None)
+                    .unwrap()
+                    .apply(
+                        CompletionRequest::new("Inspect.")
+                            .messages([history, Message::assistant("plain answer")]),
+                    );
+                for mode in [Mode::Unary, Mode::Streaming] {
+                    let body = reasoning_wire_body(&wire, request.clone(), mode).unwrap();
+                    assert_eq!(body["messages"][0], expected);
+                    assert_eq!(
+                        body["messages"][1],
+                        json!({"role": "assistant", "content": "plain answer"})
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn redacted_reasoning_is_not_downgraded_to_text() {
+        let content = [ContentBlock::Thinking {
+            text: "redacted reasoning placeholder".into(),
+            metadata: Some(ReasoningMetadata {
+                id: None,
+                content: vec![ReasoningMetadataContent::Redacted {
+                    data: "opaque-data".into(),
+                }],
+            }),
+        }];
+        assert!(
+            replay_assistant(
+                &content,
+                "anthropic",
+                Some(ProviderApi::AnthropicMessages),
+                "claude-sonnet-4-5",
+                ProtocolReplay::Strip,
+            )
+            .is_none()
+        );
     }
 
     #[test]

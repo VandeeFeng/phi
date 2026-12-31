@@ -307,6 +307,8 @@ pub enum ReasoningMetadataContent {
         text: CompactString,
         #[serde(default)]
         signature: Option<CompactString>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        field: Option<CompactString>,
     },
     Encrypted {
         data: CompactString,
@@ -316,6 +318,10 @@ pub enum ReasoningMetadataContent {
     },
     Summary {
         text: CompactString,
+    },
+    Details {
+        field: CompactString,
+        entries: Vec<serde_json::Value>,
     },
 }
 

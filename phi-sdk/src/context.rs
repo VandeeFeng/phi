@@ -553,10 +553,6 @@ pub(crate) fn project_history(
                             });
                     let replay = if same_model {
                         ProtocolReplay::Preserve
-                    } else if target.and_then(|target| target.api)
-                        == Some(crate::provider::ProviderApi::AnthropicMessages)
-                    {
-                        ProtocolReplay::StripThinking
                     } else {
                         ProtocolReplay::Strip
                     };
@@ -2005,6 +2001,7 @@ mod tests {
             let signed = |signature: Option<&str>| ReasoningMetadataContent::Text {
                 text: "private reasoning".into(),
                 signature: signature.map(Into::into),
+                field: None,
             };
             let redacted = |data: &str| ReasoningMetadataContent::Redacted { data: data.into() };
             for (source_model, stop_reason, reasoning, expected) in [
@@ -2595,9 +2592,10 @@ mod tests {
                 proptest::prop_assert_eq!(wire.contains("old ancestor"), boundary == ContextBoundary::Branch);
                 proptest::prop_assert_eq!(wire.contains("active summary"), boundary == ContextBoundary::Compaction);
                 proptest::prop_assert_eq!(wire.contains("reset handoff"), boundary == ContextBoundary::Reset);
-                for expected in ["retained prompt", "visible reasoning", "visible answer", "tool output", "next prompt"] {
+                for expected in ["retained prompt", "visible answer", "tool output", "next prompt"] {
                     proptest::prop_assert!(wire.contains(expected));
                 }
+                proptest::prop_assert_eq!(wire.contains("visible reasoning"), matching_source);
                 proptest::prop_assert_eq!(wire.contains("opaque reasoning"), matching_source);
                 proptest::prop_assert_eq!(wire.contains("rs_native"), matching_source);
                 let text = reply.content.iter().find(|block| matches!(block, AssistantContent::Text(_))).unwrap();
