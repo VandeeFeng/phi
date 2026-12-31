@@ -237,18 +237,24 @@ impl UiState {
             })
     }
 
-    pub(super) fn restore_withdrawn_to_editor(
-        &mut self,
-        withdrawn_ids: &[phi_sdk::turn::SubmissionId],
-    ) {
+    pub(super) fn restore_queued_to_editor(&mut self, ids: &[phi_sdk::turn::SubmissionId]) -> bool {
+        if ids.is_empty() {
+            return false;
+        }
         let prompts = self
             .queued_in_dispatch_order()
-            .filter(|input| withdrawn_ids.contains(&input.submission_id))
+            .filter(|input| ids.contains(&input.submission_id))
             .map(|input| input.editor_prompt.clone())
-            .collect();
+            .collect::<Vec<_>>();
+        if prompts.is_empty() {
+            return false;
+        }
         self.queued_submissions
-            .retain(|input| !withdrawn_ids.contains(&input.submission_id));
+            .retain(|input| !ids.contains(&input.submission_id));
+        self.file_mentions.close();
+        self.slash_menu.close();
         self.prepend_prompts_to_editor(prompts);
+        true
     }
 
     fn prepend_prompts_to_editor(&mut self, prompts: Vec<String>) {
@@ -451,7 +457,7 @@ mod tests {
                 if !draft.is_empty() { expected.push(draft.into()); }
                 expected.join("\n\n")
             };
-            state.restore_withdrawn_to_editor(&withdrawn_ids);
+            proptest::prop_assert_eq!(state.restore_queued_to_editor(&withdrawn_ids), !withdrawn_ids.is_empty());
             proptest::prop_assert_eq!(state.editor.text(), expected_text.as_str());
             let remaining_ids = inputs.iter().enumerate()
                 .filter(|(_, (_, withdraw))| !withdraw)
@@ -463,7 +469,7 @@ mod tests {
             );
             proptest::prop_assert!(state.conversation.run_active_projection());
             proptest::prop_assert!(state.conversation.blocks.is_empty());
-            state.restore_withdrawn_to_editor(&withdrawn_ids);
+            proptest::prop_assert!(!state.restore_queued_to_editor(&withdrawn_ids));
             proptest::prop_assert_eq!(state.editor.text(), expected_text.as_str());
             let mut cancelled = inputs.iter().enumerate()
                 .filter(|(_, (_, withdraw))| !withdraw)

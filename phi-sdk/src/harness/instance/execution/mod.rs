@@ -538,9 +538,7 @@ impl AgentInstanceState {
             }
         }
         self.retire_submission_events(&events);
-        self.resolve_directed_outcome(&mut events);
-        self.record_failures(&events);
-        self.finish_main_if_closed().await?;
+        self.finish_main(&mut events).await?;
         let failure = if self.can_start_main() {
             self.dispatch_next_queued_turn(&mut events)
                 .err()
@@ -551,18 +549,33 @@ impl AgentInstanceState {
         Ok((events, failure))
     }
 
-    async fn finish_main_if_closed(&mut self) -> Result<(), PhiStreamError> {
-        let steering = match self.main_run.as_ref() {
-            Some(active) if active.is_closed() => active
-                .close_and_take_pending_steering()
-                .await
-                .map_err(|source| PhiStreamError::Operation { source })?,
-            _ => return Ok(()),
+    async fn finish_main(
+        &mut self,
+        events: &mut Vec<CoreEventEnvelope>,
+    ) -> Result<(), PhiStreamError> {
+        let Some(active) = self.main_run.as_ref() else {
+            return Ok(());
         };
-        self.teammate_stop_requested = self
-            .main_run
-            .as_ref()
-            .is_some_and(|run| run.stop_requested());
+        // The runner sends its final event before dropping the sender.
+        if !active.is_closed()
+            && !events.iter().any(|envelope| {
+                active.matches_turn(&envelope.scope)
+                    && matches!(
+                        envelope.event,
+                        CoreEvent::TurnFinished { .. } | CoreEvent::TurnFailed { .. }
+                    )
+            })
+        {
+            return Ok(());
+        }
+        self.resolve_directed_outcome(events);
+        self.record_failures(events);
+        let active = self.main_run.as_ref().expect("finishing active run");
+        let steering = active
+            .close_and_take_pending_steering()
+            .await
+            .map_err(|source| PhiStreamError::Operation { source })?;
+        self.teammate_stop_requested = active.stop_requested();
         self.main_run = None;
         if self.bash_owner_mode == DelegationMode::Foreground {
             self.shutdown_bash().await;
@@ -570,6 +583,21 @@ impl AgentInstanceState {
         self.generation.services.memory.end_turn();
         for steer in steering.into_iter().rev() {
             self.queued_steer_submissions.push_front(steer);
+        }
+        match events.iter().position(|envelope| {
+            matches!(
+                envelope.event,
+                CoreEvent::TurnFinished { .. } | CoreEvent::TurnFailed { .. }
+            )
+        }) {
+            Some(index) if matches!(events[index].event, CoreEvent::TurnFinished { .. }) => {}
+            terminal => {
+                // Publish before TurnFailed, which triggers UI projection recovery.
+                let index = terminal.unwrap_or(events.len());
+                let mut discarded = Vec::new();
+                self.discard_queued_submissions(&mut discarded);
+                events.splice(index..index, discarded);
+            }
         }
         Ok(())
     }

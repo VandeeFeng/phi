@@ -935,11 +935,36 @@ mod tests {
     async fn codex_sse_http_retry_is_opt_in() {
         use http::StatusCode;
 
-        for (retries, status, delay_ms, expected_requests) in [
-            (0, StatusCode::TOO_MANY_REQUESTS, 0, 1),
-            (1, StatusCode::TOO_MANY_REQUESTS, 0, 2),
-            (1, StatusCode::TOO_MANY_REQUESTS, 61_000, 1),
-            (1, StatusCode::BAD_REQUEST, 0, 1),
+        for (retries, status, delay_ms, code, expected_requests) in [
+            (
+                0,
+                StatusCode::TOO_MANY_REQUESTS,
+                0,
+                "rate_limit_exceeded",
+                1,
+            ),
+            (
+                1,
+                StatusCode::TOO_MANY_REQUESTS,
+                0,
+                "rate_limit_exceeded",
+                2,
+            ),
+            (
+                1,
+                StatusCode::TOO_MANY_REQUESTS,
+                61_000,
+                "rate_limit_exceeded",
+                1,
+            ),
+            (
+                1,
+                StatusCode::TOO_MANY_REQUESTS,
+                0,
+                "usage_limit_reached",
+                1,
+            ),
+            (1, StatusCode::BAD_REQUEST, 0, "rate_limit_exceeded", 1),
         ] {
             let transport = ProviderTransport::codex().with_http_retries(retries);
             transport
@@ -958,7 +983,7 @@ mod tests {
                     requests
                         .send(receive_http_request(&mut stream).await.1)
                         .unwrap();
-                    let body = r#"{"error":{"code":"usage_limit_reached"}}"#;
+                    let body = json!({"error": {"code": code}}).to_string();
                     let response = format!(
                         "HTTP/1.1 {status}\r\nRetry-After-Ms: {delay_ms}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len(),
@@ -975,7 +1000,7 @@ mod tests {
                     .unwrap();
             assert!(
                 matches!(result, Err(error) if error.non_success_status() == Some(status)
-                && error.non_success_body().is_some_and(|body| body.contains("usage_limit_reached")))
+                && error.non_success_body().is_some_and(|body| body.contains(code)))
             );
             let bodies = std::iter::from_fn(|| observed.try_recv().ok()).collect::<Vec<_>>();
             assert_eq!(bodies, vec![b"{}".to_vec(); expected_requests]);

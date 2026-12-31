@@ -1182,7 +1182,7 @@ where
                 true,
             ),
         };
-        let facts = crate::provider::agent_error_facts(&error, self.runtime.provider_api());
+        let facts = crate::provider::error_facts(&error);
         let overflow = constrained || facts.context_overflow;
         let retryable = facts.retryable && recovery.retries < MAX_PROVIDER_RETRIES;
         if retryable {

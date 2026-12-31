@@ -723,18 +723,7 @@ impl AgentInstanceState {
             Some(run) => run.withdraw_submissions(ids)?,
             None => Vec::new(),
         };
-        let mut collect_withdrawn_id = |prompt: &PreparedTurnPrompt| {
-            let Some(id) = prompt.submission_id.as_ref().filter(|id| ids.contains(id)) else {
-                return false;
-            };
-            withdrawn_ids.push(id.clone());
-            true
-        };
-        self.queued_steer_submissions
-            .retain(|submission| !collect_withdrawn_id(&submission.prompt));
-        self.follow_up_submissions.retain(|submission| {
-            submission.message.is_some() || !collect_withdrawn_id(&submission.prompt)
-        });
+        withdrawn_ids.extend(self.take_queued_submissions(|id| ids.contains(id)));
         self.pending_submissions
             .retain(|id| !withdrawn_ids.contains(id));
         let events = self.project_phi_events(envelope_core_events(
@@ -751,6 +740,31 @@ impl AgentInstanceState {
                 .collect(),
         ));
         Ok((withdrawn_ids, events))
+    }
+
+    pub(super) fn discard_queued_submissions(&mut self, events: &mut Vec<CoreEventEnvelope>) {
+        for id in self.take_queued_submissions(|_| true) {
+            self.discard_failed_submission(Some(id), events);
+        }
+    }
+
+    fn take_queued_submissions(
+        &mut self,
+        matches: impl Fn(&SubmissionId) -> bool,
+    ) -> Vec<SubmissionId> {
+        let mut removed = Vec::new();
+        let mut take = |prompt: &PreparedTurnPrompt| {
+            let Some(id) = prompt.submission_id.as_ref().filter(|id| matches(id)) else {
+                return false;
+            };
+            removed.push(id.clone());
+            true
+        };
+        self.queued_steer_submissions
+            .retain(|submission| submission.commit.is_some() || !take(&submission.prompt));
+        self.follow_up_submissions
+            .retain(|submission| submission.message.is_some() || !take(&submission.prompt));
+        removed
     }
 
     pub(crate) fn pending_submission_ids(&self) -> Vec<crate::core::turn::SubmissionId> {

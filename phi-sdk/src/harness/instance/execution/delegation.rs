@@ -173,10 +173,6 @@ impl AgentInstanceState {
                     CoreEvent::TurnFinished { .. } | CoreEvent::TurnFailed { .. }
                 )
         });
-        let closed = self.main_run.as_ref().is_some_and(|run| run.is_closed());
-        if terminal.is_none() && !closed {
-            return;
-        }
         if directed.admitted.get().is_none() {
             let mut message = format!(
                 "directed prompt did not delegate to Agent `{}`",

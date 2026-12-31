@@ -181,7 +181,14 @@ impl ProviderTransport {
                 StatusCode::REQUEST_TIMEOUT | StatusCode::CONFLICT | StatusCode::TOO_MANY_REQUESTS
             ) || status.is_server_error()
         };
-        if !retryable {
+        // Keep non-429 replays status-only; a 429 can also mean a terminal limit.
+        let exhausted = status == StatusCode::TOO_MANY_REQUESTS
+            && !super::error::error_facts(&rig::error::ProviderError::from_http_response(
+                status,
+                error.non_success_body().unwrap_or_default(),
+            ))
+            .retryable;
+        if !retryable || exhausted {
             return None;
         }
         let headers = error.non_success_headers();
@@ -258,5 +265,55 @@ impl ProviderTransport {
             ));
         }
         builder.body(stream).map_err(http_client::Error::Protocol)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn http_retry_refuses_exhausted_plan_only_at_429() {
+        use http::StatusCode;
+
+        for (codex, status, body, replay) in [
+            (
+                true,
+                StatusCode::TOO_MANY_REQUESTS,
+                r#"{"error":{"type":"insufficient_quota"}}"#,
+                false,
+            ),
+            (true, StatusCode::TOO_MANY_REQUESTS, "", true),
+            (
+                true,
+                StatusCode::SERVICE_UNAVAILABLE,
+                r#"{"error":{"code":"usage_limit_reached"}}"#,
+                true,
+            ),
+            (
+                false,
+                StatusCode::TOO_MANY_REQUESTS,
+                r#"{"error":{"code":"insufficient_quota"}}"#,
+                false,
+            ),
+            (false, StatusCode::CONFLICT, "", true),
+        ] {
+            let transport = if codex {
+                ProviderTransport::codex()
+            } else {
+                ProviderTransport::default()
+            }
+            .with_http_retries(1);
+            let error = http_client::Error::non_success_with_details(
+                status,
+                http::HeaderMap::new(),
+                body.into(),
+            );
+            assert_eq!(
+                transport.http_retry_delay(&error, 0).is_some(),
+                replay,
+                "{status} {body}"
+            );
+        }
     }
 }

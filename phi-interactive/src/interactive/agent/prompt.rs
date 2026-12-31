@@ -161,12 +161,9 @@ pub(in crate::interactive) async fn edit_queued_messages(
         return;
     }
     match client.withdraw_submissions(ids).await {
-        Ok(withdrawn_ids) if !withdrawn_ids.is_empty() => {
-            state.restore_withdrawn_to_editor(&withdrawn_ids);
-            state.file_mentions.close();
-            state.slash_menu.close();
+        Ok(withdrawn_ids) => {
+            state.restore_queued_to_editor(&withdrawn_ids);
         }
-        Ok(_) => {}
         Err(error) => state.notify(
             NotifyKind::Error,
             format!("failed to withdraw queued messages: {error}"),

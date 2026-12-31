@@ -411,6 +411,12 @@ async fn outcomes_wait_for_parent_and_accepted_user_input_and_deliver_once() {
         complete_child(&mut state, child, Ok("must-not-replace".into()));
     }
     assert_eq!(state.admitted_subagent_outcomes.len(), 3);
+    parent
+        .try_send(crate::core::event::AgentEvent::RunFinished {
+            response: "done".into(),
+            usage: Default::default(),
+        })
+        .unwrap();
     drop(parent);
     state.drain_events().await.unwrap();
     assert!(agent_messages(&state).is_empty());
@@ -1398,13 +1404,30 @@ async fn directed_turn_without_agent_call_reports_failure_on_completion_or_strea
                 ..Default::default()
             },
         ));
+        let SubmissionDisposition::Queued { submission_id, .. } = state
+            .submit_input(
+                turn_prompt("queued after directed turn"),
+                SubmissionIntent::Dispatch(SubmissionDispatch::FollowUp),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected queued input");
+        };
         let (events, failure) = state.drain_events().await.unwrap();
         assert!(failure.is_none());
-        assert!(events.iter().any(|event| matches!(
-            &event.event,
+        let discarded = events.iter().position(|envelope| matches!(
+            &envelope.event,
+            CoreEvent::SubmissionDiscarded { submission_id: id, reason: crate::turn::SubmissionDiscardReason::DispatchFailed }
+                if id == &submission_id
+        )).expect("directed failure must discard queued input");
+        let failed = events.iter().position(|envelope| matches!(
+            &envelope.event,
             CoreEvent::TurnFailed { failure } if failure.kind == crate::PhiFailureKind::Delegation
                 && failure.message.contains("did not delegate")
-        )));
+        )).expect("expected directed failure");
+        assert!(discarded < failed);
+        assert!(state.main_run.is_none());
         assert!(state.directed_delegation.is_none());
         assert!(
             matches!(state.transcript.entries.last().map(|entry| &entry.kind),
@@ -1822,6 +1845,73 @@ async fn queued_history_failure_discards_each_submission_once_without_a_turn() {
 }
 
 #[tokio::test]
+async fn abnormal_turn_does_not_dispatch_queued_input() {
+    use crate::core::event::AgentEvent;
+    use crate::turn::SubmissionDiscardReason;
+
+    let quota_rejected = PhiFailure::new(
+        PhiFailureKind::ProviderRejected,
+        "plan limit reached",
+        Some(429),
+    );
+    for failure in [Some(quota_rejected), None] {
+        let mut state = test_client().await;
+        let sender = state.install_test_main_run("blocked-turn");
+        let mut ids = Vec::new();
+        for dispatch in [SubmissionDispatch::Steer, SubmissionDispatch::FollowUp] {
+            let SubmissionDisposition::Queued { submission_id, .. } = state
+                .submit_input(
+                    turn_prompt("queued input"),
+                    SubmissionIntent::Dispatch(dispatch),
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("expected queued input");
+            };
+            ids.push(submission_id);
+        }
+        let sender = if let Some(failure) = failure {
+            sender.try_send(AgentEvent::Error(failure)).unwrap();
+            Some(sender)
+        } else {
+            drop(sender);
+            None
+        };
+        let (events, failure) = state.drain_events().await.unwrap();
+        let expect_failure = sender.is_some();
+        drop(sender);
+        assert!(failure.is_none());
+        let mut discarded = Vec::new();
+        let mut terminal_seen = false;
+        for envelope in &events {
+            match &envelope.event {
+                CoreEvent::SubmissionDiscarded {
+                    submission_id,
+                    reason: SubmissionDiscardReason::DispatchFailed,
+                } => {
+                    assert!(envelope.scope.turn_id.is_none());
+                    assert!(!terminal_seen, "discard must precede TurnFailed");
+                    discarded.push(submission_id.clone());
+                }
+                CoreEvent::TurnFailed { .. } => terminal_seen = true,
+                _ => {}
+            }
+        }
+        assert_eq!(discarded, ids);
+        assert_eq!(terminal_seen, expect_failure);
+        assert!(state.pending_submission_ids().is_empty());
+        assert!(state.main_run.is_none());
+        assert!(state.transcript.entries.iter().all(|entry| !matches!(
+            &entry.kind,
+            TranscriptEntryKind::Message {
+                message: AgentMessage::User { .. }
+            }
+        )));
+    }
+}
+
+#[tokio::test]
 async fn terminal_failure_history_is_committed_once_during_drain_or_abort() {
     use crate::core::event::AgentEvent;
     use crate::transcript::{AgentMessage, TranscriptEntryKind};
@@ -2038,7 +2128,7 @@ async fn abort_commits_queued_tool_call_before_stopping_run() {
 #[tokio::test]
 async fn queued_dispatch_prioritizes_steer_and_runs_follow_up() {
     let mut client = test_client().await;
-    install_main_run(
+    let event_tx = install_main_run(
         &mut client,
         Arc::new(crate::harness::agentic_loop::AgentSteerMailbox::new(
             QueuedSubmissionDrainMode::OneAtATime,
@@ -2055,6 +2145,14 @@ async fn queued_dispatch_prioritizes_steer_and_runs_follow_up() {
             .unwrap();
     }
 
+    event_tx
+        .send(crate::core::event::AgentEvent::RunFinished {
+            response: "done".into(),
+            usage: Default::default(),
+        })
+        .await
+        .unwrap();
+    drop(event_tx);
     client.drain_events().await.unwrap();
     let (events, failure) = client.drain_events().await.unwrap();
     assert!(failure.is_none());
@@ -2066,7 +2164,7 @@ async fn queued_dispatch_prioritizes_steer_and_runs_follow_up() {
     client.abort();
 
     let mut follow_up_client = test_client().await;
-    install_main_run(
+    let event_tx = install_main_run(
         &mut follow_up_client,
         Arc::new(crate::harness::agentic_loop::AgentSteerMailbox::new(
             QueuedSubmissionDrainMode::OneAtATime,
@@ -2081,6 +2179,14 @@ async fn queued_dispatch_prioritizes_steer_and_runs_follow_up() {
         .unwrap();
     assert!(matches!(queued, SubmissionDisposition::Queued { .. }));
     assert!(!follow_up_client.transcript().has_user_message());
+    event_tx
+        .send(crate::core::event::AgentEvent::RunFinished {
+            response: "done".into(),
+            usage: Default::default(),
+        })
+        .await
+        .unwrap();
+    drop(event_tx);
     follow_up_client.drain_events().await.unwrap();
     assert!(follow_up_client.transcript().has_user_message());
     assert!(follow_up_client.pending_submission_ids().is_empty());

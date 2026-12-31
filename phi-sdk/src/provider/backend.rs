@@ -325,7 +325,7 @@ where
         {
             Ok(response) => break response,
             Err(error) => {
-                let facts = super::agent_error_facts(&error, Some(api));
+                let facts = super::error_facts(&error);
                 let delay = facts
                     .retry_after
                     .unwrap_or_else(|| std::time::Duration::from_secs(1 << attempt));

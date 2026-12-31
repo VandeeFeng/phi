@@ -14,6 +14,7 @@ pub(in crate::interactive) async fn drain_agent_events(
     let mut changed = false;
     let mut sync_metadata = false;
     let mut recover_transcript = state.agent_recovery_pending;
+    let mut failed_submissions = Vec::new();
     loop {
         match events.try_recv() {
             Ok(AgentEvent::Phi(envelope)) if is_main_event(&envelope, client.id()) => {
@@ -28,6 +29,13 @@ pub(in crate::interactive) async fn drain_agent_events(
                     sync_metadata = true;
                 }
                 let turn = envelope.turn_id.as_deref().map(|id| (id, &*session));
+                if let PhiEvent::SubmissionDiscarded {
+                    submission_id,
+                    reason: phi_sdk::turn::SubmissionDiscardReason::DispatchFailed,
+                } = &envelope.event
+                {
+                    failed_submissions.push(submission_id.clone());
+                }
                 observe_phi_event(&envelope.event, state);
                 changed |= state.conversation.project_main_event(envelope.event, turn);
             }
@@ -83,6 +91,7 @@ pub(in crate::interactive) async fn drain_agent_events(
             }
         }
     }
+    changed |= state.restore_queued_to_editor(&failed_submissions);
     if recover_transcript || state.agent_recovery_pending {
         state.agent_recovery_pending = true;
         match client.recover_events(events).await {
@@ -149,9 +158,7 @@ fn observe_phi_event(event: &PhiEvent, state: &mut UiState) {
     match event {
         PhiEvent::SubmissionDiscarded {
             submission_id,
-            reason:
-                phi_sdk::turn::SubmissionDiscardReason::DispatchFailed
-                | phi_sdk::turn::SubmissionDiscardReason::Withdrawn,
+            reason: phi_sdk::turn::SubmissionDiscardReason::Withdrawn,
         } => state
             .queued_submissions
             .retain(|input| &input.submission_id != submission_id),
@@ -441,21 +448,27 @@ mod tests {
         const AUTHENTICATION_FAILURE_STATUS: &str = "HTTP/1.1 401 Unauthorized";
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            loop {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                tokio::spawn(async move {
-                    let mut start = [0; 1];
-                    socket.read_exact(&mut start).await.unwrap();
-                    let body = r#"{"error":{"message":"credentials rejected","type":"authentication_error"}}"#;
-                    let response = format!(
-                        "{AUTHENTICATION_FAILURE_STATUS}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                    socket.write_all(response.as_bytes()).await.unwrap();
-                    socket.shutdown().await.unwrap();
-                    let _ = tokio::io::copy(&mut socket, &mut tokio::io::sink()).await;
-                });
+        let responses = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+        let server = tokio::spawn({
+            let responses = responses.clone();
+            async move {
+                loop {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let responses = responses.clone();
+                    tokio::spawn(async move {
+                        let mut start = [0; 1];
+                        socket.read_exact(&mut start).await.unwrap();
+                        responses.acquire().await.unwrap().forget();
+                        let body = r#"{"error":{"message":"credentials rejected","type":"authentication_error"}}"#;
+                        let response = format!(
+                            "{AUTHENTICATION_FAILURE_STATUS}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        socket.write_all(response.as_bytes()).await.unwrap();
+                        socket.shutdown().await.unwrap();
+                        let _ = tokio::io::copy(&mut socket, &mut tokio::io::sink()).await;
+                    });
+                }
             }
         });
         let (root, _, runtime) = crate::runtime::preparation::tests::session_test_runtime();
@@ -522,6 +535,29 @@ mod tests {
                 })
                 .await
                 .unwrap();
+            use phi_sdk::turn::SubmissionDispatch::{FollowUp, Steer};
+            for (dispatch, original) in [(FollowUp, "follow-up draft"), (Steer, "steer\ndraft")] {
+                super::super::submit_prompt(
+                    phi_sdk::turn::TurnPrompt {
+                        prompt: "identical accepted text".into(),
+                        source: phi_sdk::lifecycle::UserPromptSubmitSource::Interactive,
+                        injected_context: Vec::new(),
+                        images: Vec::new(),
+                        tool_policy: Default::default(),
+                    },
+                    "display placeholder".into(),
+                    original.into(),
+                    &mut state,
+                    &mut session,
+                    &attachment,
+                    Some(dispatch),
+                    None,
+                )
+                .await;
+            }
+            assert_eq!(state.queued_submissions.len(), 2);
+            state.editor.set_text("current draft");
+            responses.add_permits(1);
             let view = tokio::time::timeout(
                 std::time::Duration::from_secs(2),
                 agent.instance().wait_for_quiescence(None),
@@ -545,7 +581,13 @@ mod tests {
                     .count(),
                 expected_failures
             );
+            assert!(view.pending_submission_ids.is_empty());
             assert!(drain_agent_events(&attachment, &mut events, &mut state, &mut session).await);
+            assert!(state.queued_submissions.is_empty());
+            assert_eq!(
+                state.editor.text(),
+                "steer\ndraft\n\nfollow-up draft\n\ncurrent draft"
+            );
             assert_eq!(
                 state
                     .conversation

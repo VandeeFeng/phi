@@ -1127,6 +1127,27 @@ async fn cancelling_backoff_keeps_the_retry_context_edit() {
         let remaining = retry.deadline - chrono::Utc::now();
         assert!(remaining > chrono::Duration::seconds(300));
         assert!(remaining <= chrono::Duration::milliseconds(recovery.delay_ms as i64));
+        use crate::turn::{SubmissionDiscardReason, SubmissionDispatch, SubmissionDisposition};
+        let mut queued = Vec::new();
+        for dispatch in [SubmissionDispatch::Steer, SubmissionDispatch::FollowUp] {
+            let SubmissionDisposition::Queued { submission_id, .. } = instance
+                .dispatch(
+                    TurnPrompt {
+                        prompt: "queued during backoff".into(),
+                        source: UserPromptSubmitSource::Sdk,
+                        images: Vec::new(),
+                        injected_context: Vec::new(),
+                        tool_policy: Default::default(),
+                    },
+                    dispatch,
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("expected queued input");
+            };
+            queued.push(submission_id);
+        }
         assert!(instance.cancel_retry().await.unwrap());
         assert!(
             instance
@@ -1137,9 +1158,31 @@ async fn cancelling_backoff_keeps_the_retry_context_edit() {
         );
         assert!(!instance.cancel_retry().await.unwrap());
         let view = instance.wait_for_quiescence(None).await.unwrap();
+        assert!(view.pending_submission_ids.is_empty());
         let failure = view.snapshot.latest_error.unwrap();
         assert_eq!(failure.kind, crate::PhiFailureKind::ProviderUnavailable);
         assert!(failure.retry_cancelled);
+        let mut discarded = Vec::new();
+        let mut cancelled = false;
+        while let Ok(event) = events.try_recv() {
+            match event {
+                AgentInstanceEvent::Phi(envelope) => match envelope.event {
+                    crate::PhiEvent::SubmissionDiscarded {
+                        submission_id,
+                        reason: SubmissionDiscardReason::DispatchFailed,
+                    } => {
+                        assert!(!cancelled, "discard must precede TurnFailed");
+                        discarded.push(submission_id);
+                    }
+                    crate::PhiEvent::TurnFailed { failure } => cancelled = failure.retry_cancelled,
+                    _ => {}
+                },
+                AgentInstanceEvent::RunCancelled { .. } => panic!("backoff is not a run abort"),
+                _ => {}
+            }
+        }
+        assert_eq!(discarded, queued);
+        assert!(cancelled);
         let saved = serde_json::to_vec(&view.transcript).unwrap();
         let reopened: Transcript = serde_json::from_slice(&saved).unwrap();
         let recorded = reopened
@@ -1193,7 +1236,7 @@ async fn http_throttling_respects_plan_and_delay_limits() {
             "application/json",
             0,
             RateLimited,
-            3,
+            0,
         ),
         (
             r#"{"error":{"message":"try again later"}}"#,

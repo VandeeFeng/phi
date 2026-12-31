@@ -103,27 +103,15 @@ pub(crate) fn error_facts(error: &CompletionError) -> ProviderErrorFacts {
         } else {
             classify_error(error)
         };
+    let exhausted = detail.as_ref().is_some_and(is_codex_usage_limit);
     ProviderErrorFacts {
         kind,
         status: status.map(|status| status.as_u16()),
         context_overflow,
         retry_after: retry_after(error, detail.as_ref()),
-        retryable: retryable && !context_overflow,
+        retryable: retryable && !context_overflow && !exhausted,
         detail,
     }
-}
-
-pub(crate) fn agent_error_facts(
-    error: &CompletionError,
-    api: Option<super::ProviderApi>,
-) -> ProviderErrorFacts {
-    let mut facts = error_facts(error);
-    if api == Some(super::ProviderApi::OpenAiCodexResponses)
-        && facts.detail.as_ref().is_some_and(is_codex_usage_limit)
-    {
-        facts.retryable = false;
-    }
-    facts
 }
 
 fn classify_error(error: &CompletionError) -> (ProviderErrorKind, bool) {
@@ -437,7 +425,13 @@ fn classify_response(
     );
     let text = detail.map_or(Some(response.body.as_str()), detail_message);
     let mut evidence = codes.clone().chain(text);
-    let exhausted_plan = codes.clone().any(|code| code.parse() == Ok(ZAI_PLAN_LIMIT))
+    let quota_exhausted = response.status == Some(StatusCode::TOO_MANY_REQUESTS)
+        && matches!(
+            detail.and_then(|detail| detail.get("code")?.as_str()),
+            Some("credit_balance_exhausted" | "organization_usage_limit_exceeded")
+        );
+    let exhausted_plan = quota_exhausted
+        || codes.clone().any(|code| code.parse() == Ok(ZAI_PLAN_LIMIT))
         || detail.and_then(|value| value.get("code")?.as_u64()) == Some(ZAI_PLAN_LIMIT)
         || evidence.clone().any(|text| TERMINAL_LIMIT.is_match(text));
     const CLOUDFLARE_UNKNOWN_ERROR: u16 = 520;
@@ -849,9 +843,7 @@ mod tests {
     }
 
     #[test]
-    fn codex_agent_retry_excludes_known_usage_limits_only() {
-        use super::super::ProviderApi;
-
+    fn codex_retry_excludes_known_usage_limits_only() {
         for (body, retryable) in [
             (r#"{"error":{"code":"usage_limit_reached"}}"#, false),
             (r#"{"error":{"type":"usage_not_included"}}"#, false),
@@ -859,11 +851,39 @@ mod tests {
             ("", true),
         ] {
             let error = CompletionError::from_http_response(StatusCode::TOO_MANY_REQUESTS, body);
-            assert!(error_facts(&error).retryable);
-            let codex = agent_error_facts(&error, Some(ProviderApi::OpenAiCodexResponses));
-            assert_eq!(codex.retryable, retryable, "{body}");
-            assert_eq!(codex.kind, ProviderErrorKind::RateLimited);
-            assert!(agent_error_facts(&error, Some(ProviderApi::OpenAiResponses)).retryable);
+            let facts = error_facts(&error);
+            assert_eq!(facts.retryable, retryable, "{body}");
+            assert_eq!(facts.kind, ProviderErrorKind::RateLimited);
+        }
+    }
+
+    #[test]
+    fn http_429_quota_codes_are_terminal() {
+        for code in [
+            "credit_balance_exhausted",
+            "organization_usage_limit_exceeded",
+        ] {
+            let body = serde_json::json!({"error": {"code": code, "type": "rate_limit_exceeded"}});
+            let error = CompletionError::from_http_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                body.to_string(),
+            );
+            let facts = error_facts(&error);
+            assert!(!facts.retryable, "{body}");
+            assert_eq!(codex_usage_notice(&facts, None), None, "{body}");
+
+            let type_only = serde_json::json!({"error": {"type": code}});
+            let error = CompletionError::from_http_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                type_only.to_string(),
+            );
+            assert!(error_facts(&error).retryable, "{type_only}");
+
+            let error = CompletionError::from_http_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                body.to_string(),
+            );
+            assert!(error_facts(&error).retryable, "{body}");
         }
     }
 
@@ -888,7 +908,6 @@ mod tests {
             let error = CompletionError::from_http_response(StatusCode::TOO_MANY_REQUESTS, body);
             let facts = error_facts(&error);
             assert_eq!(codex_usage_notice(&facts, Some(now)).as_deref(), expected);
-            assert!(facts.retryable);
         }
 
         let error = CompletionError::from_http_response(
