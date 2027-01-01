@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use phi_sdk::PhiUsage;
+use phi_sdk::agent_instance::{ExecutionProgress, ExecutionStatus};
 use phi_sdk::tools::{
     NestedArgumentOmission, NestedCallStatus, NestedToolCall, ToolDisplay, ToolOutputDetails,
     ToolOutputTruncation, ToolResultDetails,
@@ -17,7 +17,7 @@ use super::super::format::{
 };
 use super::{
     BlockId, ConversationView, LiveRunView, TOOL_TIMER_INTERVAL, ToolBlockMeta, ToolDisplaySource,
-    ToolTimer, TurnSummary, UiBlock,
+    ToolTimer, UiBlock,
 };
 
 use crate::interactive::state::SubagentStatus;
@@ -26,6 +26,7 @@ const BLOCK_DETAIL_PREFIX: &str = "└╴ ";
 const WRITE_PREVIEW_LINES: usize = 10;
 const TOOL_BODY_INDENT: &str = "   ";
 const BYTES_PER_KILOBYTE: f64 = 1024.0;
+const MIN_SUMMARY_TOOL_CALLS: u64 = 5;
 
 fn disclosure_summary(hidden_rows: usize, key: Option<&str>) -> StyledSegment {
     let unit = if hidden_rows == 1 { "line" } else { "lines" };
@@ -116,7 +117,30 @@ fn summary_tokens(count: u64) -> String {
 }
 
 impl ConversationView {
-    pub(super) fn push_turn_summary(&mut self, turn: TurnSummary, seconds: u64, usage: &PhiUsage) {
+    pub(in crate::interactive) fn project_turn_progress(
+        &mut self,
+        progress: &ExecutionProgress,
+    ) -> bool {
+        if progress.status == ExecutionStatus::Running {
+            return false;
+        }
+        let Some(turn) = self
+            .turn_summary
+            .take_if(|turn| turn.id == progress.turn_id)
+        else {
+            return false;
+        };
+        let Some(entry_id) = &progress.terminal_leaf_id else {
+            return false;
+        };
+        if progress.tool_uses < MIN_SUMMARY_TOOL_CALLS
+            || self.summary_entries.values().any(|id| id == entry_id)
+        {
+            return false;
+        }
+
+        let seconds = progress.duration_ms / 1000;
+        let usage = &progress.usage;
         let duration = if seconds < 60 {
             format!("{seconds}s")
         } else {
@@ -134,7 +158,8 @@ impl ConversationView {
             line,
             ThemeColor::Dim,
         )]));
-        self.turn_summary_block_to_turn.insert(id, turn.id);
+        self.summary_entries.insert(id, entry_id.clone());
+        true
     }
 
     pub(in crate::interactive) fn start_live_run(&mut self) {
@@ -1294,7 +1319,7 @@ impl ConversationView {
         );
         self.tool_block_meta
             .retain(|block_id, _| !retired.contains(block_id));
-        self.turn_summary_block_to_turn
+        self.summary_entries
             .retain(|block_id, _| !retired.contains(block_id));
     }
 
@@ -1444,25 +1469,30 @@ mod tests {
 
     #[test]
     fn turn_summary_boundaries() {
-        use phi_sdk::PhiEvent;
-        use phi_sdk::agent_instance::{ExecutionProgress, ExecutionStatus};
+        use phi_sdk::{PhiEvent, PhiUsage};
 
-        let mut session = crate::session::new(
+        let session = crate::session::new(
             "test-provider",
             "claude-sonnet-4.6",
             128_000,
             &std::env::temp_dir(),
         );
         let started_at = chrono::Utc::now();
-        for (calls, seconds, status, usage, expected) in [
-            (4, 103, ExecutionStatus::Completed, true, None),
-            (4, 103, ExecutionStatus::Cancelled, false, None),
-            (5, 4, ExecutionStatus::Completed, true, Some("4s")),
-            (5, 103, ExecutionStatus::Failed, true, Some("1m 43s")),
-            (5, 103, ExecutionStatus::Cancelled, false, Some("1m 43s")),
+        let anchor = Some("end-entry");
+        for (calls, seconds, status, leaf, usage, expected) in [
+            (4, 103, ExecutionStatus::Completed, anchor, true, None),
+            (5, 103, ExecutionStatus::Completed, None, false, None),
+            (5, 4, ExecutionStatus::Completed, anchor, true, Some("4s")),
+            (
+                5,
+                103,
+                ExecutionStatus::Cancelled,
+                anchor,
+                false,
+                Some("1m 43s"),
+            ),
         ] {
             let mut view = ConversationView::default();
-            session.model = "claude-sonnet-4.6".into();
             view.project_main_event(
                 PhiEvent::TurnStarted {
                     submission_id: None,
@@ -1477,6 +1507,7 @@ mod tests {
                 status: ExecutionStatus::Running,
                 duration_ms: seconds * 1000,
                 cancellation_reason: None,
+                terminal_leaf_id: None,
                 usage: if usage {
                     PhiUsage {
                         input_tokens: 24_800,
@@ -1493,6 +1524,7 @@ mod tests {
             };
             assert!(!view.project_turn_progress(&progress));
             progress.status = status;
+            progress.terminal_leaf_id = leaf.map(str::to_owned);
             progress.turn_id = "other-turn".into();
             assert!(!view.project_turn_progress(&progress));
             view.project_main_run_finished();

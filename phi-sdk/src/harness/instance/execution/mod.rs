@@ -1,5 +1,6 @@
 use crate::harness::agentic_loop::{EventPipeline, envelope_core_events};
 
+use super::progress::{TurnEnd, TurnOutcome};
 use crate::agent::custom::{AgentCatalog, AgentDefinition};
 use crate::agent::options::AgentOptions;
 use crate::agent::tools::AgentToolRequest;
@@ -72,6 +73,12 @@ pub(crate) struct TurnStart {
     pub(crate) turn_id: CompactString,
     pub(crate) prompt: String,
     pub(crate) runner: AgentRunner,
+}
+
+pub(super) struct DrainBatch<E> {
+    pub(super) events: Vec<E>,
+    pub(super) dispatch_failure: Option<PhiStreamError>,
+    pub(super) end: Option<TurnEnd>,
 }
 
 const SUBAGENT_CANCELLATION_MESSAGE: &str = "subagent cancelled";
@@ -462,11 +469,15 @@ impl AgentInstanceState {
         }
     }
 
-    pub(crate) async fn drain_phi_events(
+    pub(super) async fn drain_phi_events(
         &mut self,
-    ) -> Result<(Vec<PhiEventEnvelope>, Option<PhiStreamError>), PhiStreamError> {
-        let (events, failure) = self.drain_events().await?;
-        Ok((self.project_phi_events(events), failure))
+    ) -> Result<DrainBatch<PhiEventEnvelope>, PhiStreamError> {
+        let batch = self.drain_events().await?;
+        Ok(DrainBatch {
+            events: self.project_phi_events(batch.events),
+            dispatch_failure: batch.dispatch_failure,
+            end: batch.end,
+        })
     }
 
     fn project_phi_events(&self, events: Vec<CoreEventEnvelope>) -> Vec<PhiEventEnvelope> {
@@ -492,9 +503,7 @@ impl AgentInstanceState {
             .collect()
     }
 
-    pub(crate) async fn drain_events(
-        &mut self,
-    ) -> Result<(Vec<CoreEventEnvelope>, Option<PhiStreamError>), PhiStreamError> {
+    async fn drain_events(&mut self) -> Result<DrainBatch<CoreEventEnvelope>, PhiStreamError> {
         self.service_agent_tool_requests();
         self.service_task_tool_requests();
         self.service_bash_requests();
@@ -538,23 +547,28 @@ impl AgentInstanceState {
             }
         }
         self.retire_submission_events(&events);
-        self.finish_main(&mut events).await?;
-        let failure = if self.can_start_main() {
+        // Capture the boundary before a queued submission can advance the leaf.
+        let end = self.finish_main(&mut events).await?;
+        let dispatch_failure = if self.can_start_main() {
             self.dispatch_next_queued_turn(&mut events)
                 .err()
                 .map(PhiStreamError::from)
         } else {
             None
         };
-        Ok((events, failure))
+        Ok(DrainBatch {
+            events,
+            dispatch_failure,
+            end,
+        })
     }
 
     async fn finish_main(
         &mut self,
         events: &mut Vec<CoreEventEnvelope>,
-    ) -> Result<(), PhiStreamError> {
+    ) -> Result<Option<TurnEnd>, PhiStreamError> {
         let Some(active) = self.main_run.as_ref() else {
-            return Ok(());
+            return Ok(None);
         };
         // The runner sends its final event before dropping the sender.
         if !active.is_closed()
@@ -566,11 +580,12 @@ impl AgentInstanceState {
                     )
             })
         {
-            return Ok(());
+            return Ok(None);
         }
         self.resolve_directed_outcome(events);
         self.record_failures(events);
         let active = self.main_run.as_ref().expect("finishing active run");
+        let mut end = self.turn_end(self.active_turn_id(), events, TurnOutcome::Failed);
         let steering = active
             .close_and_take_pending_steering()
             .await
@@ -584,22 +599,49 @@ impl AgentInstanceState {
         for steer in steering.into_iter().rev() {
             self.queued_steer_submissions.push_front(steer);
         }
-        match events.iter().position(|envelope| {
-            matches!(
-                envelope.event,
-                CoreEvent::TurnFinished { .. } | CoreEvent::TurnFailed { .. }
-            )
-        }) {
-            Some(index) if matches!(events[index].event, CoreEvent::TurnFinished { .. }) => {}
-            terminal => {
-                // Publish before TurnFailed, which triggers UI projection recovery.
-                let index = terminal.unwrap_or(events.len());
-                let mut discarded = Vec::new();
-                self.discard_queued_submissions(&mut discarded);
-                events.splice(index..index, discarded);
+        if !end
+            .as_ref()
+            .is_some_and(|end| matches!(end.outcome, TurnOutcome::Completed))
+        {
+            // Publish before TurnFailed, which triggers UI projection recovery.
+            let mut discarded = Vec::new();
+            self.discard_queued_submissions(&mut discarded);
+            if let Some(index) = end.as_mut().and_then(|end| end.event_index.as_mut()) {
+                let insert_at = *index;
+                *index += discarded.len();
+                events.splice(insert_at..insert_at, discarded);
+            } else {
+                events.extend(discarded);
             }
         }
-        Ok(())
+        Ok(end)
+    }
+
+    fn turn_end(
+        &self,
+        turn_id: Option<String>,
+        events: &[CoreEventEnvelope],
+        fallback: TurnOutcome,
+    ) -> Option<TurnEnd> {
+        let turn_id = turn_id?;
+        let terminal = events.iter().enumerate().find_map(|(index, envelope)| {
+            if envelope.scope.turn_id.as_deref() != Some(turn_id.as_str()) {
+                return None;
+            }
+            match &envelope.event {
+                CoreEvent::TurnFinished { .. } => Some((index, TurnOutcome::Completed)),
+                CoreEvent::TurnFailed { failure } => Some((index, failure.into())),
+                _ => None,
+            }
+        });
+        let (event_index, outcome) =
+            terminal.map_or((None, fallback), |(index, outcome)| (Some(index), outcome));
+        Some(TurnEnd {
+            turn_id,
+            outcome,
+            leaf_id: self.transcript.leaf_id.clone(),
+            event_index,
+        })
     }
 
     fn start_recorded_turn(
@@ -815,11 +857,21 @@ impl AgentInstanceState {
             .and_then(EventPipeline::provider_retry)
     }
 
-    pub(crate) fn abort(&mut self) -> Vec<PhiEventEnvelope> {
-        self.abort_execution(None)
+    #[cfg(test)]
+    fn abort(&mut self) -> Vec<PhiEventEnvelope> {
+        self.abort_execution(
+            None,
+            TurnOutcome::Cancelled(Some(crate::CancellationReason::Interrupted)),
+        )
+        .0
     }
 
-    pub(super) fn abort_execution(&mut self, turn_id: Option<&str>) -> Vec<PhiEventEnvelope> {
+    pub(super) fn abort_execution(
+        &mut self,
+        turn_id: Option<&str>,
+        outcome: TurnOutcome,
+    ) -> (Vec<PhiEventEnvelope>, Option<TurnEnd>) {
+        let active_turn = self.active_turn_id();
         self.pending_internal_prompt = None;
         if let Some(pending) = self.pending_message_prompt.take() {
             pending.message.release_admission();
@@ -832,6 +884,7 @@ impl AgentInstanceState {
         self.cancel_pending_admissions();
         self.finalize_agent_admissions();
         let mut events = self.abort_main();
+        let end = self.turn_end(active_turn, &events, outcome);
         // Retire the runner before a stopped Bash can return a tool result to it.
         match turn_id {
             None if self.bash_owner_mode == DelegationMode::Foreground => {
@@ -862,18 +915,21 @@ impl AgentInstanceState {
         self.directed_delegation = None;
         self.teammate_stop_requested = false;
         self.generation.services.memory.end_turn();
-        self.project_phi_events(events)
+        (self.project_phi_events(events), end)
     }
 
-    pub(crate) fn shutdown(&mut self) -> Vec<PhiEventEnvelope> {
-        let events = self.abort();
+    pub(super) fn shutdown(&mut self) -> (Vec<PhiEventEnvelope>, Option<TurnEnd>) {
+        let stopped = self.abort_execution(
+            None,
+            TurnOutcome::Cancelled(Some(crate::CancellationReason::AgentStopped)),
+        );
         self.flush_workflow_feedback();
         self.discard_subagent_outcomes();
         let ids = self.child_workers.keys().cloned().collect::<Vec<_>>();
         for id in ids {
             self.cancel_subagent(&id, crate::CancellationReason::AgentStopped);
         }
-        events
+        stopped
     }
 
     fn commit_ready_main_events(&mut self) {

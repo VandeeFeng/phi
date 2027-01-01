@@ -844,7 +844,11 @@ fn install_main_run(
             steering,
             task: tokio::spawn(async {}),
         },
-        CoreEventScope::default(),
+        CoreEventScope {
+            session_id: Some(client.transcript.id.clone()),
+            turn_id: Some("active-turn".into()),
+            ..Default::default()
+        },
     ));
     event_tx
 }
@@ -1414,8 +1418,12 @@ async fn directed_turn_without_agent_call_reports_failure_on_completion_or_strea
         else {
             panic!("expected queued input");
         };
-        let (events, failure) = state.drain_events().await.unwrap();
-        assert!(failure.is_none());
+        let DrainBatch {
+            events,
+            dispatch_failure,
+            ..
+        } = state.drain_events().await.unwrap();
+        assert!(dispatch_failure.is_none());
         let discarded = events.iter().position(|envelope| matches!(
             &envelope.event,
             CoreEvent::SubmissionDiscarded { submission_id: id, reason: crate::turn::SubmissionDiscardReason::DispatchFailed }
@@ -1737,8 +1745,12 @@ async fn late_steer_stays_in_the_steer_queue() {
         .unwrap();
     drop(event_tx);
     let submission_id = client.pending_submission_ids()[0].clone();
-    let (events, failure) = client.drain_events().await.unwrap();
-    assert!(failure.is_some());
+    let DrainBatch {
+        events,
+        dispatch_failure,
+        ..
+    } = client.drain_events().await.unwrap();
+    assert!(dispatch_failure.is_some());
     assert!(matches!(events.as_slice(), [finished, discarded]
         if matches!(&finished.event, CoreEvent::TurnFinished { response, .. }
             if response == "previous turn completed")
@@ -1748,9 +1760,13 @@ async fn late_steer_stays_in_the_steer_queue() {
                 if id == &submission_id
                     && *reason == crate::core::turn::SubmissionDiscardReason::DispatchFailed)
     ));
-    let (events, failure) = client.drain_events().await.unwrap();
+    let DrainBatch {
+        events,
+        dispatch_failure,
+        ..
+    } = client.drain_events().await.unwrap();
     assert!(events.is_empty());
-    assert!(failure.is_none());
+    assert!(dispatch_failure.is_none());
     assert!(client.pending_submission_ids().is_empty());
     assert!(
         client
@@ -1827,8 +1843,12 @@ async fn queued_history_failure_discards_each_submission_once_without_a_turn() {
         };
         state.main_run = None;
         state.transcript.leaf_id = Some("missing-entry".into());
-        let (events, failure) = state.drain_events().await.unwrap();
-        assert!(failure.is_some());
+        let DrainBatch {
+            events,
+            dispatch_failure,
+            ..
+        } = state.drain_events().await.unwrap();
+        assert!(dispatch_failure.is_some());
         assert!(matches!(events.as_slice(), [discarded]
             if discarded.scope.turn_id.is_none()
                 && matches!(&discarded.event, CoreEvent::SubmissionDiscarded {
@@ -1837,9 +1857,13 @@ async fn queued_history_failure_discards_each_submission_once_without_a_turn() {
                 } if id == &submission_id)
         ));
         assert!(state.pending_submission_ids().is_empty());
-        let (events, failure) = state.drain_events().await.unwrap();
+        let DrainBatch {
+            events,
+            dispatch_failure,
+            ..
+        } = state.drain_events().await.unwrap();
         assert!(events.is_empty());
-        assert!(failure.is_none());
+        assert!(dispatch_failure.is_none());
         assert!(state.abort().is_empty());
     }
 }
@@ -1878,10 +1902,18 @@ async fn abnormal_turn_does_not_dispatch_queued_input() {
             drop(sender);
             None
         };
-        let (events, failure) = state.drain_events().await.unwrap();
+        let DrainBatch {
+            events,
+            dispatch_failure,
+            end,
+        } = state.drain_events().await.unwrap();
         let expect_failure = sender.is_some();
+        let end = end.expect("the runner stopped");
+        assert_eq!(end.turn_id, "blocked-turn");
+        assert!(matches!(end.outcome, TurnOutcome::Failed));
+        assert_eq!(end.event_index.is_some(), expect_failure);
         drop(sender);
-        assert!(failure.is_none());
+        assert!(dispatch_failure.is_none());
         let mut discarded = Vec::new();
         let mut terminal_seen = false;
         for envelope in &events {
@@ -1943,7 +1975,7 @@ async fn terminal_failure_history_is_committed_once_during_drain_or_abort() {
             events.try_send(AgentEvent::Error(failure.clone())).unwrap();
             drop(events);
             let published = match completion {
-                Completion::Drain => client.drain_phi_events().await.unwrap().0,
+                Completion::Drain => client.drain_phi_events().await.unwrap().events,
                 Completion::Abort => client.abort(),
             };
             assert_eq!(
@@ -1965,7 +1997,7 @@ async fn terminal_failure_history_is_committed_once_during_drain_or_abort() {
                 } if stop_reason == "error" && error_message.as_deref() == Some(failure.message.as_str())));
             }
             let entry_count = entries.len();
-            assert!(client.drain_events().await.unwrap().0.is_empty());
+            assert!(client.drain_events().await.unwrap().events.is_empty());
             assert!(client.abort().is_empty());
             assert_eq!(client.transcript.entries.len(), entry_count);
         }
@@ -2128,6 +2160,8 @@ async fn abort_commits_queued_tool_call_before_stopping_run() {
 #[tokio::test]
 async fn queued_dispatch_prioritizes_steer_and_runs_follow_up() {
     let mut client = test_client().await;
+    client.transcript.append_user_message("active input");
+    let old_leaf = client.transcript.leaf_id.clone();
     let event_tx = install_main_run(
         &mut client,
         Arc::new(crate::harness::agentic_loop::AgentSteerMailbox::new(
@@ -2153,9 +2187,25 @@ async fn queued_dispatch_prioritizes_steer_and_runs_follow_up() {
         .await
         .unwrap();
     drop(event_tx);
-    client.drain_events().await.unwrap();
-    let (events, failure) = client.drain_events().await.unwrap();
-    assert!(failure.is_none());
+    let DrainBatch {
+        events: terminal,
+        dispatch_failure,
+        end,
+    } = client.drain_events().await.unwrap();
+    assert!(dispatch_failure.is_none());
+    let end = end.expect("closing turn");
+    assert!(matches!(
+        terminal[end.event_index.unwrap()].event,
+        CoreEvent::TurnFinished { .. }
+    ));
+    assert_eq!(end.leaf_id, old_leaf);
+    assert_ne!(client.transcript.leaf_id, old_leaf);
+    let DrainBatch {
+        events,
+        dispatch_failure,
+        ..
+    } = client.drain_events().await.unwrap();
+    assert!(dispatch_failure.is_none());
     assert!(matches!(
         events.first().map(|event| &event.event),
         Some(CoreEvent::TurnStarted { prompt, .. }) if prompt == "change direction"

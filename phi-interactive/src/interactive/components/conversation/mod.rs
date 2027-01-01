@@ -9,7 +9,7 @@ use std::io::Write;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use phi_sdk::agent_instance::{ExecutionProgress, ExecutionStatus, LiveRunSnapshot};
+use phi_sdk::agent_instance::LiveRunSnapshot;
 
 use phi_sdk::tools::ToolDisplay;
 use phi_sdk::transcript::{
@@ -62,7 +62,6 @@ pub(in crate::interactive) struct UiBlock {
 
 pub(in crate::interactive) const TOOL_TIMER_INTERVAL: Duration = Duration::from_secs(1);
 const STATUS_FRAME_INTERVAL: Duration = Duration::from_millis(80);
-const MIN_SUMMARY_TOOL_CALLS: u64 = 5;
 
 #[derive(Debug, Clone, Copy)]
 pub(super) enum ToolTimer {
@@ -168,7 +167,6 @@ impl PartialEq for ConversationSource {
 
 impl Eq for ConversationSource {}
 
-#[derive(Debug, Clone)]
 struct TurnSummary {
     id: String,
     provider: compact_str::CompactString,
@@ -194,7 +192,7 @@ pub(in crate::interactive) struct ConversationView {
     // Terminal progress can arrive after the live display has been cleared.
     active_turn_id: Option<String>,
     turn_summary: Option<TurnSummary>,
-    turn_summary_block_to_turn: HashMap<BlockId, String>,
+    summary_entries: HashMap<BlockId, String>,
     compacting: bool,
     provider_recovery: Option<(phi_sdk::ProviderRecovery, Instant)>,
     // Image segmentation clears the live text block without clearing text observation.
@@ -230,7 +228,7 @@ impl Default for ConversationView {
             run_active: false,
             active_turn_id: None,
             turn_summary: None,
-            turn_summary_block_to_turn: HashMap::new(),
+            summary_entries: HashMap::new(),
             compacting: false,
             provider_recovery: None,
             assistant_visible: false,
@@ -391,31 +389,6 @@ impl ConversationView {
         true
     }
 
-    pub(in crate::interactive) fn project_turn_progress(
-        &mut self,
-        progress: &ExecutionProgress,
-    ) -> bool {
-        if progress.status == ExecutionStatus::Running
-            || self
-                .turn_summary
-                .as_ref()
-                .is_none_or(|turn| turn.id != progress.turn_id)
-        {
-            return false;
-        }
-        let summary = self.turn_summary.take().expect("matching turn summary");
-        if progress.tool_uses < MIN_SUMMARY_TOOL_CALLS
-            || self
-                .turn_summary_block_to_turn
-                .values()
-                .any(|turn_id| turn_id == &progress.turn_id)
-        {
-            return false;
-        }
-        self.push_turn_summary(summary, progress.duration_ms / 1000, &progress.usage);
-        true
-    }
-
     fn complete_assistant_text(&mut self, content: &[ContentBlock], rendered: &str) {
         let shared = single_text_payload(content).filter(|text| text.as_str() == rendered);
         if let Some(block_id) = self.live_assistant_block() {
@@ -505,9 +478,6 @@ impl ConversationView {
         &mut self,
         snapshot: &phi_sdk::agent_instance::AgentInstanceSnapshot,
     ) {
-        if let Some(progress) = &snapshot.progress {
-            self.project_turn_progress(progress);
-        }
         if self
             .turn_summary
             .as_ref()
@@ -791,47 +761,49 @@ impl ConversationView {
 
     pub(in crate::interactive) fn recover_history(&mut self, session: &Session) {
         let retired_history_blocks = self.retired_history_blocks;
-        let mut notices = self
+        let notices = self
             .blocks
             .drain(..)
             .enumerate()
             .filter(|(_, block)| block.view_notice)
-            .collect::<Vec<_>>();
-        let notice_tool_meta = notices
-            .iter()
-            .filter_map(|(_, block)| {
-                self.tool_block_meta
-                    .remove(&block.id)
-                    .map(|meta| (block.id, meta))
+            .map(|(position, block)| {
+                let meta = self.tool_block_meta.remove(&block.id);
+                (position, block, meta)
             })
             .collect::<Vec<_>>();
-        let turn_summary_block_to_turn = std::mem::take(&mut self.turn_summary_block_to_turn);
-        let mut summary_anchors = turn_summary_block_to_turn
+        let summary_entries = std::mem::take(&mut self.summary_entries);
+        let mut summary_anchors = summary_entries
             .values()
             .map(|id| (id.as_str(), None))
             .collect();
         let turn_summary = self.turn_summary.take();
         self.rebuild_history_with_anchors(session, &mut summary_anchors);
         self.turn_summary = turn_summary;
-        self.tool_block_meta.extend(notice_tool_meta);
-        // Live-only rows can disappear on recovery; their old offsets cannot anchor summaries.
-        for (index, (position, block)) in notices.iter_mut().enumerate() {
-            *position = turn_summary_block_to_turn
-                .get(&block.id)
-                .and_then(|id| summary_anchors[id.as_str()])
-                .map(|id| self.after_block_group(id))
-                .unwrap_or_else(|| {
-                    position
+        let mut notices: Vec<_> = notices
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, (position, block, meta))| {
+                let position = match summary_entries.get(&block.id) {
+                    Some(entry_id) => {
+                        let anchor = summary_anchors[entry_id.as_str()]?;
+                        self.summary_entries.insert(block.id, entry_id.clone());
+                        self.after_block_group(anchor)
+                    }
+                    None => position
                         .saturating_sub(index)
                         .saturating_add(retired_history_blocks)
-                })
-                .min(self.blocks.len());
-        }
+                        .min(self.blocks.len()),
+                };
+                if let Some(meta) = meta {
+                    self.tool_block_meta.insert(block.id, meta);
+                }
+                Some((position, block))
+            })
+            .collect();
         notices.sort_by_key(|(position, _)| *position);
         for (index, (position, block)) in notices.into_iter().enumerate() {
             self.blocks.insert(position + index, block);
         }
-        self.turn_summary_block_to_turn = turn_summary_block_to_turn;
         self.reindex_blocks();
     }
 
@@ -871,26 +843,14 @@ impl ConversationView {
         self.working_dir = std::path::PathBuf::from(session.working_dir.as_str());
         let mut calls = HashMap::new();
         for entry in session.current_branch() {
-            let turn_id = match &entry.kind {
+            match &entry.kind {
                 TranscriptEntryKind::Message { message } => {
-                    project_transcript_message(self, message, &mut calls);
-                    if let AgentMessage::Assistant { turn_id, .. } = message {
-                        turn_id.as_deref()
-                    } else {
-                        None
-                    }
+                    project_transcript_message(self, message, &mut calls)
                 }
-                entry => {
-                    self.project_history_event(entry);
-                    if let TranscriptEntryKind::Failure { turn_id, .. } = entry {
-                        turn_id.as_deref()
-                    } else {
-                        None
-                    }
-                }
-            };
-            // Tool results and nested rows extend the existing call group in place.
-            if let Some(anchor) = turn_id.and_then(|id| summary_anchors.get_mut(id)) {
+                entry => self.project_history_event(entry),
+            }
+            // Hidden entries and tool results may not append a display row.
+            if let Some(anchor) = summary_anchors.get_mut(entry.id.as_str()) {
                 *anchor = self.blocks.last().map(|block| block.id);
             }
         }
@@ -899,7 +859,7 @@ impl ConversationView {
 
     fn clear_history_projection(&mut self) {
         self.turn_summary = None;
-        self.turn_summary_block_to_turn.clear();
+        self.summary_entries.clear();
         self.assistant_visible = false;
         self.project_main_run_finished();
         self.blocks.clear();
@@ -1447,10 +1407,13 @@ mod tests {
 
     #[test]
     fn recovery_keeps_summaries_after_their_own_turns() {
+        use phi_sdk::agent_instance::{ExecutionProgress, ExecutionStatus};
+
         let mut session = crate::session::new("local", "test", 1_000, std::path::Path::new("/tmp"));
         let mut view = ConversationView::default();
+        let mut first_leaf = None;
         for (id, duration, status) in [
-            ("first", 1_000, ExecutionStatus::Completed),
+            ("first", 1_000, ExecutionStatus::Cancelled),
             ("second", 2_000, ExecutionStatus::Failed),
         ] {
             session.transcript.append_user_message(id);
@@ -1468,23 +1431,10 @@ mod tests {
                     message: "live-only status".into(),
                 });
             }
-            let progress = ExecutionProgress {
-                turn_id: id.into(),
-                status,
-                cancellation_reason: None,
-                started_at: chrono::Utc::now(),
-                duration_ms: duration,
-                usage: Default::default(),
-                tool_uses: 5,
-                current_tools: Vec::new(),
-                last_tool: None,
-            };
-            assert!(view.project_turn_progress(&progress));
-            assert!(!view.project_turn_progress(&progress));
-            if status == ExecutionStatus::Completed {
+            if status == ExecutionStatus::Cancelled {
                 session.transcript.append_assistant_message(
                     Default::default(),
-                    Some(id.into()),
+                    Some("inner-round".into()),
                     vec![ContentBlock::ToolCall {
                         id: "script".into(),
                         name: "Codemode".into(),
@@ -1503,6 +1453,7 @@ mod tests {
                 session
                     .transcript
                     .append_tool_result("script", "1", false, None);
+                first_leaf = session.transcript.leaf_id.clone();
             } else {
                 session
                     .transcript
@@ -1515,6 +1466,19 @@ mod tests {
                         ),
                     });
             }
+            let progress = ExecutionProgress {
+                turn_id: id.into(),
+                status,
+                cancellation_reason: None,
+                terminal_leaf_id: session.transcript.leaf_id.as_ref().map(ToString::to_string),
+                started_at: chrono::Utc::now(),
+                duration_ms: duration,
+                usage: Default::default(),
+                tool_uses: 5,
+                current_tools: Vec::new(),
+                last_tool: None,
+            };
+            assert!(view.project_turn_progress(&progress));
         }
         let nested = phi_sdk::tools::NestedToolCall {
             id: "script/1".into(),
@@ -1558,6 +1522,20 @@ mod tests {
                 ]
             );
         }
+        session
+            .transcript
+            .select_branch(first_leaf.as_deref())
+            .unwrap();
+        view.recover_history(&session);
+        let summaries: Vec<_> = view
+            .blocks
+            .iter()
+            .filter_map(|block| match &block.block.body {
+                BlockBody::Styled(lines) => Some(lines[0].text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(summaries, ["(local) test cooked for 1s"]);
     }
 
     #[test]

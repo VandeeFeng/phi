@@ -108,6 +108,11 @@ async fn progress_recovers_usage_parallel_tools_and_terminal_state() {
         .unwrap();
     let progress = view.snapshot.progress.unwrap();
     assert_eq!(progress.status, ExecutionStatus::Completed);
+    assert_eq!(
+        progress.terminal_leaf_id.as_deref(),
+        view.transcript.leaf_id.as_deref()
+    );
+    assert!(progress.terminal_leaf_id.is_some());
     assert_eq!(progress.usage, usage.into());
     assert_eq!(progress.tool_uses, 2);
     assert!(progress.current_tools.is_empty());
@@ -232,6 +237,10 @@ async fn duration_samples_and_freezes() {
             .unwrap();
         let terminal = view.snapshot.progress.unwrap();
         assert_eq!(terminal.status, status);
+        if status == ExecutionStatus::Failed {
+            let failure_leaf = view.transcript.leaf_id.as_deref().expect("failure entry");
+            assert_eq!(terminal.terminal_leaf_id.as_deref(), Some(failure_leaf));
+        }
         assert_eq!(terminal.turn_id, sampled.turn_id);
         assert_eq!(terminal.started_at, sampled.started_at);
         assert!(terminal.duration_ms >= sampled.duration_ms);

@@ -60,6 +60,7 @@ Do not add CLI workflows, application session UX, config discovery, or terminal 
 - Do not expose provider internals, raw permission channels, reply senders, runners, or reducer state.
 - Keep `CoreEventEnvelope` as the internal scoped event surface and project to `PhiEventEnvelope` at every external adapter boundary, including the official interactive app.
 - Preserve one active stream drain owner.
+- [Settle](../docs/design-harnes.md#outer-turn-settlement) matching outer-turn progress once. Capture its leaf before handoff or cleanup feedback; never settle from submission events or inner rounds.
 - Keep runner startup and interaction Broker ownership in Instance, prompt preparation in context, and outer-turn permission scope in permission. Core defines semantics and reduction, not execution startup.
 - Use `SubmissionDispatch` for requested routing and `SubmissionDisposition` for admission results, not execution outcomes. Coherent SDK observation uses `AgentInstanceView` and `ViewBoundary`.
 - Snapshot subscriptions return owned values only. Never expose raw watch receivers, borrowed guards or consumer callbacks under publisher locks.

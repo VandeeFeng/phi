@@ -596,6 +596,7 @@ async fn outer_turn_policy_survives_inner_rounds_and_retires_before_follow_up() 
         images: Vec::new(),
         tool_policy: policy,
     };
+    let mut updates = instance.subscribe();
     instance
         .submit(input(
             "initial",
@@ -688,6 +689,32 @@ async fn outer_turn_policy_survives_inner_rounds_and_retires_before_follow_up() 
     })
     .await
     .unwrap();
+    let lifecycle = std::iter::from_fn(|| updates.try_recv().ok())
+        .filter_map(|event| match event {
+            AgentInstanceEvent::Phi(envelope) => match envelope.event {
+                PhiEvent::TurnStarted { .. } => Some(("start", envelope.turn_id.unwrap())),
+                PhiEvent::UserInputInjected { .. } => Some(("steer", envelope.turn_id.unwrap())),
+                _ => None,
+            },
+            AgentInstanceEvent::Progress(progress)
+                if progress.status != crate::agent_instance::ExecutionStatus::Running =>
+            {
+                assert_eq!(
+                    progress.status,
+                    crate::agent_instance::ExecutionStatus::Completed
+                );
+                Some(("end", progress.turn_id))
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        matches!(lifecycle.as_slice(),
+            [("start", first), ("steer", steer), ("end", ended), ("start", follow_up), ("end", last)]
+            if first == steer && first == ended && first != follow_up && follow_up == last
+        ),
+        "{lifecycle:?}"
+    );
     instance
         .submit(input("later", TurnToolPolicy::default()))
         .await

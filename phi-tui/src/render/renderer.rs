@@ -231,9 +231,8 @@ impl Default for RenderState {
             max_lines_rendered: 0,
             previous_content_len: 0,
             previous_has_overlays: false,
-            clear_on_shrink: env::var("PHI_CLEAR_ON_SHRINK").map_or(false, |value| {
-                matches!(value.as_str(), "1" | "true") || !matches!(value.as_str(), "0" | "false")
-            }),
+            clear_on_shrink: env::var("PHI_CLEAR_ON_SHRINK")
+                .is_ok_and(|value| !matches!(value.as_str(), "0" | "false")),
             linked_replay_supported: linked_replay_supported(),
         }
     }

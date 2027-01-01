@@ -101,6 +101,7 @@ Architecture: [application](../docs/design-interactive.md), [runtime boundaries]
 ## Interactive and terminal
 
 - UiState owns interaction; ConversationView owns display projection, never canonical history. Project public PhiEventEnvelope, never SDK internal Core events.
+- Render [turn summaries](../docs/design-interactive.md#turn-completion-summary) from SDK terminal progress. Keep them view-only; recover by transcript leaf on the selected branch, never by row offset.
 - The interactive loop keeps one `TuiRuntime` and its mounted input surface across mode switches and Session changes. When `/new`, `/resume`, or `/rewind` rebuilds the Session projection, reuse that runtime and input surface; do not recreate them or reapply the startup `tuiMode`. See [Transcript Viewer](../docs/design-interactive.md#transcript-viewer).
 - Keep [fullscreen](../docs/design-interactive.md#transcript-viewer) on the selected conversation's bounded display projection. Chat and Transcript Viewer share a retained layout but keep separate scroll positions and disclosure overrides. Neither reads persisted history, moves the Session cursor, changes classic disclosure, acknowledges primary paint or retires primary blocks. The application owns fullscreen input and hit actions; permission and MCP prompts take precedence.
 - When startup assembly disables thinking blocks, omit them when projecting live events, snapshots and history in main and child views. Do not add frame-time filtering or alter canonical history.

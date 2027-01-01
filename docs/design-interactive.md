@@ -403,7 +403,11 @@ Public scoped events route started/finished tools by call ID, not latest block. 
 
 ### Turn completion summary
 
-When the TUI observes a main Agent turn start and its terminal progress, it shows at most one summary of elapsed time and token usage if at least five distinct tool calls started, whether the turn completed, failed, or was cancelled. The summary is a view-only notice. Event recovery places retained summaries after their turns when the rebuilt view provides an anchor. Summaries are not written to the Session JSONL, included in model context, or replayed on resume.
+Interactive records the main Agent's outer turn ID and provider/model at `TurnStarted`. Matching [SDK terminal progress](design-harnes.md#outer-turn-settlement) consumes that pending summary once. The TUI shows elapsed time and token usage only if at least five distinct tool calls started and the terminal progress supplies a transcript leaf.
+
+Live projection appends the summary as a view-only notice. Recovery can consume matching progress from the coherent snapshot before rebuilding history. It places retained summaries using `terminal_leaf_id` on the selected transcript branch, after the display block or complete tool group at that boundary. Hidden entries and results that update a tool in place can still anchor to the preceding display block. If the anchor cannot be resolved on the rebuilt branch, drop the notice rather than reuse its old row offset or infer a match from an assistant's inner turn ID.
+
+Summaries are not written to the Session JSONL, included in model context, or reconstructed on resume.
 
 ### Tool display projection
 

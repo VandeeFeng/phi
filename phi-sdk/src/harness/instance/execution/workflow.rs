@@ -239,6 +239,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shutdown_anchors_progress_before_workflow_feedback() {
+        use crate::agent_instance::{AgentInstance, AgentInstanceEvent, ExecutionStatus};
+
+        let mut state = super::super::tests::test_client().await;
+        state.transcript.append_user_message("active input");
+        let terminal_leaf = state.transcript.leaf_id.clone().unwrap();
+        let _runner = state.install_test_main_run("active-turn");
+        let id = WorkflowRunId::new();
+        state.workflow_feedback.push_back(WorkflowFeedback {
+            id,
+            prompt: "terminal report".into(),
+            passive: false,
+        });
+        let instance = AgentInstance::spawn(AgentInstanceCandidate { state });
+        let mut observer = instance.subscribe();
+        let transcript = instance.stop().await.unwrap();
+        let progress = std::iter::from_fn(|| observer.try_recv().ok())
+            .find_map(|event| match event {
+                AgentInstanceEvent::Progress(progress)
+                    if progress.status != ExecutionStatus::Running =>
+                {
+                    Some(progress)
+                }
+                _ => None,
+            })
+            .expect("terminal progress");
+        assert!(workflow_report_delivered(&transcript, id));
+        assert_ne!(transcript.leaf_id.as_deref(), Some(terminal_leaf.as_str()));
+        assert_eq!(progress.status, ExecutionStatus::Cancelled);
+        assert_eq!(
+            progress.terminal_leaf_id.as_deref(),
+            Some(terminal_leaf.as_str())
+        );
+    }
+
+    #[tokio::test]
     async fn user_cancelled_creator_records_feedback_without_waking() {
         let mut state = super::super::tests::test_client().await;
         state.suspend_automatic_turns();

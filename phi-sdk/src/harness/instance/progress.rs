@@ -1,5 +1,6 @@
 use crate::core::event::{PhiEvent, PhiEventEnvelope, PhiUsage};
 use chrono::{DateTime, Utc};
+use compact_str::CompactString;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::time::Instant;
@@ -13,14 +14,28 @@ pub enum ExecutionStatus {
     Cancelled,
 }
 
-impl ExecutionStatus {
-    pub(super) fn from_failure(failure: &crate::PhiFailure) -> Self {
+pub(super) enum TurnOutcome {
+    Completed,
+    Failed,
+    Cancelled(Option<crate::CancellationReason>),
+}
+
+impl From<&crate::PhiFailure> for TurnOutcome {
+    fn from(failure: &crate::PhiFailure) -> Self {
         if failure.kind == crate::PhiFailureKind::Cancelled {
-            Self::Cancelled
+            Self::Cancelled(failure.cancellation_reason)
         } else {
             Self::Failed
         }
     }
+}
+
+pub(super) struct TurnEnd {
+    pub(super) turn_id: String,
+    pub(super) outcome: TurnOutcome,
+    pub(super) leaf_id: Option<CompactString>,
+    // An outcome emitted by the runner follows its Phi event; a forced stop follows the batch.
+    pub(super) event_index: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,6 +51,9 @@ pub struct ExecutionProgress {
     pub status: ExecutionStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cancellation_reason: Option<crate::CancellationReason>,
+    /// Canonical history boundary when the outer turn settled, before any handoff.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_leaf_id: Option<String>,
     pub started_at: DateTime<Utc>,
     /// Sampled at an execution event or coherent view read; frozen after termination.
     pub duration_ms: u64,
@@ -50,18 +68,19 @@ pub(super) fn observe_progress(
     current: &mut Option<RunProgress>,
     envelope: &PhiEventEnvelope,
 ) -> Option<ExecutionProgress> {
-    let started = matches!(envelope.event, PhiEvent::TurnStarted { .. });
-    if started
-        && let Some(turn_id) = &envelope.turn_id
-        && current
+    if matches!(envelope.event, PhiEvent::TurnStarted { .. }) {
+        let turn_id = envelope.turn_id.as_ref()?;
+        if current
             .as_ref()
             .is_none_or(|run| run.observed.turn_id != *turn_id)
-    {
-        *current = Some(RunProgress::new(turn_id.clone()));
+        {
+            *current = Some(RunProgress::new(turn_id.clone()));
+        }
+        let run = current.as_ref()?;
+        return (run.observed.status == ExecutionStatus::Running).then(|| run.observed.clone());
     }
     let run = current.as_mut()?;
-    let changed = run.observe(envelope);
-    (started || changed).then(|| run.observed.clone())
+    run.observe(envelope).then(|| run.observed.clone())
 }
 
 pub(super) struct RunProgress {
@@ -78,6 +97,7 @@ impl RunProgress {
                 turn_id,
                 status: ExecutionStatus::Running,
                 cancellation_reason: None,
+                terminal_leaf_id: None,
                 started_at: Utc::now(),
                 duration_ms: 0,
                 usage: PhiUsage::default(),
@@ -99,16 +119,24 @@ impl RunProgress {
         progress
     }
 
-    pub(super) fn finish(&mut self, status: ExecutionStatus) -> bool {
-        if self.observed.status != ExecutionStatus::Running {
-            return false;
+    pub(super) fn settle(&mut self, end: TurnEnd) -> Option<ExecutionProgress> {
+        if self.observed.turn_id != end.turn_id || self.observed.status != ExecutionStatus::Running
+        {
+            return None;
         }
+        let (status, reason) = match end.outcome {
+            TurnOutcome::Completed => (ExecutionStatus::Completed, None),
+            TurnOutcome::Failed => (ExecutionStatus::Failed, None),
+            TurnOutcome::Cancelled(reason) => (ExecutionStatus::Cancelled, reason),
+        };
         self.observed = self.snapshot();
         self.observed.status = status;
+        self.observed.cancellation_reason = reason;
+        self.observed.terminal_leaf_id = end.leaf_id.map(|id| id.into_string());
         self.observed.current_tools.clear();
         self.tool_ids = HashSet::new();
         self.usage_events = HashSet::new();
-        true
+        Some(self.observed.clone())
     }
 
     fn observe(&mut self, envelope: &PhiEventEnvelope) -> bool {
@@ -144,11 +172,6 @@ impl RunProgress {
                 total.cost += usage.cost;
                 true
             }
-            PhiEvent::TurnFinished { .. } => return self.finish(ExecutionStatus::Completed),
-            PhiEvent::TurnFailed { failure } => {
-                self.observed.cancellation_reason = failure.cancellation_reason;
-                return self.finish(ExecutionStatus::from_failure(failure));
-            }
             _ => false,
         };
         if changed {
@@ -173,6 +196,15 @@ mod tests {
             parent_agent_id: None,
             parent_tool_call_id: None,
             event,
+        }
+    }
+
+    fn end(turn_id: &str, outcome: TurnOutcome, leaf_id: Option<&str>) -> TurnEnd {
+        TurnEnd {
+            turn_id: turn_id.into(),
+            outcome,
+            leaf_id: leaf_id.map(Into::into),
+            event_index: None,
         }
     }
 
@@ -207,10 +239,15 @@ mod tests {
         assert_eq!(repeated.started_at, initial.started_at);
         assert_eq!(repeated.usage.input_tokens, 5);
 
-        current.as_mut().unwrap().finish(ExecutionStatus::Completed);
-        let terminal = observe_progress(&mut current, &start).unwrap();
+        let terminal = current
+            .as_mut()
+            .unwrap()
+            .settle(end("first", TurnOutcome::Completed, Some("first-end")))
+            .unwrap();
+        assert!(observe_progress(&mut current, &start).is_none());
         assert_eq!(terminal.status, ExecutionStatus::Completed);
         assert_eq!(terminal.usage.input_tokens, 5);
+        assert_eq!(terminal.terminal_leaf_id.as_deref(), Some("first-end"));
 
         start.turn_id = Some("next".into());
         let next = observe_progress(&mut current, &start).unwrap();
@@ -218,6 +255,7 @@ mod tests {
         assert_eq!(next.status, ExecutionStatus::Running);
         assert_eq!(next.usage, PhiUsage::default());
         assert_eq!(next.duration_ms, 0);
+        assert!(next.terminal_leaf_id.is_none());
         assert!(observe_progress(&mut current, &usage).is_none());
     }
 
@@ -268,18 +306,17 @@ mod tests {
                 assert_eq!(run.observed.current_tools.len() as u64, tool_count);
                 assert_eq!(run.observed.usage.input_tokens, 10);
                 assert_eq!(run.observed.usage.output_tokens, 4);
-                assert!(!run.observe(&event(
-                    "other",
-                    PhiEvent::TurnFinished {
-                        response: String::new(),
-                        display: String::new(),
-                        usage: PhiUsage::default(),
-                        compacted: false,
-                    }
-                )));
-                assert!(run.finish(ExecutionStatus::Failed));
-                let terminal = run.snapshot();
-                assert!(!run.finish(ExecutionStatus::Completed));
+                assert!(
+                    run.settle(end("other", TurnOutcome::Completed, None))
+                        .is_none()
+                );
+                let terminal = run
+                    .settle(end("first", TurnOutcome::Failed, Some("failure-entry")))
+                    .unwrap();
+                assert!(
+                    run.settle(end("first", TurnOutcome::Completed, None))
+                        .is_none()
+                );
                 assert!(terminal.current_tools.is_empty());
                 assert!(!run.observe(&responses[0]));
                 assert_eq!(run.snapshot(), terminal);

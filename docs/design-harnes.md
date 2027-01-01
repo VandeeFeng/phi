@@ -127,6 +127,16 @@ Blocking interactions use immutable scoped requests and semantic replies separat
 
 `AgentSnapshotSubscription` keeps Tokio watch private. `snapshot()` copies without marking the value seen; `changed()` returns an owned latest value and marks it seen. Updates may coalesce, clones track consumption independently, and cancelled waits consume no notification. An unseen final update remains readable before channel closure. Retaining a returned value cannot block publication, Stop or resource retirement; dropping a subscription never stops the Agent.
 
+### Outer turn settlement
+
+`ExecutionProgress` tracks the outer turn. While running, it counts distinct started tool calls and accumulates usage from committed responses.
+
+Hosted execution captures the closing turn ID, outcome and canonical transcript leaf after committing the turn's final content and failure records, before subsequent dispatch or shutdown feedback can move the leaf. The outcome is completed, failed or cancelled, with a cancellation reason when available. Explicit abort and stop use their fallback outcome only if the drained runner has no buffered terminal result. A runner that closes without an outcome settles as failed; closure alone is not success.
+
+The actor settles matching `Running` progress once, freezing duration and usage, clearing active tools, and retaining the result for coherent views. It publishes terminal progress after the matching terminal Phi event, or after the drained event batch if there is none, and before the next turn's start event. Submission events do not trigger settlement.
+
+The leaf ID locates the boundary in history; it is not the identity of the turn or a new transcript entry. See [summary projection](design-interactive.md#turn-completion-summary) for display policy.
+
 ### Provider recovery
 
 The Agent runner admits at most three transient retries after the initial attempt per Agent turn. It uses provider response and transport evidence, not display text or the public failure kind alone. Request failures, interrupted streams, and errors reported in terminal responses can qualify. HTTP 529 is an overload signal even when the response body is empty. Aborts, provider refusals, and recognized exhausted plans do not qualify. Structured `usage_limit_reached` and `usage_not_included` suppress retries regardless of the selected API; a 429 without terminal limit evidence remains eligible.

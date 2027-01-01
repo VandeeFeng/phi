@@ -155,14 +155,13 @@ fn shared_history_prefix(
             continue;
         }
         let count = old.len().min(new.len()).min(limit - shared);
-        if !std::ptr::eq(old.as_ptr(), new.as_ptr()) {
-            if let Some(offset) = old[..count]
+        if !std::ptr::eq(old.as_ptr(), new.as_ptr())
+            && let Some(offset) = old[..count]
                 .iter()
                 .zip(&new[..count])
                 .position(|(a, b)| a != b)
-            {
-                return shared + offset;
-            }
+        {
+            return shared + offset;
         }
         shared += count;
         old = &old[count..];

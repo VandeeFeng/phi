@@ -1614,8 +1614,9 @@ fn tool_and_reasoning_streams_keep_existing_projection_semantics() {
     let progress = events::project(phi_sdk::agent_instance::AgentInstanceEvent::Progress(
         phi_sdk::agent_instance::ExecutionProgress {
             turn_id: "turn-1".into(),
-            status: phi_sdk::agent_instance::ExecutionStatus::Running,
+            status: phi_sdk::agent_instance::ExecutionStatus::Completed,
             cancellation_reason: None,
+            terminal_leaf_id: Some("end-entry".into()),
             started_at: chrono::Utc::now(),
             duration_ms: 15,
             usage: Default::default(),
@@ -1644,7 +1645,8 @@ fn tool_and_reasoning_streams_keep_existing_projection_semantics() {
         }) if output == "visible output"));
     assert!(
         matches!(crate::RemoteEvent::decode(progress, "root").unwrap(),
-        crate::RemoteEvent::Progress(progress) if progress.tool_uses == 1 && progress.current_tools[0].id == "sdk-call")
+        crate::RemoteEvent::Progress(progress) if progress.terminal_leaf_id.as_deref() == Some("end-entry")
+            && progress.tool_uses == 1 && progress.current_tools[0].id == "sdk-call")
     );
     let started = projected_event(phi_sdk::PhiEvent::TurnStarted {
         submission_id: Some("submission".into()),

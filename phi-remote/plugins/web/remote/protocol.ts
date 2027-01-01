@@ -62,6 +62,7 @@ export type SessionEvent = SessionWatch & {
         turnId: string;
         status: "running" | "completed" | "failed" | "cancelled";
         cancellationReason: string | null;
+        terminalLeafId?: string | null;
         startedAt: string;
         durationMs: number;
         usage: { input_tokens: number; output_tokens: number; cache_read: number; cache_write: number; cost: number };

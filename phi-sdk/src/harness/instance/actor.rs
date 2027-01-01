@@ -2,7 +2,7 @@ use super::execution::{
     AgentInstanceState, RuntimeCandidate, SubmissionDispatch, SubmissionDisposition,
     SubmissionIntent, SubmissionPreparation,
 };
-use super::progress::{ExecutionStatus, RunProgress, observe_progress};
+use super::progress::{ExecutionProgress, RunProgress, TurnEnd, TurnOutcome, observe_progress};
 use crate::core::event::{PhiEvent, PhiEventEnvelope};
 use crate::core::interaction::{InteractionAnswer, InteractionEnvelope, InteractionResponse};
 use crate::core::turn::TurnPrompt;
@@ -422,7 +422,7 @@ impl AgentInstanceActor {
                     .state
                     .withdraw_submissions(&submission_ids)
                     .map(|(withdrawn_ids, events)| {
-                        self.publish_phi_events(events);
+                        self.publish_phi_events(events, None);
                         withdrawn_ids
                     })
                     .map_err(|source| AgentInstanceError::Operation { source });
@@ -731,8 +731,11 @@ impl AgentInstanceActor {
         }
         self.cancel_preparations();
         self.observe_initial_cancellation();
-        let events = self.state.abort_execution(expected_turn_id);
-        self.publish_phi_events(events);
+        let (events, end) = self.state.abort_execution(
+            expected_turn_id,
+            TurnOutcome::Cancelled(Some(crate::CancellationReason::Interrupted)),
+        );
+        self.publish_phi_events(events, end);
         if self.state.is_delegated_agent() && !self.completion.is_complete() {
             self.completion_failure.get_or_insert_with(|| {
                 crate::PhiFailure::cancelled(
@@ -743,10 +746,6 @@ impl AgentInstanceActor {
         }
         self.teammate.suspend();
         self.prune_interactions();
-        self.finish_progress(
-            ExecutionStatus::Cancelled,
-            Some(crate::CancellationReason::Interrupted),
-        );
         self.clear_active_turn();
         self.latest_error = None;
         let _ = self.event_tx.send(AgentInstanceEvent::RunCancelled {
@@ -962,14 +961,10 @@ impl AgentInstanceActor {
             let _ = waiter.reply.send(Err(AgentInstanceError::Stopped));
         }
         self.publish_snapshot(Some(AgentInstanceStatus::Stopping));
-        let events = self.state.shutdown();
+        let (mut events, end) = self.state.shutdown();
         self.state.shutdown_bash().await;
-        self.publish_phi_events(events);
-        self.publish_bash_timing();
-        self.finish_progress(
-            ExecutionStatus::Cancelled,
-            Some(crate::CancellationReason::AgentStopped),
-        );
+        events.extend(self.state.take_bash_timing_events());
+        self.publish_phi_events(events, end);
         self.state.close_pending_interactions();
         self.close_all_interactions();
         while self.state.has_child_workers() {
@@ -1009,17 +1004,17 @@ impl AgentInstanceActor {
             self.state.discard_subagent_outcomes();
         } else {
             if let Err(error) = self.state.admit_manager_messages() {
-                self.record_pump_failure(error);
+                self.record_pump_failure(error, None);
             }
             if self.state.needs_progress() {
                 match self.state.drain_phi_events().await {
-                    Ok((events, failure)) => {
-                        self.publish_phi_events(events);
-                        if let Some(error) = failure {
-                            self.record_pump_failure(error);
+                    Ok(batch) => {
+                        self.publish_phi_events(batch.events, batch.end);
+                        if let Some(error) = batch.dispatch_failure {
+                            self.record_pump_failure(error, None);
                         }
                     }
-                    Err(error) => self.record_pump_failure(error),
+                    Err(error) => self.record_pump_failure(error, self.state.active_turn_id()),
                 }
             }
         }
@@ -1087,14 +1082,12 @@ impl AgentInstanceActor {
             self.state.suspend_automatic_turns();
         }
         self.teammate.suspend();
-        let status = ExecutionStatus::from_failure(&failure);
-        let reason = failure.cancellation_reason;
+        let outcome = TurnOutcome::from(&failure);
         self.completion_failure.get_or_insert(failure);
-        let events = self.state.abort();
-        self.publish_phi_events(events);
+        let (events, end) = self.state.abort_execution(None, outcome);
+        self.publish_phi_events(events, end);
         self.state.close_pending_interactions();
         self.close_all_interactions();
-        self.finish_progress(status, reason);
         self.clear_active_turn();
     }
 
@@ -1145,7 +1138,7 @@ impl AgentInstanceActor {
         self.live_run = None;
     }
 
-    fn record_pump_failure(&mut self, error: PhiStreamError) {
+    fn record_pump_failure(&mut self, error: PhiStreamError, turn_id: Option<String>) {
         self.teammate.suspend();
         let message = error.to_string();
         let failure =
@@ -1153,11 +1146,14 @@ impl AgentInstanceActor {
         if self.latest_error.as_ref() == Some(&failure) {
             return;
         }
-        self.state
-            .record_failure(self.active_turn_id.as_deref(), &failure);
-        self.finish_progress(ExecutionStatus::Failed, None);
+        self.state.record_failure(turn_id.as_deref(), &failure);
         if self.state.is_delegated_agent() && !self.completion.is_complete() {
             self.fail_initial_turn(failure.clone());
+        } else if let Some(turn_id) = turn_id {
+            let (events, end) = self
+                .state
+                .abort_execution(Some(&turn_id), TurnOutcome::Failed);
+            self.publish_phi_events(events, end);
         }
         self.latest_error = Some(failure);
         let _ = self.event_tx.send(AgentInstanceEvent::HistoryChanged);
@@ -1225,33 +1221,35 @@ impl AgentInstanceActor {
 
     fn publish_bash_timing(&mut self) {
         let events = self.state.take_bash_timing_events();
-        self.publish_phi_events(events);
+        self.publish_phi_events(events, None);
     }
 
-    fn publish_phi_events(&mut self, events: Vec<PhiEventEnvelope>) {
-        for envelope in events {
-            let progress = observe_progress(&mut self.progress, &envelope);
+    fn publish_phi_events(&mut self, events: Vec<PhiEventEnvelope>, mut end: Option<TurnEnd>) {
+        for (index, envelope) in events.into_iter().enumerate() {
+            let progress = if let Some(end) = end.take_if(|end| end.event_index == Some(index)) {
+                self.settle_progress(end)
+            } else {
+                observe_progress(&mut self.progress, &envelope)
+            };
             self.observe_phi_event(&envelope);
             let _ = self.event_tx.send(AgentInstanceEvent::Phi(envelope));
             if let Some(progress) = progress {
                 let _ = self.event_tx.send(AgentInstanceEvent::Progress(progress));
             }
         }
+        if let Some(end) = end
+            && let Some(progress) = self.settle_progress(end)
+        {
+            let _ = self.event_tx.send(AgentInstanceEvent::Progress(progress));
+        }
     }
 
-    fn finish_progress(
-        &mut self,
-        status: ExecutionStatus,
-        reason: Option<crate::CancellationReason>,
-    ) {
-        if let Some(run) = &mut self.progress
-            && run.finish(status)
-        {
-            run.observed.cancellation_reason = reason;
-            let _ = self
-                .event_tx
-                .send(AgentInstanceEvent::Progress(run.observed.clone()));
+    fn settle_progress(&mut self, end: TurnEnd) -> Option<ExecutionProgress> {
+        let progress = self.progress.as_mut()?.settle(end)?;
+        if self.active_turn_id.as_deref() == Some(progress.turn_id.as_str()) {
+            self.clear_active_turn();
         }
+        Some(progress)
     }
 
     async fn collect_interactions(&mut self) {
@@ -1545,7 +1543,7 @@ impl AgentInstanceActor {
     }
 
     fn teammate_failure(&mut self, error: anyhow::Error) {
-        self.record_pump_failure(PhiStreamError::Operation { source: error });
+        self.record_pump_failure(PhiStreamError::Operation { source: error }, None);
     }
 }
 
@@ -1627,9 +1625,12 @@ mod tests {
             actor.completion_waiters.push(reply);
             let expected_reason = match termination {
                 Termination::PumpFailure => {
-                    actor.record_pump_failure(PhiStreamError::Operation {
-                        source: anyhow::anyhow!("pump failed"),
-                    });
+                    actor.record_pump_failure(
+                        PhiStreamError::Operation {
+                            source: anyhow::anyhow!("pump failed"),
+                        },
+                        actor.state.active_turn_id(),
+                    );
                     let failure = actor.latest_error.as_ref().unwrap();
                     assert_eq!(failure.kind, crate::PhiFailureKind::Internal);
                     assert!(failure.message.contains("pump failed"));
@@ -1734,7 +1735,7 @@ mod tests {
         };
         let (_commands, command_rx) = mpsc::channel(1);
         let (snapshots, _) = watch::channel(snapshot);
-        let (published, _) = broadcast::channel(16);
+        let (published, mut updates) = broadcast::channel(16);
         let mut actor = AgentInstanceActor::new(state, command_rx, snapshots, published);
         events
             .send(AgentEvent::RunFinished {
@@ -1744,6 +1745,14 @@ mod tests {
             .await
             .unwrap();
         assert!(actor.abort(None));
+        let events = std::iter::from_fn(|| updates.try_recv().ok()).collect::<Vec<_>>();
+        assert!(matches!(events.as_slice(), [
+            AgentInstanceEvent::Phi(envelope),
+            AgentInstanceEvent::Progress(progress),
+            AgentInstanceEvent::RunCancelled { .. },
+        ] if matches!(envelope.event, PhiEvent::TurnFinished { .. })
+            && progress.turn_id == "finished-before-abort"
+            && progress.status == super::super::progress::ExecutionStatus::Completed));
         assert!(actor.reset_context(None).is_ok());
         assert_eq!(actor.status(), AgentInstanceStatus::Idle);
     }

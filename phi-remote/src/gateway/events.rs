@@ -81,7 +81,8 @@ pub(super) fn project(event: AgentInstanceEvent) -> Value {
             json!({"kind":"progress","turnId":progress.turn_id,
             "status":progress.status,"cancellationReason":progress.cancellation_reason,"startedAt":progress.started_at,
             "durationMs":progress.duration_ms,"usage":progress.usage,"toolUses":progress.tool_uses,
-            "currentTools":progress.current_tools,"lastTool":progress.last_tool})
+            "currentTools":progress.current_tools,"lastTool":progress.last_tool,
+            "terminalLeafId":progress.terminal_leaf_id})
         }
         AgentInstanceEvent::ViewBoundary { id } => json!({"kind":"boundary","id":id}),
         AgentInstanceEvent::RunCancelled { .. } => refresh("cancelled"),

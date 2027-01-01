@@ -360,6 +360,7 @@ async fn abort_publishes_partial_message_completion_before_cancellation() {
             break;
         }
     }
+    let transcript = instance.transcript().await.unwrap();
     assert!(matches!(received.as_slice(), [
         AgentInstanceEvent::Phi(start),
         AgentInstanceEvent::Phi(reasoning),
@@ -378,8 +379,8 @@ async fn abort_publishes_partial_message_completion_before_cancellation() {
         && terminal_progress.status == crate::agent_instance::ExecutionStatus::Cancelled
         && terminal_progress.cancellation_reason == Some(crate::CancellationReason::Interrupted)
         && terminal_progress.usage.output_tokens == 0
+        && terminal_progress.terminal_leaf_id.as_deref() == transcript.leaf_id.as_deref()
     ));
-    let transcript = instance.transcript().await.unwrap();
     assert_eq!(transcript.entries.len(), 1);
     assert_eq!(instance.snapshot().status, AgentInstanceStatus::Idle);
     assert!(

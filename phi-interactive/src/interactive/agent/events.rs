@@ -99,6 +99,9 @@ pub(in crate::interactive) async fn drain_agent_events(
                 state.agent_recovery_pending = false;
                 state.reconcile_pending_submissions(&recovery.pending_submission_ids);
                 *session = recovery.session;
+                if let Some(progress) = &recovery.snapshot.instance.progress {
+                    state.conversation.project_turn_progress(progress);
+                }
                 state.recover_history(session);
                 state.recovered_declarations = Some(recovery.declarations);
                 state
